@@ -1,10 +1,11 @@
 #!/bin/bash
 # Clustering at a common grid of cluster numbers (score_k_grid.py), one array element per method x dataset pair
-# (45 pairs; elements beyond the number of pairs exit without work). Submit from this folder:
+# (elements beyond the number of pairs exit without work). Submit from this folder:
 #   bsub < score_k_grid.lsf
+#   EXTRA_ARGS='--datasets chr78-11b_1p xhl3001-22b_1p' bsub -J 'human_niche_k_grid[1-25]' < score_k_grid.lsf
 #
 #BSUB -G team361                                                                  # LSF group
-#BSUB -J human_niche_k_grid[1-45]                                              # Array job: one per method x dataset
+#BSUB -J human_niche_k_grid[1-70]                                              # Array job: one per method x dataset
 #BSUB -o ../../../artifacts/benchmarking/human/logs/k_grid_%J_%I.out           # Standard output
 #BSUB -e ../../../artifacts/benchmarking/human/logs/k_grid_%J_%I.err           # Standard error
 #BSUB -q normal                                                                   # Queue name
@@ -16,4 +17,4 @@ set -euo pipefail
 source "$LS_SUBCWD/config.sh"
 
 echo "Host: $(hostname) | Job: $LSB_JOBID[$LSB_JOBINDEX]"
-"$PYTHON_BANKSY" score_k_grid.py --index "$LSB_JOBINDEX"
+"$PYTHON_BANKSY" score_k_grid.py --index "$LSB_JOBINDEX" ${EXTRA_ARGS:-}   # e.g. EXTRA_ARGS=--reuse_scan

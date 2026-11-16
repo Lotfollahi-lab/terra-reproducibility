@@ -103,6 +103,28 @@ DATASETS = {
         drop_unlabeled=True,
         coord_scale=1.0,
         spot_size=8),
+    'chln3004-1b_1p': dict(
+        label='CosMx lymph node',
+        # Built by analysis/data_preparation/process_cosmx_lymph_node.py (one
+        # CosMx 6K section; raw counts; coordinates in um; niche = annotation).
+        silver_folder='/nfs/team361/me13/DATASETS/silver',
+        file_patterns=['adata_batch0.h5ad'],
+        niche_key='niche',
+        drop_unlabeled=True,
+        coord_scale=1.0,
+        spot_size=8,
+        cell_type_levels=dict(fine='cell_type')),
+    'xhl3001-22b_1p': dict(
+        label='Xenium lung (fibrosis, CAMEO)',
+        # Built from theislab/CAMEO-Lung by
+        # analysis/data_preparation/process_cameo_lung.py (22 samples; niche =
+        # pathologist label of the 224-px patches containing the cell).
+        silver_folder='/nfs/team361/me13/DATASETS/silver',
+        file_patterns=[f'adata_batch{k}.h5ad' for k in range(22)],
+        niche_key='niche',
+        drop_unlabeled=True,
+        coord_scale=1.0,
+        spot_size=20),
 }
 DATASET_LABELS = {name: cfg['label'] for name, cfg in DATASETS.items()}
 # Datasets of the main figure (plot_results.py); the others get their own

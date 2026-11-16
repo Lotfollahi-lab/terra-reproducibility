@@ -8,7 +8,10 @@ Collects the results first (collect_results.py -> summary/*.csv), then:
   resolution sweep, error bar = 1 SD, dots = sweep runs, dashed line = TERRA
   mean; paper convention, mouse_benchmarking/benchmarking_comparison.ipynb) and
   ``niche_{NMI,ARI}_comparison_human_matched.*`` (only the runs giving exactly
-  the ground-truth number of niches).
+  the ground-truth number of niches); the sweep bars split in two, without the
+  ISS dataset (``SPLIT_DATASETS``): ``niche_{NMI,ARI}_comparison_human_models``
+  (TERRA vs the other methods) and ``niche_{NMI,ARI}_comparison_human_ablation``
+  (TERRA and its variants, ``ABLATION``).
 - ``python plot_results.py --dataset vhb3003-3b_1p``: the same bars for one
   dataset plus ``scores_<dataset>.csv``, in ``summary/figures/<dataset>/``.
 - ``--maps`` (with ``--dataset``): spatial maps of the ground truth and every
@@ -45,6 +48,20 @@ from analysis_utils import custom_palette  # noqa: E402
 from bench_utils import DATASET_LABELS, MAIN_DATASETS, METHODS  # noqa: E402
 
 UNMATCHED = '#c3c2b7'
+# TERRA variants of the ablation figure; the model-comparison figure has TERRA and every other method
+ABLATION = ['terra', 'terra_hvg', 'terra_112m', 'terra_random', 'terra_noneigh', 'terra_noneigh_cell_emb_nbavg']
+# Datasets of the split figures (no ISS reproductive tract)
+SPLIT_DATASETS = ['xhs1000-39b_1p', 'xhs49-1b_1p', 'chl59-8b_1p']
+
+
+def split_methods(methods):
+    """{suffix: methods} of the model-comparison and ablation figures."""
+    return {'_models': [m for m in methods if m == 'terra' or m not in ABLATION],
+            '_ablation': [m for m in methods if m in ABLATION]}
+
+
+def split_figsize(n):
+    return max(0.24 * n + 0.6, 3.0), 2.6
 
 # rcParams of the paper figure (mouse notebook, cell "Run Notebook Setup")
 PAPER_RC = {
@@ -135,8 +152,12 @@ def plot_paper_metric_comparison(rows, metric, dataset_labels, method_order,
     return fig
 
 
-def bar_figures(summary, datasets, out, name, figsize_per_panel):
-    """Sweep and matched-only bars for ``datasets``; returns the plotted methods."""
+def bar_figures(summary, datasets, out, name, figsize_per_panel, split=False):
+    """Sweep and matched-only bars for ``datasets``; returns the plotted methods.
+
+    ``split``: also write the model-comparison (``_models``) and ablation (``_ablation``) sweep
+    figures on ``SPLIT_DATASETS``.
+    """
     headline = pd.read_csv(summary / 'headline.csv')
     done = headline[(headline['status'] == 'done') & headline['dataset'].isin(datasets)]
     methods = [m for m in METHODS if m in set(done['method'])]
@@ -155,6 +176,16 @@ def bar_figures(summary, datasets, out, name, figsize_per_panel):
                 for ext in ['svg', 'pdf', 'png']:
                     fig.savefig(out / f'niche_{metric}_comparison_{name}{suffix}.{ext}')
                 plt.close(fig)
+        if split:
+            rows = pd.read_csv(summary / 'sweep.csv')
+            split_labels = {d: labels[d] for d in SPLIT_DATASETS if d in labels}
+            for group, group_methods in split_methods(methods).items():
+                for metric in ['NMI', 'ARI']:
+                    fig = plot_paper_metric_comparison(rows, metric, split_labels, group_methods,
+                                                       split_figsize(len(group_methods)), unreachable)
+                    for ext in ['svg', 'pdf', 'png']:
+                        fig.savefig(out / f'niche_{metric}_comparison_{name}{group}.{ext}')
+                    plt.close(fig)
     return methods, done, unreachable
 
 
@@ -275,7 +306,8 @@ def main(args):
     if args.dataset is None:
         out = summary / 'figures'
         out.mkdir(parents=True, exist_ok=True)
-        bar_figures(summary, MAIN_DATASETS, out, 'human', lambda n: (0.24 * n + 0.6, 2.6))
+        bar_figures(summary, MAIN_DATASETS, out, 'human', lambda n: (0.24 * n + 0.6, 2.6),
+                    split=True)
     else:
         dataset = args.dataset
         out = summary / 'figures' / dataset

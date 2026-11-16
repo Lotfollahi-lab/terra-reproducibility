@@ -5,6 +5,8 @@ Reads ``<method>/<dataset>_<method>_k_grid_scores.csv`` and writes to ``<FINAL_O
 - ``figures/k_grid/niche_{NMI,ARI}_k_grid.{svg,pdf,png}``: paper-style bars as niche_{NMI,ARI}_comparison_human
   (bar = mean over the k-grid, error bar = 1 SD, dots = k values; hollow dots = k not reached exactly, closest
   cluster number used);
+- ``figures/k_grid/niche_{NMI,ARI}_k_grid_{models,ablation}.*``: the same bars split into TERRA vs the other methods
+  and TERRA and its variants (plot_results.ABLATION);
 - ``figures/k_grid/{NMI,ARI}_vs_k.{svg,png}``: one line per method and dataset; dashed line = ground-truth niche
   number.
 
@@ -25,7 +27,8 @@ from bench_utils import DATASET_LABELS, FINAL_OUTPUT_FOLDER_PATH, METHODS  # noq
 
 RESULTS = Path(FINAL_OUTPUT_FOLDER_PATH)
 OUT = RESULTS / 'summary' / 'figures' / 'k_grid'
-DATASETS = ['xhs1000-39b_1p', 'xhs49-1b_1p', 'chl59-8b_1p']   # as score_k_grid.DATASETS
+DATASETS = ['xhs1000-39b_1p', 'xhs49-1b_1p', 'chr78-11b_1p', 'chl59-8b_1p', 'xhl3001-22b_1p']   # as score_k_grid
+LABELS = DATASET_LABELS
 
 
 def collect():
@@ -73,7 +76,7 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     df = collect()
     df.to_csv(RESULTS / 'summary' / 'k_grid.csv', index=False)
-    labels = {d: DATASET_LABELS[d] for d in DATASETS if d in set(df['dataset'])}
+    labels = {d: LABELS[d] for d in DATASETS if d in set(df['dataset'])}
     methods = [m for m in METHODS if m in set(df['method'])]
     summary = df.groupby(['method', 'dataset'])[['NMI', 'ARI']].mean().unstack('dataset').reindex(methods)
     summary[('NMI', 'mean')] = df.groupby('method')['NMI'].mean().reindex(methods)
@@ -92,6 +95,14 @@ def main():
             for ext in ['svg', 'pdf', 'png']:
                 fig.savefig(OUT / f'niche_{metric}_k_grid.{ext}')
             plt.close(fig)
+        for group, group_methods in P.split_methods(methods).items():
+            for metric in ['NMI', 'ARI']:
+                fig = P.plot_paper_metric_comparison(df, metric, labels, method_order=group_methods,
+                                                     figsize_per_panel=P.split_figsize(len(group_methods)))
+                mark_unmatched(fig, df[df['method'].isin(group_methods)], metric, list(labels), group_methods)
+                for ext in ['svg', 'pdf', 'png']:
+                    fig.savefig(OUT / f'niche_{metric}_k_grid{group}.{ext}')
+                plt.close(fig)
     for metric in ['NMI', 'ARI']:
         curves(df, metric, methods, labels, OUT / f'{metric}_vs_k')
     print(f'Wrote {OUT}')

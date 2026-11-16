@@ -1,0 +1,108 @@
+"""
+Cell-type identification figure (benchmarking_comparison.ipynb, section 4) with scVI added.
+
+TERRA, CellPLM, Nicheformer and scGPT-spatial: the existing result tables in --results_dir (read only), as in the
+notebook; scVI: scvi_cell_type_benchmarking.py output in --scvi_dir. Bars: mean over the 9 Leiden resolutions; dots:
+the resolutions; style of the notebook's figure cell, with smaller fonts.
+
+Usage (terra or banksy environment):
+    python plot_cell_type_identification.py
+"""
+
+import argparse
+from collections import OrderedDict
+from pathlib import Path
+
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import pandas as pd
+import seaborn as sns
+from matplotlib.lines import Line2D
+
+TERRA_MODEL_TIMESTAMP = '01112025_081731_614'
+DATASETS = [('xhs1000-39b_1p', 'Xenium\n Eczema'),
+            ('chl59-8b_1p', 'NanoString\n CosMx\n NSCLC'),
+            ('xhp1016-18b_1p', 'Xenium\n Developing\n Pancreas\n'),
+            ('shp75-4b_1p', 'STARmap\n Healthy\n Placenta\n')]
+# label, file name pattern ({d} = dataset), source folder ('results' or 'scvi')
+METHODS = [('TERRA', '{d}_terra_metric_scores_cell_type_' + TERRA_MODEL_TIMESTAMP + '.csv', 'results'),
+           ('CellPLM', '{d}_cellplm_metric_scores_cell_type.csv', 'results'),
+           ('Nicheformer', '{d}_nicheformer_metric_scores_cell_type.csv', 'results'),
+           ('scGPT-spatial', '{d}_scgpt-spatial_metric_scores_cell_type.csv', 'results'),
+           ('scVI', '{d}_scvi_metric_scores_cell_type.csv', 'scvi')]
+
+
+def load(args):
+    frames = []
+    for method, pattern, source in METHODS:
+        folder = Path(args.results_dir if source == 'results' else args.scvi_dir)
+        for dataset, label in DATASETS:
+            path = folder / pattern.format(d=dataset)
+            if not path.exists():
+                print(f'Missing: {path}')
+                continue
+            df = pd.read_csv(path)
+            df['dataset'] = label
+            df['method'] = method
+            frames.append(df)
+    return pd.concat(frames, ignore_index=True)
+
+
+def plot(df, metric, out_path):
+    sns.set(style='white')
+    plt.rcParams.update({'font.size': 8, 'axes.titlesize': 9, 'axes.labelsize': 8, 'xtick.labelsize': 7,
+                         'ytick.labelsize': 7, 'legend.fontsize': 7, 'axes.linewidth': 0.8, 'pdf.fonttype': 42,
+                         'ps.fonttype': 42, 'svg.fonttype': 'none'})
+    fig, ax = plt.subplots(figsize=(5.5, 2.4))
+    palette = 'Set2'
+    sns.barplot(x='dataset', y=metric, hue='method', data=df, palette=palette, dodge=True, errorbar=None, width=0.8,
+                edgecolor='black', linewidth=0.85, ax=ax)
+    sns.stripplot(x='dataset', y=metric, hue='method', data=df, dodge=True, jitter=False, size=2.5, marker='o',
+                  edgecolor='black', linewidth=0.45, alpha=0.75, palette=palette, ax=ax)
+
+    handles, labels = ax.get_legend_handles_labels()
+    by_label = OrderedDict(zip(labels, handles))
+    if ax.legend_ is not None:
+        ax.legend_.remove()
+    methods = list(by_label.keys())
+    colors = sns.color_palette(palette, len(methods))
+    custom_handles = [Line2D([0], [0], marker='o', linestyle='', color='w', label=m, markerfacecolor=colors[i],
+                             markeredgecolor='black', markersize=4.5) for i, m in enumerate(methods)]
+    ax.legend(handles=custom_handles, loc='upper center', bbox_to_anchor=(0.5, -0.42), ncol=len(custom_handles),
+              frameon=False, handletextpad=0.4, columnspacing=1.0)
+    ax.set_title(f'{metric} per Dataset', pad=3)
+    ax.set_xlabel('')
+    for i in range(df['dataset'].nunique() - 1):
+        ax.axvline(i + 0.5, color='black', linestyle='--', linewidth=0.9, zorder=0)
+    sns.despine(ax=ax, top=True, right=True)
+    ax.grid(False)
+    n = df['dataset'].nunique()
+    ax.set_xlim(-0.45, n - 0.55)
+    ax.margins(x=0)
+    plt.tight_layout(pad=0.01)
+    plt.subplots_adjust(bottom=0.36)
+    for ext in ('svg', 'png', 'pdf'):
+        plt.savefig(out_path.with_suffix(f'.{ext}'), dpi=300, bbox_inches='tight')
+    plt.close(fig)
+    print(f'Wrote {out_path}.svg/.png/.pdf')
+
+
+def main(args):
+    df = load(args)
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out_dir / 'cell_type_identification_scores.csv', index=False)
+    summary = df.groupby(['dataset', 'method'], sort=False)[['NMI', 'ARI']].mean().round(3)
+    print(summary.to_string())
+    for metric in ('NMI', 'ARI'):
+        plot(df, metric, out_dir / f'benchmarking_comparison_cell_type_{metric.lower()}_{TERRA_MODEL_TIMESTAMP}_scvi')
+
+
+if __name__ == '__main__':
+    repo = Path(__file__).resolve().parents[3]
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--results_dir', default='/nfs/team361/sb75/terra-reproducibility/artifacts/benchmarking/results')
+    parser.add_argument('--scvi_dir', default=str(repo / 'artifacts' / 'benchmarking' / 'human_cell_type'))
+    parser.add_argument('--output_dir', default=str(repo / 'artifacts' / 'benchmarking' / 'human_cell_type' / 'figures'))
+    main(parser.parse_args())
