@@ -4,9 +4,13 @@
 # Submit from this directory; the variables are passed on by bsub, and the log folder must exist:
 #   mkdir -p ../../../logs/ablation/tie_order_diagnostic
 #   MODEL_FOLDER_PATH=<model or run folder> OUTPUT_FOLDER_PATH=<output folder> bsub < tie_order_diagnostic.lsf
-# Optional: DATASET_PATH (tokenized dataset; default: the model config's tokenized_data_folder_path), N_CELLS (5000),
-# METATOKEN (auto | keep | drop), TARGET_ENC_LAYER_NORM (config | true | false; true for TERRA-96M / TERRA-112M),
-# EXTRA_ARGS (e.g. "--save_embeddings"). CODE_PATH and ENV_PATH default to the ablations' pinned TERRA code and venv.
+# Optional: CHECKPOINT_FILE_PATH (checkpoint path or file name in the run folder, e.g. terra-ep0_1.pth.tar; default:
+# the folder's model_checkpoint.pt or <write_tag>-latest.pth.tar), DATASET_PATH (tokenized dataset; default: the
+# model config's tokenized_data_folder_path), SPLIT_FILE_PATH (precomputed split whose rows the cells are drawn from,
+# or "config" for the config's data.precomputed_split; default: all rows), N_CELLS (5000), METATOKEN
+# (auto | keep | drop), TARGET_ENC_LAYER_NORM (config | true | false; true for TERRA-96M / TERRA-112M),
+# EXTRA_ARGS (e.g. "--save_embeddings"). CODE_PATH and ENV_PATH default to the ablations' pinned TERRA code and venv;
+# for a pretraining run set CODE_PATH to the TERRA checkout it was trained with.
 #BSUB -G s10396
 #BSUB -J tie_order_diagnostic
 #BSUB -o ../../../logs/ablation/tie_order_diagnostic/tie_order_diagnostic_%J.out
@@ -30,12 +34,20 @@ ENV_PATH="${ENV_PATH:-/nfs/team361/sb75/.venvs/terra}"
 source "${ENV_PATH}/bin/activate"
 # The pinned TERRA code first, as in the ablation jobs
 export PYTHONPATH="${CODE_PATH}/src${PYTHONPATH:+:${PYTHONPATH}}"
-echo "TERRA code: ${CODE_PATH} ($(cat "${CODE_PATH}/CODE_VERSION" 2>/dev/null || echo 'no CODE_VERSION'))"
+if [ -f "${CODE_PATH}/CODE_VERSION" ]; then
+    CODE_VERSION="$(cat "${CODE_PATH}/CODE_VERSION")"
+else
+    CODE_VERSION="$(git -C "${CODE_PATH}" log -1 --format='%h %ad %s' --date=short 2>/dev/null \
+        || echo 'no CODE_VERSION')"
+fi
+echo "TERRA code: ${CODE_PATH} (${CODE_VERSION})"
 
 python3 -u tie_order_diagnostic.py \
     --model_folder_path "${MODEL_FOLDER_PATH}" \
     --output_folder_path "${OUTPUT_FOLDER_PATH}" \
+    ${CHECKPOINT_FILE_PATH:+--checkpoint_file_path "${CHECKPOINT_FILE_PATH}"} \
     ${DATASET_PATH:+--dataset_path "${DATASET_PATH}"} \
+    ${SPLIT_FILE_PATH:+--split_file_path "${SPLIT_FILE_PATH}"} \
     --n_cells "${N_CELLS:-5000}" \
     --metatoken "${METATOKEN:-auto}" \
     --target_enc_layer_norm "${TARGET_ENC_LAYER_NORM:-config}" \

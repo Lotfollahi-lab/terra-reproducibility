@@ -530,7 +530,15 @@ MODEL_FOLDER_PATH=<run folder> OUTPUT_FOLDER_PATH=<run folder>/tie_order_diagnos
 # layer-normalized in training
 MODEL_FOLDER_PATH=<model folder> DATASET_PATH=<tokenized dataset> TARGET_ENC_LAYER_NORM=true \
     OUTPUT_FOLDER_PATH=<output folder> bsub < tie_order_diagnostic.lsf
+# A checkpoint of a pretraining run (e.g. on the compact hst_corpus_110m), on cells of its training split, with the
+# TERRA checkout the run was trained with
+MODEL_FOLDER_PATH=<run folder> CHECKPOINT_FILE_PATH=terra-ep0_1.pth.tar SPLIT_FILE_PATH=config \
+    CODE_PATH=/nfs/team361/sb75/terra OUTPUT_FOLDER_PATH=<run folder>/tie_order_diagnostic/ep0_1 \
+    bsub < tie_order_diagnostic.lsf
 ```
+
+Without `SPLIT_FILE_PATH` the cells are drawn from all rows of the dataset; a pretraining corpus also holds the
+held-out batches, whose panels can have genes the model never trained on.
 
 Reading `tie_order_targets.csv`: a loss increase under `tie_shuffle` on `bracketed` targets (both nearest visible genes
 in the target's tie group) that is clearly larger than on `untied` targets means the model uses the order of tied

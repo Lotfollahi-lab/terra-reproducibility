@@ -54,12 +54,16 @@ Outputs in `--output_folder_path`:
 Usage:
 ```bash
 python tie_order_diagnostic.py --model_folder_path [MODEL_OR_RUN_FOLDER] --output_folder_path [OUTPUT_FOLDER] \
-    [--dataset_path TOKENIZED_DATASET] [--n_cells 5000] [--metatoken auto|keep|drop] \
-    [--target_enc_layer_norm config|true|false] [--save_embeddings]
+    [--checkpoint_file_path CHECKPOINT] [--dataset_path TOKENIZED_DATASET] [--split_file_path SPLIT|config] \
+    [--n_cells 5000] [--metatoken auto|keep|drop] [--target_enc_layer_norm config|true|false] [--save_embeddings]
 ```
 The model folder is a packaged run or model bundle (`model_config.yaml`, `model_checkpoint.pt`,
 `token_dictionary.pkl`) or a training run folder (`params.yaml`, `<write_tag>-latest.pth.tar`, the token dictionary of
-the config).
+the config). The cells are drawn from all rows of the dataset, or with `--split_file_path` from the rows of a
+precomputed split of it (`terra.datasets.utils.save_precomputed_split`; `config` = `data.precomputed_split` of the
+model config, the training split of a pretraining run). The corpus of a pretraining run also holds its held-out
+batches, whose panels can have genes the model never trained on. Compact corpora read in a smaller layout
+(`truncate_neighbors` / `tokenized_seq_len_cell`) are read as in training; tie groups are those of the genes read.
 """
 
 import argparse
@@ -67,6 +71,7 @@ import copy
 import json
 import os
 import platform
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -225,6 +230,9 @@ def resolve_model_files(model_folder_path: Path, checkpoint_file_path: str | Non
         checkpoint_file_path = model_folder_path / "model_checkpoint.pt"
         if not checkpoint_file_path.exists():
             checkpoint_file_path = model_folder_path / f"{model_config['state']['write_tag']}-latest.pth.tar"
+    elif not Path(checkpoint_file_path).exists() and (model_folder_path / checkpoint_file_path).exists():
+        # A checkpoint file name of the model folder (e.g. terra-ep0_1.pth.tar)
+        checkpoint_file_path = model_folder_path / checkpoint_file_path
     token_dictionary_file_path = model_folder_path / "token_dictionary.pkl"
     if not token_dictionary_file_path.exists():
         token_dictionary_file_path = Path(os.path.expandvars(model_config["data"]["token_dict_folder_path"]))
@@ -235,7 +243,10 @@ def resolve_model_files(model_folder_path: Path, checkpoint_file_path: str | Non
 
 
 def load_modules(model_config: dict, token_dict: dict, checkpoint_file_path: Path, device: torch.device):
-    """Context encoder, predictor and target encoder of the checkpoint (strict loading)."""
+    """
+    Context encoder, predictor and target encoder of the checkpoint (strict loading), its epoch and, for a mid-epoch
+    checkpoint (`<write_tag>-ep<epoch>_<k>.pth.tar`), its iteration number k.
+    """
     from terra.utils.helper import init_model_from_config, strip_ddp_prefix
 
     encoder, predictor = init_model_from_config(model_config, token_dict, device)
@@ -246,7 +257,48 @@ def load_modules(model_config: dict, token_dict: dict, checkpoint_file_path: Pat
             raise KeyError(f"{checkpoint_file_path} has no '{key}' state.")
         module.load_state_dict(strip_ddp_prefix(checkpoint[key]))
         module.eval()
-    return encoder, predictor, target_encoder, checkpoint.get("epoch")
+    return encoder, predictor, target_encoder, checkpoint.get("epoch"), checkpoint.get("iter_number")
+
+
+def split_rows(split_file_path: str, model_config: dict, dataset) -> tuple[str, np.ndarray]:
+    """
+    Rows of a precomputed split of `dataset` (`config`: `data.precomputed_split` of the model config). TERRA checks
+    the split against the dataset (number of rows, cell ids of recorded rows) and refuses one made for another
+    tokenization.
+    """
+    from terra.datasets.utils import load_precomputed_split
+
+    if split_file_path == "config":
+        split_file_path = model_config["data"].get("precomputed_split")
+        if not split_file_path:
+            raise ValueError("--split_file_path config: the model config has no data.precomputed_split.")
+    split_file_path = os.path.expandvars(split_file_path)
+    if "$" in split_file_path:
+        raise ValueError(f"Unresolved variable in the split path {split_file_path}; pass the path.")
+    indices = load_precomputed_split(split_file_path, dataset)
+    if len(indices) and not np.isscalar(indices[0]):
+        raise ValueError(f"{split_file_path} holds one split per epoch; pass a split of one set of rows.")
+    rows = np.asarray(indices, dtype=np.int64)
+    if len(rows) == 0:
+        raise ValueError(f"The split {split_file_path} selects no rows.")
+    return split_file_path, rows
+
+
+def terra_code_version() -> str:
+    """CODE_VERSION of the TERRA code (pinned copies), else its git commit, else its folder."""
+    import terra
+
+    root = Path(terra.__file__).resolve().parents[2]
+    if (root / "CODE_VERSION").exists():
+        return (root / "CODE_VERSION").read_text().strip()
+    if (root / "src" / "terra").is_dir():
+        try:
+            commit = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True,
+                                    check=True).stdout.strip()
+            return f"{root} {commit}"
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    return str(Path(terra.__file__).parent)
 
 
 def build_loader(dataset, model_config: dict, vocab_size: int, pad_special_tokens: bool, batch_size: int,
@@ -442,9 +494,23 @@ def main(args):
     if "$" in dataset_path:
         raise ValueError(f"Unresolved variable in the dataset path {dataset_path}; pass --dataset_path.")
     dataset = load_from_disk(dataset_path)
+    if {"segment_lengths", "model_input_size"} <= set(dataset.column_names):
+        try:
+            import terra.datasets.compact  # noqa: F401
+        except ImportError:
+            raise ValueError(f"{dataset_path} is stored in the compact format, which this TERRA code cannot read: run "
+                             "with the TERRA checkout the model was trained with (CODE_PATH of the .lsf).") from None
     n_dataset_cells = len(dataset)
-    if args.n_cells < n_dataset_cells:
-        rng = np.random.default_rng(args.seed)
+    rng = np.random.default_rng(args.seed)
+    split_file_path, n_split_rows = None, None
+    if args.split_file_path:
+        split_file_path, rows = split_rows(args.split_file_path, model_config, dataset)
+        n_split_rows = len(rows)
+        if args.n_cells < n_split_rows:
+            rows = rng.choice(rows, args.n_cells, replace=False)
+        dataset = dataset.select(np.sort(rows).tolist())
+        del rows
+    elif args.n_cells < n_dataset_cells:
         dataset = dataset.select(np.sort(rng.choice(n_dataset_cells, args.n_cells, replace=False)).tolist())
     # Datasets saved by the tokenizer have no format, and the dataset classes expect tensors. Cell-id strings stay
     # Python objects, as in TERRA's inference tokenization.
@@ -489,7 +555,8 @@ def main(args):
 
     from terra.inference.embed import _set_cell_only_seq_len
 
-    encoder, predictor, target_encoder, epoch = load_modules(model_config, token_dict, checkpoint_file_path, device)
+    encoder, predictor, target_encoder, epoch, iter_number = load_modules(model_config, token_dict,
+                                                                          checkpoint_file_path, device)
     _set_cell_only_seq_len(target_encoder, model_config)
     modules = (encoder, predictor, target_encoder)
     loader = build_loader(dataset, model_config, len(token_dict), pad_special_tokens, args.batch_size,
@@ -590,17 +657,17 @@ def main(args):
             np.save(output_folder_path / f"{condition}_{emb_type}.npy", array.astype(np.float32))
         pd.DataFrame({"cell_id": cell_ids}).to_csv(output_folder_path / "cell_ids.csv", index=False)
 
-    import terra
-
-    code_version_file_path = Path(terra.__file__).resolve().parents[2] / "CODE_VERSION"
     n_targets = sum(target_counts.values())
     summary = {
         "model_folder_path": str(model_folder_path),
         "config_file_path": str(config_file_path),
         "checkpoint_file_path": str(checkpoint_file_path),
         "checkpoint_epoch": epoch,
+        "checkpoint_iter_number": iter_number,
         "dataset_path": dataset_path,
         "n_dataset_cells": n_dataset_cells,
+        "split_file_path": split_file_path,
+        "n_split_rows": n_split_rows,
         "n_cells": len(cell_ids),
         "seed": args.seed,
         "metatoken": "dropped" if (special_tokens and pad_special_tokens) else ("kept" if special_tokens else "none"),
@@ -609,9 +676,10 @@ def main(args):
         "model": {key: meta.get(key) for key in ("gt_type", "predict_gene", "cell_pos_enc", "count_encoding",
                                                  "special_tokens", "enc_depth")},
         "tokenization": {key: data.get(key) for key in (
-            "tokenizer_type", "seq_len_cell", "seq_len_neighborhood", "n_segments", "rank_cell_norm_method",
-            "rank_gene_norm_method", "rank_count_norm_method", "count_cell_norm_method", "count_gene_norm_method",
-            "count_count_norm_method", "stable_rank_ties", "rank_tie_break_norm_factor")},
+            "tokenizer_type", "seq_len_cell", "seq_len_neighborhood", "n_segments", "model_input_size", "n_neighs",
+            "tokenized_seq_len_cell", "truncate_neighbors", "rank_cell_norm_method", "rank_gene_norm_method",
+            "rank_count_norm_method", "count_cell_norm_method", "count_gene_norm_method", "count_count_norm_method",
+            "stable_rank_ties", "rank_tie_break_norm_factor")},
         "mask": {key: model_config["mask"].get(key) for key in ("n_targets", "per_block_mask_ratio")},
         "gene_tokens": stats["gene_tokens"],
         "share_gene_tokens_in_tie_groups": stats["gene_tokens_in_tie_groups"] / max(stats["gene_tokens"], 1),
@@ -623,8 +691,7 @@ def main(args):
                                                                                              1),
         "targets": n_targets,
         "share_targets": {cls: count / max(n_targets, 1) for cls, count in target_counts.items()},
-        "terra_code": (code_version_file_path.read_text().strip() if code_version_file_path.exists()
-                       else str(Path(terra.__file__).parent)),
+        "terra_code": terra_code_version(),
         "torch": torch.__version__,
         "device": torch.cuda.get_device_name(device) if device.type == "cuda" else platform.processor(),
         "bfloat16": use_bfloat16,
@@ -633,7 +700,8 @@ def main(args):
         json.dump(summary, file, indent=2)
 
     pd.set_option("display.width", 200)
-    print(json.dumps({key: summary[key] for key in ("checkpoint_epoch", "n_cells", "metatoken",
+    print(json.dumps({key: summary[key] for key in ("checkpoint_epoch", "checkpoint_iter_number", "n_split_rows",
+                                                    "n_cells", "metatoken",
                                                     "share_gene_tokens_in_tie_groups", "share_index_segments_full",
                                                     "share_full_index_segments_ending_in_tie_group", "share_targets")},
                      indent=2))
@@ -657,16 +725,24 @@ if __name__ == '__main__':
     parser.add_argument('--checkpoint_file_path',
                         type=str,
                         default=None,
-                        help='Checkpoint to load instead of the model folder\'s (e.g. terra-ep2.pth.tar).')
+                        help='Checkpoint to load instead of the model folder\'s: a path, or a file name in the model '
+                             'folder (e.g. terra-ep2.pth.tar, or terra-ep0_1.pth.tar for the first mid-epoch '
+                             'checkpoint).')
     parser.add_argument('--dataset_path',
                         type=str,
                         default=None,
                         help='Tokenized dataset (default: data.tokenized_data_folder_path of the model config). It '
                              'must be tokenized as the model\'s training data.')
+    parser.add_argument('--split_file_path',
+                        type=str,
+                        default=None,
+                        help='Precomputed split of the dataset (TERRA save_precomputed_split) whose rows the cells '
+                             'are drawn from, or "config" for data.precomputed_split of the model config (the '
+                             'training split of a pretraining run). Default: all rows.')
     parser.add_argument('--n_cells',
                         type=int,
                         default=5000,
-                        help='Number of cells drawn at random from the dataset (all if it has fewer).')
+                        help='Number of cells drawn at random from the dataset or split (all if it has fewer).')
     parser.add_argument('--metatoken',
                         choices=['auto', 'keep', 'drop'],
                         default='auto',
