@@ -41,7 +41,8 @@ any input is read. --dry_run computes everything, prints the whole report and
 writes nothing. Error-level findings (missing folders, folders without files,
 unreadable files, batches without vocabulary genes, a batch key with two gene
 sets, corpus batches without a panel) are listed, nothing is written and the
-exit code is 1.
+exit code is 1; apart from missing or empty folders, the whole report of the
+other files is printed too.
 
 Needs TERRA with terra.tokenizers.gene_panels (branch fix/gene-panel-token).
 """
@@ -291,16 +292,38 @@ def to_batch_genes(gene_panels, records: list[dict]) -> list:
         for r in records]
 
 
-def conflict_errors(gene_panels, batches) -> list[str]:
+def conflict_errors(gene_panels, conflicts: dict, threshold: str,
+                    silver_path: Path) -> list[str]:
     """
-    Batch keys whose files have different gene sets: TERRA's cell datasets
-    look a row's panel up by its batch value, so they cannot be told apart.
+    Batch keys whose files have different gene sets (TERRA
+    batch_key_conflicts): TERRA's cell datasets look a row's panel up by its
+    batch value, so such files cannot be told apart. The message gives the
+    Jaccard index of each pair of their gene sets, for deciding what to do.
     """
-    return [f'Batch key {key} has {len({b.gene_ids for b in files})} '
-            f'different gene sets in {len(files)} files: '
-            + '; '.join(f'{b.file} ({len(b.gene_ids)} genes)' for b in files)
-            + '. Give the files distinct batch keys.'
-            for key, files in gene_panels.batch_key_conflicts(batches).items()]
+    limit = gene_panels.parse_threshold(threshold)
+    errors = []
+    for key, files in conflicts.items():
+        sets = sorted({b.gene_ids for b in files}, key=lambda s: (len(s), s))
+        pairs = []
+        for n, a in enumerate(sets):
+            for b in sets[n + 1:]:
+                intersection, union = gene_panels.jaccard_counts(
+                    frozenset(a), frozenset(b))
+                reached = gene_panels.reaches(intersection, union, limit)
+                pairs.append(f'{len(a)} vs {len(b)} genes: '
+                             f'{jaccard_text(intersection, union)} ('
+                             + ('reaches' if reached else 'below')
+                             + f' the threshold {threshold})')
+        errors.append(
+            f'Batch key {key} has {len(sets)} different gene sets in '
+            f'{len(files)} files: '
+            + '; '.join(f'{os.path.relpath(b.file, silver_path)} '
+                        f'({len(b.gene_ids)} genes, {b.n_cells} cells)'
+                        for b in files)
+            + '. Jaccard index of the gene sets: ' + '; '.join(pairs)
+            + '. Give the files distinct batch keys; the report leaves them '
+            'out.')
+    return errors
 
 
 def split_labels(batch_keys) -> tuple[dict, list[str]]:
@@ -561,7 +584,8 @@ def render_report(ctx: dict) -> str:
     record_of_file = {r['file']: r for r in records}
     out = [f'# Gene panel registry of {args.cohort_name}', '']
     if ctx['errors']:
-        out += ['## Errors (nothing was written)', '']
+        out += ['## Errors (nothing was written)', '',
+                'The sections below leave out the files named here.', '']
         out += [f'- {e}' for e in ctx['errors']] + ['']
 
     # 1. Inputs and provenance
@@ -769,8 +793,9 @@ def render_report(ctx: dict) -> str:
                 f"match no batch: {shorten(ctx['unmatched_heldout'], 20)}.",
                 '']
     out += [f'Panels only in held-out batches ({len(heldout_only)}): a model '
-            'trained on this split never sees them, and inference feeds them '
-            'as 0.', '']
+            'trained on this split never sees them (they are not among its '
+            'data.gene_panel_training_panel_ids), so inference pads all '
+            'metatokens of their cells.', '']
     out += heldout_only or ['None.']
     out += ['', table(['value', 'id', 'train batches', 'train cells',
                        'held-out batches', 'held-out cells'], rows), '']
@@ -841,7 +866,9 @@ def render_report(ctx: dict) -> str:
             f"  n_special_values: {scheme['min_n_special_values']}  "
             '# at least; counts / combined models with nz_spc', '```', '',
             'train() copies the registry into the run folder and records its '
-            'sha256; inference reads the copy in the model folder.', '']
+            'path, its sha256 and the panels of its training rows '
+            '(data.gene_panel_training_panel_ids) in params.yaml; inference '
+            'reads the copy in the model folder.', '']
     return '\n'.join(out)
 
 
@@ -936,15 +963,21 @@ def main(args) -> int:
           f'{sum(len(f) for f in files_by_folder.values())} files.',
           flush=True)
 
-    # 6.-7. Gene sets of the files; checks
+    # 6.-7. Gene sets of the files; checks. Files with errors are left out,
+    # so that the report shows everything else (nothing is written)
     records, errors = scan_silver(files_by_folder, gene_panels, token_dict,
                                   layout)
     batches = to_batch_genes(gene_panels, records)
-    errors += conflict_errors(gene_panels, batches)
-    if errors:
-        for error in errors:
-            print(f'ERROR: {error}')
-        print(f'{len(errors)} errors; nothing was written.')
+    conflicts = gene_panels.batch_key_conflicts(batches)
+    if conflicts:
+        errors += conflict_errors(gene_panels, conflicts,
+                                  args.jaccard_threshold, silver_path)
+        records = [r for r in records if r['batch_key'] not in conflicts]
+        batches = [b for b in batches if b.batch_key not in conflicts]
+    for error in errors:
+        print(f'ERROR: {error}', flush=True)
+    if not records:
+        print(f'{len(errors)} errors and no file left; nothing was written.')
         return 1
     labels, unmatched_heldout = split_labels({r['batch_key'] for r in records})
     warnings = [f'{name} is listed more than once in '
