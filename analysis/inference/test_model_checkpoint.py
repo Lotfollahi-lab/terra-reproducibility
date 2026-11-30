@@ -9,6 +9,7 @@ import re
 import warnings
 import pickle
 import random
+import time
 from collections import defaultdict
 from datetime import datetime
 from itertools import chain, compress
@@ -141,7 +142,7 @@ def main(args):
     ### Define paths ###
     global artifacts_folder_path
     global folder_path
-    artifacts_folder_path = '/nfs/team361/sb75/terra-reproducibility/artifacts'
+    artifacts_folder_path = args.artifacts_folder_path.rstrip('/')
     datasets_folder_path = '/nfs/team361/sb75/DATASETS'
     token_dict_path = f'{datasets_folder_path}/tokenizer/token_dictionary_homo_sapiens.pkl'
     folder_path = f'{artifacts_folder_path}/{args.cohort_name}/{args.load_timestamp}'
@@ -278,14 +279,17 @@ def main(args):
             # precomputed evaluation split and lengths list when they exist
             # for this corpus and layout (--eval_files), else from the cell
             # ids of every corpus row
+            test_set = {}
             test_dataset = prepare_eval_dataset(prepare_dataset,
                                                 params,
                                                 args.eval_files,
                                                 args.eval_files_folder_path or None,
                                                 logger,
-                                                dataset_name)
+                                                dataset_name,
+                                                record=test_set)
 
             # Run model inference
+            t_infer = time.time()
             adata = infer(params,
                           test_dataset,
                           load_folder_path=folder_path,
@@ -296,6 +300,16 @@ def main(args):
                           agg_excluded_genes=None,
                           cell_gene_ids=[],
                           neighborhood_gene_ids=[])
+            # Record of the test set: the path taken, the selected cells and
+            # the time of the selection and of infer() (which includes the
+            # cell dataset's lengths)
+            test_set.update(read_checkpoint=read_checkpoint,
+                            seconds_inference=round(time.time() - t_infer, 1))
+            write_json(f'{folder_path}/{read_checkpoint.split("-")[1].split(".")[0]}_{dataset_name}_test_set.json',
+                       test_set)
+            logger.info(f"[timing] {dataset_name}: test set of {test_set['n_cells']:,} cells "
+                        f"({test_set['path']}) in {test_set['seconds_selection']:.0f} s, "
+                        f"infer() in {test_set['seconds_inference']:.0f} s")
 
         # Extract batch from cell ID
         adata.obs["batch"] = [cell_id.split('_')[1].replace('batch', '') for cell_id in adata.obs.index.tolist()]
@@ -811,6 +825,11 @@ if __name__ == '__main__':
                         type=str,
                         default='hst_corpus_110m',
                         help='Name of data cohort.')
+    parser.add_argument('--artifacts_folder_path',
+                        type=str,
+                        default='/nfs/team361/sb75/terra-reproducibility/artifacts',
+                        help='Folder of the runs: the run folder is <this>/<cohort_name>/<load_timestamp> '
+                             '(params.yaml and checkpoints are read there, outputs written there).')
     parser.add_argument('--datasets_path',
                         type=str,
                         default='/lustre/scratch126/cellgen/lotfollahi/DATASETS',

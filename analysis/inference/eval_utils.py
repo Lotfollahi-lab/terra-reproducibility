@@ -40,6 +40,8 @@ import pandas as pd
 
 EVAL_SPLIT_FORMAT = 'terra_eval_split_v1'
 LENGTHS_FORMAT = 'terra_layout_n_nonzero_tokens_v1'
+# The record of the test set of one evaluation (prepare_eval_dataset)
+TEST_SET_FORMAT = 'terra_eval_test_set_v1'
 LEIDEN_SEARCH_FORMAT = 'terra_leiden_search_v1'
 KMEANS_FORMAT = 'terra_kmeans_clustering_v1'
 CLUSTERING_METHODS = ('kmeans', 'leiden')
@@ -414,16 +416,16 @@ def apply_eval_inputs(params, mode, folder, logger,
     return inputs
 
 
-def check_eval_selection(test_dataset, inputs, logger):
+def selection_summary(test_dataset) -> dict:
     """
-    Raise unless the cells that TERRA selected with the evaluation split are
-    the recorded ones: their number, their batches (TERRA's
-    _batch_ids_from_cell_ids) and per-batch counts, and the sha256 of their
-    cell ids in order.
+    The cells of a test set: their number, their batches (TERRA's
+    _batch_ids_from_cell_ids) with their cell counts, and the sha256 of
+    their cell ids in order ('\\n'-joined, as save_eval_splits.py records
+    them in cell_ids_sha256). Reads only the cell_id column of the selected
+    rows.
     """
     from terra.datasets.utils import _batch_ids_from_cell_ids
 
-    record = inputs.split_record
     table = test_dataset.select_columns(['cell_id']).with_format('arrow')[:]
     cell_ids = table.column('cell_id').to_pylist()
     counts = {}
@@ -431,14 +433,29 @@ def check_eval_selection(test_dataset, inputs, logger):
         batch_ids = _batch_ids_from_cell_ids(np.asarray(cell_ids, dtype='U'))
         uniq, n = np.unique(batch_ids, return_counts=True)
         counts = {str(u): int(c) for u, c in zip(uniq, n)}
+    return {'n_cells': len(cell_ids), 'batch_counts': counts,
+            'cell_ids_sha256': hashlib.sha256(
+                '\n'.join(cell_ids).encode('utf-8')).hexdigest()}
+
+
+def check_eval_selection(test_dataset, inputs, logger) -> dict:
+    """
+    Raise unless the cells that TERRA selected with the evaluation split are
+    the recorded ones: their number, their batches (TERRA's
+    _batch_ids_from_cell_ids) and per-batch counts, and the sha256 of their
+    cell ids in order. Returns their `selection_summary`.
+    """
+    record = inputs.split_record
+    summary = selection_summary(test_dataset)
+    counts = summary['batch_counts']
     expected = {b: int(c) for b, c in record['batch_counts'].items() if c}
     problems = []
-    if len(cell_ids) != record['n_rows']:
-        problems.append(f"{len(cell_ids):,} cells, recorded {record['n_rows']:,}")
+    if summary['n_cells'] != record['n_rows']:
+        problems.append(f"{summary['n_cells']:,} cells, recorded "
+                        f"{record['n_rows']:,}")
     if counts != expected:
         problems.append(f'cells per batch {counts}, recorded {expected}')
-    digest = hashlib.sha256('\n'.join(cell_ids).encode('utf-8')).hexdigest()
-    if digest != record.get('cell_ids_sha256'):
+    if summary['cell_ids_sha256'] != record.get('cell_ids_sha256'):
         problems.append('the cell ids (in order) are not the recorded ones '
                         '(cell_ids_sha256)')
     if problems:
@@ -446,12 +463,13 @@ def check_eval_selection(test_dataset, inputs, logger):
             f"The precomputed evaluation split '{inputs.split_path}' does not "
             'select the recorded cells: ' + '; '.join(problems) + '. Rebuild '
             'it with save_eval_splits.py --overwrite.')
-    logger.info(f'[eval inputs] the {len(cell_ids):,} selected cells are the '
-                f'recorded ones (batches {sorted(counts)})')
+    logger.info(f"[eval inputs] the {summary['n_cells']:,} selected cells are "
+                f'the recorded ones (batches {sorted(counts)})')
+    return summary
 
 
 def prepare_eval_dataset(prepare_dataset, params, mode, folder, logger,
-                         label):
+                         label, record=None):
     """
     The test set of a dataset block of test_model_checkpoint.py: TERRA's
     `prepare_dataset(params)` for the block's data.test_batch_ids, given the
@@ -459,9 +477,17 @@ def prepare_eval_dataset(prepare_dataset, params, mode, folder, logger,
     `apply_eval_inputs`; then the selected cells are checked against the
     split's record with `check_eval_selection`). The rows (and their order)
     are those of the test batches either way.
+
+    With a dict `record`, it is filled with a record of the test set
+    (format TEST_SET_FORMAT): the path taken ('precomputed_split', or
+    'cell_ids': the rows found from the cell ids of every corpus row), the
+    files used, the selected cells (`selection_summary`, read after the
+    timing for today's path) and the seconds the selection took.
     """
+    t0 = time.time()
     inputs = apply_eval_inputs(params, mode, folder, logger, label)
     train_part, _, test_dataset = prepare_dataset(params)
+    summary = None
     if inputs is not None:
         if train_part is not None:
             # This TERRA ignored data.precomputed_test_split (it found the
@@ -472,10 +498,41 @@ def prepare_eval_dataset(prepare_dataset, params, mode, folder, logger,
                 raise RuntimeError(_old_terra_message(label)
                                    + ' (--eval_files require)')
             logger.warning(_old_terra_message(label))
+            inputs = None
         else:
-            check_eval_selection(test_dataset, inputs, logger)
+            summary = check_eval_selection(test_dataset, inputs, logger)
     # The rest of the corpus (today's path) is not kept through inference
     del train_part
+    seconds = time.time() - t0
+    if record is not None:
+        from terra.datasets.compact import is_compact
+
+        if summary is None:
+            summary = selection_summary(test_dataset)
+        data = params['data']
+        split = inputs.split_record if inputs is not None else {}
+        record.update({
+            'format': TEST_SET_FORMAT,
+            'dataset': label,
+            'eval_files': mode,
+            'path': 'precomputed_split' if inputs is not None else 'cell_ids',
+            'tokenized_data_folder_path': data.get(
+                'tokenized_data_folder_path'),
+            'storage_format': ('compact' if is_compact(test_dataset)
+                               else 'padded'),
+            'test_batch_ids': list(data.get('test_batch_ids') or []),
+            'split_path': inputs.split_path if inputs is not None else None,
+            'split_record': {k: split.get(k) for k in (
+                'n_rows', 'batch_counts', 'cell_ids_sha256', 'split_sha256',
+                'created')} if inputs is not None else None,
+            'lengths_path': (inputs.lengths_path if inputs is not None
+                             else None),
+            'layout': inputs.layout if inputs is not None else None,
+            'notes': list(inputs.notes) if inputs is not None else [],
+            **summary,
+            'seconds_selection': round(seconds, 1),
+            'terra': _terra_location(),
+        })
     return test_dataset
 
 

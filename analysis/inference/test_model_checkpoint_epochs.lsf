@@ -24,7 +24,9 @@
 # without them a job finds the rows of its batches from the cell id of every corpus
 # row and derives their lengths from the rows (on the compact corpus: minutes with
 # TERRA's start-up speed-ups, hours without them). The log line '[eval inputs]' says
-# which path a job took. EVAL_FILES=require fails without the files (or with a TERRA
+# which path a job took; the line '[timing]' and <ep>_<dataset>_test_set.json in the
+# run folder give the path, the cells and the seconds of the selection and of
+# infer(). EVAL_FILES=require fails without the files (or with a TERRA
 # that does not read them), so use it to check that they are used; EVAL_FILES=off
 # never uses them; EVAL_FILES_FOLDER overrides their folder (default <D>/tokenizer
 # of the corpus).

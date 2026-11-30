@@ -22,6 +22,13 @@ tiny model.
 - validate_split.py accepts the evaluation files (and other per-layout
   lengths lists with their .json records) in the tokenizer folder and still
   fails on lists that do not fit their split.
+- The real-data check eval_precomputed_check.py, on the script's own steps
+  (run_inference, the similarity table, the k-means clusters) in its scratch
+  run folders, with and without the evaluation files: PASS on both corpora;
+  FAIL for other embeddings, lengths, cells, metrics or a run that took the
+  other path; it runs the script per run and dataset with the expected
+  options in folders that link to the run folder, and refuses to reuse an
+  output folder.
 
 TERRA must be importable (the commit under test) with its tests folder next
 to its src folder (a checkout, or the export that run_terra_tests.lsf makes):
@@ -29,10 +36,13 @@ the tiny model comes from tests/test_inference/conftest.py.
 
   local:   PYTHONPATH=<terra>/src python -m pytest analysis/checks/test_eval_inputs.py -q
   farm22:  analysis/checks/run_terra_tests.lsf runs pytest in an export of
-           TERRA_REF, so give this file by its absolute path ($PWD below),
-           from a terra-reproducibility checkout that has it (the branch
-           review/eval-precomputed until it is merged), e.g.
-    cd /nfs/team361/sb75/terra && git fetch origin && cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && git checkout review/eval-precomputed && git pull && cd analysis/checks && mkdir -p ../../logs/checks/run_terra_tests && TERRA_REF=origin/review/eval-precomputed PYTEST_ARGS="-q -p no:cacheprovider $PWD/test_eval_inputs.py" bsub < run_terra_tests.lsf
+           TERRA_REF, so give this file by its absolute path ($PWD below).
+           From the checkout, once this file is on its branch:
+    cd /nfs/team361/sb75/terra && git fetch origin && cd /nfs/team361/sb75/terra-reproducibility && git pull && cd analysis/checks && mkdir -p ../../logs/checks/run_terra_tests && PYTEST_ARGS="-q -p no:cacheprovider $PWD/test_eval_inputs.py" bsub < run_terra_tests.lsf
+           Before that, from an export of the branch under review (here
+           review/eval-precomputed of both repositories), so that the
+           checkouts stay on their branch:
+    cd /nfs/team361/sb75/terra && git fetch origin && cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && R=/nfs/team361/sb75/retok_checks/review_eval_precomputed/repro_$(git rev-parse --short=8 origin/review/eval-precomputed) && mkdir -p "$R" && git archive origin/review/eval-precomputed analysis/checks analysis/inference analysis/data_preparation utils | tar -x -C "$R" && cd "$R/analysis/checks" && mkdir -p ../../logs/checks/run_terra_tests && TERRA_REF=origin/review/eval-precomputed PYTEST_ARGS="-q -p no:cacheprovider $PWD/test_eval_inputs.py" bsub < run_terra_tests.lsf
 """
 
 import array
@@ -398,9 +408,18 @@ def test_eval_datasets_table_is_the_script_one():
 
 
 def test_lsf_files():
+    checks = REPO / 'analysis' / 'checks' / 'eval_precomputed_check.lsf'
     for path in (DATA_PREPARATION / 'save_eval_splits.lsf',
-                 INFERENCE / 'test_model_checkpoint_epochs.lsf'):
+                 INFERENCE / 'test_model_checkpoint_epochs.lsf', checks):
         subprocess.run(['bash', '-n', str(path)], check=True)
+    text = checks.read_text()
+    for line in ('#BSUB -G s10396', '#BSUB -q inference',
+                 '#BSUB -gpu "num=1:mode=exclusive_process"',
+                 'mkdir -p ../../logs/checks/eval_precomputed_check',
+                 '../../logs/checks/eval_precomputed_check/'
+                 'eval_precomputed_check_%J.out',
+                 'python eval_precomputed_check.py'):
+        assert line in text
     text = (DATA_PREPARATION / 'save_eval_splits.lsf').read_text()
     assert '#BSUB -G team361' in text and '#BSUB -q normal' in text
     assert 'mkdir -p ../../logs/data_preparation/save_eval_splits' in text
@@ -1285,9 +1304,373 @@ def test_script_options(refused):
     result = subprocess.run(
         [sys.executable, SCRIPT.name, '--eval_files', 'require',
          '--eval_files_folder_path', '/nowhere', '--clustering', 'leiden',
+         '--artifacts_folder_path', '/nowhere',
          '--kmeans_n_init', '3', '--kmeans_random_state', '1',
          '--kmeans_threads', options['kmeans_threads'],
          '--leiden_max_iterations', options['leiden_max_iterations']],
         cwd=INFERENCE, env=env, capture_output=True, text=True, timeout=600)
     assert result.returncode == 2, result.stderr[-3000:]
     assert f'--{refused} must be at least 1' in result.stderr
+
+
+# ------------------------------- the real-data check eval_precomputed_check
+
+check = _load('eval_precomputed_check', REPO / 'analysis' / 'checks'
+              / 'eval_precomputed_check.py')
+CKPT = 'terra-ep3.pth.tar'
+CHECKED = 'xhb1002-75b_3p'
+STUB = '''
+import json, os, shutil, sys
+argv = sys.argv[1:]
+def opt(name):
+    return argv[argv.index(name) + 1]
+artifacts = opt('--artifacts_folder_path')
+folder = os.path.join(artifacts, opt('--cohort_name'), opt('--load_timestamp'))
+for name in ('params.yaml', opt('--read_checkpoint')):
+    assert os.path.islink(os.path.join(folder, name)), name
+include = [a for a in argv if a.startswith('--include_')]
+with open(os.path.join(folder, f'argv{include[0]}.json'), 'w') as f:
+    json.dump({'argv': argv, 'cwd': os.getcwd()}, f)
+if opt('--eval_files') == os.environ.get('STUB_FAIL'):
+    print('[eval inputs] stub failure')
+    sys.exit(3)
+source = os.path.join(os.environ['STUB_SOURCE'], os.path.basename(artifacts),
+                      opt('--cohort_name'), opt('--load_timestamp'))
+for name in os.listdir(source):
+    path = os.path.join(source, name)
+    if os.path.isfile(path) and not os.path.islink(path):
+        shutil.copy2(path, folder)
+print('Inference took 1.0 s for 52 cells (52.0 cells/s)')
+'''
+
+
+def _check_runs(corpora, root, fmt):
+    """
+    test_model_checkpoint.py's steps for xhb1002 (run_inference, the cosine
+    similarity table, the k-means clusters; a kNN graph and a fixed UMAP in
+    place of scanpy's) with --eval_files require and off, each in a scratch
+    run folder of eval_precomputed_check.py that links to the run folder's
+    params.yaml and checkpoint (the tiny model), as the check runs them.
+    """
+    import scanpy as sc
+    import yaml
+    from matplotlib import pyplot as plt
+    from sklearn.metrics.cluster import (adjusted_rand_score,
+                                         normalized_mutual_info_score)
+    sys.path.insert(0, str(REPO / 'utils'))
+    try:
+        analysis_utils = importlib.import_module('analysis_utils')
+    finally:
+        sys.path.remove(str(REPO / 'utils'))
+    bundle, raw = corpora['bundle'], corpora['raw']
+    params = _params(corpora[fmt], ses.EVAL_DATASETS[CHECKED], raw=raw,
+                     bundle=bundle)
+    params['state']['read_checkpoint'] = CKPT
+    run = root / 'artifacts' / 'toy' / 'run1'
+    run.mkdir(parents=True)
+    (run / 'params.yaml').write_text(
+        yaml.safe_dump(json.loads(json.dumps(params))))
+    shutil.copy(bundle / 'model_checkpoint.pt', run / CKPT)
+    out = root / 'out'
+    folders = check.arm_folders(out, ['require', 'off'], 'toy', 'run1')
+    figdir = sc.settings.figdir
+    try:
+        for (artifacts, scratch), mode in zip(folders, ['require', 'off']):
+            check.make_scratch_run_folder(run, scratch, CKPT)
+            (scratch / 'figures').mkdir()
+            sc.settings.figdir = scratch / 'figures'
+            args = Namespace(eval_files=mode, eval_files_folder_path='',
+                             clustering='kmeans', leiden_max_iterations=50,
+                             kmeans_n_init=10, kmeans_random_state=0,
+                             kmeans_threads=2)
+            namespace = dict(
+                sc=sc, plt=plt, np=np, pd=pd, os=os, time=__import__('time'),
+                args=args, layer=2, folder_path=str(scratch), logger=LOGGER,
+                spot_sizes=[30] * 3,
+                custom_palette=analysis_utils.custom_palette,
+                compute_similarity_stats=analysis_utils.compute_similarity_stats,
+                plot_similarity_heatmaps=analysis_utils.plot_similarity_heatmaps,
+                normalized_mutual_info_score=normalized_mutual_info_score,
+                adjusted_rand_score=adjusted_rand_score,
+                cluster_embedding=eval_utils.cluster_embedding,
+                clustering_record_name=eval_utils.clustering_record_name,
+                write_json=eval_utils.write_json,
+                prepare_eval_dataset=eval_utils.prepare_eval_dataset,
+                prepare_dataset=prepare_dataset, infer=infer)
+            adata = _script_function('run_inference', namespace)(
+                CHECKED, copy.deepcopy(params), CKPT, obs_cols=['niche'],
+                write_to_disk=True)
+            _script_function('compute_embedding_similarity', namespace)(
+                adata, CHECKED, CKPT, emb_keys=['cell'], label='niche',
+                write_to_disk=True)
+            plt.close('all')
+            _neighbors(adata, 'cell')
+            adata.obsm['cell_umap'] = np.random.default_rng(1).normal(
+                size=(adata.n_obs, 2))
+            _script_function('compute_latent_clusters', namespace)(
+                adata, CHECKED, CKPT, emb_keys=['cell'], obs_col='niche',
+                write_to_disk=True)
+            plt.close('all')
+            (artifacts / f'{CHECKED}.log').write_text(
+                'Inference took 1.0 s for 52 cells (52.0 cells/s)\n')
+    finally:
+        sc.settings.figdir = figdir
+    return {'run': run, 'out': out, 'folders': folders}
+
+
+@pytest.fixture(scope='module')
+def check_runs(corpora, written, tmp_path_factory):
+    """The runs of _check_runs per corpus format (made on first use)."""
+    made = {}
+
+    def get(fmt):
+        if fmt not in made:
+            made[fmt] = _check_runs(
+                corpora, tmp_path_factory.mktemp(f'check_{fmt}'), fmt)
+        return made[fmt]
+    return get
+
+
+def _check_argv(run, out, *extra):
+    return ['--run_folder_path', str(run), '--read_checkpoint', CKPT,
+            '--output_folder_path', str(out), '--cohort_name', 'toy',
+            '--datasets', 'xhb1002', *extra]
+
+
+def _statuses(out):
+    report = json.loads((Path(out) / 'report.json').read_text())
+    return report, {c['check']: c['status'] for c in report['checks']}
+
+
+def test_check_helpers():
+    assert check.DATASETS == tuple(ses.EVAL_DATASETS)
+    assert set(check.DEFAULT_DATASETS) <= set(check.DATASETS)
+    assert check.dataset_name('xhs49') == 'xhs49-1b_1p'
+    assert check.dataset_name('chr78-11b_1p') == 'chr78-11b_1p'
+    with pytest.raises(check.SetupError):
+        check.dataset_name('xhs4')
+    assert check.include_flag('xhs1000-39b_1p') == '--include_xhs1000'
+    assert check.epoch_tag('terra-ep0_1.pth.tar') == 'ep0_1'
+    assert check.epoch_tag(CKPT) == 'ep3'
+    for key in ('cell_emb_layer_12', 'neighborhood_emb_layer_2', 'spatial'):
+        assert check.EXACT_OBSM.search(key)
+    for key in ('cell_umap', 'X_umap', 'neighborhood_umap'):
+        assert not check.EXACT_OBSM.search(key)
+
+
+def test_test_set_records(check_runs):
+    """run_inference writes the record of its test set: the path taken, the
+    files, the same cells (and the split's) with both paths, the times."""
+    runs = check_runs('compact')
+    records = [json.loads((scratch / f'ep3_{CHECKED}_test_set.json')
+                          .read_text()) for _, scratch in runs['folders']]
+    require, off = records
+    assert require['format'] == off['format'] == eval_utils.TEST_SET_FORMAT
+    assert (require['path'], off['path']) == ('precomputed_split', 'cell_ids')
+    assert (require['eval_files'], off['eval_files']) == ('require', 'off')
+    assert require['storage_format'] == off['storage_format'] == 'compact'
+    assert require['n_cells'] == off['n_cells'] == 52
+    assert require['cell_ids_sha256'] == off['cell_ids_sha256'] == require[
+        'split_record']['cell_ids_sha256']
+    assert require['batch_counts'] == off['batch_counts'] == {
+        '1002_batch15': 24, '1002_batch3': 16, '1002_batch27': 12}
+    assert require['lengths_path'].endswith(f'_eval_{CHECKED}_3x16.pkl')
+    assert off['split_path'] is off['lengths_path'] is None
+    for record in records:
+        assert record['read_checkpoint'] == CKPT
+        assert record['seconds_selection'] >= 0
+        assert record['seconds_inference'] > 0
+        assert record['test_batch_ids'] == ses.EVAL_DATASETS[CHECKED]
+        assert record['terra'] == os.path.dirname(os.path.abspath(
+            terra.__file__))
+
+
+@pytest.mark.parametrize('fmt', ['compact', 'padded'])
+def test_check_passes(check_runs, capsys, fmt):
+    runs = check_runs(fmt)
+    out = runs['out']
+    assert check.main(_check_argv(runs['run'], out, '--compare_only')) == 0
+    report, statuses = _statuses(out)
+    assert report['result'] == 'PASS'
+    assert statuses == {
+        'selection': 'PASS',
+        'lengths': 'PASS' if fmt == 'compact' else 'INFO',
+        'embeddings': 'PASS', 'umap/graphs': 'INFO', 'kmeans': 'PASS',
+        'cos_sim': 'INFO', 'run folder': 'PASS'}
+    text = capsys.readouterr().out
+    assert 'RESULT: PASS' in text
+    assert 'obsm [\'cell_emb_layer_2\', \'neighborhood_emb_layer_2\', ' \
+           '\'spatial\'] bit for bit equal' in text
+    if fmt == 'compact':
+        assert '52 entries of' in text
+    rows = {r['mode']: r for r in report['timings']}
+    assert rows['require']['path'] == 'precomputed_split'
+    assert rows['off']['path'] == 'cell_ids'
+    assert rows['require']['inference_loop'] == '1.0 s'
+    assert rows['require']['seconds_kmeans'] >= 0
+    # the run folder holds only what it held
+    assert sorted(p.name for p in runs['run'].iterdir()) == sorted(
+        ['params.yaml', CKPT])
+
+
+def _change_h5ad(path, change):
+    """Rewrite the AnnData at `path` as `change` returns it."""
+    import anndata as ad
+    change(ad.read_h5ad(path)).write_h5ad(path)
+
+
+def _edit_json(json_path, /, **fields):
+    record = json.loads(Path(json_path).read_text())
+    record.update(fields)
+    Path(json_path).write_text(json.dumps(record))
+
+
+@pytest.mark.parametrize('change,failed', [
+    ('embedding', 'embeddings'), ('order', 'embeddings'),
+    ('lengths', 'lengths'), ('cells', 'selection'), ('path', 'selection'),
+    ('metrics', 'kmeans'), ('inertia', 'kmeans'), ('run folder', 'run folder')])
+def test_check_fails(check_runs, tmp_path, change, failed):
+    runs = check_runs('compact')
+    out = tmp_path / 'out'
+    shutil.copytree(runs['out'], out, symlinks=True)
+    (_, require), (_, off) = check.arm_folders(out, ['require', 'off'], 'toy',
+                                               'run1')
+    if change == 'embedding':
+        def flip(adata):
+            x = adata.obsm['cell_emb_layer_2'].copy()
+            x[5, 3] = np.nextafter(x[5, 3], np.inf)
+            adata.obsm['cell_emb_layer_2'] = x
+            return adata
+        _change_h5ad(off / f'adata_ep3_{CHECKED}.h5ad', flip)
+    elif change == 'order':
+        _change_h5ad(off / f'adata_ep3_{CHECKED}.h5ad',
+                     lambda adata: adata[::-1].copy())
+    elif change == 'lengths':
+        record = json.loads((require / f'ep3_{CHECKED}_test_set.json')
+                            .read_text())
+        with open(record['lengths_path'], 'rb') as f:
+            lengths = pickle.load(f)
+        lengths[7] += 1
+        changed = tmp_path / 'lengths.pkl'
+        with open(changed, 'wb') as f:
+            pickle.dump(lengths, f)
+        _edit_json(require / f'ep3_{CHECKED}_test_set.json',
+                   lengths_path=str(changed))
+    elif change == 'cells':
+        _edit_json(off / f'ep3_{CHECKED}_test_set.json',
+                   cell_ids_sha256='0' * 64)
+    elif change == 'path':
+        _edit_json(require / f'ep3_{CHECKED}_test_set.json', path='cell_ids')
+    elif change == 'metrics':
+        [path] = off.glob(f'ep3_{CHECKED}_*_metrics.csv')
+        table = pd.read_csv(path, float_precision='round_trip')
+        table.loc[0, 'value'] = np.nextafter(table.loc[0, 'value'], 2.0)
+        table.to_csv(path, index=False)
+    elif change == 'inertia':
+        [path] = off.glob(f'ep3_{CHECKED}_*_emb_kmeans.json')
+        record = json.loads(path.read_text())
+        _edit_json(path, inertia=record['inertia'] * (1 + 1e-12))
+    if change == 'run folder':
+        # an output of the dataset appears in the run folder during the check
+        snapshot = check.run_folder_snapshot
+        calls = []
+
+        def snapshot_after_a_write(run_folder, tag, datasets):
+            calls.append(1)
+            if len(calls) == 2:
+                (Path(run_folder) / f'{tag}_{CHECKED}_x.csv').write_text('x')
+            return snapshot(run_folder, tag, datasets)
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(check, 'run_folder_snapshot', snapshot_after_a_write)
+            code = check.main(_check_argv(runs['run'], out, '--compare_only'))
+        (runs['run'] / f'ep3_{CHECKED}_x.csv').unlink()
+    else:
+        code = check.main(_check_argv(runs['run'], out, '--compare_only'))
+    assert code == 1
+    report, statuses = _statuses(out)
+    assert report['result'] == 'FAIL'
+    assert statuses[failed] == 'FAIL'
+    assert [c for c in report['checks'] if c['status'] == 'FAIL'
+            and c['check'] != failed] == []
+    detail = ' '.join(c['detail'] for c in report['checks']
+                      if c['status'] == 'FAIL')
+    expected = {'embedding': 'obsm cell_emb_layer_2: max abs difference',
+                'order': 'obs_names differ',
+                'lengths': '1 of 52 entries differ (first at 7',
+                'cells': 'selected other cells than run 1',
+                'path': "took the path 'cell_ids', expected "
+                        "'precomputed_split'",
+                'metrics': 'metrics of cell_emb_kmeans_k4',
+                'inertia': 'inertia',
+                'run folder': f'ep3_{CHECKED}_x.csv'}[change]
+    assert expected in detail
+
+
+def test_check_runs_the_script(check_runs, tmp_path, monkeypatch, capsys):
+    """Without --compare_only the check runs the script once per run and
+    dataset, with the run's --eval_files, in a scratch run folder that links
+    to the run folder (a stub script here, which copies the outputs of
+    check_runs), and compares; it refuses a used output folder and a run
+    folder without the checkpoint."""
+    runs = check_runs('compact')
+    stub = tmp_path / 'stub' / 'test_model_checkpoint.py'
+    stub.parent.mkdir()
+    stub.write_text(STUB)
+    monkeypatch.setenv('STUB_SOURCE', str(runs['out']))
+    out = tmp_path / 'out'
+    argv = _check_argv(runs['run'], out, '--script', str(stub),
+                       '--kmeans_threads', '2', '--batch_size', '64')
+    assert check.main(argv) == 0
+    report, statuses = _statuses(out)
+    assert report['result'] == 'PASS' and statuses['kmeans'] == 'PASS'
+    for (k, mode), (artifacts, scratch) in zip(
+            enumerate(['require', 'off'], 1),
+            check.arm_folders(out, ['require', 'off'], 'toy', 'run1')):
+        assert artifacts.name == f'{k}_{mode}'
+        called = json.loads((scratch / 'argv--include_xhb1002.json')
+                            .read_text())
+        argv_run = called['argv']
+        assert called['cwd'] == str(stub.parent)
+        for option, value in (('--artifacts_folder_path', str(artifacts)),
+                              ('--eval_files', mode),
+                              ('--load_timestamp', 'run1'),
+                              ('--cohort_name', 'toy'),
+                              ('--read_checkpoint', CKPT),
+                              ('--clustering', 'kmeans'),
+                              ('--kmeans_threads', '2'),
+                              ('--batch_size', '64'),
+                              ('--overwrite_tokenized_data_folder_path', ''),
+                              ('--datasets_path', '/nfs/team361/sb75/DATASETS')):
+            assert argv_run[argv_run.index(option) + 1] == value, option
+        for name in ('params.yaml', CKPT):
+            assert os.readlink(scratch / name) == str(runs['run'] / name)
+        assert 'Inference took' in (artifacts / f'{CHECKED}.log').read_text()
+    walls = [r['seconds_wall'] for r in report['timings']]
+    assert len(walls) == 2 and all(w is not None for w in walls)
+    assert 'RESULT: PASS' in capsys.readouterr().out
+    # an output folder that is not empty is refused
+    assert check.main(argv) == 2
+    assert 'is not empty' in capsys.readouterr().err
+    # a run folder without the checkpoint is refused
+    empty = tmp_path / 'run2'
+    empty.mkdir()
+    (empty / 'params.yaml').write_text('{}')
+    assert check.main(_check_argv(empty, tmp_path / 'out2')) == 2
+    assert 'has no checkpoint' in capsys.readouterr().err
+    assert not (tmp_path / 'out2').exists()
+    # a failed run fails the check, and the dataset's other runs are skipped
+    monkeypatch.setenv('STUB_FAIL', 'require')
+    out3 = tmp_path / 'out3'
+    assert check.main(argv[:5] + [str(out3)] + argv[6:]) == 1
+    report, statuses = _statuses(out3)
+    assert statuses == {'run 1 (require)': 'FAIL', 'run folder': 'PASS'}
+    assert 'exit code 3' in report['checks'][0]['detail']
+    assert 'stub failure' in report['checks'][0]['detail']
+    assert not list((out3 / '2_off').rglob('argv*.json'))
+    # with a TERRA that does not read the evaluation inputs, nothing runs
+    monkeypatch.setattr(eval_utils, 'terra_reads_eval_inputs', lambda: False)
+    out4 = tmp_path / 'out4'
+    assert check.main(argv[:5] + [str(out4)] + argv[6:]) == 2
+    assert 'does not read data.precomputed_test_split' in (
+        capsys.readouterr().err)
+    assert not out4.exists()
