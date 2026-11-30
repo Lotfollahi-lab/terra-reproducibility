@@ -52,7 +52,12 @@ itself crashed):
                        int(model_input_size / segments); sum(segment_lengths)
                        == len(gene_tokens) == len(gene_expr)
   stale     no other split / n_nonzero pickle with the NAME_ prefix that is a
-            legacy bare list or does not fit this dataset
+            legacy bare list or does not fit this dataset; a per-layout
+            n_nonzero list with a .json record (save_layout_n_nonzero_tokens.py,
+            save_eval_splits.py: the lengths of a layout a model reads) must
+            fit the split its record names (the split fits this dataset and is
+            the recorded file, one entry per split row, the layout's lengths
+            at 1000 rows); .json records are not read as pickles
   tokenizer (optional, --norm_factor_csv) the dataset has a settings record
             (terra_tokenizer_params.json) and was tokenized with that
             norm-factor file (its sha256) and with stable_rank_ties +
@@ -169,6 +174,83 @@ def sha256(path):
         for block in iter(lambda: f.read(1 << 24), b''):
             h.update(block)
     return h.hexdigest()
+
+
+# Lengths lists of a layout a model reads (save_layout_n_nonzero_tokens.py,
+# save_eval_splits.py): the format of their .json records and its layout keys
+LAYOUT_LIST_FORMAT = 'terra_layout_n_nonzero_tokens_v1'
+LAYOUT_KEYS = ('seq_len_cell', 'n_segments', 'tokenized_seq_len_cell', 'truncate_neighbors')
+
+
+def read_record(path):
+    """The .json record written next to a pickle (<path>.json), or None."""
+    try:
+        return json.loads(Path(f'{path}.json').read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def layout_list_problem(arr, record, folder, ds, reader, split_rows, n_check=1000):
+    """
+    Why a per-layout n_nonzero_tokens list (the lengths of a split's cells in
+    a layout a model reads, with a .json record `record` of format
+    LAYOUT_LIST_FORMAT) does not fit the split its record names, else None.
+    The split (its file name in `folder`, else the recorded path) must fit the
+    dataset `ds` (TERRA's identity check, `reader`) and be the recorded file
+    (split_sha256, else split_size_bytes); the list must have one entry per
+    split row (and the recorded n_cells); on a compact dataset its entries
+    must be the layout's lengths at up to `n_check` evenly spaced rows
+    (TERRA's check_n_nonzero_tokens). `split_rows` caches the rows of the
+    splits read, by real path.
+    """
+    recorded = record.get('precomputed_split')
+    if not recorded:
+        return 'its record names no split (precomputed_split)'
+    split_path = next((c for c in (folder / Path(recorded).name, Path(recorded))
+                       if c.is_file()), None)
+    if split_path is None:
+        return f"its split '{recorded}' does not exist (nor in {folder})"
+    if record.get('corpus_n_rows') not in (None, len(ds)):
+        return (f"made for a corpus of {record['corpus_n_rows']} rows, the dataset has "
+                f'{len(ds)}')
+    key = str(split_path.resolve())
+    if key not in split_rows:
+        try:
+            rows = np.asarray(reader(str(split_path), ds)[0], dtype=np.int64)
+            split_rows[key] = (rows if rows.ndim == 1 else
+                               ValueError('it holds one list of rows per epoch'))
+        except Exception as e:
+            split_rows[key] = e
+    rows = split_rows[key]
+    if isinstance(rows, Exception):
+        return f'its split {split_path.name} does not fit this dataset: {rows}'
+    n_cells = record.get('n_cells', len(arr))
+    if not len(arr) == len(rows) == n_cells:
+        return (f'{len(arr)} entries, its split {split_path.name} has {len(rows)} rows '
+                f'(record: n_cells {n_cells})')
+    if record.get('split_sha256'):
+        if sha256(split_path) != record['split_sha256']:
+            return f'its split {split_path.name} is not the recorded file (split_sha256)'
+    elif (record.get('split_size_bytes') is not None
+          and os.path.getsize(split_path) != record['split_size_bytes']):
+        return f'its split {split_path.name} is not the recorded file (split_size_bytes)'
+    layout = record.get('layout') or {}
+    if not all(k in layout for k in LAYOUT_KEYS):
+        return f"its record's layout lacks {[k for k in LAYOUT_KEYS if k not in layout]}"
+    if len(rows) and 'segment_lengths' in ds.column_names:
+        try:
+            from terra.datasets.compact import check_n_nonzero_tokens
+        except ImportError:  # a TERRA without compact storage: not checked
+            return None
+        pos = np.unique(np.linspace(0, len(rows) - 1, num=min(n_check, len(rows)),
+                                    dtype=np.int64))
+        try:
+            check_n_nonzero_tokens(arr[pos].tolist(), ds.select(rows[pos].tolist()),
+                                   n_check=len(pos), **{k: layout[k] for k in LAYOUT_KEYS})
+        except ValueError as e:
+            return (f"its entries are not the lengths of layout {layout.get('name')} at "
+                    f'the {len(pos)} checked rows: {e}')
+    return None
 
 
 # ----------------------------------------------------------------------------
@@ -614,8 +696,17 @@ def main(args):
                     and (p.name[len(name) + 1:].startswith('precomputed')
                          or p.name[len(name) + 1:].startswith('n_nonzero')))
     n_stale = 0
+    # rows of the splits read, by path (those validated above are not re-read)
+    split_rows = {str((folder / f'{name}_precomputed_split_{s}.pkl').resolve()): arr
+                  for s, arr in split_idx.items()}
     for p in others:
         rest = p.name[len(name) + 1:]
+        if p.name.endswith('.json'):
+            # The record of a pickle (save_eval_splits.py,
+            # save_layout_n_nonzero_tokens.py), read with its pickle
+            if not p.with_name(p.name[:-len('.json')]).exists():
+                report.warn('stale: record without its pickle', p.name)
+            continue
         try:
             with open(p, 'rb') as f:
                 obj = pickle.load(f)
@@ -640,6 +731,19 @@ def main(args):
             suffix = rest.removeprefix('n_nonzero_tokens_').removesuffix('.pkl')
             arr = np.asarray(obj) if not isinstance(obj, dict) else None
             del obj
+            record = read_record(p)
+            if (arr is not None and arr.ndim == 1 and isinstance(record, dict)
+                    and record.get('format') == LAYOUT_LIST_FORMAT):
+                # The lengths of a layout a model reads, for the split its
+                # record names (they differ from n_nonzero_tokens)
+                problem = layout_list_problem(arr, record, folder, ds, reader, split_rows)
+                if problem is None:
+                    report.info('stale: extra per-layout n_nonzero list fits its split', p.name)
+                else:
+                    report.fail('stale: per-layout n_nonzero list does not fit its split',
+                                f'{p.name}: {problem}')
+                    n_stale += 1
+                continue
             if suffix == 'full' and arr is not None and arr.ndim == 1:
                 ok = len(arr) == n and np.array_equal(arr.astype(np.int64), nnz_col)
                 if not ok:

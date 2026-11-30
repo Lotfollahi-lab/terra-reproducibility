@@ -19,6 +19,9 @@ tiny model.
   Leiden search equals the former loop within the cap and keeps the closest
   count at the cap; the script's compute_latent_clusters writes the metrics,
   records and figures under the expected names for both.
+- validate_split.py accepts the evaluation files (and other per-layout
+  lengths lists with their .json records) in the tokenizer folder and still
+  fails on lists that do not fit their split.
 
 TERRA must be importable (the commit under test) with its tests folder next
 to its src folder (a checkout, or the export that run_terra_tests.lsf makes):
@@ -724,6 +727,105 @@ def test_selection_check_refuses_other_cells(corpora, written, tmp_path):
     with pytest.raises(RuntimeError, match='does not select the recorded'):
         eval_utils.prepare_eval_dataset(prepare_dataset, params, 'auto', None,
                                         LOGGER, 'x')
+
+
+# ------------------------------------------ validate_split.py's stale check
+
+def _validate_split(corpus_path, folder):
+    """analysis/data_preparation/checks/validate_split.py --splits full on
+    the corpus and the tokenizer folder `folder`."""
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join(
+        [str(Path(terra.__file__).resolve().parents[1])]
+        + [p for p in [env.get('PYTHONPATH')] if p])
+    return subprocess.run(
+        [sys.executable,
+         str(DATA_PREPARATION / 'checks' / 'validate_split.py'),
+         '--tokenized_data_folder_path', str(corpus_path),
+         '--tokenizer_folder_path', str(folder), '--splits', 'full',
+         '--no_n_nonzero_lists'],
+        env=env, capture_output=True, text=True, timeout=600)
+
+
+def _stale_lines(output):
+    return [line for line in output.splitlines() if '] stale:' in line]
+
+
+def test_validate_split_accepts_the_eval_files(corpora, written, tmp_path):
+    """
+    The evaluation files in the tokenizer folder are not stale files for
+    validate_split.py: it reads their .json records as records, not as
+    pickles, and accepts a per-layout lengths list (save_eval_splits.py, and
+    save_layout_n_nonzero_tokens.py's training lists) whose record names a
+    split that fits the dataset, the recorded split file, one entry per
+    split row and, at the checked rows, the layout's lengths. A list that
+    does not fit its split still fails.
+    """
+    from terra.datasets.utils import save_precomputed_split
+    corpus_path = corpora['compact']
+    name = _name(corpus_path)
+    folder = tmp_path / 'tokenizer'
+    folder.mkdir()
+    for path in written.glob(f'{name}_*'):
+        shutil.copy(path, folder / path.name)
+    corpus = datasets.load_from_disk(str(corpus_path))
+    full = folder / f'{name}_precomputed_split_full.pkl'
+    save_precomputed_split(corpus, list(range(len(corpus))), str(full))
+    # A training list as save_layout_n_nonzero_tokens.py writes it: its
+    # record names the split's path where it was made and its size
+    layout = ses.parse_layout('2x8', 3, 16)
+    lengths = layout_n_nonzero_tokens(corpus, **ses.layout_kwargs(layout))
+    train_list = folder / f'{name}_n_nonzero_tokens_full_2x8.pkl'
+    with open(train_list, 'wb') as f:
+        pickle.dump(array.array('i', lengths.tolist()), f)
+    train_record = {
+        'format': 'terra_layout_n_nonzero_tokens_v1',
+        'tokenized_data_folder_path': str(corpus_path),
+        'corpus_n_rows': len(corpus),
+        'precomputed_split': f'/elsewhere/{full.name}',
+        'split': 'full', 'split_size_bytes': full.stat().st_size,
+        'layout': dict(ses.layout_kwargs(layout), name='2x8', n_neighs=2),
+        'n_cells': len(lengths)}
+    Path(f'{train_list}.json').write_text(json.dumps(train_record))
+    lists = sorted(folder.glob(f'{name}_n_nonzero_tokens_*.pkl'))
+    assert len(lists) == len(EVALUATED) * len(TOY_LAYOUTS) + 1
+    result = _validate_split(corpus_path, folder)
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-3000:]
+    stale = _stale_lines(result.stdout)
+    assert not [line for line in stale if line.startswith('[FAIL]')], stale
+    fits = '[INFO] stale: extra per-layout n_nonzero list fits its split'
+    assert sum(line.startswith(fits) for line in stale) == len(lists)
+    assert sum(line.startswith('[INFO] stale: extra split file fits this '
+                               'dataset') for line in stale) == len(EVALUATED)
+    assert '[PASS] stale: no legacy or stale split / n_nonzero pickle' in \
+        result.stdout
+
+    # Lists that do not fit their split: other entries (the full rows'
+    # lengths for the 2x8 layout); a record of another split; a split that
+    # changed since (sha256); a record whose split does not exist
+    xhs49 = f'{name}_n_nonzero_tokens_eval_xhs49-1b_1p'
+    with open(train_list, 'wb') as f:
+        pickle.dump(array.array('i', corpus['n_nonzero_tokens']), f)
+    record = json.loads(Path(folder / f'{xhs49}_3x8.pkl.json').read_text())
+    Path(folder / f'{xhs49}_3x8.pkl.json').write_text(json.dumps(dict(
+        record, precomputed_split=str(full))))
+    record = json.loads(Path(folder / f'{xhs49}_2x8.pkl.json').read_text())
+    Path(folder / f'{xhs49}_2x8.pkl.json').write_text(json.dumps(dict(
+        record, split_sha256='0' * 64)))
+    record = json.loads(Path(folder / f'{xhs49}_1x8.pkl.json').read_text())
+    Path(folder / f'{xhs49}_1x8.pkl.json').write_text(json.dumps(dict(
+        record, precomputed_split='/elsewhere/missing.pkl')))
+    result = _validate_split(corpus_path, folder)
+    assert result.returncode == 1
+    failed = sorted({line for line in _stale_lines(result.stdout)
+                     if line.startswith('[FAIL] stale: per-layout')})
+    assert len(failed) == 4, _stale_lines(result.stdout)
+    for path, reason in ((train_list, 'lengths of layout 2x8'),
+                         (f'{xhs49}_3x8.pkl', 'entries'),
+                         (f'{xhs49}_2x8.pkl', 'split_sha256'),
+                         (f'{xhs49}_1x8.pkl', 'does not exist')):
+        assert any(Path(path).name in line and reason in line
+                   for line in failed), (path, failed)
 
 
 # -------------------------------------------------------- clustering
