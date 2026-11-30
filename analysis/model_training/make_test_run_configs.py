@@ -1,12 +1,13 @@
 #!/usr/bin/env python
 """
-Write a test copy of a TERRA training job that reads the re-tokenized
-hst_corpus_110m corpus (16 neighbours x 512 genes, compact rows), e.g. to run
-the TERRA-96M recipe on one GPU.
+Write a copy of a TERRA training job, on one node, that reads the
+re-tokenized hst_corpus_110m corpus (16 neighbours x 512 genes, compact
+rows), e.g. to test the TERRA-96M recipe on one GPU or to run it on one node
+of 8 GPUs.
 
 Reads a job config (the format of the TERRA checkout's
 scripts/bsub_submit_tiger.sh) and the model config it names (the recipe:
-model, masking, optimization, batch size), and writes both test configs into
+model, masking, optimization, batch size), and writes both new configs into
 the TERRA checkout (--terra_dir, default $TERRA_REPO_DIR), under one name
 (--config_name, default <job config name>_test<gpus>gpu), as the committed
 configs are kept:
@@ -30,34 +31,62 @@ configs are kept:
       checkpoint is written (--checkpoint_freq_iter).
   configs/job/<dataset_name>/<config_name>.yaml
       the job config with one node of --gpus GPUs, --cores cores and --mem_gb
-      GB, RUN_NAME <run_name> (also the wandb run id with EXPERIMENT_NAME) and
-      CONFIG_FILE the test model config (as ${TERRA_REPO_DIR}/configs/...,
-      which the launcher resolves). Only these six values change; the rest of
-      the file is kept as it is.
+      GB, RUN_NAME <run_name> (also the wandb run id with EXPERIMENT_NAME),
+      CONFIG_FILE the new model config (as ${TERRA_REPO_DIR}/configs/...,
+      which the launcher resolves) and, with --gpu_model, GPU_MODEL (below).
+      Only these six values (seven with --gpu_model) change; the rest of the
+      file is kept as it is, a GPU_MODEL of the job config included.
 
 Existing files are not replaced (--overwrite replaces them), and the source
 configs are never written to.
+
+GPU model: GPU_MODEL in a job config (under job_requirement), a model name as
+`lshosts -gpu -w` prints it (e.g. NVIDIAH200), makes the TERRA checkout's
+scripts/bsub_script_tiger*.sh start the job only on GPUs of that model. They
+take it from the job config only, not from the environment, read null, ~,
+false or an empty value as no GPU model, and stop before bsub if
+`lshosts -gpu -w` shows no host with the model. --gpu_model sets it: it
+replaces the job config's value, or is added after NUM_GPUS_NODE. Without
+--gpu_model, a GPU_MODEL of the job config is kept (the output says so).
+Without a GPU model the job can land on any GPU with 80 GB (A100 / H100 80 GB
+or H200), and the TERRA-96M recipe at batch 256 per GPU does not fit in 80 GB
+(test run 2, 26 Nov 2026). With a GPU model, the TERRA checkout's submit
+script must read it (checked here). The reservation scripts
+(bsub_submit_tiger_*_reservation.sh) apply it too, but there only the
+reservation's hosts qualify: they check that one of them has the model (on
+26 Nov 2026 neither lab reservation held an H200).
 
 The recipe must read the layout of the layout config (same seq_len_cell and
 seq_len_neighborhood): the default, hst_corpus_110m_knn10_seq256.yaml, reads
 10 neighbours x 256 genes, as TERRA-96M does.
 
-Before writing anything, the test model config's data section goes through the
+Before writing anything, the new model config's data section goes through the
 check that train() runs at start-up (terra.tokenizers.params.
 reconcile_tokenizer_params: tokenizer settings, norm-factor sha256 and layout
 against the corpus record), so that a mismatch shows here and not after the
 GPU job has started. Run it with the TERRA venv, after sourcing the TERRA
 checkout's scripts/cluster_env.sh (the TERRA_* paths the configs use).
 
-Example (farm):
+Example (farm), a test on one H200:
   source /nfs/team361/sb75/terra/scripts/cluster_env.sh
   source /nfs/team361/sb75/.venvs/terra/bin/activate
   python analysis/model_training/make_test_run_configs.py \\
       --job_config /nfs/team361/sb75/terra/configs/job/hst_corpus_110m/hst_corpus_110m_terra96m.yaml \\
-      --run_name terra96m_corpus16x512_test1gpu_2 \\
+      --run_name terra96m_corpus16x512_test1gpu_2 --gpu_model NVIDIAH200 \\
       --precomputed_n_nonzero_tokens '${TERRA_DATA_DIR}/tokenizer/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704_n_nonzero_tokens_train_10x256.pkl'
   cd /nfs/team361/sb75/terra && bash scripts/bsub_submit_tiger.sh \\
       configs/job/hst_corpus_110m/hst_corpus_110m_terra96m_test1gpu.yaml
+
+Full run on one node of 8 H200s, with a checkpoint every 10,000 iterations:
+  python analysis/model_training/make_test_run_configs.py \\
+      --job_config /nfs/team361/sb75/terra/configs/job/hst_corpus_110m/hst_corpus_110m_terra96m.yaml \\
+      --run_name terra96m_corpus16x512_run_1 \\
+      --config_name hst_corpus_110m_terra96m_corpus16x512 \\
+      --gpus 8 --cores 64 --mem_gb 1024 --gpu_model NVIDIAH200 \\
+      --checkpoint_freq_iter 10000 \\
+      --precomputed_n_nonzero_tokens '${TERRA_DATA_DIR}/tokenizer/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704_n_nonzero_tokens_train_10x256.pkl'
+  cd /nfs/team361/sb75/terra && bash scripts/bsub_submit_tiger.sh \\
+      configs/job/hst_corpus_110m/hst_corpus_110m_terra96m_corpus16x512.yaml
 """
 
 import argparse
@@ -90,6 +119,13 @@ JOB_KEYS = ('NUM_NODES', 'NUM_GPUS_NODE', 'NUM_PROCESSES_NODE', 'MEM_NODE',
             'RUN_NAME', 'CONFIG_FILE')
 # Record format of analysis/data_preparation/save_layout_n_nonzero_tokens.py
 LENGTHS_FORMAT = 'terra_layout_n_nonzero_tokens_v1'
+# GPU_MODEL as the TERRA submit scripts (scripts/bsub_script_tiger*.sh) read
+# it: an LSF GPU model name; YAML null or false (as parse_config prints them,
+# in any case) mean no GPU model, and YAML true is refused
+GPU_MODEL_PATTERN = r'[A-Za-z0-9_.-]+'
+GPU_MODEL_NONE = ('', 'none', 'null', '~', 'false', 'no', 'off')
+GPU_MODEL_TRUE = ('true', 'yes', 'on')
+SUBMIT_SCRIPT = os.path.join('scripts', 'bsub_script_tiger.sh')
 
 
 def fail(message):
@@ -204,6 +240,40 @@ def set_job_values(text, values):
     return '\n'.join(lines)
 
 
+def set_or_add_job_value(text, key, value, after_key, comment):
+    """Set `key` in the job config's text, or, if the file has no line for it,
+    add one after the `after_key` line (same indentation, so same section)."""
+    lines = text.split('\n')
+    if any(re.match(rf'^\s*{key}:[ \t]*(#.*)?$', line) for line in lines):
+        fail(f'the job config has a {key} line without a value: give it a '
+             'value, or delete the line (this script then adds one).')
+    if any(re.match(rf'^\s*{key}:', line) for line in lines):
+        return set_job_values(text, {key: value})
+    anchor = re.compile(rf'^(\s*){after_key}:')
+    hits = [i for i, line in enumerate(lines) if anchor.match(line)]
+    if len(hits) != 1:
+        fail(f'the job config has {len(hits)} lines with a value for '
+             f'{after_key} (expected 1).')
+    indent = anchor.match(lines[hits[0]]).group(1)
+    new = f'"{value}"' if isinstance(value, str) else str(value)
+    lines.insert(hits[0] + 1, f'{indent}{key}: {new}  # {comment}')
+    return '\n'.join(lines)
+
+
+def gpu_model_value(value, what):
+    """The GPU model a GPU_MODEL value pins the job to, as the TERRA submit
+    scripts read it: None for no GPU model; fails for a value they refuse."""
+    text = '' if value is None else str(value)
+    if text.lower() in GPU_MODEL_NONE:
+        return None
+    if text.lower() in GPU_MODEL_TRUE or not re.fullmatch(GPU_MODEL_PATTERN,
+                                                          text):
+        fail(f'{what} {text!r} is not a GPU model name (use the name '
+             '`lshosts -gpu -w` prints, e.g. NVIDIAH200); the TERRA submit '
+             'scripts would refuse it.')
+    return text
+
+
 def main(args):
     from terra.tokenizers.params import (NORM_METHOD_KEYS, OPTIONAL_KEYS,
                                          reconcile_tokenizer_params)
@@ -220,6 +290,25 @@ def main(args):
     if args.run_name == run_names[0]:
         fail(f'--run_name {args.run_name!r} is the RUN_NAME of the job config: '
              'wandb would append the test to that run. Use a new name.')
+    # ---- the GPU model: --gpu_model, else the job config's GPU_MODEL (kept,
+    # and read as the TERRA submit scripts read it)
+    source_gpu_models = find_key(job, 'GPU_MODEL')
+    if len(source_gpu_models) > 1:
+        fail(f"'{args.job_config}' has {len(source_gpu_models)} GPU_MODEL "
+             'keys: keep one, under job_requirement.')
+    if args.gpu_model is not None:
+        if (args.gpu_model.lower() in GPU_MODEL_NONE + GPU_MODEL_TRUE
+                or not re.fullmatch(GPU_MODEL_PATTERN, args.gpu_model)):
+            fail(f'--gpu_model {args.gpu_model!r} is not a GPU model name '
+                 '(use the name `lshosts -gpu -w` prints, e.g. NVIDIAH200). '
+                 'For no GPU model, leave out --gpu_model (and remove '
+                 'GPU_MODEL from the job config, if it has one).')
+        gpu_model = args.gpu_model
+    elif source_gpu_models:
+        gpu_model = gpu_model_value(source_gpu_models[0],
+                                    "the job config's GPU_MODEL")
+    else:
+        gpu_model = None
     recipe_path = resolved_path(config_files[0], 'CONFIG_FILE')
     recipe = load_yaml(recipe_path)
     layout_path = resolved_path(args.layout_config, '--layout_config')
@@ -296,6 +385,20 @@ def main(args):
     if not os.path.isdir(os.path.join(terra_dir, 'configs')):
         fail(f"'{terra_dir}' has no configs folder (--terra_dir is the TERRA "
              'checkout).')
+    if gpu_model is not None:
+        # An older submit script ignores GPU_MODEL: the job would run anywhere
+        submit_script = os.path.join(terra_dir, SUBMIT_SCRIPT)
+        if not os.path.isfile(submit_script):
+            fail(f"'{submit_script}' does not exist: --terra_dir is not a "
+                 'TERRA checkout with the tiger submit scripts.')
+        with open(submit_script) as f:
+            script = f.read()
+        if 'GPU_MODEL' not in script or 'gmodel=' not in script:
+            fix = ('leave out --gpu_model' if args.gpu_model is not None
+                   else 'remove GPU_MODEL from the job config')
+            fail(f"'{submit_script}' does not turn GPU_MODEL into an LSF "
+                 'gmodel requirement, so the job could run on any GPU: pull '
+                 f'the TERRA checkout first (git pull), or {fix}.')
     config_name = args.config_name or (
         os.path.splitext(os.path.basename(args.job_config))[0]
         + f'_test{args.gpus}gpu')
@@ -326,24 +429,36 @@ def main(args):
                   'NUM_PROCESSES_NODE': args.cores, 'MEM_NODE': args.mem_gb,
                   'RUN_NAME': args.run_name, 'CONFIG_FILE': config_file}
     job_test_text = set_job_values(job_text, new_values)
+    if args.gpu_model is not None:
+        job_test_text = set_or_add_job_value(
+            job_test_text, 'GPU_MODEL', args.gpu_model, 'NUM_GPUS_NODE',
+            'GPU model (lshosts -gpu -w): the job starts only on GPUs of this '
+            'model')
+        new_values['GPU_MODEL'] = args.gpu_model
     job_test = yaml.safe_load(job_test_text)
     for key, value in new_values.items():
         if find_key(job_test, key) != [value]:
             fail(f'could not set {key} in the job config '
                  f'(got {find_key(job_test, key)}).')
+    if args.gpu_model is not None and (
+            (job_test.get('job_requirement') or {}).get('GPU_MODEL')
+            != args.gpu_model):
+        fail('GPU_MODEL did not end up under job_requirement: the job config '
+             'has GPU_MODEL or NUM_GPUS_NODE in another section.')
 
     os.makedirs(os.path.dirname(model_out), exist_ok=True)
     os.makedirs(os.path.dirname(job_out), exist_ok=True)
     written_by = ('(written by terra-reproducibility analysis/model_training/'
                   'make_test_run_configs.py)')
+    gpus_text = f'1 node x {args.gpus} GPU(s)' + (
+        f' {gpu_model}' if gpu_model is not None else '')
     with open(model_out, 'w') as f:
-        f.write(f'# Test copy of {recipe_path}\n'
+        f.write(f'# Copy of {recipe_path}\n'
                 f'# with the data keys of {layout_path}\n# {written_by}\n')
         yaml.safe_dump(test, f, sort_keys=False, width=1000)
     with open(job_out, 'w') as f:
-        f.write(f'# Test copy of {args.job_config}: 1 node x {args.gpus} '
-                f'GPU(s), RUN_NAME {args.run_name}\n# {written_by}\n'
-                + job_test_text)
+        f.write(f'# Copy of {args.job_config}: {gpus_text}, RUN_NAME '
+                f'{args.run_name}\n# {written_by}\n' + job_test_text)
 
     # ---- what changed
     print(f'Recipe: {recipe_path}')
@@ -359,7 +474,20 @@ def main(args):
             'checkpoint_freq_iter', 'log_freq')))
     print(f"Epochs: {test['optimization']['epochs']}, batch size per GPU: "
           f"{data.get('batch_size')}")
-    print('Job: ' + ', '.join(f'{k} {v}' for k, v in new_values.items()))
+    job_items = [f'{k} {v}' for k, v in new_values.items()]
+    if args.gpu_model is None and gpu_model is not None:
+        job_items.append(f'GPU_MODEL {gpu_model} (kept from the job config)')
+    elif args.gpu_model is not None and source_gpu_models:
+        old = '' if source_gpu_models[0] is None else str(source_gpu_models[0])
+        if old.lower() not in GPU_MODEL_NONE and old != args.gpu_model:
+            job_items[-1] += f' (replaces {old} of the job config)'
+    print('Job: ' + ', '.join(job_items))
+    if gpu_model is None:
+        print('NOTE: no GPU model (no --gpu_model, and the job config sets '
+              'none): the job can land on any GPU with 80 GB (A100 / H100 80 '
+              'GB or H200). A recipe that needs more than 80 GB per GPU, such '
+              'as TERRA-96M at batch 256, runs out of GPU memory on the 80 GB '
+              'cards.')
     if lengths_record is not None:
         print(f"Per-cell lengths: {lengths_record['n_cells']:,} cells of "
               f"layout {lengths_record['layout'].get('name')} (made "
@@ -390,10 +518,10 @@ if __name__ == '__main__':
                         'genes).')
     p.add_argument('--terra_dir', default='${TERRA_REPO_DIR}',
                    help='TERRA checkout whose configs/model and configs/job '
-                        'folders get the test configs (default: '
+                        'folders get the new configs (default: '
                         '$TERRA_REPO_DIR).')
     p.add_argument('--config_name', default=None,
-                   help='File name (without .yaml) of both test configs '
+                   help='File name (without .yaml) of both new configs '
                         '(default: <job config name>_test<gpus>gpu).')
     p.add_argument('--run_name', required=True,
                    help='New RUN_NAME (the wandb run id with EXPERIMENT_NAME).')
@@ -416,5 +544,12 @@ if __name__ == '__main__':
                         'save_layout_n_nonzero_tokens.py (may use '
                         "${TERRA_DATA_DIR}; quote it). Checked against its "
                         '.json record.')
+    p.add_argument('--gpu_model', default=None,
+                   help='Run only on GPUs of this model, as `lshosts -gpu -w` '
+                        'names it (e.g. NVIDIAH200): sets GPU_MODEL in the '
+                        "job config, which the TERRA checkout's scripts/"
+                        'bsub_script_tiger*.sh turn into an LSF gmodel '
+                        "requirement. Default: the job config's GPU_MODEL, if "
+                        'it has one; otherwise any GPU with 80 GB.')
     p.add_argument('--overwrite', action='store_true')
     main(p.parse_args())
