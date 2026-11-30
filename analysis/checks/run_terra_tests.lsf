@@ -1,0 +1,96 @@
+#!/bin/bash
+#BSUB -G team361
+#BSUB -J run_terra_tests                                                     # Job name
+#BSUB -o ../../logs/checks/run_terra_tests/run_terra_tests_%J.out            # Standard output (%J = job ID)
+#BSUB -e ../../logs/checks/run_terra_tests/run_terra_tests_%J.err            # Standard error
+#BSUB -q normal                                                              # Queue (CPU)
+#BSUB -n 8                                                                   # CPU cores
+#BSUB -M 32G                                                                 # Memory
+#BSUB -R "select[mem>32G] rusage[mem=32G] span[hosts=1]"
+#BSUB -W 2:00                                                                # Walltime (hh:mm)
+
+# Runs TERRA's test suite (pytest) for one commit, with the farm's TERRA venv.
+#
+# The commit (TERRA_REF: a branch, remote branch, tag or commit of the TERRA
+# checkout) is exported with `git archive` into a scratch folder on the node,
+# so the checkout itself (and every job that runs from it) is not touched.
+# Fetch first on the head node, so remote branches are up to date:
+#
+#   cd /nfs/team361/sb75/terra && git fetch origin && cd /nfs/team361/sb75/terra-reproducibility && git pull && cd analysis/checks && mkdir -p ../../logs/checks/run_terra_tests && TERRA_REF=origin/feat/compact-tokenized-data bsub < run_terra_tests.lsf
+#
+# Optional variables (set them in front of bsub, as TERRA_REF above):
+#   TERRA_REF       commit to test (default origin/feat/compact-tokenized-data)
+#   TERRA_CHECKOUT  TERRA checkout to export from (default /nfs/team361/sb75/terra)
+#   VENV            Python environment (default /nfs/team361/sb75/.venvs/terra)
+#   PYTEST_ARGS     arguments after `pytest` (default: -q -p no:cacheprovider tests)
+#   KEEP            1 keeps the scratch folder (default: removed at the end)
+#
+# The last lines of the .out file give the commit, the library versions and
+# pytest's summary line; the JUnit XML report is written next to the logs.
+# The job's exit code is pytest's.
+
+TERRA_REF=${TERRA_REF:-origin/feat/compact-tokenized-data}
+TERRA_CHECKOUT=${TERRA_CHECKOUT:-/nfs/team361/sb75/terra}
+VENV=${VENV:-/nfs/team361/sb75/.venvs/terra}
+PYTEST_ARGS=${PYTEST_ARGS:--q -p no:cacheprovider tests}
+KEEP=${KEEP:-0}
+LOG_DIR="$(pwd)/../../logs/checks/run_terra_tests"
+JOB_ID=${LSB_JOBID:-local}
+
+set -euo pipefail
+
+COMMIT=$(git -C "$TERRA_CHECKOUT" rev-parse --verify --quiet "${TERRA_REF}^{commit}") || {
+    echo "ERROR: '$TERRA_REF' is not a commit of $TERRA_CHECKOUT. Run 'git -C $TERRA_CHECKOUT fetch origin' on the head node first." >&2
+    exit 2
+}
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/terra_tests_${JOB_ID}_XXXXXX")
+WORK=$(cd "$WORK" && pwd -P)  # canonical path, to compare with Python's below
+cleanup() { if [ "$KEEP" != "1" ]; then rm -rf "$WORK"; fi; }
+trap cleanup EXIT
+mkdir -p "$WORK/terra"
+git -C "$TERRA_CHECKOUT" archive "$COMMIT" | tar -x -C "$WORK/terra"
+
+# Some activate scripts read unset variables
+set +u
+# shellcheck disable=SC1091
+source "$VENV/bin/activate"
+set -u
+cd "$WORK/terra"
+export PYTHONPATH="$WORK/terra/src${PYTHONPATH:+:$PYTHONPATH}"
+# Many threads per test process only slow the small test tensors down
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4} MKL_NUM_THREADS=${MKL_NUM_THREADS:-4}
+
+if ! python -c "import pytest" 2>/dev/null; then
+    echo "ERROR: pytest is not installed in $VENV. Install it once on the head node: source $VENV/bin/activate && pip install pytest" >&2
+    exit 2
+fi
+# The venv has TERRA installed in editable mode from the checkout: make sure the
+# tests import the exported commit, not the checkout
+TERRA_FILE=$(python -c "import os, terra; print(os.path.realpath(terra.__file__))")
+case "$TERRA_FILE" in
+    "$WORK"/*) ;;
+    *) echo "ERROR: 'import terra' resolves to $TERRA_FILE, not to the exported commit in $WORK (the venv's install takes precedence over PYTHONPATH)." >&2
+       exit 2 ;;
+esac
+
+echo "TERRA commit: $COMMIT ($TERRA_REF)"
+echo "Host: $(hostname), started $(date -u +%FT%TZ), scratch $WORK"
+python - <<'PYEOF'
+import platform
+import importlib
+print(f"Python {platform.python_version()}")
+for name in ("torch", "numpy", "datasets", "pyarrow", "anndata", "scanpy"):
+    try:
+        print(f"{name} {importlib.import_module(name).__version__}")
+    except Exception as e:  # report and go on
+        print(f"{name} not importable: {e.__class__.__name__}")
+PYEOF
+
+set +e
+# shellcheck disable=SC2086
+python -m pytest $PYTEST_ARGS --junitxml="$LOG_DIR/run_terra_tests_${JOB_ID}.xml"
+STATUS=$?
+set -e
+echo "pytest exit code $STATUS, finished $(date -u +%FT%TZ) for TERRA $COMMIT"
+exit $STATUS
