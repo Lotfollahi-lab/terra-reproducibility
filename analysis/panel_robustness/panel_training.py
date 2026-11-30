@@ -22,7 +22,8 @@ Steps (submit_panel_training_data.sh and submit_panel_model_runs.sh submit them)
                 the run folder <training folder>/runs/<model>; prints the commands that submit the training jobs
   package       (after training) <training folder>/models/<model>: model_config.yaml (the run's params.yaml),
                 model_checkpoint.pt (encoder, predictor and target encoder of the last epoch), the reference model's
-                token and gene dictionaries and panel_model.json
+                token and gene dictionaries, the run's gene_panel_registry.json (runs trained with a gene panel
+                registry) and panel_model.json
   status        what is done for every panel and model
   runs          LABEL=RUN_FOLDER items of the reference run and the embedding runs of the models (compare_panel_runs)
 
@@ -71,6 +72,9 @@ DEV_DEFAULTS = (('meta', 'target_enc_layer_norm', True), ('meta', 'attention_bac
 NO_MID_EPOCH_CHECKPOINTS = 1_000_000_000
 MODEL_FILES = ('token_dictionary.pkl', 'ensembl_dictionary.pkl', 'ensembl_dic.pkl', 'gene_count_dictionary.pkl',
                'norm_factors.csv', 'pf_targets.csv')
+# Files that TERRA's train() writes into the run folder for the model folder (the gene panel registry of a run trained
+# with one, which inference reads from the model folder); copied from the run folder, not the reference model's
+RUN_FILES = ('gene_panel_registry.json',)
 
 log = gps.log
 read_json = gps.read_json
@@ -559,6 +563,10 @@ def cmd_package(args):
         for name in MODEL_FILES:
             if (reference_folder / name).is_file():
                 shutil.copy2(reference_folder / name, target / name)
+        for name in RUN_FILES:
+            (target / name).unlink(missing_ok=True)
+            if (source / name).is_file():
+                shutil.copy2(source / name, target / name)
         record = read_json(data_folder(tcfg, model['panel']) / 'data_record.json')
         write_json(marker, {
             'packaged': time.strftime('%Y-%m-%d %H:%M:%S'), 'training_name': tcfg['name'],
