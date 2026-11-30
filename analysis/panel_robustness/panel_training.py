@@ -23,7 +23,7 @@ Steps (submit_panel_training_data.sh and submit_panel_model_runs.sh submit them)
   package       (after training) <training folder>/models/<model>: model_config.yaml (the run's params.yaml),
                 model_checkpoint.pt (encoder, predictor and target encoder of the last epoch), the reference model's
                 token and gene dictionaries, the run's gene_panel_registry.json (runs trained with a gene panel
-                registry) and panel_model.json
+                registry) and training_genes.json (runs trained with a training-gene list) and panel_model.json
   status        what is done for every panel and model
   runs          LABEL=RUN_FOLDER items of the reference run and the embedding runs of the models (compare_panel_runs)
 
@@ -73,8 +73,9 @@ NO_MID_EPOCH_CHECKPOINTS = 1_000_000_000
 MODEL_FILES = ('token_dictionary.pkl', 'ensembl_dictionary.pkl', 'ensembl_dic.pkl', 'gene_count_dictionary.pkl',
                'norm_factors.csv', 'pf_targets.csv')
 # Files that TERRA's train() writes into the run folder for the model folder (the gene panel registry of a run trained
-# with one, which inference reads from the model folder); copied from the run folder, not the reference model's
-RUN_FILES = ('gene_panel_registry.json',)
+# with one, and the run's training-gene list, which inference reads from the model folder); copied from the run
+# folder, not the reference model's
+RUN_FILES = ('gene_panel_registry.json', 'training_genes.json')
 
 log = gps.log
 read_json = gps.read_json
