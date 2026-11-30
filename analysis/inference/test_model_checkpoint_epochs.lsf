@@ -24,13 +24,16 @@
 # without them a job finds the rows of its batches from the cell id of every corpus
 # row and derives their lengths from the rows (on the compact corpus: minutes with
 # TERRA's start-up speed-ups, hours without them). The log line '[eval inputs]' says
-# which path a job took. EVAL_FILES=require fails without the files, EVAL_FILES=off
+# which path a job took. EVAL_FILES=require fails without the files (or with a TERRA
+# that does not read them), so use it to check that they are used; EVAL_FILES=off
 # never uses them; EVAL_FILES_FOLDER overrides their folder (default <D>/tokenizer
 # of the corpus).
 # Clustering scored against the labels: CLUSTERING=kmeans (default: k-means into as
-# many clusters as there are labels) or CLUSTERING=leiden (the former Leiden
-# resolution search, at most LEIDEN_MAX_ITERATIONS calls, default 50; reproduces
-# past runs whose search matched within them).
+# many clusters as there are labels, on KMEANS_THREADS=2 threads, with which reruns
+# give the same clusters and metrics; 3 or more are faster, but reruns can differ
+# slightly) or CLUSTERING=leiden (the former Leiden resolution search, at most
+# LEIDEN_MAX_ITERATIONS calls, default 50; reproduces past runs whose search matched
+# within them).
 
 # Load your environment
 source /nfs/team361/sb75/.venvs/terra/bin/activate
@@ -51,6 +54,7 @@ TOKENIZED_DATA=${TOKENIZED_DATA:-}
 EVAL_FILES=${EVAL_FILES:-auto}
 EVAL_FILES_FOLDER=${EVAL_FILES_FOLDER:-}
 CLUSTERING=${CLUSTERING:-kmeans}
+KMEANS_THREADS=${KMEANS_THREADS:-2}
 LEIDEN_MAX_ITERATIONS=${LEIDEN_MAX_ITERATIONS:-50}
 
 # Define your datasets
@@ -76,5 +80,6 @@ python test_model_checkpoint.py \
     --eval_files "$EVAL_FILES" \
     --eval_files_folder_path "$EVAL_FILES_FOLDER" \
     --clustering "$CLUSTERING" \
+    --kmeans_threads "$KMEANS_THREADS" \
     --leiden_max_iterations "$LEIDEN_MAX_ITERATIONS" \
     "$dataset"

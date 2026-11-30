@@ -24,7 +24,6 @@ search, capped (--clustering leiden), which reproduces past results.
 """
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import glob
 import hashlib
@@ -47,6 +46,13 @@ CLUSTERING_METHODS = ('kmeans', 'leiden')
 # k-means defaults (the user's choice, 2026-11-30)
 KMEANS_N_INIT = 10
 KMEANS_RANDOM_STATE = 0
+# OpenMP threads of k-means. scikit-learn's Lloyd iterations add the threads'
+# partial sums of the new centres (and of the inertia) in the order the
+# threads finish: two partial sums add the same in either order, three or
+# more need not, so with 3 or more threads reruns can move cells near a
+# cluster boundary and change the labels and NMI / ARI. 2 threads keep
+# reruns identical.
+KMEANS_THREADS = 2
 # Calls of the Leiden resolution search before it keeps the closest count
 LEIDEN_MAX_ITERATIONS = 50
 EVAL_FILES_MODES = ('auto', 'require', 'off')
@@ -584,18 +590,9 @@ def n_labels_present(adata, obs_col) -> int:
     return int(adata.obs[obs_col].nunique(dropna=True))
 
 
-def _job_threads():
-    """The CPU slots of the LSF job (LSB_DJOB_NUMPROC), else None."""
-    try:
-        n = int(os.environ.get('LSB_DJOB_NUMPROC', ''))
-    except ValueError:
-        return None
-    return n if n > 0 else None
-
-
 def kmeans_clusters(adata, emb_key, use_rep, obs_col,
                     n_init=KMEANS_N_INIT, random_state=KMEANS_RANDOM_STATE,
-                    n_threads=None) -> tuple[str, dict]:
+                    n_threads=KMEANS_THREADS) -> tuple[str, dict]:
     """
     k-means clustering of the cells' embedding `adata.obsm[use_rep]` (the
     representation the Leiden neighbors graph of `emb_key` is built from, not
@@ -610,11 +607,16 @@ def kmeans_clusters(adata, emb_key, use_rep, obs_col,
     Leiden key '<emb_key>_emb_leiden_res<resolution>'), and the parameters
     and inertia in `adata.uns[key]['params']`.
 
-    It uses `n_threads` OpenMP threads, default the LSF job's slots
-    (LSB_DJOB_NUMPROC), else scikit-learn's default. The result is
-    determined by `random_state`, up to the order in which scikit-learn adds
-    the threads' partial sums of the centres (with 3 or more threads the
-    centres and inertia can differ in the last bits between runs).
+    It runs on `n_threads` OpenMP threads (default KMEANS_THREADS = 2). With
+    1 or 2 threads, reruns with the same embedding and seed on the same
+    machine and software give the same clusters, inertia and metrics. With 3
+    or more (faster; a warning), they need not: scikit-learn adds the
+    threads' partial sums of the new centres in the order the threads
+    finish, and with three or more partial sums that order changes the last
+    bits, which can move cells near a cluster boundary and change the labels
+    and NMI / ARI between reruns. The number of threads also sets the
+    summation order, so runs on different numbers of threads differ
+    slightly.
 
     Returns the key and a record of the clustering.
     """
@@ -622,6 +624,11 @@ def kmeans_clusters(adata, emb_key, use_rep, obs_col,
     from sklearn.cluster import KMeans
     from threadpoolctl import threadpool_limits
 
+    threads = int(n_threads)
+    if threads < 1:
+        raise ValueError(f'k-means needs at least 1 thread, got {n_threads!r}.')
+    # reruns give the same result (see above)
+    deterministic = threads <= 2
     k = n_labels_present(adata, obs_col)
     if k < 1:
         raise ValueError(
@@ -634,15 +641,18 @@ def kmeans_clusters(adata, emb_key, use_rep, obs_col,
     if X.shape[0] < k:
         raise ValueError(f'{X.shape[0]} cells cannot form {k} k-means '
                          f"clusters (the labels of '{obs_col}').")
-    threads = int(n_threads) if n_threads else _job_threads()
     print(f'k-means: {k} clusters (the {k} labels of {obs_col}) of the '
           f'{X.shape[1]}-d {use_rep} embedding of {X.shape[0]:,} cells '
           f'(n_init {n_init}, random_state {random_state}, threads '
-          f"{threads or 'default'}).")
-    limit = (threadpool_limits(limits=threads, user_api='openmp')
-             if threads else contextlib.nullcontext())
+          f'{threads}).')
+    if not deterministic:
+        logger.warning(
+            f'k-means on {threads} threads: reruns can give other clusters '
+            "and NMI / ARI (scikit-learn adds the threads' partial sums of "
+            'the centres in the order the threads finish); 1 or 2 threads '
+            'give the same result every time (--kmeans_threads).')
     t0 = time.time()
-    with limit:
+    with threadpool_limits(limits=threads, user_api='openmp'):
         km = KMeans(n_clusters=k, n_init=n_init,
                     random_state=random_state).fit(X)
     seconds = time.time() - t0
@@ -653,7 +663,7 @@ def kmeans_clusters(adata, emb_key, use_rep, obs_col,
                                     categories=[str(c) for c in present])
     params = {'method': 'kmeans', 'use_rep': use_rep, 'obs_col': obs_col,
               'n_clusters': int(k), 'n_init': int(n_init),
-              'random_state': int(random_state),
+              'random_state': int(random_state), 'threads': threads,
               'inertia': float(km.inertia_), 'n_iter': int(km.n_iter_)}
     adata.uns[key] = {'params': params}
     print(f'k-means: {len(present)} clusters, inertia {km.inertia_:.6g} after '
@@ -682,6 +692,8 @@ def kmeans_clusters(adata, emb_key, use_rep, obs_col,
         'inertia': float(km.inertia_),
         'n_iter': int(km.n_iter_),
         'threads': threads,
+        # 1 or 2 threads: reruns give the same clusters (see above)
+        'deterministic': deterministic,
         'seconds': round(seconds, 1),
         'cluster_key': key,
         'sklearn_version': sklearn.__version__,
@@ -694,6 +706,7 @@ def cluster_embedding(adata, emb_key, use_rep, obs_col, method='kmeans',
                       leiden_max_iterations=LEIDEN_MAX_ITERATIONS,
                       kmeans_n_init=KMEANS_N_INIT,
                       kmeans_random_state=KMEANS_RANDOM_STATE,
+                      kmeans_threads=KMEANS_THREADS,
                       ) -> tuple[str, dict]:
     """
     The clustering of the embedding `emb_key` that test_model_checkpoint.py
@@ -705,7 +718,8 @@ def cluster_embedding(adata, emb_key, use_rep, obs_col, method='kmeans',
     if method == 'kmeans':
         return kmeans_clusters(adata, emb_key, use_rep, obs_col,
                                n_init=kmeans_n_init,
-                               random_state=kmeans_random_state)
+                               random_state=kmeans_random_state,
+                               n_threads=kmeans_threads)
     if method == 'leiden':
         return leiden_search(adata, emb_key, obs_col, leiden_resolution,
                              max_iterations=leiden_max_iterations)

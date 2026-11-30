@@ -14,9 +14,10 @@ tiny model.
   every reason not to use them falls back with a warning ('auto'), raises
   ('require') or is skipped ('off'); infer() gives the same AnnData, bit for
   bit, with and without them; a split of other cells is refused.
-- k-means gives as many clusters as labels, deterministically; the Leiden
-  search equals the former loop within the cap and keeps the closest count
-  at the cap; the script's compute_latent_clusters writes the metrics,
+- k-means gives as many clusters as labels, on 2 threads by default, with
+  which reruns give the same clusters on overlapping clusters too; the
+  Leiden search equals the former loop within the cap and keeps the closest
+  count at the cap; the script's compute_latent_clusters writes the metrics,
   records and figures under the expected names for both.
 
 TERRA must be importable (the commit under test) with its tests folder next
@@ -400,6 +401,8 @@ def test_lsf_files():
     for option in ('--eval_files "$EVAL_FILES"',
                    '--eval_files_folder_path "$EVAL_FILES_FOLDER"',
                    '--clustering "$CLUSTERING"',
+                   '--kmeans_threads "$KMEANS_THREADS"',
+                   'KMEANS_THREADS=${KMEANS_THREADS:-2}',
                    '--leiden_max_iterations "$LEIDEN_MAX_ITERATIONS"',
                    'export PYTHONUNBUFFERED=1'):
         assert option in epochs
@@ -803,10 +806,11 @@ def test_kmeans_clusters():
     labels = []
     for _ in range(2):
         adata = _adata(X, truth)
-        key, _ = eval_utils.kmeans_clusters(
+        key, record = eval_utils.kmeans_clusters(
             adata, 'cell', 'neighborhood_emb_layer_2', 'niche')
         labels.append(adata.obs[key].tolist())
     assert key == 'cell_emb_kmeans_k4'
+    assert record['threads'] == 2 and record['deterministic'] is True
     assert labels[0] == labels[1]
     # float32 input: a float64 and a float32 embedding cluster alike
     adata32 = _adata(X.astype(np.float32), truth)
@@ -828,17 +832,82 @@ def test_kmeans_clusters():
                                    'niche')
 
 
-def test_kmeans_threads_follow_the_job(monkeypatch):
-    monkeypatch.setenv('LSB_DJOB_NUMPROC', '3')
-    assert eval_utils._job_threads() == 3
+def _overlapping(n=20_000, k=12, d=16, spread=0.35, seed=1):
+    """Overlapping clusters, as real niches: many cells near cluster
+    boundaries and many Lloyd iterations."""
+    rng = np.random.default_rng(seed)
+    centers = rng.normal(0, spread, (k, d))
+    truth = rng.integers(0, k, n)
+    X = (centers[truth] + rng.normal(0, 1, (n, d))).astype(np.float32)
+    return X, truth
+
+
+def test_kmeans_threads(monkeypatch, caplog):
+    """k-means runs on 2 OpenMP threads unless told otherwise, whatever the
+    job's slots: scikit-learn adds the threads' partial sums of the centres
+    in the order the threads finish, which with 3 or more threads can change
+    the clusters between reruns (on overlapping clusters under load: 2 of 6
+    reruns on 8 threads)."""
+    from sklearn.cluster import KMeans
+    from threadpoolctl import threadpool_info
+    monkeypatch.setenv('LSB_DJOB_NUMPROC', '12')
+    seen = []
+    fit = KMeans.fit
+
+    def spy(self, *args, **kwargs):
+        # the OpenMP threads scikit-learn's Lloyd iterations get
+        seen.append(sorted({info['num_threads'] for info in threadpool_info()
+                            if info['user_api'] == 'openmp'}))
+        return fit(self, *args, **kwargs)
+
+    monkeypatch.setattr(KMeans, 'fit', spy)
     X, truth = _blobs(n_per=40)
     _, record = eval_utils.kmeans_clusters(
         _adata(X, truth), 'cell', 'neighborhood_emb_layer_2', 'niche')
-    assert record['threads'] == 3
-    monkeypatch.setenv('LSB_DJOB_NUMPROC', 'x')
-    assert eval_utils._job_threads() is None
-    monkeypatch.delenv('LSB_DJOB_NUMPROC')
-    assert eval_utils._job_threads() is None
+    assert record['threads'] == 2 and record['deterministic'] is True
+    assert seen == [[2]]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        _, record = eval_utils.kmeans_clusters(
+            _adata(X, truth), 'cell', 'neighborhood_emb_layer_2', 'niche',
+            n_threads=3)
+    assert record['threads'] == 3 and record['deterministic'] is False
+    assert seen[-1] == [3]
+    assert any(r.levelno == logging.WARNING
+               and 'reruns can give other clusters' in r.getMessage()
+               for r in caplog.records)
+    # The script's --kmeans_threads reaches k-means
+    adata = _adata(X, truth)
+    key, record = eval_utils.cluster_embedding(
+        adata, 'cell', 'neighborhood_emb_layer_2', 'niche', kmeans_threads=1)
+    assert record['threads'] == 1 and seen[-1] == [1]
+    assert adata.uns[key]['params']['threads'] == 1
+    with pytest.raises(ValueError, match='at least 1 thread'):
+        eval_utils.kmeans_clusters(_adata(X, truth), 'cell',
+                                   'neighborhood_emb_layer_2', 'niche',
+                                   n_threads=0)
+
+
+def test_kmeans_reruns_identical_on_overlapping_clusters(monkeypatch):
+    """With the default threads, reruns on overlapping clusters give the
+    same clusters, inertia and iterations."""
+    import anndata as ad
+    monkeypatch.setenv('LSB_DJOB_NUMPROC', '12')
+    X, truth = _overlapping()
+    runs = []
+    for _ in range(3):
+        adata = ad.AnnData(X=np.zeros((len(truth), 1), dtype=np.float32))
+        adata.obs['niche'] = pd.Categorical([f'l{t}' for t in truth])
+        adata.obsm['emb'] = X
+        key, record = eval_utils.kmeans_clusters(adata, 'cell', 'emb',
+                                                 'niche')
+        runs.append((adata.obs[key].to_numpy(), record['inertia'],
+                     record['n_iter']))
+    assert record['k'] == 12 and record['threads'] == 2
+    assert record['n_iter'] > 10  # many Lloyd iterations
+    for labels, inertia, n_iter in runs[1:]:
+        assert np.array_equal(labels, runs[0][0])
+        assert (inertia, n_iter) == runs[0][1:]
 
 
 def _former_loop(adata, emb_key, obs_col, latent_leiden_resolution):
@@ -1032,7 +1101,8 @@ def test_compute_latent_clusters(tmp_path, request, method):
     request.addfinalizer(lambda: setattr(sc.settings, 'figdir', figdir))
     sc.settings.figdir = folder / 'figures'
     args = Namespace(clustering=method, leiden_max_iterations=50,
-                     kmeans_n_init=10, kmeans_random_state=0)
+                     kmeans_n_init=10, kmeans_random_state=0,
+                     kmeans_threads=2)
     namespace = dict(
         sc=sc, plt=plt, np=np, pd=pd, os=os, args=args, layer=2,
         folder_path=str(folder), spot_sizes=[20, 20],
@@ -1062,8 +1132,8 @@ def test_compute_latent_clusters(tmp_path, request, method):
     key = record['cluster_key']
     if method == 'kmeans':
         assert key == 'neighborhood_emb_kmeans_k4'
-        assert (record['k'], record['n_init'], record['random_state']) == (
-            4, 10, 0)
+        assert (record['k'], record['n_init'], record['random_state'],
+                record['threads']) == (4, 10, 0, 2)
     else:
         assert key.startswith('neighborhood_emb_leiden_res')
         assert record['matched'] == (adata.obs[key].nunique() == 4)
@@ -1092,19 +1162,24 @@ def test_compute_latent_clusters(tmp_path, request, method):
         assert written.uns[key]['params']['random_state'] == 0
 
 
-def test_script_options():
+@pytest.mark.parametrize('refused', ['leiden_max_iterations',
+                                     'kmeans_threads'])
+def test_script_options(refused):
     """The script imports and parses its options (an unknown option would
-    be refused before the check below), and refuses a cap below 1 before
-    anything runs."""
+    be refused before the check below), and refuses a Leiden cap or k-means
+    threads below 1 before anything runs."""
     env = dict(os.environ)
     env['PYTHONPATH'] = os.pathsep.join(
         [str(Path(terra.__file__).resolve().parents[1])]
         + [p for p in [env.get('PYTHONPATH')] if p])
+    options = {'leiden_max_iterations': '5', 'kmeans_threads': '2'}
+    options[refused] = '0'
     result = subprocess.run(
         [sys.executable, SCRIPT.name, '--eval_files', 'require',
          '--eval_files_folder_path', '/nowhere', '--clustering', 'leiden',
          '--kmeans_n_init', '3', '--kmeans_random_state', '1',
-         '--leiden_max_iterations', '0'],
+         '--kmeans_threads', options['kmeans_threads'],
+         '--leiden_max_iterations', options['leiden_max_iterations']],
         cwd=INFERENCE, env=env, capture_output=True, text=True, timeout=600)
     assert result.returncode == 2, result.stderr[-3000:]
-    assert '--leiden_max_iterations must be at least 1' in result.stderr
+    assert f'--{refused} must be at least 1' in result.stderr

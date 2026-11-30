@@ -400,7 +400,8 @@ def main(args):
                 leiden_resolution=latent_leiden_resolution,
                 leiden_max_iterations=args.leiden_max_iterations,
                 kmeans_n_init=args.kmeans_n_init,
-                kmeans_random_state=args.kmeans_random_state)
+                kmeans_random_state=args.kmeans_random_state,
+                kmeans_threads=args.kmeans_threads)
             write_json(f'{folder_path}/{read_checkpoint.split("-")[1].split(".")[0]}_{dataset_name}_{clustering_record_name(emb_key, args.clustering)}.json',
                        dict(clustering, dataset=dataset_name, read_checkpoint=read_checkpoint))
 
@@ -877,6 +878,13 @@ if __name__ == '__main__':
                         type=int,
                         default=0,
                         help='k-means random state (seed).')
+    parser.add_argument('--kmeans_threads',
+                        type=int,
+                        default=2,
+                        help='OpenMP threads of k-means. With 1 or 2, reruns give the same '
+                             'clusters and metrics; with more (faster, with a warning) they can '
+                             'differ slightly, as scikit-learn adds the threads\' partial sums '
+                             'of the centres in the order the threads finish.')
     parser.add_argument('--leiden_max_iterations',
                         type=int,
                         default=50,
@@ -893,5 +901,7 @@ if __name__ == '__main__':
         parser.error('--leiden_max_iterations must be at least 1.')
     if args.kmeans_n_init < 1:
         parser.error('--kmeans_n_init must be at least 1.')
+    if args.kmeans_threads < 1:
+        parser.error('--kmeans_threads must be at least 1.')
     
     main(args)
