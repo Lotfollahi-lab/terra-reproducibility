@@ -1,0 +1,55 @@
+#!/bin/bash
+#BSUB -G team361
+#BSUB -J save_eval_splits                                                                     # Job name
+#BSUB -o ../../logs/data_preparation/save_eval_splits/save_eval_splits_%J.out                # Standard output (the summary)
+#BSUB -e ../../logs/data_preparation/save_eval_splits/save_eval_splits_%J.err                # Standard error (the progress log)
+#BSUB -q normal                                                                               # Queue name (CPU only)
+#BSUB -n 32                                                                                   # One core per worker process
+#BSUB -M 64G                                                                                  # Memory
+#BSUB -R "select[mem>64G] rusage[mem=64G] span[hosts=1]"                                      # Resource requirements: one host
+#BSUB -W 4:00                                                                                 # Walltime (hh:mm)
+
+# Evaluation splits and per-cell lengths of the benchmark datasets of
+# ../inference/test_model_checkpoint.py, made once per corpus in one pass over its
+# cell ids (32 processes; expected about 5-15 min, not yet measured on the farm).
+# Writes to $TOK, per dataset:
+#   <corpus name>_precomputed_split_eval_<dataset>.pkl (+ .json)
+#   <corpus name>_n_nonzero_tokens_eval_<dataset>_<layout>.pkl (+ .json)   (compact corpora)
+# test_model_checkpoint.py then uses them automatically (--eval_files auto): it gives
+# TERRA the rows (data.precomputed_test_split) and lengths
+# (data.precomputed_test_n_nonzero_tokens) instead of finding the rows from the cell
+# id of every corpus row and deriving the lengths at every start-up. Check its log
+# line '[eval inputs]' for the path a job took.
+# This job needs only TERRA's save_precomputed_split and compact-storage helpers (no new
+# TERRA keys); the evaluation jobs need TERRA with the two keys to read the files.
+# Settings (bsub passes the environment on): CORPUS, TOK, LAYOUTS ("16x512 10x256"),
+# DATASETS ("xhs49-1b_1p chl59-8b_1p"; default all), OVERWRITE=1 (replace existing
+# files), DRY_RUN=1 (check everything, write nothing). For the 2025 padded 10-NN
+# corpus (splits only), e.g.
+#   CORPUS=/lustre/scratch126/cellgen/lotfollahi/DATASETS/gold/cell-graph-tokenizer/hst_corpus_110m/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_10.dataset bsub < save_eval_splits.lsf
+# Submit from this folder; the logs directory must exist first:
+#   mkdir -p ../../logs/data_preparation/save_eval_splits && bsub < save_eval_splits.lsf
+
+D=/lustre/scratch126/cellgen/lotfollahi/DATASETS
+TOK=${TOK:-$D/tokenizer}
+CORPUS=${CORPUS:-$D/gold/cell-graph-tokenizer/hst_corpus_110m/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704.dataset}
+read -ra LAYOUT_LIST <<< "${LAYOUTS:-16x512 16x256 10x512 10x256 6x256}"
+OPTIONS=()
+if [[ -n "${DATASETS:-}" ]]; then
+    read -ra DATASET_LIST <<< "$DATASETS"
+    OPTIONS+=(--datasets "${DATASET_LIST[@]}")
+fi
+[[ "${OVERWRITE:-0}" == 1 ]] && OPTIONS+=(--overwrite)
+[[ "${DRY_RUN:-0}" == 1 ]] && OPTIONS+=(--dry_run)
+
+# Load your environment
+source /nfs/team361/sb75/.venvs/terra/bin/activate
+set -eo pipefail
+
+# Run the Python script
+python save_eval_splits.py \
+    --tokenized_data_folder_path "$CORPUS" \
+    --output_folder_path "$TOK" \
+    --layouts "${LAYOUT_LIST[@]}" \
+    --workers 32 \
+    "${OPTIONS[@]}"
