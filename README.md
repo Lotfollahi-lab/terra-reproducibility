@@ -241,6 +241,16 @@ python analysis/data_preparation/split_dataset.py \
 --cohort_name "hst_corpus_70m"
 ```
 
+Build the gene panel registry of a corpus (TERRA `data.gene_panel_registry_path`: the gene_panel metatoken keyed by the panel's genes instead of the number of genes; needs TERRA with `terra.tokenizers.gene_panels`). It reads the var and uns of the silver files (never `X`), writes `gene_panel_registry_<cohort>.json` with a report and two TSV files next to the token dictionary, and checks the tokenized corpus. `--dry_run` prints the report and writes nothing. On the farm, from `analysis/data_preparation`: `mkdir -p ../../logs/data_preparation/build_gene_panel_registry && DRY_RUN=1 bsub < build_gene_panel_registry.lsf`.
+```
+python analysis/data_preparation/build_gene_panel_registry.py \
+--cohort_name "hst_corpus_110m" \
+--cohort_dataset_names_file_path 'analysis/data_preparation/hst_corpus_110m/hst_corpus_110m_dataset_names.txt' \
+--data_directory_path '/lustre/scratch126/cellgen/lotfollahi/DATASETS/' \
+--tokenized_data_folder_path '/lustre/scratch126/cellgen/lotfollahi/DATASETS/gold/cell-graph-tokenizer/hst_corpus_110m/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704.dataset' \
+--dry_run
+```
+
 Save number of nonzero tokens
 ```
 python analysis/data_preparation/save_dataset_n_nonzero_tokens.py \
