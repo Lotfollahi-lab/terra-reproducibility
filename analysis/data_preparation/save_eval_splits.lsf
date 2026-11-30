@@ -11,7 +11,8 @@
 
 # Evaluation splits and per-cell lengths of the benchmark datasets of
 # ../inference/test_model_checkpoint.py, made once per corpus in one pass over its
-# cell ids (32 processes; expected about 5-15 min, not yet measured on the farm).
+# cell ids (one process per job slot, 32 by default; expected about 5-15 min, not yet
+# measured on the farm).
 # Writes to $TOK, per dataset:
 #   <corpus name>_precomputed_split_eval_<dataset>.pkl (+ .json)
 #   <corpus name>_n_nonzero_tokens_eval_<dataset>_<layout>.pkl (+ .json)   (compact corpora)
@@ -51,5 +52,5 @@ python save_eval_splits.py \
     --tokenized_data_folder_path "$CORPUS" \
     --output_folder_path "$TOK" \
     --layouts "${LAYOUT_LIST[@]}" \
-    --workers 32 \
+    --workers "${LSB_DJOB_NUMPROC:-32}" \
     "${OPTIONS[@]}"

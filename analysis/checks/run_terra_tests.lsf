@@ -22,7 +22,10 @@
 #   TERRA_REF       commit to test (default origin/feat/compact-tokenized-data)
 #   TERRA_CHECKOUT  TERRA checkout to export from (default /nfs/team361/sb75/terra)
 #   VENV            Python environment (default /nfs/team361/sb75/.venvs/terra)
-#   PYTEST_ARGS     arguments after `pytest` (default: -q -p no:cacheprovider tests)
+#   PYTEST_ARGS     arguments after `pytest` (default: -q -p no:cacheprovider tests);
+#                   pytest runs in the export, so give test files outside TERRA
+#                   by absolute path, e.g. from this folder
+#                   PYTEST_ARGS="-q -p no:cacheprovider $PWD/test_eval_inputs.py"
 #   KEEP            1 keeps the scratch folder (default: removed at the end)
 #
 # The last lines of the .out file give the commit, the library versions and

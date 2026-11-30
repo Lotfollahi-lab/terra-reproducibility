@@ -340,9 +340,13 @@ def _terra_location():
 
 def _old_terra_message(label):
     return (f'[eval inputs] {label}: the TERRA in use ({_terra_location()}) '
-            f'does not read data.{SPLIT_KEY} and data.{LENGTHS_KEY}: update '
-            'the TERRA checkout (git pull). The rows of the test batches are '
-            'found from the cell ids of every corpus row instead.')
+            f'does not read data.{SPLIT_KEY} and data.{LENGTHS_KEY}, which '
+            "TERRA's commit 'feat: evaluate on a precomputed test split with "
+            "precomputed lengths' added: run with a TERRA that has it (a git "
+            'pull helps only once the branch of the checkout has it; else '
+            'put an export of a branch with it first on PYTHONPATH). The rows '
+            'of the test batches are found from the cell ids of every corpus '
+            'row instead.')
 
 
 def apply_eval_inputs(params, mode, folder, logger,

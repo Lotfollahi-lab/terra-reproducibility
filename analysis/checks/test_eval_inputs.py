@@ -28,7 +28,11 @@ to its src folder (a checkout, or the export that run_terra_tests.lsf makes):
 the tiny model comes from tests/test_inference/conftest.py.
 
   local:   PYTHONPATH=<terra>/src python -m pytest analysis/checks/test_eval_inputs.py -q
-  farm22:  run_terra_tests.lsf with PYTEST_ARGS="-q -p no:cacheprovider <this file>"
+  farm22:  analysis/checks/run_terra_tests.lsf runs pytest in an export of
+           TERRA_REF, so give this file by its absolute path ($PWD below),
+           from a terra-reproducibility checkout that has it (the branch
+           review/eval-precomputed until it is merged), e.g.
+    cd /nfs/team361/sb75/terra && git fetch origin && cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && git checkout review/eval-precomputed && git pull && cd analysis/checks && mkdir -p ../../logs/checks/run_terra_tests && TERRA_REF=origin/review/eval-precomputed PYTEST_ARGS="-q -p no:cacheprovider $PWD/test_eval_inputs.py" bsub < run_terra_tests.lsf
 """
 
 import array
@@ -400,6 +404,8 @@ def test_lsf_files():
     text = (DATA_PREPARATION / 'save_eval_splits.lsf').read_text()
     assert '#BSUB -G team361' in text and '#BSUB -q normal' in text
     assert 'mkdir -p ../../logs/data_preparation/save_eval_splits' in text
+    # one worker process per job slot
+    assert '--workers "${LSB_DJOB_NUMPROC:-32}"' in text
     epochs = (INFERENCE / 'test_model_checkpoint_epochs.lsf').read_text()
     for option in ('--eval_files "$EVAL_FILES"',
                    '--eval_files_folder_path "$EVAL_FILES_FOLDER"',
