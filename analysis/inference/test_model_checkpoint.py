@@ -37,6 +37,8 @@ from terra.utils.embedding import collect_adata_from_folder
 from terra.utils.evaluation import clustering_metrics, classification_metrics
 
 from analysis_utils import *
+from eval_utils import (cluster_embedding, clustering_record_name,
+                        prepare_eval_dataset, write_json)
 
 
 def layout_mismatches(data_config, recorded):
@@ -168,7 +170,7 @@ def main(args):
 
     ### Set up logger ###
     rank=0
-    logging.basicConfig()
+    logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s')
     logger = logging.getLogger()
     logger.setLevel(logging.INFO if rank == 0 else logging.ERROR)
     #####################
@@ -272,10 +274,17 @@ def main(args):
         if os.path.exists(f'{folder_path}/adata_{read_checkpoint.split("-")[1].split(".")[0]}_{dataset_name}.h5ad') and not rerun_inference:
             adata = sc.read_h5ad(f'{folder_path}/adata_{read_checkpoint.split("-")[1].split(".")[0]}_{dataset_name}.h5ad')
         else:
-            # Load data
-            _, _, test_dataset = prepare_dataset(params)
-            test_dataset
-            
+            # Load data: the rows of the test batches, from the dataset's
+            # precomputed evaluation split and lengths list when they exist
+            # for this corpus and layout (--eval_files), else from the cell
+            # ids of every corpus row
+            test_dataset = prepare_eval_dataset(prepare_dataset,
+                                                params,
+                                                args.eval_files,
+                                                args.eval_files_folder_path or None,
+                                                logger,
+                                                dataset_name)
+
             # Run model inference
             adata = infer(params,
                           test_dataset,
@@ -373,50 +382,28 @@ def main(args):
                                 latent_leiden_resolution_neighborhood=0.4,
                                 write_to_disk=True):
         for emb_key in emb_keys:
-            latent_leiden_resolutions = []
             if emb_key == 'cell':
                 latent_leiden_resolution = latent_leiden_resolution_cell
             elif emb_key == 'neighborhood':
                 latent_leiden_resolution = latent_leiden_resolution_neighborhood
             adata.obsm['X_umap'] = adata.obsm[f'{emb_key}_umap']
-            # Perform clustering until number of ground truth niches is matched
-            i = 0
-            n_unique_vals = len(adata.obs[obs_col].value_counts() < 100)
-            print(f'Target number of unique values: {n_unique_vals}.')
-            n_latent_clusters = 0
-            while (n_latent_clusters != n_unique_vals):
-                if latent_leiden_resolution in latent_leiden_resolutions:
-                    latent_leiden_resolution += random.uniform(0.0001, 0.001)
-                latent_leiden_resolutions.append(latent_leiden_resolution)
-                print(f'Leiden resolution: {latent_leiden_resolution}.')
-                latent_cluster_key = f'{emb_key}_emb_leiden_res{str(latent_leiden_resolution).replace(".", "_")}'
-                i += 1
-                sc.tl.leiden(adata,
-                            neighbors_key=emb_key,
-                            key_added=latent_cluster_key,
-                            resolution=latent_leiden_resolution)
-            
-                n_latent_clusters = len(adata.obs[latent_cluster_key].value_counts() < 100)
-                print(f"Number of latent clusters {n_latent_clusters}.")
-                if n_latent_clusters == n_unique_vals:
-                    break
-                elif n_latent_clusters < (n_unique_vals - 8):
-                    latent_leiden_resolution += 0.1
-                elif n_latent_clusters < (n_unique_vals - 5):
-                    latent_leiden_resolution += 0.05
-                elif n_latent_clusters < (n_unique_vals - 3):
-                    latent_leiden_resolution += 0.02
-                elif n_latent_clusters < n_unique_vals:
-                    latent_leiden_resolution += 0.001
-                elif n_latent_clusters > (n_unique_vals + 8):
-                    latent_leiden_resolution -= 0.1
-                elif n_latent_clusters > (n_unique_vals + 5):
-                    latent_leiden_resolution -= 0.05
-                elif n_latent_clusters > (n_unique_vals + 3):
-                    latent_leiden_resolution -= 0.02
-                else:
-                    latent_leiden_resolution -= 0.001
-            
+            # Cluster the embedding (--clustering): k-means into as many
+            # clusters as there are labels among the cells (default), or
+            # Leiden clusterings of its neighbors graph until their number
+            # matches the labels, at most --leiden_max_iterations of them
+            latent_cluster_key, clustering = cluster_embedding(
+                adata,
+                emb_key,
+                use_rep=f'{emb_key}_emb_layer_{layer}',
+                obs_col=obs_col,
+                method=args.clustering,
+                leiden_resolution=latent_leiden_resolution,
+                leiden_max_iterations=args.leiden_max_iterations,
+                kmeans_n_init=args.kmeans_n_init,
+                kmeans_random_state=args.kmeans_random_state)
+            write_json(f'{folder_path}/{read_checkpoint.split("-")[1].split(".")[0]}_{dataset_name}_{clustering_record_name(emb_key, args.clustering)}.json',
+                       dict(clustering, dataset=dataset_name, read_checkpoint=read_checkpoint))
+
             # Compute metrics and store to disk
             labels = adata.obs[obs_col]
             labels_pred = adata.obs[latent_cluster_key]
@@ -855,10 +842,56 @@ if __name__ == '__main__':
                         type=int,
                         default=128,
                         help='Batch size.')
+    parser.add_argument('--eval_files',
+                        choices=['auto', 'require', 'off'],
+                        default='auto',
+                        help='Precomputed evaluation split and lengths list of each dataset '
+                             '(analysis/data_preparation/save_eval_splits.lsf, once per corpus). '
+                             'auto: use them when they exist for this corpus, these test batches '
+                             'and the layout the model reads, else find the rows from the cell ids '
+                             'of every corpus row (slow on the compact corpus without TERRA\'s '
+                             'start-up speed-ups) with a warning; require: fail without them; '
+                             'off: never use them. Both paths select the same cells.')
+    parser.add_argument('--eval_files_folder_path',
+                        type=str,
+                        default='',
+                        help='Folder of the evaluation files (default: <D>/tokenizer of a corpus '
+                             '<D>/gold/cell-graph-tokenizer/<cohort>/<name>.dataset).')
+    parser.add_argument('--clustering',
+                        choices=['kmeans', 'leiden'],
+                        default='kmeans',
+                        help='Clustering scored against the labels (NMI, ARI). kmeans: '
+                             'scikit-learn KMeans of the embedding (the representation the '
+                             'neighbors graph is built from) into as many clusters as there are '
+                             'distinct labels among the evaluated cells; clusters '
+                             '<emb>_emb_kmeans_k<k>. leiden: the former Leiden resolution search '
+                             'on the neighbors graph until the number of clusters matches the '
+                             'number of label categories, capped by --leiden_max_iterations; '
+                             'clusters <emb>_emb_leiden_res<resolution>, as before. A JSON record '
+                             'of the clustering is written next to the metrics.')
+    parser.add_argument('--kmeans_n_init',
+                        type=int,
+                        default=10,
+                        help='k-means initializations (k-means++); the best is kept.')
+    parser.add_argument('--kmeans_random_state',
+                        type=int,
+                        default=0,
+                        help='k-means random state (seed).')
+    parser.add_argument('--leiden_max_iterations',
+                        type=int,
+                        default=50,
+                        help='Leiden calls of the resolution search (--clustering leiden). A '
+                             'search that matches within them is unchanged; otherwise the tried '
+                             'resolution whose number of clusters is closest to the number of '
+                             'labels (the earliest on a tie) is scored, with a warning.')
     parser.add_argument('--overwrite_tokenized_data_folder_path',
                         type=str,
                         default='/lustre/scratch126/cellgen/lotfollahi/DATASETS/gold/cell-graph-tokenizer/hst_corpus_110m/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_10.dataset',
                         help='Path to the tokenized data folder if different than model config.')
     args = parser.parse_args()
+    if args.leiden_max_iterations < 1:
+        parser.error('--leiden_max_iterations must be at least 1.')
+    if args.kmeans_n_init < 1:
+        parser.error('--kmeans_n_init must be at least 1.')
     
     main(args)

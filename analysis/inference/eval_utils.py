@@ -1,0 +1,745 @@
+"""
+Helpers of test_model_checkpoint.py: the precomputed evaluation inputs that
+analysis/data_preparation/save_eval_splits.py writes once per corpus, and the
+clustering of an embedding that the niche / cell-type metrics are computed on
+(k-means by default, or a capped Leiden resolution search).
+
+Evaluation inputs: for each benchmark dataset, save_eval_splits.py writes the
+rows of its batches (an evaluation split in TERRA's precomputed split format)
+and, for compact corpora, the cells' lengths per layout, each with a .json
+record. With a TERRA that reads them (data.precomputed_test_split and
+data.precomputed_test_n_nonzero_tokens), prepare_dataset then returns the
+split's rows as the test set instead of finding them from the cell ids of
+every corpus row, and infer() reads the lengths instead of deriving them from
+the rows. Both give the same rows and lengths, so the embeddings and metrics
+do not change. The files are found by content, not by name: the corpus
+(name, hashes of its tokenizer record and state.json), the set of test
+batches and the model's layout must match their records; anything else falls
+back to finding the rows from the cell ids, with a warning.
+
+Clustering: k-means (scikit-learn KMeans) of the embedding the Leiden graph
+is built from, with as many clusters as there are distinct labels among the
+evaluated cells, or test_model_checkpoint.py's former Leiden resolution
+search, capped (--clustering leiden), which reproduces past results.
+"""
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import glob
+import hashlib
+import inspect
+import json
+import logging
+import os
+import random
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+EVAL_SPLIT_FORMAT = 'terra_eval_split_v1'
+LENGTHS_FORMAT = 'terra_layout_n_nonzero_tokens_v1'
+LEIDEN_SEARCH_FORMAT = 'terra_leiden_search_v1'
+KMEANS_FORMAT = 'terra_kmeans_clustering_v1'
+CLUSTERING_METHODS = ('kmeans', 'leiden')
+# k-means defaults (the user's choice, 2026-11-30)
+KMEANS_N_INIT = 10
+KMEANS_RANDOM_STATE = 0
+# Calls of the Leiden resolution search before it keeps the closest count
+LEIDEN_MAX_ITERATIONS = 50
+EVAL_FILES_MODES = ('auto', 'require', 'off')
+# The TERRA config keys the evaluation inputs are given with
+SPLIT_KEY = 'precomputed_test_split'
+LENGTHS_KEY = 'precomputed_test_n_nonzero_tokens'
+# Files of a tokenized dataset folder that bind the inputs to the corpus
+TOKENIZER_PARAMS_FILE = 'terra_tokenizer_params.json'
+STATE_FILE = 'state.json'
+BUILD_HINT = ('build them with analysis/data_preparation/save_eval_splits.lsf '
+              '(once per corpus)')
+
+logger = logging.getLogger(__name__)
+
+
+def _sha256(path, chunk=1 << 24):
+    """sha256 of a file, None if it does not exist."""
+    if not os.path.isfile(path):
+        return None
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(chunk), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def default_eval_folder(corpus_path) -> str | None:
+    """
+    <D>/tokenizer for a corpus <D>/gold/cell-graph-tokenizer/<cohort>/
+    <name>.dataset (the folder of its training split pickles), else None.
+    """
+    path = Path(os.path.abspath(str(corpus_path).rstrip('/')))
+    if (path.name.endswith('.dataset') and len(path.parents) >= 4
+            and path.parents[1].name == 'cell-graph-tokenizer'
+            and path.parents[2].name == 'gold'):
+        return str(path.parents[3] / 'tokenizer')
+    return None
+
+
+def eval_folders(corpus_path, folder=None) -> list[str]:
+    """
+    Folders searched for the evaluation inputs: `folder` if given, else the
+    default folder of the corpus path and of its real path (when the corpus
+    is reached through a link from another DATASETS root).
+    """
+    if folder:
+        return [str(folder)]
+    folders = []
+    for path in (corpus_path, os.path.realpath(str(corpus_path).rstrip('/'))):
+        candidate = default_eval_folder(path)
+        if candidate and candidate not in folders:
+            folders.append(candidate)
+    return folders
+
+
+def model_layout(data_config, row_length=None) -> dict:
+    """
+    The layout in which TERRA's infer() reads the cell-graph rows for a model
+    config's `data` section: seq_len_cell genes of each of n_segments =
+    int((seq_len_cell + seq_len_neighborhood) / seq_len_cell) segments (as
+    CellBaseDataset), segments of tokenized_seq_len_cell entries (else
+    seq_len_cell; model_input_size // (n_neighs + 1) when
+    tokenized_seq_len_cell is set and model_input_size is the rows' length
+    `row_length`, as TERRA's _truncation_settings), and truncate_neighbors.
+    Its name is <neighbours>x<genes>, as save_eval_splits.py names layouts.
+    """
+    seq_len_cell = int(data_config['seq_len_cell'])
+    n_segments = int((seq_len_cell + int(data_config['seq_len_neighborhood']))
+                     / seq_len_cell)
+    tokenized = data_config.get('tokenized_seq_len_cell')
+    model_input_size = data_config.get('model_input_size')
+    n_neighs = data_config.get('n_neighs')
+    if (tokenized is not None
+            and data_config.get('tokenizer_type') == 'cell_graph'
+            and model_input_size and n_neighs and row_length
+            and int(model_input_size) == int(row_length)):
+        tokenized = int(model_input_size) // (int(n_neighs) + 1)
+    return {'name': f'{n_segments - 1}x{seq_len_cell}',
+            'seq_len_cell': seq_len_cell, 'n_segments': n_segments,
+            'tokenized_seq_len_cell': int(tokenized or seq_len_cell),
+            'truncate_neighbors': bool(data_config.get('truncate_neighbors',
+                                                       False))}
+
+
+def _truncates(layout, n_neighs) -> bool:
+    """Whether a layout reads fewer segments than the rows hold (truncating
+    to all n_neighs + 1 segments reads the same lengths as not truncating)."""
+    return bool(layout.get('truncate_neighbors')) and (
+        n_neighs is None or int(layout['n_segments']) < int(n_neighs) + 1)
+
+
+@dataclasses.dataclass
+class EvalInputs:
+    split_path: str
+    split_record: dict
+    lengths_path: str | None = None
+    lengths_record: dict | None = None
+    layout: dict | None = None        # the model's layout (compact corpora)
+    notes: list = dataclasses.field(default_factory=list)     # why the
+    # lengths are not used, if so
+    warnings: list = dataclasses.field(default_factory=list)  # e.g. several
+    # matching splits
+
+
+def _binding_problem(record, split_path, record_sha256, state_sha256):
+    """Why an evaluation split record does not belong to the corpus as it
+    is now (or its pickle is not the recorded one); None if it does."""
+    corpus = record.get('corpus') or {}
+    if corpus.get('record_sha256') != record_sha256:
+        return (f'{TOKENIZER_PARAMS_FILE} of the corpus differs from the one '
+                'the files were made from (corpus.record_sha256)')
+    if corpus.get('state_sha256') != state_sha256:
+        return (f'{STATE_FILE} of the corpus differs from the one the files '
+                'were made from (corpus.state_sha256: the corpus was saved '
+                'again)')
+    if not os.path.isfile(split_path):
+        return f"the split '{split_path}' does not exist"
+    if _sha256(split_path) != record.get('split_sha256'):
+        return f"the split '{split_path}' is not the recorded one (split_sha256)"
+    return None
+
+
+def _lengths_problem(path, split_record, layout):
+    """Why the lengths list `path` is not that of the split and the model's
+    layout (with its record), else (None, record)."""
+    record = _read_json(path + '.json')
+    if not os.path.isfile(path) or record is None:
+        return (f"no lengths list for layout {layout['name']} ('{path}' with "
+                'its .json record)'), None
+    corpus = split_record.get('corpus') or {}
+    n_neighs = corpus.get('n_neighs')
+    recorded = record.get('layout') or {}
+    if record.get('format') != LENGTHS_FORMAT:
+        return f"'{path}.json' is not a lengths record ({LENGTHS_FORMAT})", None
+    if record.get('split_sha256') != split_record.get('split_sha256'):
+        return (f"the lengths list '{path}' was made for another split "
+                '(split_sha256)'), None
+    if (recorded.get('seq_len_cell') != layout['seq_len_cell']
+            or recorded.get('n_segments') != layout['n_segments']):
+        return (f"the lengths list '{path}' holds layout "
+                f"{recorded.get('name')!r}, the model reads "
+                f"{layout['name']}"), None
+    if (recorded.get('tokenized_seq_len_cell') != corpus.get('segment_length')
+            or layout['tokenized_seq_len_cell']
+            != corpus.get('segment_length')):
+        return (f"segments of {layout['tokenized_seq_len_cell']} entries "
+                f"(model), {recorded.get('tokenized_seq_len_cell')} (lengths "
+                f"list) and {corpus.get('segment_length')} (corpus) "
+                'differ'), None
+    if _truncates(recorded, n_neighs) != _truncates(layout, n_neighs):
+        return (f"the lengths list '{path}' was made with truncate_neighbors "
+                f"{recorded.get('truncate_neighbors')}, the model reads "
+                f"truncate_neighbors {layout['truncate_neighbors']}"), None
+    if record.get('n_cells') != split_record.get('n_rows'):
+        return (f"the lengths list '{path}' has {record.get('n_cells')} cells, "
+                f"the split {split_record.get('n_rows')}"), None
+    return None, record
+
+
+def find_eval_inputs(corpus_path, batch_ids, data_config,
+                     folder=None) -> tuple[EvalInputs | None, str]:
+    """
+    The precomputed evaluation inputs of save_eval_splits.py for the corpus
+    `corpus_path`, the test batches `batch_ids` and the model config's `data`
+    section, searched in `folder` (default: see `eval_folders`), or None and
+    the reason why there are none.
+
+    The split must be recorded for a corpus of this name, exactly these
+    batches, and the corpus's tokenizer record and state.json as they are
+    now; its pickle must be the recorded one. TERRA then checks the split's
+    identity record against the corpus, and check_eval_selection the
+    selected cells. For compact corpora, the lengths list of the model's
+    layout is added when its record fits the split and the layout; otherwise
+    `notes` says why it is not.
+    """
+    corpus = os.path.abspath(str(corpus_path).rstrip('/'))
+    name = os.path.basename(corpus).removesuffix('.dataset')
+    wanted = set(batch_ids or [])
+    if not wanted:
+        return None, 'no test batch ids are set'
+    folders = eval_folders(corpus, folder)
+    if not folders:
+        return None, (
+            f"the folder of the evaluation files cannot be derived from the "
+            f"corpus path '{corpus}' (not <D>/gold/cell-graph-tokenizer/"
+            '<cohort>/<name>.dataset): pass --eval_files_folder_path')
+    candidates = []
+    for f in folders:
+        pattern = os.path.join(glob.escape(f), glob.escape(name)
+                               + '_precomputed_split_eval_*.pkl.json')
+        for json_path in sorted(glob.glob(pattern)):
+            record = _read_json(json_path)
+            if (isinstance(record, dict)
+                    and record.get('format') == EVAL_SPLIT_FORMAT
+                    and (record.get('corpus') or {}).get('name') == name
+                    and set(record.get('batch_ids') or []) == wanted
+                    and record.get('split_file')):
+                candidates.append((json_path, record))
+    if not candidates:
+        return None, (
+            f"no evaluation split for corpus '{name}' and the batches "
+            f"{sorted(wanted)} in {folders}; {BUILD_HINT}")
+    record_sha256 = _sha256(os.path.join(corpus, TOKENIZER_PARAMS_FILE))
+    state_sha256 = _sha256(os.path.join(corpus, STATE_FILE))
+    valid, problems = [], []
+    for json_path, record in candidates:
+        split_path = os.path.join(os.path.dirname(json_path),
+                                  record['split_file'])
+        problem = _binding_problem(record, split_path, record_sha256,
+                                   state_sha256)
+        if problem:
+            problems.append(f"'{json_path}': {problem}")
+        else:
+            valid.append((record.get('created') or '', split_path, record))
+    if not valid:
+        return None, (
+            'the corpus or the split changed since the evaluation files were '
+            'made (' + '; '.join(problems) + '); rebuild them with '
+            'save_eval_splits.py --overwrite')
+    valid.sort(key=lambda v: v[0])
+    _, split_path, record = valid[-1]
+    inputs = EvalInputs(split_path=split_path, split_record=record)
+    if len(valid) > 1:
+        inputs.warnings.append(
+            f'{len(valid)} evaluation splits match; using the newest, '
+            f"'{split_path}'")
+    corpus_record = record.get('corpus') or {}
+    if corpus_record.get('storage_format') == 'compact':
+        try:
+            inputs.layout = model_layout(
+                data_config, row_length=corpus_record.get('model_input_size'))
+        except (KeyError, TypeError, ValueError, ZeroDivisionError) as e:
+            inputs.notes.append(
+                'the layout the model reads cannot be derived from its '
+                f'config ({type(e).__name__}: {e}): the lengths are derived '
+                'from the rows')
+            return inputs, ''
+        lengths_path = os.path.join(
+            os.path.dirname(split_path),
+            f"{name}_n_nonzero_tokens_eval_{record['dataset']}_"
+            f"{inputs.layout['name']}.pkl")
+        problem, lengths_record = _lengths_problem(lengths_path, record,
+                                                   inputs.layout)
+        if problem:
+            inputs.notes.append(
+                f'{problem}: the lengths are derived from the rows (for more '
+                'than 100,000 cells a pass over every corpus row without '
+                "TERRA's start-up speed-ups); add --layouts "
+                f"{inputs.layout['name']} to save_eval_splits.py")
+        else:
+            inputs.lengths_path = lengths_path
+            inputs.lengths_record = lengths_record
+    return inputs, ''
+
+
+def terra_reads_eval_inputs() -> bool | None:
+    """
+    Whether the TERRA in use reads data.precomputed_test_split (its
+    prepare_dataset module names the key; the same TERRA change added
+    data.precomputed_test_n_nonzero_tokens to infer), None if its source
+    cannot be read.
+    """
+    try:
+        from terra.datasets import utils
+        return SPLIT_KEY in inspect.getsource(utils)
+    except (ImportError, OSError, TypeError):
+        return None
+
+
+def _terra_location():
+    try:
+        import terra
+        return os.path.dirname(os.path.abspath(terra.__file__))
+    except ImportError:
+        return '<terra not importable>'
+
+
+def _old_terra_message(label):
+    return (f'[eval inputs] {label}: the TERRA in use ({_terra_location()}) '
+            f'does not read data.{SPLIT_KEY} and data.{LENGTHS_KEY}: update '
+            'the TERRA checkout (git pull). The rows of the test batches are '
+            'found from the cell ids of every corpus row instead.')
+
+
+def apply_eval_inputs(params, mode, folder, logger,
+                      label) -> EvalInputs | None:
+    """
+    Give the precomputed evaluation inputs of the current dataset block to
+    TERRA through `params` (mode 'auto': when they exist, else today's path
+    with a warning; 'require': raise without them; 'off': never use them).
+    Always sets or removes both data.precomputed_test_split and
+    data.precomputed_test_n_nonzero_tokens, so that the files of one
+    dataset never reach the next block, and logs which path is taken
+    ('[eval inputs] ...'). Returns the inputs used, or None.
+    """
+    if mode not in EVAL_FILES_MODES:
+        raise ValueError(f'--eval_files {mode!r}: use one of '
+                         f'{EVAL_FILES_MODES}.')
+    data = params['data']
+    data.pop(SPLIT_KEY, None)
+    data.pop(LENGTHS_KEY, None)
+    if mode == 'off':
+        logger.info(f'[eval inputs] {label}: off (--eval_files off): the '
+                    'rows are found from the cell ids of every corpus row')
+        return None
+    inputs, reason = find_eval_inputs(data['tokenized_data_folder_path'],
+                                      data.get('test_batch_ids'), data,
+                                      folder)
+    if inputs is None:
+        message = (f'[eval inputs] {label}: {reason}. The rows of the test '
+                   'batches are found from the cell ids of every corpus row '
+                   "instead (slow on the compact corpus without TERRA's "
+                   'start-up speed-ups).')
+        if mode == 'require':
+            raise RuntimeError(message + ' (--eval_files require)')
+        logger.warning(message)
+        return None
+    if terra_reads_eval_inputs() is False:
+        # Checked before the slow path is taken, not after
+        if mode == 'require':
+            raise RuntimeError(_old_terra_message(label)
+                               + ' (--eval_files require)')
+        logger.warning(_old_terra_message(label))
+        return None
+    for warning in inputs.warnings:
+        logger.warning(f'[eval inputs] {label}: {warning}')
+    if inputs.notes and mode == 'require':
+        raise RuntimeError(f'[eval inputs] {label}: '
+                           + '; '.join(inputs.notes)
+                           + ' (--eval_files require)')
+    record = inputs.split_record
+    data[SPLIT_KEY] = inputs.split_path
+    if inputs.lengths_path:
+        data[LENGTHS_KEY] = inputs.lengths_path
+        lengths = (f"lengths {inputs.lengths_path} "
+                   f"({inputs.layout['name']})")
+    elif (record.get('corpus') or {}).get('storage_format') != 'compact':
+        lengths = ('no lengths list (padded corpus: the stored '
+                   'n_nonzero_tokens of the selected rows are read)')
+    else:
+        lengths = 'lengths derived from the rows'
+    logger.info(f"[eval inputs] {label}: precomputed evaluation split "
+                f"{inputs.split_path} ({record['n_rows']:,} rows of "
+                f"{len(record['batch_ids'])} batches); {lengths}")
+    for note in inputs.notes:
+        logger.warning(f'[eval inputs] {label}: {note}')
+    return inputs
+
+
+def check_eval_selection(test_dataset, inputs, logger):
+    """
+    Raise unless the cells that TERRA selected with the evaluation split are
+    the recorded ones: their number, their batches (TERRA's
+    _batch_ids_from_cell_ids) and per-batch counts, and the sha256 of their
+    cell ids in order.
+    """
+    from terra.datasets.utils import _batch_ids_from_cell_ids
+
+    record = inputs.split_record
+    table = test_dataset.select_columns(['cell_id']).with_format('arrow')[:]
+    cell_ids = table.column('cell_id').to_pylist()
+    counts = {}
+    if cell_ids:
+        batch_ids = _batch_ids_from_cell_ids(np.asarray(cell_ids, dtype='U'))
+        uniq, n = np.unique(batch_ids, return_counts=True)
+        counts = {str(u): int(c) for u, c in zip(uniq, n)}
+    expected = {b: int(c) for b, c in record['batch_counts'].items() if c}
+    problems = []
+    if len(cell_ids) != record['n_rows']:
+        problems.append(f"{len(cell_ids):,} cells, recorded {record['n_rows']:,}")
+    if counts != expected:
+        problems.append(f'cells per batch {counts}, recorded {expected}')
+    digest = hashlib.sha256('\n'.join(cell_ids).encode('utf-8')).hexdigest()
+    if digest != record.get('cell_ids_sha256'):
+        problems.append('the cell ids (in order) are not the recorded ones '
+                        '(cell_ids_sha256)')
+    if problems:
+        raise RuntimeError(
+            f"The precomputed evaluation split '{inputs.split_path}' does not "
+            'select the recorded cells: ' + '; '.join(problems) + '. Rebuild '
+            'it with save_eval_splits.py --overwrite.')
+    logger.info(f'[eval inputs] the {len(cell_ids):,} selected cells are the '
+                f'recorded ones (batches {sorted(counts)})')
+
+
+def prepare_eval_dataset(prepare_dataset, params, mode, folder, logger,
+                         label):
+    """
+    The test set of a dataset block of test_model_checkpoint.py: TERRA's
+    `prepare_dataset(params)` for the block's data.test_batch_ids, given the
+    block's precomputed evaluation inputs when they are used (see
+    `apply_eval_inputs`; then the selected cells are checked against the
+    split's record with `check_eval_selection`). The rows (and their order)
+    are those of the test batches either way.
+    """
+    inputs = apply_eval_inputs(params, mode, folder, logger, label)
+    train_part, _, test_dataset = prepare_dataset(params)
+    if inputs is not None:
+        if train_part is not None:
+            # This TERRA ignored data.precomputed_test_split (it found the
+            # rows from the cell ids); infer() is not given the list either
+            params['data'].pop(SPLIT_KEY, None)
+            params['data'].pop(LENGTHS_KEY, None)
+            if mode == 'require':
+                raise RuntimeError(_old_terra_message(label)
+                                   + ' (--eval_files require)')
+            logger.warning(_old_terra_message(label))
+        else:
+            check_eval_selection(test_dataset, inputs, logger)
+    # The rest of the corpus (today's path) is not kept through inference
+    del train_part
+    return test_dataset
+
+
+def leiden_search(adata, emb_key, obs_col, resolution,
+                  max_iterations) -> tuple[str, dict]:
+    """
+    Leiden clusterings of the embedding `emb_key` (its neighbors graph) until
+    the number of clusters equals the number of labels in `obs_col`, at most
+    `max_iterations` of them.
+
+    Up to the cap this is test_model_checkpoint.py's former loop, line by
+    line: the same counts (`len(value_counts() < 100)`, which counts every
+    category), prints, resolution steps, jitter from the global `random`
+    module for a repeated resolution, and cluster keys, so a search that
+    matched within the cap gives the same clustering. At the cap it keeps the
+    tried resolution whose number of clusters is closest to the number of
+    labels (the earliest on a tie), with a warning.
+
+    Returns the key of the chosen clustering in adata.obs and a record of
+    the search.
+    """
+    import scanpy as sc
+
+    if int(max_iterations) < 1:
+        raise ValueError(f'max_iterations must be at least 1, got '
+                         f'{max_iterations!r}.')
+    t0 = time.time()
+    latent_leiden_resolution = resolution
+    latent_leiden_resolutions = []
+    tried = []  # (resolution, cluster key, number of clusters), in order
+    # Perform clustering until number of ground truth niches is matched
+    n_unique_vals = len(adata.obs[obs_col].value_counts() < 100)
+    print(f'Target number of unique values: {n_unique_vals}.')
+    n_latent_clusters = 0
+    while (n_latent_clusters != n_unique_vals):
+        if latent_leiden_resolution in latent_leiden_resolutions:
+            latent_leiden_resolution += random.uniform(0.0001, 0.001)
+        latent_leiden_resolutions.append(latent_leiden_resolution)
+        print(f'Leiden resolution: {latent_leiden_resolution}.')
+        latent_cluster_key = f'{emb_key}_emb_leiden_res{str(latent_leiden_resolution).replace(".", "_")}'
+        sc.tl.leiden(adata,
+                     neighbors_key=emb_key,
+                     key_added=latent_cluster_key,
+                     resolution=latent_leiden_resolution)
+
+        n_latent_clusters = len(adata.obs[latent_cluster_key].value_counts() < 100)
+        print(f"Number of latent clusters {n_latent_clusters}.")
+        tried.append((latent_leiden_resolution, latent_cluster_key,
+                      n_latent_clusters))
+        if n_latent_clusters == n_unique_vals:
+            break
+        elif len(tried) >= max_iterations:
+            break
+        elif n_latent_clusters < (n_unique_vals - 8):
+            latent_leiden_resolution += 0.1
+        elif n_latent_clusters < (n_unique_vals - 5):
+            latent_leiden_resolution += 0.05
+        elif n_latent_clusters < (n_unique_vals - 3):
+            latent_leiden_resolution += 0.02
+        elif n_latent_clusters < n_unique_vals:
+            latent_leiden_resolution += 0.001
+        elif n_latent_clusters > (n_unique_vals + 8):
+            latent_leiden_resolution -= 0.1
+        elif n_latent_clusters > (n_unique_vals + 5):
+            latent_leiden_resolution -= 0.05
+        elif n_latent_clusters > (n_unique_vals + 3):
+            latent_leiden_resolution -= 0.02
+        else:
+            latent_leiden_resolution -= 0.001
+    if not tried:
+        raise ValueError(
+            f"adata.obs['{obs_col}'] has no labels: there is no number of "
+            'clusters to match.')
+    matched = tried[-1][2] == n_unique_vals
+    if matched:
+        chosen = tried[-1]
+        print(f'Leiden search: matched at resolution {chosen[0]} after '
+              f'{len(tried)} calls.')
+    else:
+        # the first of the closest counts (min keeps the earliest)
+        chosen = min(tried, key=lambda t: abs(t[2] - n_unique_vals))
+        print(f'Leiden search: not matched within {max_iterations} calls '
+              f'(target {n_unique_vals}): using resolution {chosen[0]} with '
+              f'{chosen[2]} clusters.')
+        logger.warning(
+            f'Leiden search on the {emb_key} embedding did not match the '
+            f'{n_unique_vals} labels of {obs_col} within {max_iterations} '
+            f'calls: scoring resolution {chosen[0]} with {chosen[2]} '
+            'clusters (--leiden_max_iterations).')
+    search = {
+        'format': LEIDEN_SEARCH_FORMAT,
+        'method': 'leiden',
+        'emb_key': emb_key,
+        'neighbors_key': emb_key,
+        'obs_col': obs_col,
+        # the former count rule: every category of obs_col
+        'n_labels': int(n_unique_vals),
+        'n_labels_rule': 'len(adata.obs[obs_col].value_counts() < 100)',
+        'start_resolution': resolution,
+        'max_iterations': int(max_iterations),
+        'n_iterations': len(tried),
+        'matched': bool(matched),
+        'resolution': chosen[0],
+        'cluster_key': chosen[1],
+        'n_clusters': int(chosen[2]),
+        'tried': [{'resolution': r, 'n_clusters': int(n)}
+                  for r, _, n in tried],
+        'seconds': round(time.time() - t0, 1),
+    }
+    return chosen[1], search
+
+
+def n_labels_present(adata, obs_col) -> int:
+    """The number of distinct labels of `obs_col` among the cells (missing
+    values and categories without cells are not counted)."""
+    return int(adata.obs[obs_col].nunique(dropna=True))
+
+
+def _job_threads():
+    """The CPU slots of the LSF job (LSB_DJOB_NUMPROC), else None."""
+    try:
+        n = int(os.environ.get('LSB_DJOB_NUMPROC', ''))
+    except ValueError:
+        return None
+    return n if n > 0 else None
+
+
+def kmeans_clusters(adata, emb_key, use_rep, obs_col,
+                    n_init=KMEANS_N_INIT, random_state=KMEANS_RANDOM_STATE,
+                    n_threads=None) -> tuple[str, dict]:
+    """
+    k-means clustering of the cells' embedding `adata.obsm[use_rep]` (the
+    representation the Leiden neighbors graph of `emb_key` is built from, not
+    a UMAP) into as many clusters as there are distinct labels of `obs_col`
+    among the cells (`n_labels_present`): scikit-learn's KMeans (k-means++,
+    Lloyd) on float32 input with `n_init` initializations and
+    `random_state`.
+
+    The labels are stored as the categorical column
+    `adata.obs['<emb_key>_emb_kmeans_k<k>']` with categories '0', '1', ...
+    (as scanpy's leiden stores clusters; the key cannot be taken for a
+    Leiden key '<emb_key>_emb_leiden_res<resolution>'), and the parameters
+    and inertia in `adata.uns[key]['params']`.
+
+    It uses `n_threads` OpenMP threads, default the LSF job's slots
+    (LSB_DJOB_NUMPROC), else scikit-learn's default. The result is
+    determined by `random_state`, up to the order in which scikit-learn adds
+    the threads' partial sums of the centres (with 3 or more threads the
+    centres and inertia can differ in the last bits between runs).
+
+    Returns the key and a record of the clustering.
+    """
+    import sklearn
+    from sklearn.cluster import KMeans
+    from threadpoolctl import threadpool_limits
+
+    k = n_labels_present(adata, obs_col)
+    if k < 1:
+        raise ValueError(
+            f"adata.obs['{obs_col}'] has no labels: there is no number of "
+            'clusters for k-means.')
+    X = np.ascontiguousarray(adata.obsm[use_rep], dtype=np.float32)
+    if X.ndim != 2 or X.shape[0] != adata.n_obs:
+        raise ValueError(f"adata.obsm['{use_rep}'] has shape {X.shape}, "
+                         f'expected ({adata.n_obs}, n_features).')
+    if X.shape[0] < k:
+        raise ValueError(f'{X.shape[0]} cells cannot form {k} k-means '
+                         f"clusters (the labels of '{obs_col}').")
+    threads = int(n_threads) if n_threads else _job_threads()
+    print(f'k-means: {k} clusters (the {k} labels of {obs_col}) of the '
+          f'{X.shape[1]}-d {use_rep} embedding of {X.shape[0]:,} cells '
+          f'(n_init {n_init}, random_state {random_state}, threads '
+          f"{threads or 'default'}).")
+    limit = (threadpool_limits(limits=threads, user_api='openmp')
+             if threads else contextlib.nullcontext())
+    t0 = time.time()
+    with limit:
+        km = KMeans(n_clusters=k, n_init=n_init,
+                    random_state=random_state).fit(X)
+    seconds = time.time() - t0
+    labels = np.asarray(km.labels_)
+    present = np.unique(labels)
+    key = f'{emb_key}_emb_kmeans_k{k}'
+    adata.obs[key] = pd.Categorical(labels.astype(str),
+                                    categories=[str(c) for c in present])
+    params = {'method': 'kmeans', 'use_rep': use_rep, 'obs_col': obs_col,
+              'n_clusters': int(k), 'n_init': int(n_init),
+              'random_state': int(random_state),
+              'inertia': float(km.inertia_), 'n_iter': int(km.n_iter_)}
+    adata.uns[key] = {'params': params}
+    print(f'k-means: {len(present)} clusters, inertia {km.inertia_:.6g} after '
+          f'{km.n_iter_} iterations of the best of {n_init} initializations '
+          f'({seconds:.0f} s).')
+    record = {
+        'format': KMEANS_FORMAT,
+        'method': 'kmeans',
+        'emb_key': emb_key,
+        'use_rep': use_rep,
+        'obs_col': obs_col,
+        'n_cells': int(X.shape[0]),
+        'n_features': int(X.shape[1]),
+        'input_dtype': 'float32',
+        # the distinct labels among the evaluated cells
+        'n_labels': int(k),
+        'n_labels_rule': 'adata.obs[obs_col].nunique(dropna=True)',
+        'k': int(k),
+        'n_clusters': int(len(present)),
+        'n_init': int(n_init),
+        'random_state': int(random_state),
+        'init': str(km.init),
+        'algorithm': str(km.algorithm),
+        'max_iter': int(km.max_iter),
+        'tol': float(km.tol),
+        'inertia': float(km.inertia_),
+        'n_iter': int(km.n_iter_),
+        'threads': threads,
+        'seconds': round(seconds, 1),
+        'cluster_key': key,
+        'sklearn_version': sklearn.__version__,
+    }
+    return key, record
+
+
+def cluster_embedding(adata, emb_key, use_rep, obs_col, method='kmeans',
+                      leiden_resolution=1.0,
+                      leiden_max_iterations=LEIDEN_MAX_ITERATIONS,
+                      kmeans_n_init=KMEANS_N_INIT,
+                      kmeans_random_state=KMEANS_RANDOM_STATE,
+                      ) -> tuple[str, dict]:
+    """
+    The clustering of the embedding `emb_key` that test_model_checkpoint.py
+    scores against the labels `obs_col`: 'kmeans' (`kmeans_clusters` of
+    `adata.obsm[use_rep]`) or 'leiden' (`leiden_search` on the neighbors
+    graph `emb_key`, starting at `leiden_resolution`). Returns the key of the
+    clusters in adata.obs and a record of how they were made.
+    """
+    if method == 'kmeans':
+        return kmeans_clusters(adata, emb_key, use_rep, obs_col,
+                               n_init=kmeans_n_init,
+                               random_state=kmeans_random_state)
+    if method == 'leiden':
+        return leiden_search(adata, emb_key, obs_col, leiden_resolution,
+                             max_iterations=leiden_max_iterations)
+    raise ValueError(f'clustering {method!r}: use one of '
+                     f'{CLUSTERING_METHODS}.')
+
+
+def clustering_record_name(emb_key, method) -> str:
+    """The name part of a clustering record's file:
+    <emb_key>_emb_leiden_search or <emb_key>_emb_kmeans."""
+    if method == 'leiden':
+        return f'{emb_key}_emb_leiden_search'
+    return f'{emb_key}_emb_{method}'
+
+
+def _json_default(value):
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, np.bool_):
+        return bool(value)
+    raise TypeError(f'{type(value).__name__} is not JSON serializable')
+
+
+def write_json(path, obj):
+    """Write `obj` as JSON to `path` atomically (a temporary file, then
+    os.replace)."""
+    tmp = f'{path}.tmp-{os.getpid()}'
+    try:
+        with open(tmp, 'w') as f:
+            json.dump(obj, f, indent=2, default=_json_default)
+            f.write('\n')
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)

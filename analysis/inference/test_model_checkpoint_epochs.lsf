@@ -18,9 +18,24 @@
 # Mid-epoch checkpoints use epoch "<epoch>_<iter>" (terra-ep0_3.pth.tar -> EPOCHS="0_3").
 # The logs directory must exist before submission:
 #   mkdir -p ../../logs/inference/test_model_checkpoint
+#
+# Start-up: run ../data_preparation/save_eval_splits.lsf once per corpus first. Its
+# evaluation splits and lengths lists are then used automatically (EVAL_FILES=auto);
+# without them a job finds the rows of its batches from the cell id of every corpus
+# row and derives their lengths from the rows (on the compact corpus: minutes with
+# TERRA's start-up speed-ups, hours without them). The log line '[eval inputs]' says
+# which path a job took. EVAL_FILES=require fails without the files, EVAL_FILES=off
+# never uses them; EVAL_FILES_FOLDER overrides their folder (default <D>/tokenizer
+# of the corpus).
+# Clustering scored against the labels: CLUSTERING=kmeans (default: k-means into as
+# many clusters as there are labels) or CLUSTERING=leiden (the former Leiden
+# resolution search, at most LEIDEN_MAX_ITERATIONS calls, default 50; reproduces
+# past runs whose search matched within them).
 
 # Load your environment
 source /nfs/team361/sb75/.venvs/terra/bin/activate
+# Prints reach the log as they happen (and are kept when the job is killed)
+export PYTHONUNBUFFERED=1
 
 # Define the run to evaluate
 COHORT_NAME=${COHORT_NAME:-hst_corpus_110m}
@@ -31,6 +46,12 @@ read -ra EPOCHS <<< "${EPOCHS:-0 1 2 3}"                                        
 # Empty = evaluate on the dataset the run was trained on (tokenized_data_folder_path in params.yaml),
 # so tokenization and number of neighbours match the model. Set a path only to deliberately override.
 TOKENIZED_DATA=${TOKENIZED_DATA:-}
+
+# Precomputed evaluation inputs and the clustering (see the header)
+EVAL_FILES=${EVAL_FILES:-auto}
+EVAL_FILES_FOLDER=${EVAL_FILES_FOLDER:-}
+CLUSTERING=${CLUSTERING:-kmeans}
+LEIDEN_MAX_ITERATIONS=${LEIDEN_MAX_ITERATIONS:-50}
 
 # Define your datasets
 DATASETS=(--include_xhs49 --include_xhs1000 --include_xhk1007 --include_xhb1002 --include_chl59 --include_chr78)
@@ -52,4 +73,8 @@ python test_model_checkpoint.py \
     --read_checkpoint "${WRITE_TAG}-ep${epoch}.pth.tar" \
     --datasets_path /nfs/team361/sb75/DATASETS \
     --overwrite_tokenized_data_folder_path "$TOKENIZED_DATA" \
+    --eval_files "$EVAL_FILES" \
+    --eval_files_folder_path "$EVAL_FILES_FOLDER" \
+    --clustering "$CLUSTERING" \
+    --leiden_max_iterations "$LEIDEN_MAX_ITERATIONS" \
     "$dataset"
