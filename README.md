@@ -251,6 +251,14 @@ python analysis/data_preparation/build_gene_panel_registry.py \
 --dry_run
 ```
 
+Make the training-gene list of a run folder created before TERRA wrote one (TERRA `terra.tokenizers.training_genes`: the vocabulary genes expressed in >= 1 training cell, from the train-only norm factors and their `.json` record; inference then leaves the other genes out by default, and `test_model_checkpoint.py --training_genes auto` uses it). Without `--output` it prints the numbers and writes nothing. Runs on a head node.
+```
+python analysis/data_preparation/make_training_gene_list.py \
+--params [RUN_FOLDER]/params.yaml \
+--n_training_cells 96031937 \
+--output [RUN_FOLDER]/training_genes.json
+```
+
 Save number of nonzero tokens
 ```
 python analysis/data_preparation/save_dataset_n_nonzero_tokens.py \
