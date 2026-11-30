@@ -28,7 +28,7 @@ tiny model.
   FAIL for other embeddings, lengths, cells, metrics or a run that took the
   other path; it runs the script per run and dataset with the expected
   options in folders that link to the run folder, and refuses to reuse an
-  output folder.
+  output folder; its job script runs it with a TERRA export (TERRA_SRC).
 
 TERRA must be importable (the commit under test) with its tests folder next
 to its src folder (a checkout, or the export that run_terra_tests.lsf makes):
@@ -1674,3 +1674,59 @@ def test_check_runs_the_script(check_runs, tmp_path, monkeypatch, capsys):
     assert 'does not read data.precomputed_test_split' in (
         capsys.readouterr().err)
     assert not out4.exists()
+
+
+def test_check_lsf(check_runs, tmp_path):
+    """eval_precomputed_check.lsf as the job runs it (with COMPARE_ONLY=1 on
+    the runs of check_runs, in a venv whose activate script puts this Python
+    first): TERRA from an export given as TERRA_SRC, first on PYTHONPATH and
+    its commit printed, and the check's PASS; a TERRA_SRC without TERRA, a
+    missing checkpoint name and a TERRA_REF that is not a commit are
+    refused before anything runs."""
+    runs = check_runs('compact')
+    out = tmp_path / 'out'
+    shutil.copytree(runs['out'], out, symlinks=True)
+    venv = tmp_path / 'venv'
+    (venv / 'bin').mkdir(parents=True)
+    (venv / 'bin' / 'activate').write_text(
+        f'export PATH="{Path(sys.executable).parent}:$PATH"\n')
+    export = tmp_path / 'terra_export'
+    shutil.copytree(Path(terra.__file__).resolve().parents[1],
+                    export / 'src',
+                    ignore=shutil.ignore_patterns('__pycache__'))
+    (export / 'TERRA_COMMIT').write_text('0123abcd\n')
+    lsf = REPO / 'analysis' / 'checks' / 'eval_precomputed_check.lsf'
+
+    def run(**settings):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(('TERRA_', 'LSB_'))}
+        env.update(RUN_FOLDER=str(runs['run']), READ_CHECKPOINT=CKPT,
+                   COHORT_NAME='toy', DATASETS='xhb1002',
+                   OUTPUT_FOLDER=str(out), COMPARE_ONLY='1', VENV=str(venv),
+                   TERRA_SRC=str(export / 'src'))
+        env.update(settings)
+        return subprocess.run(['bash', str(lsf)], cwd=lsf.parent, env=env,
+                              capture_output=True, text=True, timeout=600)
+
+    result = run()
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
+    assert ('TERRA commit: 0123abcd, exported to '
+            f"{(export / 'src').resolve()} (TERRA_SRC)") in result.stdout
+    assert ('TERRA imported from '
+            f"{(export / 'src' / 'terra' / '__init__.py').resolve()}"
+            in result.stdout)
+    assert 'RESULT: PASS' in result.stdout
+    report, statuses = _statuses(out)
+    assert report['result'] == 'PASS'
+    assert report['environment']['terra'] == str(
+        (export / 'src' / 'terra').resolve())
+    result = run(TERRA_SRC=str(tmp_path / 'venv'))
+    assert result.returncode == 2
+    assert 'holds no terra package' in result.stderr
+    result = run(READ_CHECKPOINT='')
+    assert result.returncode == 2
+    assert 'set READ_CHECKPOINT' in result.stderr
+    result = run(TERRA_SRC='', TERRA_REF='no/such/ref',
+                 TERRA_CHECKOUT=str(REPO))
+    assert result.returncode == 2
+    assert "'no/such/ref' is not a commit of" in result.stderr

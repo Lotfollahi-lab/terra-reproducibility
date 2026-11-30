@@ -39,13 +39,19 @@
 #                     origin/feat/compact-tokenized-data; empty = the venv's TERRA).
 #                     Before the merge: TERRA_REF=origin/review/eval-precomputed.
 #                     Fetch first on the head node: git -C $TERRA_CHECKOUT fetch origin
+#   TERRA_SRC         instead of TERRA_REF (no git on the node): the src folder of a
+#                     TERRA export made beforehand on the head node, put first on
+#                     PYTHONPATH, e.g. for a folder <dir>
+#                       git -C $TERRA_CHECKOUT archive <ref> src | tar -x -C <dir>
+#                       git -C $TERRA_CHECKOUT rev-parse <ref> > <dir>/TERRA_COMMIT
+#                     and TERRA_SRC=<dir>/src (TERRA_COMMIT is printed if present)
 #   TERRA_CHECKOUT    default /nfs/team361/sb75/terra
 #   VENV              default /nfs/team361/sb75/.venvs/terra
 #   TOKENIZED_DATA, EVAL_FILES_FOLDER, KMEANS_THREADS (default 2), BATCH_SIZE (128)
 #   COMPARE_ONLY=1    compare the runs already in OUTPUT_FOLDER, run nothing
-# Submit from this folder; the logs directory must exist first:
+# Submit from this folder (on the tiger head node); the logs directory must exist first:
 #   mkdir -p ../../logs/checks/eval_precomputed_check
-#   LOAD_TIMESTAMP=<run> READ_CHECKPOINT=terra-ep0_1.pth.tar TERRA_REF=origin/review/eval-precomputed bsub < eval_precomputed_check.lsf
+#   LOAD_TIMESTAMP=<run> READ_CHECKPOINT=terra-ep0_1.pth.tar bsub < eval_precomputed_check.lsf
 
 COHORT_NAME=${COHORT_NAME:-hst_corpus_110m}
 ARTIFACTS=${ARTIFACTS:-/nfs/team361/sb75/terra-reproducibility/artifacts}
@@ -65,6 +71,7 @@ OUTPUT_FOLDER=${OUTPUT_FOLDER:-/nfs/team361/sb75/retok_checks/eval_precomputed_c
 read -ra DATASET_LIST <<< "${DATASETS:-xhs49-1b_1p xhs1000-39b_1p}"
 read -ra ARM_LIST <<< "${ARMS:-require off}"
 TERRA_REF=${TERRA_REF-origin/feat/compact-tokenized-data}
+TERRA_SRC=${TERRA_SRC:-}
 TERRA_CHECKOUT=${TERRA_CHECKOUT:-/nfs/team361/sb75/terra}
 VENV=${VENV:-/nfs/team361/sb75/.venvs/terra}
 OPTIONS=()
@@ -73,7 +80,24 @@ OPTIONS=()
 set -euo pipefail
 
 WORK=""
-if [[ -n "$TERRA_REF" ]]; then
+EXPECTED=""  # the folder 'import terra' must resolve to
+if [[ -n "$TERRA_SRC" ]]; then
+    if [[ ! -f "$TERRA_SRC/terra/__init__.py" ]]; then
+        echo "ERROR: TERRA_SRC='$TERRA_SRC' holds no terra package (give the src folder of a TERRA export)." >&2
+        exit 2
+    fi
+    EXPECTED=$(cd "$TERRA_SRC" && pwd -P)  # canonical path, to compare with Python's below
+    export PYTHONPATH="$EXPECTED${PYTHONPATH:+:$PYTHONPATH}"
+    if [[ -f "$EXPECTED/../TERRA_COMMIT" ]]; then
+        echo "TERRA commit: $(cat "$EXPECTED/../TERRA_COMMIT"), exported to $EXPECTED (TERRA_SRC)"
+    else
+        echo "TERRA from $EXPECTED (TERRA_SRC)"
+    fi
+elif [[ -n "$TERRA_REF" ]]; then
+    if ! command -v git > /dev/null; then
+        echo "ERROR: git is not available on $(hostname): export TERRA on the head node and pass TERRA_SRC instead of TERRA_REF (see the header)." >&2
+        exit 2
+    fi
     COMMIT=$(git -C "$TERRA_CHECKOUT" rev-parse --verify --quiet "${TERRA_REF}^{commit}") || {
         echo "ERROR: '$TERRA_REF' is not a commit of $TERRA_CHECKOUT. Run 'git -C $TERRA_CHECKOUT fetch origin' on the head node first." >&2
         exit 2
@@ -84,6 +108,7 @@ if [[ -n "$TERRA_REF" ]]; then
     mkdir -p "$WORK/terra"
     git -C "$TERRA_CHECKOUT" archive "$COMMIT" src | tar -x -C "$WORK/terra"
     export PYTHONPATH="$WORK/terra/src${PYTHONPATH:+:$PYTHONPATH}"
+    EXPECTED="$WORK"
     echo "TERRA commit: $COMMIT ($TERRA_REF), exported to $WORK/terra"
 fi
 
@@ -97,10 +122,10 @@ export PYTHONUNBUFFERED=1
 
 TERRA_FILE=$(python -c "import os, terra; print(os.path.realpath(terra.__file__))")
 echo "TERRA imported from $TERRA_FILE"
-if [[ -n "$WORK" ]]; then
+if [[ -n "$EXPECTED" ]]; then
     case "$TERRA_FILE" in
-        "$WORK"/*) ;;
-        *) echo "ERROR: 'import terra' resolves to $TERRA_FILE, not to the exported commit in $WORK (the venv's install takes precedence over PYTHONPATH)." >&2
+        "$EXPECTED"/*) ;;
+        *) echo "ERROR: 'import terra' resolves to $TERRA_FILE, not to the exported TERRA in $EXPECTED (the venv's install takes precedence over PYTHONPATH)." >&2
            exit 2 ;;
     esac
 fi
