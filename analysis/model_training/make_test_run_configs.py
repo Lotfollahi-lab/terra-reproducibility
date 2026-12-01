@@ -302,6 +302,51 @@ def check_lengths_list(path, data):
     return record
 
 
+def swap_layout_keys(recipe, layout, norm_method_keys, optional_keys,
+                     layout_path):
+    """
+    A copy of the model config `recipe` that reads the corpus of the layout
+    config `layout` (read from `layout_path`, named in the messages) in its
+    layout: the recipe's DROP_KEYS, precomputed_epoch_* keys and tokenizer
+    settings `optional_keys` are dropped, then every key of LAYOUT_KEYS and
+    of the tokenizer settings (TERRA's NORM_METHOD_KEYS and OPTIONAL_KEYS,
+    passed in) that the layout config has is copied from it. The other keys
+    and sections stay the recipe's. Raises ValueError when the layout config
+    lacks a REQUIRED_LAYOUT_KEYS key or the recipe reads another layout
+    (seq_len_cell, seq_len_neighborhood, n_segments).
+
+    Also used by analysis/inference/make_eval_folder.py, which swaps the
+    corpus keys into a trained run's params.yaml for an evaluation.
+    """
+    r_data, l_data = recipe['data'], layout['data']
+    missing = [k for k in REQUIRED_LAYOUT_KEYS if k not in l_data]
+    if missing:
+        raise ValueError(f"the layout config '{layout_path}' lacks {missing}.")
+    # the recipe must read the layout config's layout
+    for key in ('seq_len_cell', 'seq_len_neighborhood'):
+        if r_data.get(key) != l_data[key]:
+            raise ValueError(
+                f'the recipe reads data.{key} = {r_data.get(key)!r}, the '
+                f'layout config {l_data[key]!r}. Use a layout config with the '
+                "recipe's layout (configs/model/hst_corpus_110m/"
+                'hst_corpus_110m_knn<neighbours>_seq<genes>.yaml).')
+    if 'n_segments' in r_data and r_data['n_segments'] != l_data['n_segments']:
+        raise ValueError(
+            f"the recipe's data.n_segments is {r_data['n_segments']!r}, the "
+            f"layout config's {l_data['n_segments']!r}.")
+    config = copy.deepcopy(recipe)
+    data = config['data']
+    dropped = [k for k in data
+               if k in DROP_KEYS or k.startswith('precomputed_epoch')
+               or k in optional_keys]
+    for k in dropped:
+        del data[k]
+    for k in LAYOUT_KEYS + tuple(norm_method_keys) + tuple(optional_keys):
+        if k in l_data:
+            data[k] = copy.deepcopy(l_data[k])
+    return config
+
+
 def set_job_values(text, values):
     """Replace the values of the given (unique, capital) keys in the job
     config's text, keeping its layout and comments."""
@@ -622,33 +667,16 @@ def main(args):
     recipe = load_yaml(recipe_path)
     layout_path = resolved_path(args.layout_config, '--layout_config')
     layout = load_yaml(layout_path)
-    r_data, l_data = recipe['data'], layout['data']
+    r_data = recipe['data']
 
-    missing = [k for k in REQUIRED_LAYOUT_KEYS if k not in l_data]
-    if missing:
-        fail(f"the layout config '{layout_path}' lacks {missing}.")
-    # ---- the recipe must read the layout config's layout
-    for key in ('seq_len_cell', 'seq_len_neighborhood'):
-        if r_data.get(key) != l_data[key]:
-            fail(f'the recipe reads data.{key} = {r_data.get(key)!r}, the '
-                 f'layout config {l_data[key]!r}. Use a layout config with the '
-                 "recipe's layout (configs/model/hst_corpus_110m/"
-                 'hst_corpus_110m_knn<neighbours>_seq<genes>.yaml).')
-    if 'n_segments' in r_data and r_data['n_segments'] != l_data['n_segments']:
-        fail(f"the recipe's data.n_segments is {r_data['n_segments']!r}, the "
-             f"layout config's {l_data['n_segments']!r}.")
-
-    # ---- the test model config
-    test = copy.deepcopy(recipe)
+    # ---- the test model config: the recipe reading the layout config's
+    # corpus in its layout
+    try:
+        test = swap_layout_keys(recipe, layout, NORM_METHOD_KEYS,
+                                OPTIONAL_KEYS, layout_path)
+    except ValueError as e:
+        fail(str(e))
     data = test['data']
-    dropped = [k for k in data
-               if k in DROP_KEYS or k.startswith('precomputed_epoch')
-               or k in OPTIONAL_KEYS]
-    for k in dropped:
-        del data[k]
-    for k in LAYOUT_KEYS + tuple(NORM_METHOD_KEYS) + tuple(OPTIONAL_KEYS):
-        if k in l_data:
-            data[k] = copy.deepcopy(l_data[k])
     if args.precomputed_split:
         data['precomputed_split'] = args.precomputed_split
     lengths_record = None
