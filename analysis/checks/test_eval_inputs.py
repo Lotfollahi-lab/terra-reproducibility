@@ -754,6 +754,106 @@ def test_selection_check_refuses_other_cells(corpora, written, tmp_path):
                                         LOGGER, 'x')
 
 
+# ------------------------- the script's run_inference with training genes
+
+def _run_inference_with(corpora, folder, mode, eval_genes, fmt='compact'):
+    """
+    test_model_checkpoint.py's run_inference for xhb1002 in the run folder
+    `folder` (the tiny model's checkpoint and params) with --eval_files
+    `mode` and main()'s training genes `eval_genes`.
+    """
+    import scanpy as sc
+    bundle, raw = corpora['bundle'], corpora['raw']
+    params = _params(corpora[fmt], ses.EVAL_DATASETS[CHECKED], raw=raw,
+                     bundle=bundle)
+    params['state']['read_checkpoint'] = CKPT
+    if not (folder / CKPT).exists():
+        folder.mkdir(parents=True, exist_ok=True)
+        shutil.copy(bundle / 'model_checkpoint.pt', folder / CKPT)
+    namespace = dict(
+        sc=sc, os=os, time=__import__('time'), logger=LOGGER,
+        args=Namespace(eval_files=mode, eval_files_folder_path=''),
+        folder_path=str(folder), write_json=eval_utils.write_json,
+        prepare_eval_dataset=eval_utils.prepare_eval_dataset,
+        prepare_dataset=prepare_dataset, infer=infer, eval_genes=eval_genes)
+    return _script_function('run_inference', namespace)(
+        CHECKED, params, CKPT, obs_cols=['niche'], write_to_disk=True)
+
+
+def test_run_inference_with_training_genes(corpora, written, tmp_path):
+    """
+    The evaluation split selects the rows and the run's training-gene list
+    drops genes within them: with and without the evaluation files, the
+    script's run_inference gives the same AnnData and record of the left-out
+    genes, writes them next to the h5ad and into the test-set record, and
+    refuses a cached result computed with other genes.
+    """
+    from terra.tokenizers.training_genes import (UNS_KEY,
+                                                 write_training_genes)
+    genes = [f'ENSG{i + 1:011d}' for i in range(60) if i % 3 != 1]
+    params = _params(corpora['compact'], ses.EVAL_DATASETS[CHECKED])
+    runs = {}
+    for mode in ('require', 'off'):
+        folder = tmp_path / mode
+        folder.mkdir()
+        write_training_genes(folder / 'training_genes.json', genes,
+                             source={'method': 'explicit'})
+        eval_genes = eval_utils.resolve_eval_training_genes(
+            'auto', str(folder), params, LOGGER)
+        assert eval_genes.genes is not None and eval_genes.suffix == ''
+        runs[mode] = (folder, eval_genes, _run_inference_with(
+            corpora, folder, mode, eval_genes))
+    (folder, eval_genes, adata), (_, _, off) = runs['require'], runs['off']
+    _assert_same_adata(adata, off)
+    record = adata.uns[UNS_KEY]
+    assert record['applied'] and record['stage'] == 'dataset'
+    assert record['list_sha256'] == eval_genes.genes.sha256
+    n_excluded = int(record['n_excluded_genes'])
+    assert n_excluded > 0
+    # The same record but for the path of the run folder's list
+    assert record['list_path'] == str(folder / 'training_genes.json')
+    for key in set(record) - {'list_path'}:
+        assert np.array_equal(np.asarray(record[key]),
+                              np.asarray(off.uns[UNS_KEY][key])), key
+    # The left-out genes next to the h5ad and in the test-set record
+    tsv = pd.read_csv(folder / f'adata_ep3_{CHECKED}_excluded_genes.tsv',
+                      sep='\t')
+    assert tsv.columns.tolist() == ['ensembl_id', 'gene_name', 'n_cells']
+    assert tsv['ensembl_id'].tolist() == list(record['excluded_genes'])
+    assert not set(tsv['ensembl_id']) & set(genes)
+    test_set = json.loads((folder / f'ep3_{CHECKED}_test_set.json')
+                          .read_text())
+    assert test_set['path'] == 'precomputed_split'
+    assert test_set['lengths_path'].endswith(f'_eval_{CHECKED}_3x16.pkl')
+    assert test_set['training_genes'] == dict(
+        test_set['training_genes'], choice='auto', applied=True, suffix='',
+        list_sha256=eval_genes.genes.sha256, n_training_genes=len(genes),
+        n_excluded_genes=n_excluded, stage='dataset')
+    # All genes ('none', against the run's list): other embeddings and
+    # names; a cached result of the run's list is refused for them
+    every = eval_utils.resolve_eval_training_genes('none', str(folder),
+                                                   params, LOGGER)
+    assert every.genes is None and every.suffix == '_allgenes'
+    with pytest.raises(ValueError, match='was computed with the '
+                       'training-gene list'):
+        _run_inference_with(corpora, folder, 'require', every)
+    all_genes = _run_inference_with(corpora, tmp_path / 'all', 'require',
+                                    every)
+    assert UNS_KEY not in all_genes.uns
+    assert not np.array_equal(adata.obsm['cell_emb_layer_2'],
+                              all_genes.obsm['cell_emb_layer_2'])
+    assert not list((tmp_path / 'all').glob('*_excluded_genes.tsv'))
+    # The cached result of the run's list is reused with it (the h5ad keeps
+    # the obsm keys sorted)
+    cached = _run_inference_with(corpora, folder, 'off', eval_genes)
+    assert list(cached.obs_names) == list(adata.obs_names)
+    assert sorted(cached.obsm) == sorted(adata.obsm)
+    for key in adata.obsm:
+        assert np.array_equal(np.asarray(cached.obsm[key]),
+                              np.asarray(adata.obsm[key])), key
+    assert cached.uns[UNS_KEY]['list_sha256'] == record['list_sha256']
+
+
 # ------------------------------------------ validate_split.py's stale check
 
 def _validate_split(corpus_path, folder):
