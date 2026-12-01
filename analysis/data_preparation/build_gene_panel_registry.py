@@ -49,6 +49,13 @@ feat/compact-tokenized-data once the gene panel registry is merged into it,
 before that origin/review/gene-panel-training-genes (build_gene_panel_registry.lsf
 exports a TERRA commit with TERRA_REF or TERRA_SRC, so that the shared TERRA
 checkout is not switched).
+
+The registry's provenance records the commits of this script and of TERRA:
+of their git checkouts, or, for `git archive` exports (no .git), the commit
+in REPRO_COMMIT at the top of the terra-reproducibility export and in
+TERRA_COMMIT at the top of the TERRA export (next to its src folder), written
+when the export is made: `git rev-parse <ref> > <export>/REPRO_COMMIT`
+(build_gene_panel_registry.lsf writes TERRA_COMMIT for TERRA_REF).
 """
 
 import argparse
@@ -230,10 +237,33 @@ def git_state(path: Path) -> tuple[str | None, bool | None]:
     return head, bool(status.strip())
 
 
+def code_state(path: Path, root: Path,
+               record_file: str) -> tuple[str | None, bool | None]:
+    """
+    Commit of the code at `path` in the repository (or export) whose top
+    folder is `root`, and whether `path` differs from it. A `git archive`
+    export (no .git; the farm runs this script and TERRA from exports, so
+    the shared checkouts are not switched) has no git state: its commit is
+    the first word of `root`/`record_file`, written when the export is made
+    (`git rev-parse <ref> > <export>/<record_file>`), and whether the files
+    differ from it is unknown (None).
+    """
+    record = root / record_file
+    if not (root / '.git').exists() and record.is_file():
+        words = record.read_text().split()
+        if words:
+            return words[0], None
+    return git_state(path)
+
+
 def terra_state() -> tuple[str | None, str | None]:
-    """TERRA's version and the commit of its checkout (None if not one)."""
+    """
+    TERRA's version and commit: of its checkout, or the TERRA_COMMIT file of
+    an export (src/terra imported from <export>/src; None if neither).
+    """
     import terra
-    commit, _ = git_state(Path(terra.__file__).resolve().parent)
+    package = Path(terra.__file__).resolve().parent
+    commit, _ = code_state(package, package.parents[1], 'TERRA_COMMIT')
     return getattr(terra, '__version__', None), commit
 
 
@@ -992,7 +1022,11 @@ def main(args) -> int:
                 for name in repeated_names]
 
     # 8. Registry, and the other linkage for comparison
-    script_commit, script_dirty = git_state(Path(__file__).resolve())
+    # The script's commit: of the checkout, or the REPRO_COMMIT file at the
+    # top of an export (analysis/data_preparation/<script>)
+    script_path = Path(__file__).resolve()
+    script_commit, script_dirty = code_state(
+        script_path, script_path.parents[2], 'REPRO_COMMIT')
     terra_version, terra_commit = terra_state()
     build_kwargs = dict(
         cohort=args.cohort_name, jaccard_threshold=args.jaccard_threshold,

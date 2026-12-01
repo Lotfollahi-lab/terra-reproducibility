@@ -33,9 +33,13 @@
 #                   export made beforehand on the head node, put first on PYTHONPATH:
 #                     git -C $TERRA_CHECKOUT archive <ref> src | tar -x -C <dir>
 #                     git -C $TERRA_CHECKOUT rev-parse <ref> > <dir>/TERRA_COMMIT
-#                   and TERRA_SRC=<dir>/src (TERRA_COMMIT is printed if present)
+#                   and TERRA_SRC=<dir>/src (TERRA_COMMIT is printed if present and
+#                   recorded in the registry's provenance)
 #   TERRA_CHECKOUT  default /nfs/team361/sb75/terra
 #   VENV            default /nfs/team361/sb75/.venvs/terra
+# Run from a `git archive` export of this repository (e.g. a review branch), write its commit
+# to REPRO_COMMIT at the top of the export, so that the registry records the script's commit:
+#   git -C <checkout> rev-parse <ref> > <export>/REPRO_COMMIT
 # Submit from this folder; the logs directory must exist first:
 #   mkdir -p ../../logs/data_preparation/build_gene_panel_registry
 #   TERRA_REF=origin/review/gene-panel-training-genes DRY_RUN=1 bsub < build_gene_panel_registry.lsf
@@ -83,6 +87,8 @@ elif [[ -n "$TERRA_REF" ]]; then
     trap 'rm -rf "$WORK"' EXIT
     mkdir -p "$WORK/terra"
     git -C "$TERRA_CHECKOUT" archive "$COMMIT" src | tar -x -C "$WORK/terra"
+    # The registry's provenance reads the commit of an export from this file
+    echo "$COMMIT" > "$WORK/terra/TERRA_COMMIT"
     export PYTHONPATH="$WORK/terra/src${PYTHONPATH:+:$PYTHONPATH}"
     EXPECTED="$WORK"
     echo "TERRA commit: $COMMIT ($TERRA_REF), exported to $WORK/terra"

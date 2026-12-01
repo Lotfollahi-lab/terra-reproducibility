@@ -489,13 +489,61 @@ def test_provenance_in_place(tmp_path, fx_base):
     result = run((root, None, registry_path), script=SCRIPT)
     check_ok(result)
     prov = json.loads(registry_path.read_text())['provenance']
-    head = subprocess.run(['git', '-C', str(REPRO), 'rev-parse', 'HEAD'],
-                          capture_output=True, text=True).stdout.strip()
-    if head:
-        assert prov['script_commit'] == head
-    assert isinstance(prov['script_dirty'], bool)
+    record = REPRO / 'REPRO_COMMIT'
+    if not (REPRO / '.git').exists() and record.is_file():
+        # a git-archive export with its commit recorded (the farm runs)
+        assert prov['script_commit'] == record.read_text().split()[0]
+        assert prov['script_dirty'] is None
+    else:
+        head = subprocess.run(['git', '-C', str(REPRO), 'rev-parse', 'HEAD'],
+                              capture_output=True, text=True).stdout.strip()
+        if head:
+            assert prov['script_commit'] == head
+            assert isinstance(prov['script_dirty'], bool)
+        else:  # an export without a record
+            assert prov['script_commit'] is None
     report = outputs(registry_path)['report'].read_text()
     assert 'held-out ids match no batch' in report
+
+
+def test_provenance_of_exports(tmp_path, fx_base):
+    """
+    Run from `git archive` exports (no .git), as on the farm: the commits
+    come from REPRO_COMMIT at the top of the terra-reproducibility export and
+    TERRA_COMMIT next to the src folder of the TERRA export.
+    """
+    root = tmp_path / 'fx'
+    shutil.copytree(fx_base, root, ignore=shutil.ignore_patterns(
+        'cache', 'gold'))
+    export = tmp_path / 'repro_export'
+    scripts = export / 'analysis' / 'data_preparation'
+    scripts.mkdir(parents=True)
+    shutil.copy(SCRIPT, scripts / SCRIPT.name)
+    (scripts / 'heldout_batch_ids.py').write_text(HELDOUT)
+    (export / 'REPRO_COMMIT').write_text('a' * 40 + '\n')
+    terra_export = tmp_path / 'terra_export'
+    shutil.copytree(Path(gene_panels.__file__).resolve().parents[2],
+                    terra_export / 'src',
+                    ignore=shutil.ignore_patterns('__pycache__'))
+    (terra_export / 'TERRA_COMMIT').write_text('b' * 40 + '\n')
+    terra_src = os.pathsep.join(
+        [str(terra_export / 'src')]
+        + [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep)
+           if p])
+    imported = subprocess.run(
+        [sys.executable, '-c', 'import terra; print(terra.__file__)'],
+        capture_output=True, text=True,
+        env=dict(os.environ, PYTHONPATH=terra_src)).stdout.strip()
+    registry_path = tmp_path / 'out' / 'registry.json'
+    result = run((root, scripts, registry_path), terra_src=terra_src)
+    check_ok(result)
+    prov = json.loads(registry_path.read_text())['provenance']
+    assert prov['script_commit'] == 'a' * 40
+    assert prov['script_dirty'] is None
+    if Path(imported).resolve().is_relative_to(terra_export.resolve()):
+        assert prov['terra_commit'] == 'b' * 40
+    report = outputs(registry_path)['report'].read_text()
+    assert f"Script commit {'a' * 40}" in report
 
 
 def test_scan_corpus_in_blocks(fx, monkeypatch):
