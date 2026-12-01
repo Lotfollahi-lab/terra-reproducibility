@@ -120,7 +120,8 @@ def test_check_cache_side_file_and_record(tmp_path):
         excluded_genes_n_cells=(4,), excluded_gene_names=('',),
         segments={'n_rows': 3, 'n_read_segments': 9,
                   'n_read_segments_short': 1,
-                  'mean_genes_per_read_window_after': 1.5})
+                  'mean_genes_per_read_window_after': 1.5,
+                  'n_rows_cell_emptied': 1, 'n_rows_all_emptied': 0})
     # Written to and read from an h5ad
     _adata(report.to_uns()).write_h5ad(tmp_path / 'cache.h5ad')
     cached = ad.read_h5ad(tmp_path / 'cache.h5ad')
@@ -153,7 +154,8 @@ def test_check_cache_side_file_and_record(tmp_path):
         'list_sha256': listed.sha256, 'list_source': 'explicit',
         'n_training_genes': 2, 'stage': 'dataset', 'n_dataset_genes': 3,
         'n_excluded_genes': 1, 'n_rows': 3, 'n_read_segments': 9,
-        'n_read_segments_short': 1, 'mean_genes_per_read_window_after': 1.5}
+        'n_read_segments_short': 1, 'mean_genes_per_read_window_after': 1.5,
+        'n_rows_cell_emptied': 1, 'n_rows_all_emptied': 0}
     json.dumps(record)
     assert every.record() == {
         'choice': 'none', 'applied': False, 'suffix': '_allgenes',
@@ -201,6 +203,12 @@ def test_resolve_eval_training_genes(tmp_path, monkeypatch, caplog):
         'path': str(tmp_path / 'gone.json')}}}
     with pytest.raises(ValueError, match='trained with a training-gene list'):
         resolve('auto', str(run), recorded, LOGGER)
+    # 'none' and a list file still run, with a suffix (the run's default is
+    # unknown)
+    resolved = resolve('none', str(run), recorded, LOGGER)
+    assert resolved.genes is None and resolved.suffix == '_allgenes'
+    resolved = resolve(str(other), str(run), recorded, LOGGER)
+    assert resolved.suffix == f'_traingenes{resolved.genes.sha256[:8]}'
     # A TERRA without training-gene lists: as before for 'auto' without a
     # list and for 'none', an error otherwise
     monkeypatch.setattr(eval_utils, '_terra_resolve_training_genes',
@@ -215,6 +223,56 @@ def test_resolve_eval_training_genes(tmp_path, monkeypatch, caplog):
                          source={'method': 'explicit'})
     with pytest.raises(ValueError, match='no training-gene lists'):
         resolve('auto', str(run), params, LOGGER)
+
+
+def test_earlier_outputs_of_other_genes_are_refused(tmp_path):
+    run = tmp_path / 'run'
+    run.mkdir()
+    listed = _listed([gene(1), gene(2)], run / 'training_genes.json')
+    with_list = eval_utils.EvalTrainingGenes(genes=listed, default=listed)
+    every = eval_utils.EvalTrainingGenes(default=None, choice='auto')
+    name = 'xhs49-1b_1p'
+    # Nothing evaluated yet
+    with_list.check_run_outputs(run, name, 'ep3')
+    # ep0 evaluated with all genes (a test-set record without training
+    # genes) and ep1 by an older script (an h5ad without TERRA's record)
+    (run / f'ep0_{name}_test_set.json').write_text(json.dumps({'n_cells': 3}))
+    _adata().write_h5ad(run / f'adata_ep1_{name}.h5ad')
+    every.check_run_outputs(run, name, 'ep3')
+    with pytest.raises(ValueError, match=(
+            r'holds evaluations of xhs49-1b_1p computed with another '
+            r'training-gene restriction .* ep0 \(all genes\), ep1 \(all '
+            r'genes\)')):
+        with_list.check_run_outputs(run, name, 'ep3')
+    # Outputs of the same restriction (record in the test set, or the h5ad
+    # uns), other dataset names and the current epoch are not in the way
+    for path in run.iterdir():
+        path.unlink()
+    report = GeneExclusionReport(applied=True, stage='dataset',
+                                 list_sha256=listed.sha256)
+    _adata(report.to_uns()).write_h5ad(run / f'adata_ep0_1_{name}.h5ad')
+    (run / f'ep2_{name}_test_set.json').write_text(json.dumps(
+        {'training_genes': {'applied': True,
+                            'list_sha256': listed.sha256}}))
+    (run / f'ep2_{name}_allgenes_test_set.json').write_text('{}')
+    (run / f'ep2_xhk1007-41b_1p_test_set.json').write_text('{}')
+    with_list.check_run_outputs(run, name, 'ep3')
+    assert dict(eval_utils.earlier_restrictions(run, name)) == {
+        'ep0_1': with_list.expected(), 'ep2': with_list.expected()}
+    with pytest.raises(ValueError, match=r'ep0_1 \(the training-gene list'):
+        every.check_run_outputs(run, name, 'ep2')
+    every.check_run_outputs(run, f'{name}_allgenes', 'ep3')
+
+
+def test_check_vocabulary(tmp_path):
+    token_dict = {'<pad>': 0, gene(1): 1, gene(2): 2}
+    eval_utils.EvalTrainingGenes().check_vocabulary(token_dict)
+    eval_utils.EvalTrainingGenes(
+        genes=_listed([gene(1), 'CD3E'])).check_vocabulary(token_dict)
+    with pytest.raises(ValueError, match="no gene of the model's "
+                                         'vocabulary'):
+        eval_utils.EvalTrainingGenes(
+            genes=_listed(['CD3E', 'MS4A1'])).check_vocabulary(token_dict)
 
 
 # ------------------------------------------- the script and its job files
@@ -275,6 +333,10 @@ def _inputs(tmp_path, record=True, n_cells=100,
     return path, tmp_path / 'td.pkl', token_dict, expected
 
 
+# The batches the record of _inputs leaves out
+HELDOUT = ['49_batch0', '75_batch1']
+
+
 def _run(*args, env=None, check=True):
     result = subprocess.run([sys.executable, str(MAKE_LIST), *map(str, args)],
                             capture_output=True, text=True,
@@ -288,7 +350,7 @@ def test_dry_run_writes_nothing(tmp_path):
     nf, td, _, expected = _inputs(tmp_path)
     result = _run('--norm_factor_file_path', nf,
                   '--token_dictionary_file_path', td,
-                  '--heldout_batch_ids', '49_batch0')
+                  '--heldout_batch_ids', '49_batch0', '75_batch1')
     assert (f'Expressed in >= 1 cell (the list): {len(expected)}'
             in result.stdout)
     assert 'Vocabulary genes: 30' in result.stdout
@@ -302,20 +364,30 @@ def test_written_list_equals_terras_derivation(tmp_path):
     out = tmp_path / 'run' / 'training_genes.json'
     out.parent.mkdir()
     _run('--norm_factor_file_path', nf, '--token_dictionary_file_path', td,
+         '--heldout_batch_ids', '49_batch0', '75_batch1',
          '--n_training_cells', 100, '--output', out)
     listed = read_training_genes(out)
     genes, _ = derive_training_genes(nf, vocabulary_gene_ids(token_dict),
+                                     heldout_batch_ids=HELDOUT,
                                      n_training_rows=100)
     assert sorted(listed.genes) == genes == expected
     assert listed.record['source']['created_with'] == (
         'terra-reproducibility make_training_gene_list.py')
     # Overwrite guard
     result = _run('--norm_factor_file_path', nf,
-                  '--token_dictionary_file_path', td, '--output', out,
+                  '--token_dictionary_file_path', td,
+                  '--heldout_batch_ids', *HELDOUT, '--output', out,
                   check=False)
     assert result.returncode != 0 and 'exists' in result.stderr
     _run('--norm_factor_file_path', nf, '--token_dictionary_file_path', td,
-         '--output', out, '--overwrite')
+         '--heldout_batch_ids', *HELDOUT, '--output', out, '--overwrite')
+    # The norm factors leave out batches the run trains on (no held-out
+    # batches given, e.g. a run on all cells): refused
+    result = _run('--norm_factor_file_path', nf,
+                  '--token_dictionary_file_path', td, check=False)
+    assert result.returncode != 0
+    assert 'leave out 2 batches that the model does not hold out' in (
+        result.stderr)
 
 
 def test_params_mode(tmp_path):
@@ -355,6 +427,63 @@ def test_params_mode(tmp_path):
     params['data']['training_genes']['sha256'] = genes_sha256(expected)
     (run / 'params.yaml').write_text(yaml.safe_dump(params))
     _run('--params', run / 'params.yaml', env=env)
+
+
+def test_params_records_of_train(tmp_path):
+    nf, td, _, expected = _inputs(tmp_path)
+    run = tmp_path / 'run'
+    run.mkdir()
+    params = {'data': {'norm_factor_file_path': str(nf),
+                       'token_dict_folder_path': str(td),
+                       'val_batch_ids': ['49_batch0'],
+                       'test_batch_ids': ['75_batch1']}}
+    out = run / 'training_genes.json'
+    # train() could not derive a list, or was told not to: refused
+    for status in ('unavailable', 'disabled'):
+        params['data']['training_genes'] = {'status': status,
+                                            'reason': 'why not'}
+        (run / 'params.yaml').write_text(yaml.safe_dump(params))
+        result = _run('--params', run / 'params.yaml', '--output', out,
+                      check=False)
+        assert result.returncode != 0
+        assert f'wrote no training-gene list for this run ({status}' in (
+            result.stderr)
+        assert '--force' in result.stderr and not out.exists()
+    result = _run('--params', run / 'params.yaml', '--output', out,
+                  '--force')
+    assert 'Warning' in result.stdout and out.exists()
+    out.unlink()
+    # A resumed run that got none (not_written): the purpose of the script
+    params['data']['training_genes'] = {'status': 'not_written',
+                                        'reason': 'resumed'}
+    (run / 'params.yaml').write_text(yaml.safe_dump(params))
+    result = _run('--params', run / 'params.yaml', '--output', out)
+    assert 'not_written' in result.stdout
+    assert sorted(read_training_genes(out).genes) == expected
+    # A run on all cells (no held-out batches) with train-only norm
+    # factors: refused (genes of the left-out batches would be missing)
+    out.unlink()
+    del params['data']['val_batch_ids'], params['data']['test_batch_ids']
+    del params['data']['training_genes']
+    (run / 'params.yaml').write_text(yaml.safe_dump(params))
+    result = _run('--params', run / 'params.yaml', '--output', out,
+                  check=False)
+    assert result.returncode != 0 and 'does not hold out' in result.stderr
+    assert not out.exists()
+
+
+def test_output_warns_about_earlier_evaluations(tmp_path):
+    nf, td, _, _ = _inputs(tmp_path)
+    run = tmp_path / 'run'
+    run.mkdir()
+    (run / 'ep3_xhs49-1b_1p_test_set.json').write_text('{}')
+    result = _run('--norm_factor_file_path', nf,
+                  '--token_dictionary_file_path', td,
+                  '--heldout_batch_ids', *HELDOUT,
+                  '--output', run / 'training_genes.json')
+    assert 'holds 1 evaluation outputs computed before this list' in (
+        result.stdout)
+    assert (run / 'training_genes.json').exists()
 
 
 def test_legacy_all_cells_file(tmp_path):

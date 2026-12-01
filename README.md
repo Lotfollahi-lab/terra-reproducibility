@@ -251,7 +251,7 @@ python analysis/data_preparation/build_gene_panel_registry.py \
 --dry_run
 ```
 
-Make the training-gene list of a run folder created before TERRA wrote one (TERRA `terra.tokenizers.training_genes`: the vocabulary genes expressed in >= 1 training cell, from the train-only norm factors and their `.json` record; inference then leaves the other genes out by default, and `test_model_checkpoint.py --training_genes auto` uses it). Without `--output` it prints the numbers and writes nothing. Runs on a head node.
+Make the training-gene list of a run folder created before TERRA wrote one (TERRA `terra.tokenizers.training_genes`: the vocabulary genes expressed in >= 1 training cell, from the train-only norm factors and their `.json` record; inference then leaves the other genes out by default, and `test_model_checkpoint.py --training_genes auto` uses it). Without `--output` it prints the numbers and writes nothing; with `--output` into a run folder that holds earlier evaluations it warns (test_model_checkpoint.py then refuses to mix outputs with and without the list under one name). A run whose `params.yaml` records that train() could not derive a list (`unavailable`) or was told not to (`disabled`) is refused unless `--force`. Runs on a head node with a TERRA that has `terra.tokenizers.training_genes`: until the merge, an export of `origin/review/gene-panel-training-genes` first on `PYTHONPATH` (`git -C $TERRA_CHECKOUT archive origin/review/gene-panel-training-genes src | tar -x -C <dir>`, then `PYTHONPATH=<dir>/src python ...`), not a switch of the shared checkout.
 ```
 python analysis/data_preparation/make_training_gene_list.py \
 --params [RUN_FOLDER]/params.yaml \

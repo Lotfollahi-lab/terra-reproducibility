@@ -5,9 +5,20 @@ norm factor file of compute_cohort_norm_factors.py.
 
 TERRA's train() writes this list into the run folder (training_genes.json)
 for runs started with training-gene lists. Run folders created before (e.g.
-a retrain launched on TERRA 88a04b8) and released models have none, so
-inference uses all genes for them; this script makes the list for them. It
-prints the list's numbers and writes the file only with --output.
+a retrain launched on TERRA 88a04b8, which TERRA leaves without a list also
+when the run is resumed: params.yaml then records data.training_genes status
+'not_written') and released models have none, so inference uses all genes
+for them; this script makes the list for them. It prints the list's numbers
+and writes the file only with --output. A run whose params.yaml records that
+train() could not derive a list ('unavailable', e.g. norm factors that do not
+cover its training cells) or was told not to ('disabled') is refused unless
+--force is given.
+
+Adding a list changes how the run is evaluated from then on
+(test_model_checkpoint.py --training_genes auto applies it); with --output in
+a run folder that already holds evaluation outputs computed without a list,
+the script warns, and test_model_checkpoint.py refuses to mix the two under
+the same output names.
 
 The norm factors must cover the model's training cells:
 - the train-only file (<cohort>_train_norm_factors.csv with its .json record,
@@ -21,7 +32,14 @@ The norm factors must cover the model's training cells:
   n_nonzero_cells column overstates the genes expressed).
 
 Light (a CSV and the token dictionary); runs on a head node with TERRA's
-environment.
+environment and a TERRA with terra.tokenizers.training_genes: until it is
+merged into feat/compact-tokenized-data, an export of
+origin/review/gene-panel-training-genes first on PYTHONPATH (do not switch
+the shared TERRA checkout, which queued training jobs read):
+
+    git -C $TERRA_CHECKOUT fetch origin
+    git -C $TERRA_CHECKOUT archive origin/review/gene-panel-training-genes src | tar -x -C <dir>
+    PYTHONPATH=<dir>/src python make_training_gene_list.py ...
 
 Usage:
 ```bash
@@ -48,8 +66,13 @@ try:
         TRAINING_GENES_FILE, TrainingGenesUnavailable, derive_training_genes,
         genes_sha256, write_training_genes)
 except ImportError as error:  # pragma: no cover
-    sys.exit(f'This TERRA has no training-gene lists ({error}): use a TERRA '
-             'checkout with terra.tokenizers.training_genes.')
+    sys.exit(f'This TERRA has no training-gene lists ({error}): put an export '
+             'of a TERRA with terra.tokenizers.training_genes first on '
+             'PYTHONPATH (origin/review/gene-panel-training-genes, or '
+             'feat/compact-tokenized-data once merged; see the docstring).')
+
+# Files of test_model_checkpoint.py's evaluations in a run folder
+EVALUATION_OUTPUTS = ('adata_*.h5ad', '*_test_set.json', '*_metrics.csv')
 
 
 def expand(path):
@@ -60,30 +83,46 @@ def expand(path):
 def inputs_of(args):
     """
     Norm factor file, token dictionary and held-out batches of the run, and
-    the sha256 of the list its params.yaml records (None if none).
+    the record of the list its params.yaml holds ({} if none).
     """
     norm_factor_file_path = args.norm_factor_file_path
     token_dictionary_file_path = args.token_dictionary_file_path
     heldout = list(args.heldout_batch_ids or [])
-    recorded_sha256 = None
+    record = {}
     if args.params:
         with open(args.params) as file:
             params = yaml.safe_load(file)
         data = params.get('data') or {}
-        record = data.get('training_genes')
-        if isinstance(record, dict) and record.get('status') == 'written':
-            recorded_sha256 = record.get('sha256')
+        if isinstance(data.get('training_genes'), dict):
+            record = data['training_genes']
         norm_factor_file_path = norm_factor_file_path or data.get('norm_factor_file_path')
         token_dictionary_file_path = token_dictionary_file_path or data.get('token_dict_folder_path')
         heldout += [b for key in ('val_batch_ids', 'test_batch_ids') for b in (data.get(key) or [])]
     if not norm_factor_file_path or not token_dictionary_file_path:
         raise SystemExit('Give --params, or --norm_factor_file_path and --token_dictionary_file_path.')
     return (expand(norm_factor_file_path), expand(token_dictionary_file_path), sorted(set(heldout)),
-            recorded_sha256)
+            record)
+
+
+def evaluation_outputs(folder):
+    """Evaluation outputs of test_model_checkpoint.py in a run folder."""
+    return sorted({path.name for pattern in EVALUATION_OUTPUTS for path in Path(folder).glob(pattern)})
 
 
 def main(args):
-    norm_factor_file_path, token_dictionary_file_path, heldout, recorded_sha256 = inputs_of(args)
+    norm_factor_file_path, token_dictionary_file_path, heldout, record = inputs_of(args)
+    status = record.get('status')
+    recorded_sha256 = record.get('sha256') if status == 'written' else None
+    if status in ('unavailable', 'disabled'):
+        message = (f"{args.params} records that train() wrote no training-gene list for this run ({status}: "
+                   f"{record.get('reason') or status}). A list made from these inputs may not describe its training "
+                   'data (e.g. genes it trained on would be left out at inference).')
+        if not args.force:
+            raise SystemExit(f'{message} Pass --force to make one anyway.')
+        print(f'Warning: {message} --force: continuing.')
+    elif status == 'not_written':
+        print(f'{args.params} records that train() wrote no list when the run resumed (status not_written): '
+              'this script makes it.')
     with open(token_dictionary_file_path, 'rb') as file:
         token_dict = pickle.load(file)
     vocabulary = vocabulary_gene_ids(token_dict)
@@ -117,6 +156,13 @@ def main(args):
     output = Path(args.output)
     if output.exists() and not args.overwrite:
         raise SystemExit(f'{output} exists; pass --overwrite to replace it.')
+    existing = evaluation_outputs(output.parent)
+    if existing and output.name == TRAINING_GENES_FILE:
+        print(f'Warning: {output.parent} holds {len(existing)} evaluation outputs computed before this list (e.g. '
+              f"{', '.join(existing[:3])}). test_model_checkpoint.py --training_genes auto applies the list from now "
+              'on and refuses to evaluate a dataset whose earlier epochs used other genes under the same names: '
+              're-evaluate those epochs with the list (move their outputs away), or keep all genes with '
+              '--training_genes none.')
     write_training_genes(output, genes, source, token_dict=token_dict,
                          created_by='terra-reproducibility make_training_gene_list.py',
                          overwrite=args.overwrite)
@@ -147,4 +193,7 @@ if __name__ == '__main__':
                              'written.')
     parser.add_argument('--overwrite', action='store_true',
                         help='Replace an existing --output file.')
+    parser.add_argument('--force', action='store_true',
+                        help="Make a list for a run whose params.yaml records that train() wrote none because it "
+                             "could not derive one ('unavailable') or was told not to ('disabled').")
     main(parser.parse_args())
