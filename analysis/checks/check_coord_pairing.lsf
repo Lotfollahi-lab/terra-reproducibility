@@ -1,0 +1,48 @@
+#!/bin/bash
+#BSUB -G team361                                                                       # LSF group
+#BSUB -J check_coord_pairing                                                           # Job name
+#BSUB -o ../../logs/checks/check_coord_pairing/check_coord_pairing_%J.out             # Standard output (%J = job ID)
+#BSUB -e ../../logs/checks/check_coord_pairing/check_coord_pairing_%J.err             # Standard error
+#BSUB -q normal                                                                        # Queue (farm22, CPU)
+#BSUB -n 2                                                                             # CPU cores
+#BSUB -M 32GB                                                                          # Memory
+#BSUB -R "select[mem>32GB] rusage[mem=32GB] span[hosts=1]"                             # One host
+#BSUB -W 6:00                                                                          # Walltime (hh:mm)
+
+# Are the neighbour coordinates of a tokenized corpus paired with their gene segments
+# (check_coord_pairing.py; read only)? For each corpus: its build (data files, dates), then on
+# the rows of one section (PREFIX) the radius order of the stored neighbour coordinates and the
+# exact antisymmetry of the offsets of mutual neighbours, and a VERDICT.
+# Settings (bsub passes the environment on):
+#   CORPORA     space-separated dataset folders (or SHARDS:'<dir>/data-*-of-N.arrow');
+#               default: the 2025 knn_10 corpus as it is on Lustre now and, as the positive
+#               control, the re-tokenized knn_16_8704 corpus
+#   PREFIX      cell_id prefix of the section (default 49_batch0_, xhs49)
+#   SILVER_DIR  optional: the section's silver folder, for the test against recomputed neighbours
+#   MAX_ROWS    rows of the section read (default 300000); VENV
+# Submit from this folder (farm22 head node); the logs directory must exist first:
+#   mkdir -p ../../logs/checks/check_coord_pairing
+#   bsub < check_coord_pairing.lsf
+
+G=/lustre/scratch126/cellgen/lotfollahi/DATASETS/gold/cell-graph-tokenizer/hst_corpus_110m
+CORPORA=${CORPORA:-$G/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_10.dataset $G/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704.dataset}
+PREFIX=${PREFIX:-49_batch0_}
+SILVER_DIR=${SILVER_DIR:-}
+MAX_ROWS=${MAX_ROWS:-300000}
+VENV=${VENV:-/nfs/team361/sb75/.venvs/terra}
+
+read -ra CORPUS_LIST <<< "$CORPORA"
+OPTIONS=()
+for corpus in "${CORPUS_LIST[@]}"; do
+    OPTIONS+=(--corpus "$corpus")
+done
+[[ -n "$SILVER_DIR" ]] && OPTIONS+=(--silver_dir "$SILVER_DIR")
+
+# shellcheck disable=SC1091
+source "$VENV/bin/activate"
+export PYTHONUNBUFFERED=1
+
+python check_coord_pairing.py \
+    --prefix "$PREFIX" \
+    --max_rows "$MAX_ROWS" \
+    "${OPTIONS[@]}"
