@@ -9,7 +9,10 @@ cached h5ad files:
   permutations, summarized by their mean and sd; the h5ad files are only
   read;
 - two folders: the cell-id overlap, and the same cells in the same orders
-  give the same scores when the embeddings are equal (differences 0);
+  give the same scores when the embeddings are equal (differences 0); on
+  order-sensitive data, 'stored' is the evaluation's order and each
+  difference is B - A; the cell and neighbourhood embeddings of the shared
+  cells are compared row by row;
 - the dataset table is test_model_checkpoint.py's (embedding and labels of
   each dataset block);
 - the .lsf (farm22) runs the script per dataset.
@@ -64,16 +67,20 @@ def _cells(n=240, k=4, d=8, seed=0):
     return ids, np.array(list('abcd'))[truth], X
 
 
-def _write(folder, ids, labels, X, order):
+def _write(folder, ids, labels, X, order, cell=None):
     """A run folder with params.yaml (enc_depth 2) and the cached h5ad of
-    the cells in `order`, as test_model_checkpoint.py leaves it."""
+    the cells in `order`, as test_model_checkpoint.py leaves it (the cell
+    embedding: `cell`, by default X reversed; False: none)."""
     folder.mkdir(parents=True, exist_ok=True)
     (folder / 'params.yaml').write_text('meta:\n  enc_depth: 2\n')
+    obsm = {KEY: X[order], 'neighborhood_emb_layer_1': X[order] * 0}
+    if cell is not False:
+        cell = X[:, ::-1] if cell is None else cell
+        obsm['cell_emb_layer_2'] = np.ascontiguousarray(cell[order])
     adata = ad.AnnData(
         obs=pd.DataFrame({'niche_name': pd.Categorical(labels[order]),
                           'batch': '0'}, index=ids[order]),
-        obsm={KEY: X[order], 'neighborhood_emb_layer_1': X[order] * 0,
-              'cell_emb_layer_2': X[order][:, ::-1].copy()})
+        obsm=obsm)
     path = folder / f'adata_ep2_{DATASET}.h5ad'
     adata.write_h5ad(path)
     return path
@@ -186,6 +193,120 @@ def test_identical_folders_differ_only_in_stored_order(tmp_path):
             assert (row['nmi'], row['ari']) == (0.0, 0.0), row
     assert record['summary']['difference']['nmi'] == {
         'mean': 0.0, 'sd': 0.0, 'min': 0.0, 'max': 0.0}
+
+
+def _overlapping(n=2000, k=4, d=8, seed=3, scale=0.6):
+    """Strongly overlapping blobs, on which k-means depends on the row order
+    (on _cells' well separated blobs every order gives the same clusters,
+    so the order handling would go untested)."""
+    rng = np.random.default_rng(seed)
+    truth = np.arange(n) % k
+    centres = rng.normal(scale=scale, size=(k, d))
+    X = (centres[truth] + rng.normal(size=(n, d))).astype(np.float32)
+    ids = np.array([f'49_batch0_c{i:05d}' for i in range(n)])
+    return ids, np.array(list('abcd'))[truth], X
+
+
+def test_orders_matter(tmp_path):
+    """On an order-sensitive toy: 'stored' is the evaluation's own k-means
+    (not the cell-id order), the orders give different scores, and the
+    summary is the mean and sample sd of the permutations."""
+    ids, labels, X = _overlapping()
+    order = np.random.default_rng(5).permutation(len(ids))
+    path = _write(tmp_path / 'run_a', ids, labels, X, order)
+    _run('--folders', str(tmp_path / 'run_a'))
+    record = json.loads((tmp_path / 'run_a' / (
+        f'ep2_{DATASET}_neighborhood_emb_kmeans_row_orders.json')).read_text())
+    rows = {r['order']: r for r in record['rows']}
+    assert (rows['stored']['nmi'], rows['stored']['ari']) == \
+        _evaluation_scores(path)
+    perms = [rows[f'perm{i}']['nmi'] for i in range(3)]
+    # the toy is order sensitive, else the assertions prove nothing
+    assert len({rows['stored']['nmi'], rows['cell_id']['nmi'], *perms}) > 2
+    assert record['summary']['nmi']['mean'] == pytest.approx(np.mean(perms))
+    assert record['summary']['nmi']['sd'] == pytest.approx(
+        np.std(perms, ddof=1))
+    assert record['summary']['nmi']['sd'] > 0
+    assert (record['summary']['nmi']['min'], record['summary']['nmi']['max']) \
+        == (min(perms), max(perms))
+
+
+def test_difference_is_b_minus_a(tmp_path):
+    """Two folders with other embeddings of the same cells: each difference
+    row is B - A in the same order, and the summary is that of the
+    permutation rows."""
+    ids, labels, X = _overlapping()
+    _write(tmp_path / 'run_a', ids, labels, X, np.arange(len(ids)))
+    noise = np.random.default_rng(9).normal(scale=0.3, size=X.shape)
+    _write(tmp_path / 'run_b', ids, labels, (X + noise).astype(np.float32),
+           np.random.default_rng(2).permutation(len(ids)))
+    _run('--folders', str(tmp_path / 'run_a'), str(tmp_path / 'run_b'))
+    record = json.loads((tmp_path / 'run_a' / (
+        f'ep2_{DATASET}_neighborhood_emb_kmeans_shared_run_b.json'))
+        .read_text())
+    by = {(r['folder'], r['order']): r for r in record['rows']}
+    diffs = {d['order']: d for d in record['summary']['difference_rows']}
+    assert list(diffs) == ['stored', 'cell_id', 'perm0', 'perm1', 'perm2']
+    for order, d in diffs.items():
+        for metric in ('nmi', 'ari'):
+            assert d[metric] == pytest.approx(
+                by['run_b', order][metric] - by['run_a', order][metric])
+    assert any(abs(d['nmi']) > 0 for d in diffs.values())
+    perms = [diffs[f'perm{i}']['nmi'] for i in range(3)]
+    assert record['summary']['difference']['nmi']['mean'] == pytest.approx(
+        np.mean(perms))
+    assert record['summary']['difference']['nmi']['sd'] == pytest.approx(
+        np.std(perms, ddof=1))
+
+
+def test_embedding_agreement(tmp_path):
+    """Two folders of the same cells: the cell and the neighbourhood
+    embeddings of the shared cells are compared row by row in the same
+    (cell-id) order, whatever the stored orders; an embedding missing in a
+    file is reported as such."""
+    ids, labels, X = _cells(seed=4)
+    cell = np.random.default_rng(6).normal(size=X.shape).astype(np.float32)
+    _write(tmp_path / 'run_a', ids, labels, X, np.arange(len(ids)), cell=cell)
+    # B: the same cell embedding, another neighbourhood embedding, other
+    # stored order, and 10 cells fewer
+    noise = np.random.default_rng(7).normal(scale=0.5, size=X.shape)
+    keep = np.random.default_rng(8).permutation(len(ids))[:-10]
+    _write(tmp_path / 'run_b', ids, labels, (X + noise).astype(np.float32),
+           keep, cell=cell)
+    _run('--folders', str(tmp_path / 'run_a'), str(tmp_path / 'run_b'))
+    record = json.loads((tmp_path / 'run_a' / (
+        f'ep2_{DATASET}_neighborhood_emb_kmeans_shared_run_b.json'))
+        .read_text())
+    same, other = record['embeddings']['cell'], record['embeddings'][
+        'neighborhood']
+    assert same['n_cells'] == other['n_cells'] == len(ids) - 10
+    assert same['identical'] is True and same['max_abs_difference'] == 0.0
+    assert same['cosine_min'] == pytest.approx(1.0)
+    assert same['share_cosine_above_0.9999'] == 1.0
+    assert other['identical'] is False and other['max_abs_difference'] > 0
+    # the expected cosines of the shared cells, matched by cell id
+    a, b = X[np.sort(keep)], (X + noise).astype(np.float32)[np.sort(keep)]
+    cos = (a * b).sum(1) / np.linalg.norm(a, axis=1) / np.linalg.norm(b, axis=1)
+    assert other['cosine_median'] == pytest.approx(np.median(cos), rel=1e-6)
+    assert other['cosine_min'] == pytest.approx(cos.min(), rel=1e-6)
+    # an embedding that one file lacks
+    _write(tmp_path / 'run_c', ids, labels, X, np.arange(len(ids)),
+           cell=False)
+    _run('--folders', str(tmp_path / 'run_a'), str(tmp_path / 'run_c'))
+    record = json.loads((tmp_path / 'run_a' / (
+        f'ep2_{DATASET}_neighborhood_emb_kmeans_shared_run_c.json'))
+        .read_text())
+    assert record['embeddings']['cell'] is None
+    assert record['embeddings']['neighborhood']['identical'] is True
+
+
+def test_no_shared_cells(tmp_path):
+    ids, labels, X = _cells()
+    _write(tmp_path / 'run_a', ids, labels, X, np.arange(len(ids)))
+    _write(tmp_path / 'run_b', np.char.add('other_', ids), labels, X,
+           np.arange(len(ids)))
+    with pytest.raises(SystemExit, match='the two folders share no cell id'):
+        _run('--folders', str(tmp_path / 'run_a'), str(tmp_path / 'run_b'))
 
 
 def test_missing_and_options(tmp_path):

@@ -12,7 +12,8 @@
 # Row-order noise of the k-means scores (kmeans_row_order.py): re-clusters the cached
 # embeddings (adata_<epoch>_<dataset>.h5ad, only read) of one or two run folders with the
 # evaluation's k-means in the stored order, in cell-id order and in PERMUTATIONS seeded
-# random orders, and, for two folders, on their shared cells in the same orders. Array index
+# random orders, and, for two folders, on their shared cells in the same orders, with the
+# row-wise agreement of their cell and neighbourhood embeddings on those cells. Array index
 # i (1..6) is dataset i of xhs49, xhs1000, xhk1007, xhb1002, chl59, chr78; a dataset without
 # a cached file in every folder exits with an error. The JSON / CSV results are written next
 # to the h5ad files (OUTPUT_FOLDER: elsewhere).

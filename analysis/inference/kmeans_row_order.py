@@ -19,7 +19,12 @@ Given two folders (e.g. TERRA-96M re-scored on the 2025 corpus and on the
 re-tokenized one), it also reports per dataset the cell ids in both and in
 one only, and both folders' scores on the shared cells in the same orders
 (cell-id order and the same permutations), which differ only through the
-embeddings (and the labels, whose differences are counted).
+embeddings (and the labels, whose differences are counted). For folders of
+the same checkpoint, the agreement of the cell and of the neighbourhood
+embedding on the shared cells (row-wise cosine quantiles, identical or
+not) shows whether the model's inputs changed: the cell embedding sees only
+the cell's own genes (cell-only context), the neighbourhood embedding also
+the neighbours' genes and coordinates.
 
 The h5ad files are only read (h5py). Written next to them, or into
 --output_folder_path (prefixed with the folder name):
@@ -52,34 +57,91 @@ CLUSTERED = {
 }
 FORMAT = 'terra_kmeans_row_orders_v1'
 DEFAULT_ARTIFACTS = '/nfs/team361/sb75/terra-reproducibility/artifacts'
+EMBEDDINGS = ('cell', 'neighborhood')   # compared between two folders
+CHUNK = 50000                           # rows per step of the comparison
+
+
+def _layer(folder):
+    """meta.enc_depth of the folder's params.yaml (the evaluated layer)."""
+    params = Path(folder) / 'params.yaml'
+    if not params.is_file():
+        return None
+    import yaml
+    return (yaml.safe_load(params.read_text()).get('meta') or {}).get(
+        'enc_depth')
+
+
+def _obsm_key(f, emb, layer, path):
+    keys = [k for k in f['obsm'] if re.fullmatch(rf'{emb}_emb_layer_\d+', k)]
+    key = f'{emb}_emb_layer_{layer}' if layer is not None else (
+        keys[0] if len(keys) == 1 else None)
+    if key not in keys:
+        raise ValueError(f"'{path}' has no obsm {key or emb + '_emb_layer_*'}"
+                         f' (has {keys}).')
+    return key
+
+
+def _read_elem():
+    try:
+        from anndata.io import read_elem
+    except ImportError:  # anndata < 0.11
+        from anndata.experimental import read_elem
+    return read_elem
 
 
 def read_cached(folder, epoch, dataset):
     """Cell ids, labels and the evaluated embedding of a cached h5ad (read
     only), and the embedding's obsm key."""
     import h5py
-    try:
-        from anndata.io import read_elem
-    except ImportError:  # anndata < 0.11
-        from anndata.experimental import read_elem
+    read_elem = _read_elem()
     emb, obs_col = CLUSTERED[dataset]
     path = Path(folder) / f'adata_{epoch}_{dataset}.h5ad'
-    layer = None
-    params = Path(folder) / 'params.yaml'
-    if params.is_file():
-        import yaml
-        layer = (yaml.safe_load(params.read_text()).get('meta') or {}).get(
-            'enc_depth')
     with h5py.File(path, 'r') as f:
-        keys = [k for k in f['obsm'] if re.fullmatch(rf'{emb}_emb_layer_\d+', k)]
-        key = f'{emb}_emb_layer_{layer}' if layer is not None else (
-            keys[0] if len(keys) == 1 else None)
-        if key not in keys:
-            raise ValueError(f"'{path}' has no obsm {key or emb + '_emb_layer_*'}"
-                             f' (has {keys}).')
+        key = _obsm_key(f, emb, _layer(folder), path)
         obs = read_elem(f['obs'])
         X = np.asarray(read_elem(f['obsm'][key]))
     return np.asarray(obs.index, dtype=str), obs[obs_col], X, key
+
+
+def read_embedding(folder, epoch, dataset, emb):
+    """The <emb>_emb_layer_<enc_depth> matrix of a cached h5ad in its stored
+    row order (read only), or None if the file has no such embedding."""
+    import h5py
+    path = Path(folder) / f'adata_{epoch}_{dataset}.h5ad'
+    with h5py.File(path, 'r') as f:
+        try:
+            key = _obsm_key(f, emb, _layer(folder), path)
+        except ValueError:
+            return None
+        return np.asarray(_read_elem()(f['obsm'][key]))
+
+
+def embedding_agreement(a, b):
+    """Row-wise agreement of two embeddings of the same cells (rows in the
+    same order): identical or not, the largest absolute difference and the
+    quantiles of the cosine similarity of each cell's two vectors."""
+    if a.shape != b.shape:
+        return {'n_cells': len(a), 'shapes': [list(a.shape), list(b.shape)]}
+    cos, identical, largest = [], True, 0.0
+    for start in range(0, len(a), CHUNK):
+        x = np.asarray(a[start:start + CHUNK], dtype=np.float64)
+        y = np.asarray(b[start:start + CHUNK], dtype=np.float64)
+        identical = identical and bool(np.array_equal(a[start:start + CHUNK],
+                                                      b[start:start + CHUNK]))
+        if len(x):
+            largest = max(largest, float(np.max(np.abs(x - y))))
+        norms = np.linalg.norm(x, axis=1) * np.linalg.norm(y, axis=1)
+        cos.append(np.einsum('ij,ij->i', x, y) / np.where(norms > 0, norms,
+                                                          np.inf))
+    cos = np.concatenate(cos) if cos else np.zeros(0)
+    q = (np.quantile(cos, [0.0, 0.01, 0.1, 0.5]).tolist() if len(cos)
+         else [None] * 4)
+    return {'n_cells': len(a), 'identical': identical,
+            'max_abs_difference': largest if len(cos) else None,
+            'cosine_min': q[0], 'cosine_p01': q[1], 'cosine_p10': q[2],
+            'cosine_median': q[3],
+            'share_cosine_above_0.9999': (float(np.mean(cos > 0.9999))
+                                          if len(cos) else None)}
 
 
 def score(labels, X, rows, dataset, key, args):
@@ -183,6 +245,22 @@ def run(args):
             'shared_in_the_same_stored_order': bool(np.array_equal(
                 shared[np.argsort(pos_a)], shared[np.argsort(pos_b)]))}
         print(f'{dataset}: {overlap}')
+        if not len(shared):
+            raise SystemExit(f'ERROR: {dataset}: the two folders share no '
+                             f'cell id (e.g. {ids_a[:1]} and {ids_b[:1]}).')
+        # Both embeddings of the shared cells, in the same (cell-id) order
+        agreement = {}
+        for e in EMBEDDINGS:
+            pair = [d[2] if CLUSTERED[dataset][0] == e
+                    else read_embedding(f, args.epoch, dataset, e)
+                    for f, d in zip(folders, data)]
+            agreement[e] = (None if any(x is None for x in pair) else
+                            embedding_agreement(pair[0][pos_a],
+                                                pair[1][pos_b]))
+            del pair
+        for e, values in agreement.items():
+            print(f'{dataset}: {e} embeddings of the shared cells: '
+                  f'{values or "not in both files"}')
         rows = []
         for folder, (ids, labels, X, key), pos in ((folders[0], data[0], pos_a),
                                                    (folders[1], data[1], pos_b)):
@@ -203,7 +281,7 @@ def run(args):
                if args.output_folder_path else folders[0] / name)
         write(f'{out}_shared_{folders[1].name}',
               dict(base, folders=[str(f) for f in folders], overlap=overlap,
-                   summary=summary), rows)
+                   embeddings=agreement, summary=summary), rows)
 
 
 def parse_args(argv=None):
