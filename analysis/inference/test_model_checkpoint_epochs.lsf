@@ -44,13 +44,16 @@
 # under the same names but with other genes, e.g. epochs evaluated with all genes before a training-gene
 # list was added to the run folder (make_training_gene_list.py): re-evaluate them, or use TRAINING_GENES=none.
 # TERRA: the venv's by default (the shared checkout). TERRA_SRC, the src folder of a TERRA export
-# made on the head node (no git needed on the GPU node), or TERRA_REF, a commit of TERRA_CHECKOUT
-# (default /nfs/team361/sb75/terra; fetch it on the head node first) that the job exports with
-# git archive to node scratch (needs git on the node), is put first on PYTHONPATH instead, so
-# another branch is evaluated without switching the shared checkout, e.g. for a folder <dir>
+# made on the head node (no git needed on the GPU node), or TERRA_REF, the full sha of a commit of
+# TERRA_CHECKOUT (default /nfs/team361/sb75/terra; fetch it on the head node first) that the job
+# exports with git archive to node scratch (needs git on the node), is put first on PYTHONPATH
+# instead, so another branch is evaluated without switching the shared checkout, e.g. for a folder <dir>
 #   git -C /nfs/team361/sb75/terra archive <ref> src | tar -x -C <dir>
 #   git -C /nfs/team361/sb75/terra rev-parse <ref> > <dir>/TERRA_COMMIT
 #   TERRA_SRC=<dir>/src LOAD_TIMESTAMP=... EPOCHS="2" bsub -J "test_model_checkpoint_epochs[1-6]" < test_model_checkpoint_epochs.lsf
+# or, resolved once at submission so that every task of the array exports the same commit
+# (a branch name is refused: each task would resolve it when it starts),
+#   TERRA_REF=$(git -C /nfs/team361/sb75/terra rev-parse <ref>) LOAD_TIMESTAMP=... bsub ... < test_model_checkpoint_epochs.lsf
 # The job prints the commit (TERRA_COMMIT next to src, if present) and refuses to run when
 # 'import terra' does not resolve to the export (as ../checks/eval_precomputed_check.lsf).
 # A folder for evaluating a checkpoint on a corpus of another layout: make_eval_folder.py.
@@ -113,6 +116,10 @@ if [[ -n "$TERRA_SRC" || -n "$TERRA_REF" ]]; then
         fi
     else
         TERRA_CHECKOUT=${TERRA_CHECKOUT:-/nfs/team361/sb75/terra}
+        if [[ ! "$TERRA_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: TERRA_REF='$TERRA_REF' is not a full commit sha: resolve it at submission, TERRA_REF=\$(git -C $TERRA_CHECKOUT rev-parse <ref>), so that every task of the array exports the same commit." >&2
+            exit 2
+        fi
         if ! command -v git > /dev/null; then
             echo "ERROR: git is not available on $(hostname): export TERRA on the head node and pass TERRA_SRC instead of TERRA_REF (see the header)." >&2
             exit 2
@@ -121,13 +128,28 @@ if [[ -n "$TERRA_SRC" || -n "$TERRA_REF" ]]; then
             echo "ERROR: '$TERRA_REF' is not a commit of $TERRA_CHECKOUT. Run 'git -C $TERRA_CHECKOUT fetch origin' on the head node first." >&2
             exit 2
         }
-        WORK=$(mktemp -d "${TMPDIR:-/tmp}/test_model_checkpoint_${LSB_JOBID:-local}_${LSB_JOBINDEX:-0}_XXXXXX")
-        WORK=$(cd "$WORK" && pwd -P)  # canonical path, to compare with Python's below
+        # No 'set -e' in this job: a failed mktemp would leave WORK empty, 'cd ""' would stay
+        # in the job's folder, and the trap would remove that folder at exit
+        WORK=$(mktemp -d "${TMPDIR:-/tmp}/test_model_checkpoint_${LSB_JOBID:-local}_${LSB_JOBINDEX:-0}_XXXXXX") \
+            && [[ -n "$WORK" && -d "$WORK" ]] \
+            && WORK=$(cd "$WORK" && pwd -P) || {  # canonical path, to compare with Python's below
+            echo "ERROR: cannot make a work folder in ${TMPDIR:-/tmp} (mktemp -d)." >&2
+            exit 2
+        }
         trap 'rm -rf "$WORK"' EXIT
         mkdir -p "$WORK/terra"
         git -C "$TERRA_CHECKOUT" archive "$COMMIT" src | tar -x -C "$WORK/terra"
+        STATUS=("${PIPESTATUS[@]}")
+        if [[ "${STATUS[0]}" != 0 || "${STATUS[1]}" != 0 ]]; then
+            echo "ERROR: exporting $COMMIT of $TERRA_CHECKOUT to $WORK/terra failed (git archive ${STATUS[0]}, tar ${STATUS[1]})." >&2
+            exit 2
+        fi
         EXPECTED="$WORK/terra/src"
         echo "TERRA commit: $COMMIT ($TERRA_REF), exported to $EXPECTED (TERRA_REF)"
+    fi
+    if [[ -z "$EXPECTED" || ! -f "$EXPECTED/terra/__init__.py" ]]; then
+        echo "ERROR: no exported TERRA package in '$EXPECTED'." >&2
+        exit 2
     fi
     export PYTHONPATH="$EXPECTED${PYTHONPATH:+:$PYTHONPATH}"
     # The venv's own TERRA must not take precedence over the export

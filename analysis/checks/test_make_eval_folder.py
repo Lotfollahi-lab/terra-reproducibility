@@ -1066,11 +1066,10 @@ def test_lsf_mutations(job):
     assert stub['terra'] == str(job.packages['venv'] / '__init__.py')
 
 
-def test_lsf_terra_ref(job):
-    """TERRA_REF: the job exports the commit to node scratch (removed at
-    exit) and imports TERRA from there; a ref that is not a commit, or both
-    settings, are refused."""
-    repo = job.tmp / 'terra_checkout'
+def _terra_repo(tmp):
+    """A git checkout with a terra package under src; (repo, git command,
+    commit sha)."""
+    repo = tmp / 'terra_checkout'
     (repo / 'src' / 'terra').mkdir(parents=True)
     (repo / 'src' / 'terra' / '__init__.py').write_text("MARK = 'ref'\n")
     git = ['git', '-C', str(repo), '-c', 'user.name=t', '-c',
@@ -1080,22 +1079,84 @@ def test_lsf_terra_ref(job):
     subprocess.run(git + ['commit', '-q', '-m', 'terra'], check=True)
     commit = subprocess.run(git[:3] + ['rev-parse', 'HEAD'], check=True,
                             capture_output=True, text=True).stdout.strip()
-    result, stub = job(TERRA_REF='HEAD', TERRA_CHECKOUT=str(repo))
+    return repo, git, commit
+
+
+def test_lsf_terra_ref(job):
+    """TERRA_REF: the job exports the commit to node scratch (removed at
+    exit) and imports TERRA from there. Only a full sha is taken (a branch
+    name would be resolved by each task of the array when it starts); a sha
+    that is not a commit of the checkout, or both settings, are refused."""
+    repo, _, commit = _terra_repo(job.tmp)
+    result, stub = job(TERRA_REF=commit, TERRA_CHECKOUT=str(repo))
     assert result.returncode == 0, result.stderr
     line = next(line for line in result.stdout.splitlines()
                 if line.startswith('TERRA commit:'))
-    assert line.startswith(f'TERRA commit: {commit} (HEAD), exported to ')
+    assert line.startswith(f'TERRA commit: {commit} ({commit}), exported to ')
     work = Path(line.split('exported to ')[1].split(' (TERRA_REF)')[0])
     assert stub['terra'] == str(work / 'terra' / '__init__.py')
     assert stub['argv'] == ARGV
     assert not work.exists()   # removed at exit
-    result, stub = job(TERRA_REF='no/such/ref', TERRA_CHECKOUT=str(repo))
+    for ref in ('HEAD', commit[:8], 'no/such/ref', commit.upper()):
+        result, stub = job(TERRA_REF=ref, TERRA_CHECKOUT=str(repo))
+        assert result.returncode == 2 and stub is None, ref
+        assert (f"TERRA_REF='{ref}' is not a full commit sha: resolve it at "
+                'submission') in result.stderr
+    result, stub = job(TERRA_REF='0' * 40, TERRA_CHECKOUT=str(repo))
     assert result.returncode == 2 and stub is None
-    assert "'no/such/ref' is not a commit of" in result.stderr
-    result, stub = job(TERRA_REF='HEAD', TERRA_CHECKOUT=str(repo),
+    assert f"'{'0' * 40}' is not a commit of" in result.stderr
+    result, stub = job(TERRA_REF=commit, TERRA_CHECKOUT=str(repo),
                        TERRA_SRC=str(job.packages['export'].parent))
     assert result.returncode == 2 and stub is None
     assert 'set TERRA_SRC or TERRA_REF, not both' in result.stderr
+
+
+def test_lsf_terra_ref_work_folder(job):
+    """TERRA_REF's work folder and export. The job has no 'set -e': a
+    mktemp that fails must stop it (exit 2) and leave the job's own folder
+    alone (an empty WORK is the job's folder, which the trap would remove);
+    a TMPDIR reached through a symbolic link works (its canonical path is
+    compared with Python's); an export that fails (a commit without src)
+    stops the job."""
+    repo, git, commit = _terra_repo(job.tmp)
+    folder = job.tmp / 'repro' / 'analysis' / 'inference'
+    result, stub = job(TERRA_REF=commit, TERRA_CHECKOUT=str(repo),
+                       TMPDIR=str(job.tmp / 'missing'))
+    assert result.returncode == 2 and stub is None
+    assert (f"cannot make a work folder in {job.tmp / 'missing'}"
+            in result.stderr)
+    assert sorted(p.name for p in folder.iterdir()) == sorted(
+        [LSF.name, 'test_model_checkpoint.py'])
+    real = job.tmp / 'real_tmp'
+    real.mkdir()
+    (job.tmp / 'link_tmp').symlink_to(real)
+    result, stub = job(TERRA_REF=commit, TERRA_CHECKOUT=str(repo),
+                       TMPDIR=str(job.tmp / 'link_tmp'))
+    assert result.returncode == 0, result.stderr
+    assert stub['terra'].startswith(str(real.resolve()) + os.sep)
+    assert not list(real.iterdir())   # removed at exit
+    subprocess.run(git + ['rm', '-q', '-r', 'src'], check=True)
+    (repo / 'README').write_text('no src\n')
+    subprocess.run(git + ['add', 'README'], check=True)
+    subprocess.run(git + ['commit', '-q', '-m', 'no src'], check=True)
+    without_src = subprocess.run(git[:3] + ['rev-parse', 'HEAD'], check=True,
+                                 capture_output=True,
+                                 text=True).stdout.strip()
+    result, stub = job(TERRA_REF=without_src, TERRA_CHECKOUT=str(repo))
+    assert result.returncode == 2 and stub is None
+    assert f'ERROR: exporting {without_src} of {repo}' in result.stderr
+    assert 'failed (git archive ' in result.stderr
+    # a src folder without the terra package
+    (repo / 'src').mkdir()
+    (repo / 'src' / 'README').write_text('no package\n')
+    subprocess.run(git + ['add', 'src'], check=True)
+    subprocess.run(git + ['commit', '-q', '-m', 'src, no terra'], check=True)
+    no_package = subprocess.run(git[:3] + ['rev-parse', 'HEAD'], check=True,
+                                capture_output=True,
+                                text=True).stdout.strip()
+    result, stub = job(TERRA_REF=no_package, TERRA_CHECKOUT=str(repo))
+    assert result.returncode == 2 and stub is None
+    assert 'ERROR: no exported TERRA package in ' in result.stderr
 
 
 def test_python_310_grammar():
