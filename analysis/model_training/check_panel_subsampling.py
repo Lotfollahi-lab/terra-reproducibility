@@ -567,7 +567,9 @@ def main(argv=None):
         from terra.training.train import _check_panel_subsampling
     except ImportError as e:
         fail(f'the TERRA in use ({os.path.dirname(terra.__file__)}) has no '
-             f'gene-panel subsampling ({e}).')
+             f'gene-panel subsampling ({e}). Run it with a TERRA commit that '
+             'has it (check_panel_subsampling.lsf: TERRA_REF, e.g. '
+             'origin/review/panel-subsampling before the merge).')
     from terra.datasets.cell_datasets import init_cell_dataset
     from terra.datasets.compact import layout_n_nonzero_tokens
     from terra.datasets.utils import prepare_dataset
@@ -579,6 +581,7 @@ def main(argv=None):
     data, mask = params['data'], params['mask']
     seed = resolve_seed(params)
     try:
+        ps.check_key_placement(params)
         subsampler = ps.panel_subsampler_from_config(
             data, seed=seed, seq_len_cell=int(data['seq_len_cell']))
         if subsampler is not None:

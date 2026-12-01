@@ -6,11 +6,17 @@ Tests of the terra-reproducibility tools of TERRA's gene-panel subsampling
   the new model config differs from the one without --set by exactly the
   set keys (also in its text, comments aside), which its header comment and
   the output list; refused keys (corpus layout and tokenization, precomputed
-  files, keys with their own option, resume keys), malformed values and
-  sections fail before anything is written; the panel_subsample keys are
-  checked as train() checks them at start-up (values, typos, the options it
-  refuses, TERRA's warnings), and a TERRA or a --terra_dir without
-  gene-panel subsampling is refused;
+  files, keys with their own option, resume keys), malformed values (also
+  numbers that YAML reads as strings) and sections fail before anything is
+  written; keys named like the gene-panel subsampling keys (TERRA's prefix,
+  also misspelt or outside the data section) are checked as train() checks
+  them at start-up (values, typos, placement, the options it refuses,
+  TERRA's warnings); a TERRA without gene-panel subsampling is refused, and
+  a job that would train with one (the TERRA of its TRAINING_SCRIPT_PATH,
+  expanded as the submit script does) gets a warning instead of the Submit
+  line;
+- analysis/panel_robustness/panel_training.py: the panel models' gene-panel
+  subsampling follows the recipe, never the reference model;
 - analysis/model_training/check_panel_subsampling.py (the dry run) on a
   synthetic compact corpus (5 stored segments of 32 genes read as 3 x 16,
   as the 17 x 512 corpus is read as 11 x 256) with the generated config:
@@ -25,8 +31,13 @@ TERRA must be importable (a commit with gene-panel subsampling):
 
   local:   PYTHONPATH=<terra>/src python -m pytest analysis/checks/test_panel_subsampling_tools.py -q
   farm22:  give this file by its absolute path to analysis/checks/run_terra_tests.lsf
-           (pytest runs in the TERRA export), from a checkout of the branch:
-    cd /nfs/team361/sb75/terra && git fetch origin && cd /nfs/team361/sb75/terra-reproducibility && git pull && cd analysis/checks && mkdir -p ../../logs/checks/run_terra_tests && TERRA_REF=origin/review/panel-subsampling PYTEST_ARGS="-q -p no:cacheprovider $PWD/test_panel_subsampling_tools.py" bsub < run_terra_tests.lsf
+           (pytest runs in the TERRA export of TERRA_REF). Before the merge, from a
+           git archive export of this repository's review branch (the shared
+           checkouts stay on their branch; the export needs the four folders of the
+           archive line), with TERRA's review branch:
+    cd /nfs/team361/sb75/terra && git fetch origin && cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && R=/nfs/team361/sb75/retok_checks/review_panel_subsampling/repro_$(git rev-parse --short=8 origin/review/panel-subsampling) && if [ ! -d "$R/analysis" ]; then mkdir -p "$R" && git archive origin/review/panel-subsampling analysis/checks analysis/model_training analysis/data_preparation analysis/panel_robustness | tar -x -C "$R"; fi && cd "$R/analysis/checks" && mkdir -p ../../logs/checks/run_terra_tests && TERRA_REF=origin/review/panel-subsampling PYTEST_ARGS="-q -p no:cacheprovider $R/analysis/checks/test_panel_subsampling_tools.py" bsub < run_terra_tests.lsf
+           After the merge, from the shared checkout:
+    cd /nfs/team361/sb75/terra && git fetch origin && cd /nfs/team361/sb75/terra-reproducibility && git pull && cd analysis/checks && mkdir -p ../../logs/checks/run_terra_tests && TERRA_REF=origin/feat/compact-tokenized-data PYTEST_ARGS="-q -p no:cacheprovider $PWD/test_panel_subsampling_tools.py" bsub < run_terra_tests.lsf
 """
 
 import copy
@@ -395,8 +406,9 @@ def test_set_adds_exactly_the_set_keys(toy, configs):
     assert 'Set with --set:' in stdout
     assert '  data.panel_subsample: <absent> -> True' in stdout
     assert '  data.panel_subsample_min_index_genes: <absent> -> 10' in stdout
-    assert ('NOTE: keys the recipe does not have: data.derive_training_genes'
-            in stdout)
+    assert ('NOTE: keys the recipe does not have (added; check their '
+            'spelling): data.derive_training_genes.') in stdout
+    assert 'ignores keys' not in stdout
     assert ("Gene-panel subsampling: on (panel_subsample True, "
             "panel_subsample_prob 0.5, panel_subsample_min_ratio 0.25, "
             "panel_subsample_max_ratio 1.0, panel_subsample_min_index_genes "
@@ -426,7 +438,8 @@ def test_set_other_keys(toy, generate_here):
     assert 'new_key' in config['data'] and config['data']['new_key'] is None
     assert '  optimization.lr: 6e-05 -> 4e-05' in out
     assert '  seed: 0 -> 3' in out
-    assert 'NOTE: keys the recipe does not have: data.new_key.' in out
+    assert ('NOTE: keys the recipe does not have (added; check their '
+            'spelling): data.new_key.') in out
     assert 'Gene-panel subsampling' not in out
     text = _outputs(toy, 'toy_other')[0].read_text()
     assert '# and --set optimization.ema=[0.999, 1.0]\n' in text
@@ -462,6 +475,10 @@ def test_set_refused_keys(toy, generate_here, value, message):
     (['data.panel subsample=true'], 'give SECTION.KEY=YAML_VALUE'),
     (['data.panel_subsample='], 'no value (write null'),
     (['optimization.lr=1e-05'], 'write the number with a dot'),
+    (['optimization.lr=1.0e5'], 'write the number with a dot and a signed '
+     'exponent (e.g. 1.0e-05 or 1.0e+05)'),
+    (['optimization.lr=-2.5E3'], 'YAML reads -2.5E3 as a string'),
+    (['data.batch_size=inf'], 'write .inf, -.inf or .nan'),
     (['data.x=[1'], 'is not YAML'),
     (['datta.panel_subsample=true'], 'no section datta'),
     (['optimization.ema.x=1'], 'optimization.ema is not a section'),
@@ -531,26 +548,202 @@ def test_set_panel_warnings(toy, generate_here):
 
 def test_set_needs_terra_with_panel_subsampling(toy, generate_here,
                                                 monkeypatch, tmp_path):
-    # A TERRA without the module (as before the feature): refused
+    # A TERRA without the module (as before the feature): refused; the
+    # message points to an export, never to switching a shared checkout
     with monkeypatch.context() as m:
         m.setitem(sys.modules, 'terra.datasets.panel_subsampling', None)
         code, out, err = generate_here('toy_old_terra',
                                        *_sets('data.panel_subsample=true'))
     assert code == 1 and 'has no gene-panel subsampling' in err, out + err
     assert "train() would ignore these keys" in err
-    # A --terra_dir (where the job trains from) without it: refused when on
+    assert 'git archive export of the review branch' in err
+    assert 'Do not switch a shared TERRA checkout' in err
+    assert 'Pull a TERRA' not in err
+    # The job's TERRA (here --terra_dir: the job config has no
+    # TRAINING_SCRIPT_PATH) without it: the configs are written for the dry
+    # run, and a warning replaces the Submit line
     other = tmp_path / 'terra_without'
     (other / 'configs').mkdir(parents=True)
     code, out, err = generate_here('toy_old_checkout',
                                    *_sets('data.panel_subsample=true'),
                                    terra_dir=other)
-    assert code == 1 and 'src/terra/datasets/panel_subsampling.py' in err
-    assert not list((other / 'configs').rglob('*.yaml'))
-    # ... but not when off
+    assert code == 0, out + err
+    assert ('WARNING: not for the GPU job yet: the job would train with the '
+            f'TERRA of --terra_dir {other}, which has no '
+            f'{other / "src" / "terra" / "datasets" / "panel_subsampling.py"}'
+            ) in out
+    assert 'after the merge and a git pull of the checkout' in out
+    assert 'Submit:' not in out
+    assert len(list((other / 'configs').rglob('*.yaml'))) == 2
+    # ... and the Submit line when off
     code, out, err = generate_here('toy_old_checkout_off',
                                    *_sets('data.panel_subsample=false'),
                                    terra_dir=other)
     assert code == 0, out + err
+    assert 'Submit: cd' in out and 'WARNING: not for the GPU job' not in out
+
+
+def _job_config_with_script(toy, tmp_path):
+    """The toy job config with the committed configs' TRAINING_SCRIPT_PATH."""
+    job = tmp_path / 'job_with_script.yaml'
+    job.write_text(toy['job'].read_text().replace(
+        'runner_script:\n', 'runner_script:\n  TRAINING_SCRIPT_PATH: '
+        '"${TERRA_REPO_DIR}/src/terra/training/main.py"  # the script\n'))
+    assert 'TRAINING_SCRIPT_PATH' in job.read_text()
+    return job
+
+
+def _terra_tree(root, module=True, cluster_env=None):
+    """A TERRA tree stand-in: configs, the training script, the module."""
+    (root / 'configs').mkdir(parents=True)
+    training = root / 'src' / 'terra' / 'training'
+    training.mkdir(parents=True)
+    (training / 'main.py').write_text('# stand-in\n')
+    if module:
+        (root / 'src' / 'terra' / 'datasets').mkdir()
+        (root / 'src' / 'terra' / 'datasets' / 'panel_subsampling.py'
+         ).write_text('# stand-in\n')
+    if cluster_env is not None:
+        (root / 'scripts').mkdir()
+        (root / 'scripts' / 'cluster_env.sh').write_text(cluster_env)
+    return root
+
+
+def test_set_checks_the_terra_the_job_trains_with(toy, generate_here,
+                                                  monkeypatch, tmp_path):
+    """
+    The job runs ${TERRA_REPO_DIR}/src/terra/training/main.py (the job
+    config's TRAINING_SCRIPT_PATH, expanded as the submit script expands it):
+    configs written into a TERRA export with gene-panel subsampling are not
+    for the GPU job while that TERRA has none.
+    """
+    job = _job_config_with_script(toy, tmp_path)
+    export = _terra_tree(tmp_path / 'export')
+    checkout = _terra_tree(tmp_path / 'checkout', module=False)
+    pilot = _sets('data.panel_subsample=true')
+    # TERRA_REPO_DIR (this shell's: the export has no cluster_env.sh) is a
+    # checkout without the module
+    monkeypatch.setenv('TERRA_REPO_DIR', str(checkout))
+    code, out, err = generate_here('toy_job_old', *pilot, '--job_config',
+                                   str(job), terra_dir=export)
+    assert code == 0, out + err
+    assert ("the TERRA of the job config's TRAINING_SCRIPT_PATH "
+            f"{checkout}/src/terra/training/main.py, which has no "
+            f"{checkout}/src/terra/datasets/panel_subsampling.py") in out
+    assert 'Submit:' not in out
+    # ... a checkout with it: the Submit line
+    monkeypatch.setenv('TERRA_REPO_DIR', str(export))
+    code, out, err = generate_here('toy_job_new', *pilot, '--job_config',
+                                   str(job), terra_dir=export)
+    assert code == 0, out + err
+    assert f'Submit: cd {export} && bash scripts/bsub_submit_tiger.sh' in out
+    assert 'WARNING: not for the GPU job' not in out
+    # The submit script sources the tree's cluster_env.sh, which sets the
+    # TERRA_REPO_DIR the job runs from
+    sourcing = _terra_tree(tmp_path / 'sourcing', cluster_env=(
+        f'export TERRA_REPO_DIR="{checkout}"\necho sourced\n'))
+    code, out, err = generate_here('toy_job_env', *pilot, '--job_config',
+                                   str(job), terra_dir=sourcing)
+    assert code == 0, out + err
+    assert f'{checkout}/src/terra/datasets/panel_subsampling.py' in out
+    assert 'Submit:' not in out
+
+
+def test_generator_prefix_is_terras():
+    """The generator checks the keys TERRA's start-up check refuses."""
+    generator = _load('make_test_run_configs_module', GENERATOR)
+    assert generator.PANEL_SUBSAMPLE_PREFIX == ps._KEY_PREFIX
+    config = {'data': {'panel_subsampling': True, 'batch_size': 4},
+              'mask': {'panel_subsample': True}, 'seed': 0}
+    assert generator.panel_subsample_paths(config) == [
+        'data.panel_subsampling', 'mask.panel_subsample']
+    assert generator.panel_subsample_keys(config['data']) == [
+        'panel_subsampling']
+
+
+@pytest.mark.parametrize('value, message', [
+    ('data.panel_subsampling=true', 'Unknown data key panel_subsampling'),
+    ('mask.panel_subsample=true', 'mask.panel_subsample: the gene-panel '
+     'subsampling keys'),
+    ('meta.panel_subsample_prob=0.5', 'meta.panel_subsample_prob: the '
+     'gene-panel subsampling keys'),
+])
+def test_set_misspelt_or_misplaced_panel_keys(toy, generate_here, value,
+                                              message):
+    """Keys train() refuses at start-up are refused before anything is
+    written (they were written, with a NOTE that TERRA ignores them)."""
+    code, out, err = generate_here('toy_typo', '--set', value)
+    assert code == 1 and message in err, out + err
+    assert 'the check train() runs at start-up' in err
+    assert not any(p.exists() for p in _outputs(toy, 'toy_typo'))
+
+
+def test_set_quoted_numbers_stay_strings(toy, generate_here):
+    code, out, err = generate_here('toy_quoted',
+                                   *_sets('data.new_text="1.0e5"'))
+    assert code == 0, out + err
+    config = yaml.safe_load(_outputs(toy, 'toy_quoted')[0].read_text())
+    assert config['data']['new_text'] == '1.0e5'
+
+
+# ----------------------------------------------- panel_training.py configs
+
+def _panel_training_config(recipe_data, reference_data):
+    pt = _load('panel_training',
+               REPO / 'analysis' / 'panel_robustness' / 'panel_training.py')
+    recipe = {'data': dict(recipe_data), 'meta': {'special_tokens': []},
+              'mask': {}, 'optimization': {'epochs': 5}, 'state': {}}
+    reference = {'data': dict(reference_data)}
+    # prepare_data records the reference folder's data section
+    record = {'tokenizer_data_config': dict(reference_data)}
+    tcfg = {'name': 'toy', 'data_root': '/data', 'training_folder_path':
+            '/train', 'reference_model_folder_path': '/ref',
+            'silver_folder_path': '/silver', 'dataset_name': 'toy'}
+    model = {'panel': 'random_1000_r0', 'seed': 0,
+             'model_id': 'random_1000_r0_s0'}
+    args = type('Args', (), {'batch_size': None, 'epochs': None,
+                             'checkpoint_freq': 1,
+                             'checkpoint_freq_iter': None})()
+    config, _ = pt.training_model_config(recipe, reference, tcfg, model,
+                                         record, args)
+    return pt, config, reference
+
+
+def test_panel_training_takes_subsampling_from_the_recipe():
+    """
+    The models of the panel-training arm subsample their rows only if the
+    recipe turns gene-panel subsampling on, never because the reference model
+    (whose params.yaml records the keys) was trained with it.
+    """
+    tokenizer = {'tokenizer_type': 'cell_graph', 'seq_len_cell': 16,
+                 'count_count_norm_method': 'shifted_log',
+                 'pad_empty_neighbors': True}
+    loader = {'batch_size': 8, 'use_sampler': True,
+              'sampling_strategy': None}
+    psub = ps.PanelSubsampler(seed=0).as_data_keys()
+    # A reference trained with it, a recipe without: off
+    pt, config, reference = _panel_training_config(
+        {**tokenizer, **loader}, {**tokenizer, **psub})
+    assert not any(k.startswith('panel_subsampl') for k in config['data'])
+    assert ps.panel_subsampler_from_config(config['data'],
+                                           seq_len_cell=16) is None
+    assert 'which the model does not inherit' in pt.panel_subsampling_note(
+        config, reference)
+    # A recipe with it (e.g. a pilot run's params.yaml), a reference without:
+    # on, with the recipe's values
+    recipe_keys = {**psub, 'panel_subsample_prob': 1.0}
+    pt, config, reference = _panel_training_config(
+        {**tokenizer, **loader, **recipe_keys}, tokenizer)
+    assert {k: v for k, v in config['data'].items()
+            if k.startswith('panel_subsampl')} == recipe_keys
+    assert ps.panel_subsampler_from_config(
+        config['data'], seq_len_cell=16).prob == 1.0
+    assert 'gene-panel subsampling ON' in pt.panel_subsampling_note(
+        config, reference)
+    # Neither: nothing to say
+    pt, config, reference = _panel_training_config({**tokenizer, **loader},
+                                                   tokenizer)
+    assert pt.panel_subsampling_note(config, reference) == ''
 
 
 # ------------------------------------------------- check_panel_subsampling
@@ -699,6 +892,20 @@ def test_dry_run_refuses_a_config_without_the_option(toy, configs):
     with pytest.raises(SystemExit) as e:
         _check(toy, configs['toy_base'][0])
     assert e.value.code == 2
+
+
+def test_dry_run_refuses_keys_outside_the_data_section(toy, configs,
+                                                       tmp_path, caplog):
+    """As train() at start-up: a key named like the option outside data."""
+    config = yaml.safe_load(configs['toy_psub'][0].read_text())
+    config['mask']['panel_subsample_prob'] = 1.0
+    path = tmp_path / 'misplaced.yaml'
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+    with pytest.raises(SystemExit) as e:
+        _check(toy, path)
+    assert e.value.code == 2
+    assert 'mask.panel_subsample_prob: the gene-panel subsampling keys' in (
+        caplog.text)
 
 
 def test_token_use_matches_the_collator():

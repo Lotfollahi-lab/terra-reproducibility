@@ -39,16 +39,24 @@
 #   TERRA_REF          TERRA commit to run with: exported with `git archive` from
 #                      TERRA_CHECKOUT to node scratch and put first on PYTHONPATH,
 #                      so the checkout (and any job pending on it) is not touched
-#                      (default origin/review/panel-subsampling; after the merge
-#                      origin/feat/compact-tokenized-data; empty = the venv's TERRA).
-#                      Fetch first on the head node: git -C $TERRA_CHECKOUT fetch origin
+#                      (default origin/feat/compact-tokenized-data; before gene-panel
+#                      subsampling is merged there: origin/review/panel-subsampling;
+#                      empty = the venv's TERRA). Fetch first on the head node:
+#                      git -C $TERRA_CHECKOUT fetch origin
 #   TERRA_SRC          instead of TERRA_REF: the src folder of a TERRA export made
 #                      beforehand (git -C $TERRA_CHECKOUT archive <ref> src | tar -x -C <dir>)
 #   TERRA_CHECKOUT     default /nfs/team361/sb75/terra (its scripts/cluster_env.sh
 #                      gives the ${TERRA_*} paths of the config)
 #   VENV               default /nfs/team361/sb75/.venvs/terra
-# Submit from this folder; the logs directory must exist first:
+# Submit from this folder; the logs directory must exist first. Once gene-panel
+# subsampling is merged into the farm checkouts' branch (this file is then in the
+# shared checkout):
 #   cd /nfs/team361/sb75/terra && git fetch origin && cd /nfs/team361/sb75/terra-reproducibility && git pull && cd analysis/model_training && mkdir -p ../../logs/model_training/check_panel_subsampling && CONFIG=/nfs/team361/sb75/terra/configs/model/hst_corpus_110m/hst_corpus_110m_terra96m_corpus16x512_psub_a.yaml BASELINE_S_PER_IT=<s/it> bsub < check_panel_subsampling.lsf
+# Before the merge, from a git archive export of this repository's review branch
+# (the shared checkouts stay on their branch), with TERRA's review branch; CONFIG is
+# the model config that the export's make_test_run_configs.py wrote (README, "Model
+# Training"):
+#   cd /nfs/team361/sb75/terra && git fetch origin && cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && R=/nfs/team361/sb75/retok_checks/review_panel_subsampling/repro_$(git rev-parse --short=8 origin/review/panel-subsampling) && if [ ! -d "$R/analysis" ]; then mkdir -p "$R" && git archive origin/review/panel-subsampling analysis/checks analysis/model_training analysis/data_preparation analysis/panel_robustness | tar -x -C "$R"; fi && cd "$R/analysis/model_training" && mkdir -p ../../logs/model_training/check_panel_subsampling && TERRA_REF=origin/review/panel-subsampling CONFIG=/nfs/team361/sb75/terra/configs/model/hst_corpus_110m/hst_corpus_110m_terra96m_corpus16x512_psub_a.yaml BASELINE_S_PER_IT=<s/it> bsub < check_panel_subsampling.lsf
 
 if [[ -z "${CONFIG:-}" ]]; then
     echo "ERROR: set CONFIG (the run's model config)." >&2
@@ -58,7 +66,7 @@ JOB_ID=${LSB_JOBID:-local}
 MAX_ROWS=${MAX_ROWS:-200000}
 read -ra EPOCH_LIST <<< "${EPOCHS:-0 1}"
 WORKERS=${WORKERS:-${LSB_DJOB_NUMPROC:-16}}
-TERRA_REF=${TERRA_REF-origin/review/panel-subsampling}
+TERRA_REF=${TERRA_REF-origin/feat/compact-tokenized-data}
 TERRA_SRC=${TERRA_SRC:-}
 TERRA_CHECKOUT=${TERRA_CHECKOUT:-/nfs/team361/sb75/terra}
 VENV=${VENV:-/nfs/team361/sb75/.venvs/terra}

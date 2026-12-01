@@ -63,8 +63,9 @@ seq_len_neighborhood): the default, hst_corpus_110m_knn10_seq256.yaml, reads
 Other recipe values (--set SECTION.KEY=YAML_VALUE, repeatable): each sets one
 key of the new model config, e.g. --set data.panel_subsample=true or
 --set optimization.lr=4.0e-05 (seed, the top-level key, as --set seed=1). The
-value is read with yaml.safe_load, as TERRA reads the config (write 1.0e-05,
-not 1e-05, which YAML reads as a string; null for no value). They are set
+value is read with yaml.safe_load, as TERRA reads the config (write 1.0e-05 or
+1.0e+05: 1e-05 and 1.0e5 are strings to YAML and refused; null for no
+value). They are set
 after the layout keys and --epochs, before the check below, and are listed in
 the new model config's header comment and in the output. A new key is added
 at the end of its section; a section must exist in the recipe (nested keys:
@@ -79,18 +80,24 @@ resume keys (state.folder_path, state.load_checkpoint, state.read_checkpoint).
 
 Gene-panel subsampling (TERRA terra.datasets.panel_subsampling; data keys
 panel_subsample, panel_subsample_prob, panel_subsample_min_ratio,
-panel_subsample_max_ratio, panel_subsample_min_index_genes): when the new data
-section has any panel_subsample* key, it is checked with TERRA's
-panel_subsampler_from_config (as train() checks it at start-up: unknown
-panel_subsample* keys, value ranges), with the config's seed (absent: 0). With
-the option on, train()'s refusals of other options are checked too
+panel_subsample_max_ratio, panel_subsample_min_index_genes): when the new
+model config has a key named like them (panel_subsampl..., in any section),
+TERRA checks it as train() checks it at start-up (keys outside the data
+section, unknown keys, value ranges), with the config's seed (absent: 0).
+With the option on, train()'s refusals of other options are checked too
 (_check_panel_subsampling: tokenizer_type cell_graph, no sampling_strategy, no
-gene_panel metatoken or enabled correction reading gene_panel_value), and
---terra_dir must hold the module: a TERRA without it trains as if the keys
-were absent. The TERRA this script imports must have it as well (use the venv
-of a TERRA checkout with gene-panel subsampling). The analysis/model_training/
-check_panel_subsampling.py dry run checks such a config on the corpus rows
-before GPU time is spent.
+gene_panel metatoken or enabled correction reading gene_panel_value, no
+normalization by sums over a cell's genes). The TERRA this script imports
+must have the module (before the merge: an export of the review branch first
+on PYTHONPATH; see the README, "Model Training"). The job trains with the
+TERRA of its job config's TRAINING_SCRIPT_PATH
+(${TERRA_REPO_DIR}/src/terra/training/main.py, expanded as the submit script
+expands it; on the farm the job's venv has that checkout installed in
+editable mode). A TERRA without gene-panel subsampling ignores the keys and
+trains without it: if the job's TERRA has no module, the configs are written
+for the dry run only, and a warning replaces the Submit line. The
+analysis/model_training/check_panel_subsampling.py dry run checks such a
+config on the corpus rows before GPU time is spent.
 
 Before writing anything, the new model config's data section goes through the
 check that train() runs at start-up (terra.tokenizers.params.
@@ -140,8 +147,10 @@ configs without comments shows only the set keys):
 import argparse
 import copy
 import json
+import math
 import os
 import re
+import subprocess
 import sys
 import warnings
 
@@ -184,12 +193,17 @@ SET_OPTION_KEYS = {
     ('state', 'checkpoint_freq_iter'): '--checkpoint_freq_iter',
 }
 SET_RESUME_KEYS = ('folder_path', 'load_checkpoint', 'read_checkpoint')
-# Gene-panel subsampling (TERRA): its data keys start with this prefix
-PANEL_SUBSAMPLE_PREFIX = 'panel_subsample'
+# Gene-panel subsampling (TERRA): train()'s start-up check refuses the keys
+# named with this prefix that are misspelt or outside the data section (the
+# prefix of terra.datasets.panel_subsampling; a test pins the two together)
+PANEL_SUBSAMPLE_PREFIX = 'panel_subsampl'
 PANEL_SUBSAMPLING_FILE = os.path.join('src', 'terra', 'datasets',
                                       'panel_subsampling.py')
-# A YAML 1.1 float written without a dot (PyYAML reads it as a string)
-FLOAT_WITHOUT_DOT = re.compile(r'[-+]?\d+[eE][-+]?\d+')
+# The module, relative to the folder of the training script (terra/training)
+PANEL_SUBSAMPLING_FROM_TRAINING = os.path.join('..', 'datasets',
+                                               'panel_subsampling.py')
+# The job config's ${TERRA_*} variables, as the submit script expands them
+TERRA_VARIABLE = re.compile(r'\$\{(TERRA_[A-Z_]+)\}')
 ABSENT = '<absent>'
 
 
@@ -343,15 +357,33 @@ def parse_override(text):
              '--set data.panel_subsample=true.')
     if not raw.strip():
         fail(f'--set {text!r}: no value (write null for an empty one).')
-    if FLOAT_WITHOUT_DOT.fullmatch(raw.strip()):
-        fail(f'--set {text!r}: YAML reads {raw.strip()} as a string, as TERRA '
-             'would read it from the config; write the number with a dot '
-             '(e.g. 1.0e-05).')
     try:
         value = yaml.safe_load(raw)
     except yaml.YAMLError as e:
         fail(f'--set {text!r}: the value is not YAML ({e}).')
+    number = number_read_as_string(raw, value)
+    if number is not None:
+        fail(f'--set {text!r}: YAML reads {raw.strip()} as a string, as TERRA '
+             'would read it from the config; '
+             + ('write the number with a dot and a signed exponent (e.g. '
+                '1.0e-05 or 1.0e+05).' if math.isfinite(number) else
+                'write .inf, -.inf or .nan.'))
     return path, value
+
+
+def number_read_as_string(raw, value):
+    """
+    The number that the text `raw` of a --set value is to Python, if YAML
+    reads it as the string `value` (YAML 1.1 floats need a dot and a signed
+    exponent: 1e-05 and 1.0e5 are strings); None otherwise (also for a
+    quoted string).
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        return float(raw.strip())
+    except ValueError:
+        return None
 
 
 def override_refusal(path, norm_method_keys, optional_keys):
@@ -414,36 +446,62 @@ def apply_override(config, path, value):
 
 
 def panel_subsample_keys(data):
+    """Keys of a data section named like the gene-panel subsampling keys."""
     return [k for k in data if str(k).startswith(PANEL_SUBSAMPLE_PREFIX)]
 
 
-def check_panel_subsampling(data, config):
+def panel_subsample_paths(config, path=''):
+    """
+    Dotted paths of the keys of a model config (at any depth) named like the
+    gene-panel subsampling keys: those of the data section and those
+    elsewhere, which TERRA's train() refuses.
+    """
+    found = []
+    if isinstance(config, dict):
+        for key, value in config.items():
+            name = f'{path}.{key}' if path else str(key)
+            if str(key).startswith(PANEL_SUBSAMPLE_PREFIX):
+                found.append(name)
+            found += panel_subsample_paths(value, name)
+    elif isinstance(config, (list, tuple)):
+        for value in config:
+            found += panel_subsample_paths(value, path)
+    return found
+
+
+def check_panel_subsampling(data, config, paths):
     """
     The gene-panel subsampler that TERRA's train() builds from the expanded
-    data section `data` of the model config `config` (None when the option
-    is off), with train()'s start-up checks: of the keys
-    (panel_subsampler_from_config) and, with the option on, of the options
-    it refuses (train._check_panel_subsampling). Fails with TERRA's message,
-    or when the TERRA in use has no gene-panel subsampling; prints TERRA's
-    warnings.
+    data section `data` of the expanded model config `config` (None when the
+    option is off), with train()'s start-up checks: where the keys are
+    (check_key_placement), the keys (panel_subsampler_from_config) and, with
+    the option on, the options it refuses (train._check_panel_subsampling).
+    Fails with TERRA's message, or when the TERRA in use has no gene-panel
+    subsampling (`paths`: the config's keys named like its keys); prints
+    TERRA's warnings.
     """
     import terra
-    keys = panel_subsample_keys(data)
     try:
         from terra.datasets.panel_subsampling import (
-            panel_subsampler_from_config)
+            check_key_placement, panel_subsampler_from_config)
         from terra.training.train import _check_panel_subsampling
     except ImportError as e:
-        fail(f'the data section sets {keys}, but the TERRA in use '
+        fail(f'the config sets {paths}, but the TERRA in use '
              f'({os.path.dirname(os.path.abspath(terra.__file__))}) has no '
-             f'gene-panel subsampling ({e}); its train() would ignore these '
-             'keys. Run this script with the venv of a TERRA checkout that '
-             'has it (branch review/panel-subsampling until it is merged).')
+             f'gene-panel subsampling ({e}): its train() would ignore these '
+             'keys. Run this script with a TERRA that has it first on '
+             'PYTHONPATH: before it is merged, a git archive export of the '
+             'review branch (git -C <TERRA checkout> archive '
+             'origin/review/panel-subsampling src | tar -x -C <folder>, then '
+             'PYTHONPATH=<folder>/src); after the merge, the venv of the '
+             'pulled checkout. Do not switch a shared TERRA checkout to the '
+             'review branch: jobs pending on it would start with that code.')
     seed = config.get('seed')
     seed = 0 if seed is None else int(seed)   # as train()'s resolve_seed
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         try:
+            check_key_placement(config)
             subsampler = panel_subsampler_from_config(
                 data, seed=seed, seq_len_cell=int(data['seq_len_cell']))
             if subsampler is not None:
@@ -457,6 +515,46 @@ def check_panel_subsampling(data, config):
     for w in caught:
         print(f'WARNING: {w.message}')
     return subsampler
+
+
+def submit_environment(terra_dir):
+    """
+    The environment in which the TERRA submit script of `terra_dir`
+    (scripts/bsub_script_tiger.sh) expands the job config's ${TERRA_*}: this
+    shell's, after the tree's git-ignored scripts/cluster_env.sh, which the
+    script sources when the tree has one.
+    """
+    script = os.path.join(terra_dir, 'scripts', 'cluster_env.sh')
+    if not os.path.isfile(script):
+        return dict(os.environ)
+    result = subprocess.run(
+        ['bash', '-c', '. "$1" > /dev/null 2>&1; exec "$2" -c "import json, '
+         'os, sys; sys.stdout.write(json.dumps(dict(os.environ)))"', '_',
+         script, sys.executable], capture_output=True, text=True)
+    if result.returncode != 0:
+        fail(f"could not source '{script}' (as the TERRA submit script does): "
+             f'{result.stderr.strip()}')
+    return json.loads(result.stdout)
+
+
+def job_panel_subsampling_file(job_config, terra_dir):
+    """
+    The file of TERRA's gene-panel subsampling module in the TERRA the job
+    runs, and the training script it is found from: the job config's
+    TRAINING_SCRIPT_PATH (.../terra/training/main.py) with ${TERRA_*}
+    expanded as the submit script of `terra_dir` expands them, or, without a
+    resolvable TRAINING_SCRIPT_PATH, `terra_dir`'s.
+    """
+    scripts = find_key(job_config, 'TRAINING_SCRIPT_PATH')
+    if len(scripts) == 1 and isinstance(scripts[0], str):
+        env = submit_environment(terra_dir)
+        script = TERRA_VARIABLE.sub(
+            lambda m: env.get(m.group(1), m.group(0)), scripts[0])
+        if '$' not in script:
+            return (os.path.normpath(os.path.join(
+                os.path.dirname(script), PANEL_SUBSAMPLING_FROM_TRAINING)),
+                script)
+    return os.path.join(terra_dir, PANEL_SUBSAMPLING_FILE), None
 
 
 def gpu_model_value(value, what):
@@ -587,8 +685,9 @@ def main(args):
              f'runs at start-up):\n{e}')
     # ---- gene-panel subsampling: train()'s start-up check of its keys
     panel_keys = panel_subsample_keys(data)
+    panel_paths = panel_subsample_paths(test)
     panel_subsampler = (check_panel_subsampling(check, expand(
-        copy.deepcopy(test))) if panel_keys else None)
+        copy.deepcopy(test)), panel_paths) if panel_paths else None)
 
     meta = test.get('meta') or {}
     if meta.get('count_encoding') == 'value_bins' and not data.get('nz_spc'):
@@ -603,15 +702,6 @@ def main(args):
     if not os.path.isdir(os.path.join(terra_dir, 'configs')):
         fail(f"'{terra_dir}' has no configs folder (--terra_dir is the TERRA "
              'checkout).')
-    if (panel_subsampler is not None and not os.path.isfile(
-            os.path.join(terra_dir, PANEL_SUBSAMPLING_FILE))):
-        # The job trains with the checkout's TERRA, whose train() would
-        # ignore the panel_subsample keys without the module
-        fail(f"'{terra_dir}' has no {PANEL_SUBSAMPLING_FILE}: the job would "
-             'train with this TERRA checkout, which ignores the '
-             'panel_subsample keys (no gene-panel subsampling). Pull a TERRA '
-             'with gene-panel subsampling there first (branch '
-             'review/panel-subsampling until it is merged).')
     if gpu_model is not None:
         # An older submit script ignores GPU_MODEL: the job would run anywhere
         submit_script = os.path.join(terra_dir, SUBMIT_SCRIPT)
@@ -672,6 +762,13 @@ def main(args):
             != args.gpu_model):
         fail('GPU_MODEL did not end up under job_requirement: the job config '
              'has GPU_MODEL or NUM_GPUS_NODE in another section.')
+    # ---- with gene-panel subsampling, the TERRA the job trains with must
+    # have it: a TERRA without it ignores the keys and trains without it
+    job_module, job_script = (
+        job_panel_subsampling_file(job_test, terra_dir)
+        if panel_subsampler is not None else (None, None))
+    job_lacks_module = (job_module is not None
+                        and not os.path.isfile(job_module))
 
     os.makedirs(os.path.dirname(model_out), exist_ok=True)
     os.makedirs(os.path.dirname(job_out), exist_ok=True)
@@ -704,14 +801,15 @@ def main(args):
             print(f"  {'.'.join(path)}: "
                   f"{ABSENT if old is ABSENT else short(old)} -> "
                   f'{short(value)}')
+        # (keys named like the gene-panel subsampling keys were checked by
+        # TERRA above)
         added = ['.'.join(path) for path, _, old in applied
                  if old is ABSENT and not (
                      path[0] == 'data' and len(path) == 2
                      and path[1].startswith(PANEL_SUBSAMPLE_PREFIX))]
         if added:
-            print(f"NOTE: keys the recipe does not have: {', '.join(added)}. "
-                  'TERRA ignores keys it does not read: check their '
-                  'spelling.')
+            print('NOTE: keys the recipe does not have (added; check their '
+                  f"spelling): {', '.join(added)}.")
     if panel_subsampler is not None:
         settings = ', '.join(f'{k} {v!r}' for k, v in
                              panel_subsampler.as_data_keys().items())
@@ -755,8 +853,21 @@ def main(args):
     print('Check against the corpus record (as train() runs it): passed')
     print(f'Wrote {model_out}')
     print(f'Wrote {job_out}')
-    print(f'Submit: cd {terra_dir} && bash scripts/bsub_submit_tiger.sh '
-          f'{rel_job}')
+    if job_lacks_module:
+        source = (f'the job config\'s TRAINING_SCRIPT_PATH {job_script}'
+                  if job_script is not None else f'--terra_dir {terra_dir}')
+        print(f'WARNING: not for the GPU job yet: the job would train with the '
+              f'TERRA of {source}, which has no {job_module}. That TERRA '
+              'ignores the panel_subsample keys and would train without '
+              'gene-panel subsampling. The configs are written for the dry run '
+              '(check_panel_subsampling.lsf, with TERRA_REF set to a commit '
+              'that has it). Submit the job only once that TERRA has gene-panel '
+              'subsampling (after the merge and a git pull of the checkout, '
+              'when no job is pending on it), and run this script again for '
+              'the Submit line.')
+    else:
+        print(f'Submit: cd {terra_dir} && bash scripts/bsub_submit_tiger.sh '
+              f'{rel_job}')
 
 
 if __name__ == '__main__':

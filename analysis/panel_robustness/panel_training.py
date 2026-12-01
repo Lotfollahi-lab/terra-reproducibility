@@ -19,7 +19,8 @@ Steps (submit_panel_training_data.sh and submit_panel_model_runs.sh submit them)
   make_configs  for every model, a model config and a job config in the TERRA checkout
                 (configs/model|job/<config folder>/<training name>_<model>.yaml): the recipe of --recipe_job_config
                 (its CONFIG_FILE) with the panel's dataset, the reference model's tokenizer settings, the seed and
-                the run folder <training folder>/runs/<model>; prints the commands that submit the training jobs
+                the run folder <training folder>/runs/<model>; prints the commands that submit the training jobs.
+                Gene-panel subsampling (data.panel_subsample*) follows the recipe, never the reference model
   package       (after training) <training folder>/models/<model>: model_config.yaml (the run's params.yaml),
                 model_checkpoint.pt (encoder, predictor and target encoder of the last epoch), the reference model's
                 token and gene dictionaries, the run's gene_panel_registry.json (runs trained with a gene panel
@@ -64,6 +65,10 @@ TRAINING_DATA_KEYS = ('batch_size', 'num_workers', 'pin_memory', 'use_sampler', 
 # Data keys that name files or the dataset (not tokenizer settings)
 PATH_DATA_KEYS = ('dataset_name', 'tokenized_data_folder_path', 'raw_data_folder_path', 'token_dict_folder_path',
                   'norm_factor_file_path')
+# Data keys of TERRA's gene-panel subsampling (data.panel_subsample*, the prefix of
+# terra.datasets.panel_subsampling): a training option, taken from the recipe like TRAINING_DATA_KEYS, never from the
+# reference model (whose params.yaml records them if it was trained with the option)
+PANEL_SUBSAMPLE_PREFIX = 'panel_subsampl'
 # Keys that TERRA dev needs to train the released TERRA-96M recipe as it was trained (set only where the recipe has
 # none; the released model_config.yaml has none of them)
 DEV_DEFAULTS = (('meta', 'target_enc_layer_norm', True), ('meta', 'attention_backend', 'torch'),
@@ -375,6 +380,27 @@ def expand(value: str, terra_dir: Path) -> str:
     return os.path.expandvars(str(value).replace('${TERRA_REPO_DIR}', str(terra_dir)))
 
 
+def panel_subsample_keys(data: dict) -> list:
+    """The keys of a data section named like TERRA's gene-panel subsampling keys."""
+    return [key for key in (data or {}) if str(key).startswith(PANEL_SUBSAMPLE_PREFIX)]
+
+
+def panel_subsampling_note(config: dict, reference: dict) -> str:
+    """
+    What a model's training config does with TERRA's gene-panel subsampling, when it matters ('' if neither the
+    recipe nor the reference model uses it): the model subsamples its training rows if its recipe turns the option on;
+    a reference model trained with it passes nothing on.
+    """
+    on = (config.get('data') or {}).get('panel_subsample') is True
+    reference_on = (reference.get('data') or {}).get('panel_subsample') is True
+    if on:
+        return 'gene-panel subsampling ON (data.panel_subsample of the recipe): the model subsamples its training rows'
+    if reference_on:
+        return ('gene-panel subsampling off (the recipe has none; the reference model was trained with it, which the '
+                'model does not inherit)')
+    return ''
+
+
 def training_model_config(recipe: dict, reference: dict, tcfg: dict, model: dict, record: dict, args) -> tuple:
     """Model config of one model: the recipe, with the panel's data and the reference model's tokenizer settings."""
     config = copy.deepcopy(recipe)
@@ -383,10 +409,13 @@ def training_model_config(recipe: dict, reference: dict, tcfg: dict, model: dict
             raise ValueError(f"The recipe has no '{section}' section; give a training config with "
                              '--recipe_model_config.')
     # Data section: the reference model's (the settings the training data was tokenized with, which the packaged model
-    # also tokenizes new data with), plus the recipe's data loader keys. Tokenizer options of the recipe that the
-    # reference does not set (e.g. stable_rank_ties of a newer corpus) must not reach the model config.
+    # also tokenizes new data with), plus the recipe's data loader keys and gene-panel subsampling keys. Tokenizer
+    # options of the recipe that the reference does not set (e.g. stable_rank_ties of a newer corpus) must not reach
+    # the model config.
     data = copy.deepcopy(reference['data'])
-    for key in TRAINING_DATA_KEYS:
+    for key in panel_subsample_keys(data):
+        del data[key]
+    for key in TRAINING_DATA_KEYS + tuple(panel_subsample_keys(recipe['data'])):
         if key in recipe['data']:
             data[key] = copy.deepcopy(recipe['data'][key])
     for key in DROP_DATA_KEYS:
@@ -406,6 +435,8 @@ def training_model_config(recipe: dict, reference: dict, tcfg: dict, model: dict
     tokenized_with = record['tokenizer_data_config']
     exempt = set(TRAINING_DATA_KEYS) | set(DROP_DATA_KEYS) | set(PATH_DATA_KEYS)
     for key in sorted((set(data) | set(tokenized_with)) - exempt):
+        if str(key).startswith(PANEL_SUBSAMPLE_PREFIX):
+            continue
         if data.get(key) != tokenized_with.get(key):
             raise ValueError(f'data.{key} would be {data.get(key)!r}, but the training data was tokenized with '
                              f'{tokenized_with.get(key)!r}.')
@@ -489,8 +520,9 @@ def cmd_make_configs(args):
                         f'# Recipe: {recipe_path} (job: {recipe_job_path})\n# Training data: {record_path}\n')
                 yaml.safe_dump(content, f, sort_keys=False)
         run_folder(tcfg, model).mkdir(parents=True, exist_ok=True)
+        note = panel_subsampling_note(config, reference)
         log(f'{model["model_id"]}: {record["n_rows"]} training rows; wrote {paths[0]} and {paths[1]}'
-            + (f'; added {", ".join(added)}' if added else '') + '.')
+            + (f'; added {", ".join(added)}' if added else '') + (f'; {note}' if note else '') + '.')
         commands.append(f'bash scripts/{args.submit_script} configs/job/{args.config_folder}/{config_name}.yaml')
     write_json(Path(tcfg['training_folder_path']) / 'configs.json', {
         'written': time.strftime('%Y-%m-%d %H:%M:%S'), 'terra_dir': str(terra_dir), 'recipe_model_config':
