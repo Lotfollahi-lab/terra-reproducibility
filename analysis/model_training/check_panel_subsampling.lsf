@@ -28,7 +28,9 @@
 #   BASELINE_S_PER_IT  the baseline run's measured s/it (wandb), for the batch-time
 #                      gate (NOT EVALUATED without it)
 #   MAX_ROWS           rows of the training split read (default 200000; a quick
-#                      run: 5000)
+#                      run of the consistency checks: 5000, which leaves the
+#                      token-use gate NOT EVALUATED: it needs about 32000 rows
+#                      for batches like training's)
 #   EPOCHS             default "0 1"
 #   S_LENGTHS_LIST     lengths list of the full stored segments of the cells read
 #                      (the 10 x 512 list of the 10 x 256 runs), checked against the

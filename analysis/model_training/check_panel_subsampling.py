@@ -32,14 +32,21 @@ before the workers start) and reports:
   items, default 2,000), and the batch time it projects for the training
   loader (batch size x time per item / data.num_workers);
 - token use under trimmed masks (the share of the read gene tokens that
-  become context or target; data of the length-grouped sampler simulated on
-  the sample: batch size, --world_size ranks, megabatches), for all segments
-  (k = 11 of the 10 x 256 layout) and with mask.sample_segments, of the rows
-  read without the option and of the subsampled rows sorted by (a) the
-  full-panel lengths, (b) the sampler keys round(r * L) (TERRA's
-  sampler_lengths, what training uses), (c) min(round(r * S), L) with S the
-  lengths of the full stored segments (the 10 x 512 layout; computed from the
-  sampled rows, or --s_lengths_list) and (d) the realized lengths (oracle).
+  become context or target), for all segments (k = 11 of the 10 x 256
+  layout) and with mask.sample_segments, of the rows read without the option
+  and of the subsampled rows sorted by (a) the full-panel lengths, (b) the
+  sampler keys round(r * L) (TERRA's sampler_lengths, what training uses),
+  (c) min(round(r * S), L) with S the lengths of the full stored segments
+  (the 10 x 512 layout; computed from the sampled rows, or --s_lengths_list)
+  and (d) the realized lengths (oracle). The batches are those of the
+  length-grouped sampler on the sample, with the config's batch size: as in
+  training (--world_size ranks, megabatches of the sampler's size for the
+  split) when the sample holds a training megabatch, else one megabatch of
+  the sample sorted for fewer ranks, so that a step spans the share of a
+  sorted megabatch it spans in training (0.8% for 8 x 256 rows of 256,000),
+  which sets how alike the lengths of a batch are. A sample too small for
+  that (fewer than batch size / share rows, about 32,000 for the TERRA-96M
+  recipe) leaves the token-use gate NOT EVALUATED.
 
 Gates (DESIGN section 6.2), each PASS / FAIL / NOT EVALUATED, and RESULT:
   - 0 floor violations and 0 consistency differences;
@@ -55,8 +62,8 @@ number.
 
 Run it with the TERRA (venv / PYTHONPATH) the run will train with, after
 sourcing the TERRA checkout's scripts/cluster_env.sh (the ${TERRA_*} paths of
-the config); on the farm: check_panel_subsampling.lsf. A quick run:
---max_rows 5000.
+the config); on the farm: check_panel_subsampling.lsf. A quick run of the
+consistency checks: --max_rows 5000 (token use not evaluated).
 """
 
 import argparse
@@ -64,6 +71,7 @@ import array
 import datetime
 import json
 import logging
+import math
 import os
 import pickle
 import platform
@@ -85,6 +93,9 @@ USE_GATE = 0.85     # token use (sample_segments, keys (b)) >= 0.85 x off
 CPU_GATE = 0.30     # per-item time increase
 BATCH_GATE = 0.5    # projected batch time <= 0.5 x the baseline's s/it
 S_KEYS_GAIN = 0.03  # keys (c) adopted if they beat (b) by this much
+# The simulated batches are like training's if a step spans at most this
+# many times training's share of a sorted megabatch
+SPAN_TOLERANCE = 1.5
 # Rows read in one task of a worker process
 CHUNK_ROWS = 256
 # layout_n_nonzero_tokens reads only the selected rows up to this many
@@ -351,23 +362,67 @@ def mask_counts(K, ratio, n_targets, min_context_genes):
     return targets, K - targets.sum(-1)
 
 
-def token_use(blocks, batches, ks, ratios, n_targets, min_context_genes):
+def token_counts(blocks, batches, k, ratio, n_targets, min_context_genes):
     """
-    The share of the gene tokens of the batches (rows of `batches`, items of
-    `blocks`) that become context or target entries under trimmed masks:
-    every cell keeps the batch's shortest context and target lists. `ks`:
-    the slots (cells) kept per batch (sample_segments).
+    The context and target entries of gene tokens under trimmed masks (every
+    cell keeps the batch's shortest context and target lists) and the gene
+    tokens, summed over the batches (rows of `batches`, items of `blocks`,
+    the gene tokens per slot), when every batch keeps the first k slots
+    (cells) and masks with `ratio`.
+    """
+    K = np.cumsum(blocks, axis=1)[batches, k - 1]
+    targets, context = mask_counts(K, ratio, n_targets, min_context_genes)
+    used = batches.shape[1] * (context.min(axis=1)
+                               + n_targets * targets.min(axis=(1, 2)))
+    return float(used.sum()), float(K.sum())
+
+
+def token_use(blocks, batches, k_probs, ratio_probs, n_targets,
+              min_context_genes):
+    """
+    The share of the gene tokens of the batches that become context or
+    target entries under trimmed masks, expected over the collator's draws
+    per batch: the cells kept ({k: probability}) and the mask ratio
+    ({ratio: probability}).
     """
     if len(batches) == 0:
         return float('nan')
-    cum = np.cumsum(blocks, axis=1)
-    K = cum[batches, (np.asarray(ks) - 1)[:, None]]
-    targets, context = mask_counts(K, np.asarray(ratios)[:, None], n_targets,
-                                   min_context_genes)
-    keep_t = targets.min(axis=(1, 2))
-    keep_c = context.min(axis=1)
-    used = batches.shape[1] * (keep_c + n_targets * keep_t)
-    return float(used.sum() / max(int(K.sum()), 1))
+    used = total = 0.0
+    for k, p_k in k_probs.items():
+        for ratio, p_ratio in ratio_probs.items():
+            u, t = token_counts(blocks, batches, int(k), float(ratio),
+                                n_targets, min_context_genes)
+            used += p_k * p_ratio * u
+            total += p_k * p_ratio * t
+    return used / total if total else float('nan')
+
+
+def collator_draws(collator, sample_segments):
+    """
+    The distributions of the collator's draws per batch: the cells kept (all
+    without sample_segments; else 1 with cell_segment_sampling_ratio, 2 ..
+    n_segments uniformly otherwise) and the mask ratio (a list [min, max]:
+    uniform on its grid of 0.1 steps, as BlockMaskCollator draws it).
+    """
+    import torch
+    n_segments = int(collator.n_segments)
+    if sample_segments:
+        p1 = float(collator.cell_segment_sampling_ratio)
+        k_probs = {1: p1, **{k: (1 - p1) / (n_segments - 1)
+                             for k in range(2, n_segments + 1)}}
+    else:
+        k_probs = {n_segments: 1.0}
+    ratio = collator.per_block_mask_ratio
+    if isinstance(ratio, list):
+        lo, hi = ratio
+        steps = int(round((hi - lo) / 0.1)) + 1
+        grid = [float(x) for x in torch.linspace(lo, hi, steps=steps)]
+        ratio_probs = {}
+        for x in grid:
+            ratio_probs[x] = ratio_probs.get(x, 0.0) + 1 / steps
+    else:
+        ratio_probs = {float(ratio): 1.0}
+    return k_probs, ratio_probs
 
 
 def sorted_order(perm, keys, megabatch_size):
@@ -383,6 +438,31 @@ def sorted_order(perm, keys, megabatch_size):
         mb = perm[s:s + megabatch_size]
         order[s:s + len(mb)] = mb[np.argsort(-keys[mb], kind='stable')]
     return order
+
+
+def sampler_simulation(n, n_split, batch_size, world, mult_max):
+    """
+    How to sort the n sampled rows as training sorts the n_split rows of the
+    split. The sampler sorts megabatches of rows by length (training:
+    min(n_split // (4 batch), mult_max) batches) and a step's batches
+    (world x batch_size rows) come from consecutive rows of a sorted
+    megabatch, so the share of a megabatch a step spans sets how alike the
+    lengths of a batch are, which sets the share of gene tokens trimmed masks
+    keep. The batch size stays (the trim is a minimum over the batch); a
+    sample smaller than a training megabatch is one megabatch, sorted for as
+    many ranks as keep training's share.
+
+    Returns
+    ----------
+    batch_size, world, megabatch_rows, training_megabatch_rows,
+    training_share, share
+    """
+    training = max(1, min(n_split // (batch_size * 4), mult_max)) * batch_size
+    share = world * batch_size / training
+    if n >= training:
+        return batch_size, world, training, training, share, share
+    ranks = max(1, int(share * n / batch_size + 0.5))
+    return batch_size, ranks, n, training, share, ranks * batch_size / n
 
 
 def sampler_batches(keys, seed, epoch, world, batch_size, megabatch_size):
@@ -406,28 +486,6 @@ def sampler_batches(keys, seed, epoch, world, batch_size, megabatch_size):
         nb = len(local) // batch_size
         out.append(local[:nb * batch_size].reshape(nb, batch_size))
     return np.concatenate(out)
-
-
-def batch_draws(n_batches, seed, epoch, collator):
-    """
-    Common random numbers of the collator per batch: the cells kept with
-    sample_segments and the mask ratio (a list samples one per batch).
-    """
-    import torch
-    rng = np.random.default_rng([int(seed), int(epoch), 6])
-    n_segments = int(collator.n_segments)
-    k = np.where(rng.random(n_batches) < collator.cell_segment_sampling_ratio,
-                 1, rng.integers(2, n_segments + 1, n_batches))
-    ratio = collator.per_block_mask_ratio
-    if isinstance(ratio, list):
-        lo, hi = ratio
-        steps = int(round((hi - lo) / 0.1)) + 1
-        grid = torch.linspace(lo, hi, steps=steps)
-        ratios = np.array([float(grid[i]) for i in
-                           rng.integers(0, steps, n_batches)])
-    else:
-        ratios = np.full(n_batches, float(ratio))
-    return k, ratios
 
 
 # -------------------------------------------------------------- the report
@@ -773,12 +831,11 @@ def main(argv=None):
     batch_size = int(data['batch_size'])
     world = int(args.world_size)
     mult_max = int(data.get('mega_batch_mult_max', 1000))
-    production_megabatch = max(1, min(n_split // (batch_size * 4),
-                                      mult_max)) * batch_size
-    sim_batch = batch_size
-    if n < 4 * world * sim_batch:
-        sim_batch = max(2, n // (4 * world))
-    megabatch = max(min(production_megabatch, n), 1)
+    sim_batch, sim_world, megabatch, production_megabatch, span, sim_span = (
+        sampler_simulation(n, n_split, batch_size, world, mult_max))
+    production_like = sim_span <= SPAN_TOLERANCE * span
+    draws = {'k_all': collator_draws(collator, False),
+             'sample_segments': collator_draws(collator, True)}
     use = {'k_all': {}, 'sample_segments': {}}
     n_batches = 0
     for epoch, res in per_epoch.items():
@@ -788,24 +845,24 @@ def main(argv=None):
             if key is not None:
                 variants[v] = (res['blocks_on'], key)
         for name, (blocks, key) in variants.items():
-            batches = sampler_batches(key, seed, epoch, world, sim_batch,
+            batches = sampler_batches(key, seed, epoch, sim_world, sim_batch,
                                       megabatch)
             n_batches = len(batches)
-            ks, ratios = batch_draws(len(batches), seed, epoch, collator)
-            all_k = np.full(len(batches), n_segments)
-            use['k_all'].setdefault(name, []).append(token_use(
-                blocks, batches, all_k, ratios, collator.n_targets,
-                collator.min_context_genes))
-            use['sample_segments'].setdefault(name, []).append(token_use(
-                blocks, batches, ks, ratios, collator.n_targets,
-                collator.min_context_genes))
+            for mode, (k_probs, ratio_probs) in draws.items():
+                use[mode].setdefault(name, []).append(token_use(
+                    blocks, batches, k_probs, ratio_probs, collator.n_targets,
+                    collator.min_context_genes))
     use_mean = {mode: {name: float(np.mean(v)) for name, v in table.items()}
                 for mode, table in use.items()}
     report['token_use'] = {
         'per_epoch': use, 'mean': use_mean,
-        'simulation': {'batch_size': sim_batch, 'world_size': world,
+        'simulation': {'batch_size': sim_batch, 'world_size': sim_world,
                        'megabatch_rows': megabatch,
-                       'production_megabatch_rows': production_megabatch,
+                       'training_world_size': world,
+                       'training_megabatch_rows': production_megabatch,
+                       'training_step_share_of_megabatch': span,
+                       'step_share_of_megabatch': sim_span,
+                       'production_like': bool(production_like),
                        'batches_per_epoch': n_batches,
                        'sample_segments': bool(collator.sample_segments),
                        'per_block_mask_ratio': collator.per_block_mask_ratio,
@@ -863,6 +920,14 @@ def main(argv=None):
     if off_ss is None or b_ss is None or not np.isfinite(off_ss + b_ss):
         gates.append(gate('token use', 'NOT EVALUATED',
                           'too few rows for one batch'))
+    elif not production_like:
+        gates.append(gate(
+            'token use', 'NOT EVALUATED',
+            f'{n:,} rows cannot form batches of {sim_batch} as alike as '
+            f"training's (a step spans {sim_span:.2%} of a sorted megabatch, "
+            f'training {span:.2%}): read at least '
+            f'{math.ceil(sim_batch / span):,} rows (--max_rows); keys (b) '
+            f'{mode_text} {b_ss:.3f}, without the option {off_ss:.3f}'))
     else:
         gates.append(gate(
             'token use', 'PASS' if b_ss >= USE_GATE * off_ss else 'FAIL',
@@ -954,12 +1019,19 @@ def main(argv=None):
           f'{us_on:.0f} us / {loader_workers} workers = {batch_seconds:.3f} s')
     sim = report['token_use']['simulation']
     print(f"\nToken use under trimmed masks (share of the read gene tokens "
-          f"that are context or target; the sampler simulated on the sample: "
-          f"batches of {sim['batch_size']} x {world} ranks, megabatches of "
-          f"{megabatch:,} rows, as training sorts megabatches of "
-          f"{production_megabatch:,} rows of the split; mean over epochs)"
+          f"that are context or target; mean over epochs). The sampler on "
+          f"the sample: batches of {sim_batch} x {sim_world} ranks from "
+          f"megabatches of {megabatch:,} rows (a step spans {sim_span:.2%} of "
+          f"a sorted megabatch); training: {world} ranks, megabatches of "
+          f"{production_megabatch:,} rows ({span:.2%})"
+          + ('' if production_like else
+             ' -- NOT like training: read more rows')
           + (' -- the config pads masks instead (every gene token is used)'
              if sim['config_pads_masks'] else ''))
+    if span > 1:
+        print('  NOTE: a training step spans more than one sorted megabatch '
+              '(a small split for this batch size and rank count), so the '
+              'length-grouped sampler cannot group rows of similar length.')
     print(f"  {'sort keys':<48}{'all cells':>10}{'sample_segments':>17}")
     for name in ['off', *KEY_VARIANTS]:
         if name in use_mean['k_all']:
@@ -1007,7 +1079,7 @@ def parse_args(argv=None):
                    help='Worker processes reading the rows (default: '
                         'min(16, CPUs); 0: this process).')
     p.add_argument('--world_size', type=int, default=8,
-                   help='Ranks of the training run, for the sampler '
+                   help='Ranks (GPUs) of the training run, for the sampler '
                         'simulation (default 8).')
     p.add_argument('--baseline_s_per_it', type=float, default=None,
                    help="The baseline run's measured seconds per iteration "

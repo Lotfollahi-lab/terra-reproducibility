@@ -634,7 +634,11 @@ def test_dry_run_end_to_end(toy, configs, tmp_path):
         assert all(0 < v <= 1 for v in use[mode].values())
     # Sorting by the subsampled lengths helps trimmed masks
     assert use['k_all']['b'] > use['k_all']['a']
-    assert report['token_use']['simulation']['batches_per_epoch'] > 0
+    # The whole split is read: the sampler as in training
+    sim = report['token_use']['simulation']
+    assert sim['production_like'] and sim['batches_per_epoch'] > 0
+    assert (sim['world_size'], sim['megabatch_rows']) == (
+        2, sim['training_megabatch_rows'])
     assert report['cpu']['us_per_item_on'] > 0
     for e in ('0', '1'):
         assert 0 < report['sampler_keys'][e]['split_keys_keep'] < 1
@@ -676,6 +680,21 @@ def test_dry_run_detects_a_missing_floor(toy, configs, monkeypatch):
     assert c['spot_check_subsampled_differences'] > 0
 
 
+def test_dry_run_quick_run_leaves_token_use_out(toy, configs):
+    """Too few rows for batches like training's: the token-use gate is not
+    evaluated (it says how many rows it needs); the other checks run."""
+    code, report = _check(toy, configs['toy_psub'][0], '--max_rows', '20')
+    gates = {g['name']: g for g in report['gates']}
+    assert report['sample_rows'] == 20
+    assert not report['token_use']['simulation']['production_like']
+    assert gates['token use']['status'] == 'NOT EVALUATED'
+    # training: 2 ranks x 8 rows of megabatches of 80 rows (a share of 0.2)
+    assert 'read at least 40 rows' in gates['token use']['detail']
+    assert gates['floor and consistency']['status'] == 'PASS'
+    assert code == (1 if any(g['status'] == 'FAIL' for g in gates.values())
+                    else 0)
+
+
 def test_dry_run_refuses_a_config_without_the_option(toy, configs):
     with pytest.raises(SystemExit) as e:
         _check(toy, configs['toy_base'][0])
@@ -712,9 +731,62 @@ def test_token_use_matches_the_collator():
             expected = len(items) * (context.shape[-1] + n_targets
                                      * targets.shape[-1]) / blocks.sum()
             got = cps.token_use(blocks, np.arange(len(items))[None, :],
-                                np.array([n_blocks]), np.array([ratio]),
-                                n_targets, min_context)
+                                {n_blocks: 1.0}, {ratio: 1.0}, n_targets,
+                                min_context)
             assert got == pytest.approx(expected, abs=1e-12)
+
+
+def test_collator_draws():
+    """The cells kept and the mask ratios, as BlockMaskCollator draws them."""
+    from terra.masks.block_masking import BlockMaskCollator
+    collator = BlockMaskCollator(
+        n_targets=1, n_contexts=1, n_segments=11, seq_len_cell=4,
+        seq_len_neighborhood=40, n_special_tokens=0,
+        per_block_mask_ratio=[0.4, 0.8], sample_segments=True)
+    k_probs, ratio_probs = cps.collator_draws(collator, True)
+    assert sorted(k_probs) == list(range(1, 12))
+    assert k_probs[1] == pytest.approx(1 / 11)
+    assert k_probs[2] == pytest.approx((1 - 1 / 11) / 10)
+    assert sum(k_probs.values()) == pytest.approx(1)
+    assert sorted(ratio_probs) == pytest.approx([0.4, 0.5, 0.6, 0.7, 0.8])
+    assert sum(ratio_probs.values()) == pytest.approx(1)
+    collator.per_block_mask_ratio = 0.8
+    assert cps.collator_draws(collator, False) == ({11: 1.0}, {0.8: 1.0})
+    # The expectation over k: k = 1 batches read only the index cells
+    blocks = np.array([[4, 6], [2, 8]])
+    batches = np.array([[0, 1]])
+    one = cps.token_use(blocks, batches, {1: 1.0}, {0.5: 1.0}, 1, 0)
+    both = cps.token_use(blocks, batches, {2: 1.0}, {0.5: 1.0}, 1, 0)
+    # K = 4, 2: targets 2, 1 -> 1; contexts 2, 1 -> 1: 2 x 2 of 6
+    assert one == pytest.approx(4 / 6)
+    # K = 10, 10: targets 5, contexts 5: all 20
+    assert both == pytest.approx(1.0)
+    mixed = cps.token_use(blocks, batches, {1: 0.25, 2: 0.75}, {0.5: 1.0},
+                          1, 0)
+    assert mixed == pytest.approx((0.25 * 4 + 0.75 * 20) / (0.25 * 6
+                                                            + 0.75 * 20))
+
+
+def test_sampler_simulation_scales_the_ranks():
+    """
+    A sample smaller than a training megabatch is sorted for fewer ranks, so
+    that a step spans the share of a sorted megabatch it spans in training.
+    """
+    n_split = 96_031_937     # the TERRA-96M recipe: 8 x 256, 256,000 rows
+    batch, world, mega, training, share, sim_share = (
+        cps.sampler_simulation(300_000, n_split, 256, 8, 1000))
+    assert (batch, world, mega, training) == (256, 8, 256_000, 256_000)
+    assert share == sim_share == pytest.approx(0.008)
+    batch, world, mega, training, share, sim_share = (
+        cps.sampler_simulation(200_000, n_split, 256, 8, 1000))
+    assert (batch, world, mega, training) == (256, 6, 200_000, 256_000)
+    assert sim_share == pytest.approx(6 * 256 / 200_000)
+    assert sim_share <= cps.SPAN_TOLERANCE * share
+    # 32,000 rows: one rank; 5,000: too few rows for training's share
+    assert cps.sampler_simulation(32_000, n_split, 256, 8, 1000)[1] == 1
+    *_, share, sim_share = cps.sampler_simulation(5_000, n_split, 256, 8,
+                                                  1000)
+    assert sim_share > cps.SPAN_TOLERANCE * share
 
 
 def test_sampler_model_matches_the_sampler():
