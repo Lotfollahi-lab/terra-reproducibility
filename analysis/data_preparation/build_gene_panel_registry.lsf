@@ -14,21 +14,96 @@
 # values after the spv_ block of the token dictionary. Reads var/uns of every silver file with
 # h5py, never X, and checks the batch and gene panel values of the tokenized corpus. Writes
 # $D/tokenizer/gene_panel_registry_hst_corpus_110m.json (+ _report.md, _batches.tsv,
-# _pairs.tsv); refuses to overwrite without --overwrite, and writes nothing when it finds an
-# error (exit code 1, the errors are in the .out log). If the tokenizer folder is not
-# writable, add --output_file_path (e.g. under terra-reproducibility/artifacts/data/hst_corpus_110m/).
-# Needs a TERRA checkout with terra.tokenizers.gene_panels (branch fix/gene-panel-token) in the
-# environment.
+# _pairs.tsv); refuses to overwrite without OVERWRITE=1, and writes nothing when it finds an
+# error (exit code 1, the errors are in the .out log).
+# Settings (bsub passes the environment on):
+#   DRY_RUN=1       print the whole report, write nothing
+#   OVERWRITE=1     replace an existing registry (--overwrite)
+#   OUTPUT          registry file to write instead of the default next to the token
+#                   dictionary (--output_file_path), e.g. if the tokenizer folder is not
+#                   writable: under terra-reproducibility/artifacts/data/hst_corpus_110m/
+#   TERRA_REF       TERRA commit to run with: exported with `git archive` from
+#                   TERRA_CHECKOUT to node scratch and put first on PYTHONPATH, so the
+#                   shared checkout (which queued training jobs read) is not switched.
+#                   The script needs TERRA with terra.tokenizers.gene_panels: before the
+#                   merge TERRA_REF=origin/review/gene-panel-training-genes (default
+#                   origin/feat/compact-tokenized-data; empty = the venv's TERRA).
+#                   Fetch first on the head node: git -C $TERRA_CHECKOUT fetch origin
+#   TERRA_SRC       instead of TERRA_REF (no git on the node): the src folder of a TERRA
+#                   export made beforehand on the head node, put first on PYTHONPATH:
+#                     git -C $TERRA_CHECKOUT archive <ref> src | tar -x -C <dir>
+#                     git -C $TERRA_CHECKOUT rev-parse <ref> > <dir>/TERRA_COMMIT
+#                   and TERRA_SRC=<dir>/src (TERRA_COMMIT is printed if present)
+#   TERRA_CHECKOUT  default /nfs/team361/sb75/terra
+#   VENV            default /nfs/team361/sb75/.venvs/terra
 # Submit from this folder; the logs directory must exist first:
-#   mkdir -p ../../logs/data_preparation/build_gene_panel_registry && bsub < build_gene_panel_registry.lsf
-# Dry run (prints the whole report, writes nothing):
-#   DRY_RUN=1 bsub < build_gene_panel_registry.lsf
+#   mkdir -p ../../logs/data_preparation/build_gene_panel_registry
+#   TERRA_REF=origin/review/gene-panel-training-genes DRY_RUN=1 bsub < build_gene_panel_registry.lsf
+#   TERRA_REF=origin/review/gene-panel-training-genes bsub < build_gene_panel_registry.lsf
 
 D=/lustre/scratch126/cellgen/lotfollahi/DATASETS
 C="$D/gold/cell-graph-tokenizer/hst_corpus_110m/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704.dataset"
+JOB_ID=${LSB_JOBID:-local}
+TERRA_REF=${TERRA_REF-origin/feat/compact-tokenized-data}
+TERRA_SRC=${TERRA_SRC:-}
+TERRA_CHECKOUT=${TERRA_CHECKOUT:-/nfs/team361/sb75/terra}
+VENV=${VENV:-/nfs/team361/sb75/.venvs/terra}
+OPTIONS=()
+[[ "${DRY_RUN:-0}" == 1 ]] && OPTIONS+=(--dry_run)
+[[ "${OVERWRITE:-0}" == 1 ]] && OPTIONS+=(--overwrite)
+[[ -n "${OUTPUT:-}" ]] && OPTIONS+=(--output_file_path "$OUTPUT")
 
-# Load your environment
-source /nfs/team361/sb75/.venvs/terra/bin/activate
+set -euo pipefail
+
+WORK=""
+EXPECTED=""  # the folder 'import terra' must resolve to
+if [[ -n "$TERRA_SRC" ]]; then
+    if [[ ! -f "$TERRA_SRC/terra/__init__.py" ]]; then
+        echo "ERROR: TERRA_SRC='$TERRA_SRC' holds no terra package (give the src folder of a TERRA export)." >&2
+        exit 2
+    fi
+    EXPECTED=$(cd "$TERRA_SRC" && pwd -P)  # canonical path, to compare with Python's below
+    export PYTHONPATH="$EXPECTED${PYTHONPATH:+:$PYTHONPATH}"
+    if [[ -f "$EXPECTED/../TERRA_COMMIT" ]]; then
+        echo "TERRA commit: $(cat "$EXPECTED/../TERRA_COMMIT"), exported to $EXPECTED (TERRA_SRC)"
+    else
+        echo "TERRA from $EXPECTED (TERRA_SRC)"
+    fi
+elif [[ -n "$TERRA_REF" ]]; then
+    if ! command -v git > /dev/null; then
+        echo "ERROR: git is not available on $(hostname): export TERRA on the head node and pass TERRA_SRC instead of TERRA_REF (see the header)." >&2
+        exit 2
+    fi
+    COMMIT=$(git -C "$TERRA_CHECKOUT" rev-parse --verify --quiet "${TERRA_REF}^{commit}") || {
+        echo "ERROR: '$TERRA_REF' is not a commit of $TERRA_CHECKOUT. Run 'git -C $TERRA_CHECKOUT fetch origin' on the head node first." >&2
+        exit 2
+    }
+    WORK=$(mktemp -d "${TMPDIR:-/tmp}/build_gene_panel_registry_${JOB_ID}_XXXXXX")
+    WORK=$(cd "$WORK" && pwd -P)  # canonical path, to compare with Python's below
+    trap 'rm -rf "$WORK"' EXIT
+    mkdir -p "$WORK/terra"
+    git -C "$TERRA_CHECKOUT" archive "$COMMIT" src | tar -x -C "$WORK/terra"
+    export PYTHONPATH="$WORK/terra/src${PYTHONPATH:+:$PYTHONPATH}"
+    EXPECTED="$WORK"
+    echo "TERRA commit: $COMMIT ($TERRA_REF), exported to $WORK/terra"
+fi
+
+# Load your environment (some activate scripts read unset variables)
+set +u
+# shellcheck disable=SC1091
+source "$VENV/bin/activate"
+set -u
+export PYTHONUNBUFFERED=1
+
+TERRA_FILE=$(python -c "import os, terra; print(os.path.realpath(terra.__file__))")
+echo "TERRA imported from $TERRA_FILE"
+if [[ -n "$EXPECTED" ]]; then
+    case "$TERRA_FILE" in
+        "$EXPECTED"/*) ;;
+        *) echo "ERROR: 'import terra' resolves to $TERRA_FILE, not to the exported TERRA in $EXPECTED (the venv's install takes precedence over PYTHONPATH)." >&2
+           exit 2 ;;
+    esac
+fi
 
 # Run the Python script
 python build_gene_panel_registry.py \
@@ -37,4 +112,4 @@ python build_gene_panel_registry.py \
     --data_directory_path "$D/" \
     --token_dictionary_file_path "$D/tokenizer/token_dictionary_homo_sapiens.pkl" \
     --tokenized_data_folder_path "$C" \
-    ${DRY_RUN:+--dry_run}
+    ${OPTIONS[@]+"${OPTIONS[@]}"}

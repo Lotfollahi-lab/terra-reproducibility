@@ -44,7 +44,11 @@ sets, corpus batches without a panel) are listed, nothing is written and the
 exit code is 1; apart from missing or empty folders, the whole report of the
 other files is printed too.
 
-Needs TERRA with terra.tokenizers.gene_panels (branch fix/gene-panel-token).
+Needs TERRA with terra.tokenizers.gene_panels: TERRA's
+feat/compact-tokenized-data once the gene panel registry is merged into it,
+before that origin/review/gene-panel-training-genes (build_gene_panel_registry.lsf
+exports a TERRA commit with TERRA_REF or TERRA_SRC, so that the shared TERRA
+checkout is not switched).
 """
 
 import argparse
@@ -76,8 +80,11 @@ DEFAULT_COHORT_DATASET_NAMES_FILE_PATH = (
     '/nfs/team361/sb75/terra-reproducibility/analysis/data_preparation/'
     'hst_corpus_110m/hst_corpus_110m_dataset_names.txt')
 TERRA_HINT = (
-    "needs TERRA with terra.tokenizers.gene_panels (branch "
-    "fix/gene-panel-token) in the environment's TERRA checkout")
+    "needs TERRA with terra.tokenizers.gene_panels: origin/review/"
+    "gene-panel-training-genes, or feat/compact-tokenized-data once merged. "
+    "Put an export of it first on PYTHONPATH (build_gene_panel_registry.lsf: "
+    "TERRA_REF=origin/review/gene-panel-training-genes, or TERRA_SRC) rather "
+    "than switching the shared TERRA checkout")
 PROGRESS_EVERY = 100
 # Rows of the tokenized corpus read at once by the corpus check
 CORPUS_BLOCK_ROWS = 1 << 24
