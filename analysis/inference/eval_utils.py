@@ -948,9 +948,9 @@ class EvalTrainingGenes:
         if cached != self.expected():
             raise ValueError(
                 f'{path} was computed with {self.describe(cached)}, but this '
-                f'evaluation uses {self.describe()}. Move the file away to '
-                'recompute it, or pass the --training_genes it was computed '
-                'with.')
+                f'evaluation uses {self.describe()} (e.g. a training-gene '
+                'list was added to the run folder after the file was '
+                'written). Move the file away to recompute it.')
 
     def write_excluded_genes(self, adata, h5ad_path) -> str | None:
         """
