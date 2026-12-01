@@ -60,6 +60,38 @@ The recipe must read the layout of the layout config (same seq_len_cell and
 seq_len_neighborhood): the default, hst_corpus_110m_knn10_seq256.yaml, reads
 10 neighbours x 256 genes, as TERRA-96M does.
 
+Other recipe values (--set SECTION.KEY=YAML_VALUE, repeatable): each sets one
+key of the new model config, e.g. --set data.panel_subsample=true or
+--set optimization.lr=4.0e-05 (seed, the top-level key, as --set seed=1). The
+value is read with yaml.safe_load, as TERRA reads the config (write 1.0e-05,
+not 1e-05, which YAML reads as a string; null for no value). They are set
+after the layout keys and --epochs, before the check below, and are listed in
+the new model config's header comment and in the output. A new key is added
+at the end of its section; a section must exist in the recipe (nested keys:
+SECTION.KEY.SUBKEY, every key but the last an existing mapping). Refused,
+since the configs written here must read the corpus as the layout config
+describes it and start a new run: the layout keys (LAYOUT_KEYS below), the
+tokenizer settings (TERRA's NORM_METHOD_KEYS and OPTIONAL_KEYS), the dropped
+keys (DROP_KEYS), data.precomputed_* (use --precomputed_split and
+--precomputed_n_nonzero_tokens), the values with their own option
+(optimization.epochs, state.log_freq, state.checkpoint_freq_iter) and the
+resume keys (state.folder_path, state.load_checkpoint, state.read_checkpoint).
+
+Gene-panel subsampling (TERRA terra.datasets.panel_subsampling; data keys
+panel_subsample, panel_subsample_prob, panel_subsample_min_ratio,
+panel_subsample_max_ratio, panel_subsample_min_index_genes): when the new data
+section has any panel_subsample* key, it is checked with TERRA's
+panel_subsampler_from_config (as train() checks it at start-up: unknown
+panel_subsample* keys, value ranges), with the config's seed (absent: 0). With
+the option on, train()'s refusals of other options are checked too
+(_check_panel_subsampling: tokenizer_type cell_graph, no sampling_strategy, no
+gene_panel metatoken or enabled correction reading gene_panel_value), and
+--terra_dir must hold the module: a TERRA without it trains as if the keys
+were absent. The TERRA this script imports must have it as well (use the venv
+of a TERRA checkout with gene-panel subsampling). The analysis/model_training/
+check_panel_subsampling.py dry run checks such a config on the corpus rows
+before GPU time is spent.
+
 Before writing anything, the new model config's data section goes through the
 check that train() runs at start-up (terra.tokenizers.params.
 reconcile_tokenizer_params: tokenizer settings, norm-factor sha256 and layout
@@ -87,6 +119,22 @@ Full run on one node of 8 H200s, with a checkpoint every 10,000 iterations:
       --precomputed_n_nonzero_tokens '${TERRA_DATA_DIR}/tokenizer/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704_n_nonzero_tokens_train_10x256.pkl'
   cd /nfs/team361/sb75/terra && bash scripts/bsub_submit_tiger.sh \\
       configs/job/hst_corpus_110m/hst_corpus_110m_terra96m_corpus16x512.yaml
+
+The same run with gene-panel subsampling (a pilot arm: the baseline's options,
+another run and config name, and the subsampling keys; a diff of the two model
+configs without comments shows only the set keys):
+  python analysis/model_training/make_test_run_configs.py \\
+      --job_config /nfs/team361/sb75/terra/configs/job/hst_corpus_110m/hst_corpus_110m_terra96m.yaml \\
+      --run_name terra96m_corpus16x512_psub_a \\
+      --config_name hst_corpus_110m_terra96m_corpus16x512_psub_a \\
+      --gpus 8 --cores 64 --mem_gb 1024 --gpu_model NVIDIAH200 \\
+      --checkpoint_freq_iter 10000 \\
+      --precomputed_n_nonzero_tokens '${TERRA_DATA_DIR}/tokenizer/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704_n_nonzero_tokens_train_10x256.pkl' \\
+      --set data.panel_subsample=true --set data.panel_subsample_prob=0.5 \\
+      --set data.panel_subsample_min_ratio=0.25 \\
+      --set data.panel_subsample_max_ratio=1.0 \\
+      --set data.panel_subsample_min_index_genes=10 \\
+      --set data.derive_training_genes=false
 """
 
 import argparse
@@ -95,6 +143,7 @@ import json
 import os
 import re
 import sys
+import warnings
 
 import yaml
 
@@ -126,6 +175,22 @@ GPU_MODEL_PATTERN = r'[A-Za-z0-9_.-]+'
 GPU_MODEL_NONE = ('', 'none', 'null', '~', 'false', 'no', 'off')
 GPU_MODEL_TRUE = ('true', 'yes', 'on')
 SUBMIT_SCRIPT = os.path.join('scripts', 'bsub_script_tiger.sh')
+# Keys --set refuses besides the data keys of the corpus (layout, tokenizer
+# settings, dropped and precomputed files): the values set with an option of
+# this script, and the resume keys (the configs written here start a new run)
+SET_OPTION_KEYS = {
+    ('optimization', 'epochs'): '--epochs',
+    ('state', 'log_freq'): '--log_freq',
+    ('state', 'checkpoint_freq_iter'): '--checkpoint_freq_iter',
+}
+SET_RESUME_KEYS = ('folder_path', 'load_checkpoint', 'read_checkpoint')
+# Gene-panel subsampling (TERRA): its data keys start with this prefix
+PANEL_SUBSAMPLE_PREFIX = 'panel_subsample'
+PANEL_SUBSAMPLING_FILE = os.path.join('src', 'terra', 'datasets',
+                                      'panel_subsampling.py')
+# A YAML 1.1 float written without a dot (PyYAML reads it as a string)
+FLOAT_WITHOUT_DOT = re.compile(r'[-+]?\d+[eE][-+]?\d+')
+ABSENT = '<absent>'
 
 
 def fail(message):
@@ -260,6 +325,140 @@ def set_or_add_job_value(text, key, value, after_key, comment):
     return '\n'.join(lines)
 
 
+def yaml_text(value):
+    """`value` as YAML on one line (flow style), as --set takes it."""
+    text = yaml.safe_dump(value, default_flow_style=True, width=10**9,
+                          sort_keys=False).strip()
+    # A plain scalar ends with the document end marker
+    return text[:-4].rstrip() if text.endswith('\n...') else text
+
+
+def parse_override(text):
+    """The key path and value of one --set SECTION.KEY=YAML_VALUE."""
+    name, sep, raw = text.partition('=')
+    path = tuple(name.strip().split('.'))
+    if not sep or not all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', part)
+                          for part in path):
+        fail(f'--set {text!r}: give SECTION.KEY=YAML_VALUE, e.g. '
+             '--set data.panel_subsample=true.')
+    if not raw.strip():
+        fail(f'--set {text!r}: no value (write null for an empty one).')
+    if FLOAT_WITHOUT_DOT.fullmatch(raw.strip()):
+        fail(f'--set {text!r}: YAML reads {raw.strip()} as a string, as TERRA '
+             'would read it from the config; write the number with a dot '
+             '(e.g. 1.0e-05).')
+    try:
+        value = yaml.safe_load(raw)
+    except yaml.YAMLError as e:
+        fail(f'--set {text!r}: the value is not YAML ({e}).')
+    return path, value
+
+
+def override_refusal(path, norm_method_keys, optional_keys):
+    """Why --set may not set the key `path` (None if it may)."""
+    if path in SET_OPTION_KEYS:
+        return f'set it with {SET_OPTION_KEYS[path]}'
+    if len(path) == 2 and path[0] == 'state' and path[1] in SET_RESUME_KEYS:
+        return ('the configs written here start a new run (state.folder_path '
+                'null, no resume)')
+    if path[0] != 'data' or len(path) < 2:
+        return None
+    key = path[1]
+    if key.startswith('precomputed_'):
+        return ('a precomputed file of the corpus: give the split with '
+                '--precomputed_split and the lengths with '
+                '--precomputed_n_nonzero_tokens')
+    if key in LAYOUT_KEYS:
+        return ('a key of the corpus and the layout the model reads: it comes '
+                'from --layout_config')
+    if key in norm_method_keys or key in optional_keys:
+        return ('a tokenizer setting of the corpus: it comes from '
+                '--layout_config and must match the corpus record')
+    if key in DROP_KEYS:
+        return ("a file of the recipe's corpus, which is dropped (shifted_log "
+                'reads no pf targets)')
+    return None
+
+
+def apply_override(config, path, value):
+    """
+    Set the key `path` of the model config `config` to `value` (a key of a
+    section, or the top-level seed); returns the value it replaces (ABSENT
+    for a new key). Fails for a section the recipe lacks, a key that is not
+    a mapping where one is needed and a whole section.
+    """
+    dotted = '.'.join(path)
+    if len(path) == 1 and path[0] != 'seed' and (
+            path[0] not in config or isinstance(config[path[0]], dict)):
+        sections = ', '.join(k for k, v in config.items()
+                             if isinstance(v, dict))
+        fail(f'--set {dotted}: give SECTION.KEY (sections of the recipe: '
+             f'{sections}; the only top-level key that may be added is '
+             'seed).')
+    node = config
+    for i, part in enumerate(path[:-1]):
+        child = node.get(part)
+        if not isinstance(child, dict):
+            where = '.'.join(path[:i + 1])
+            fail(f'--set {dotted}: the recipe has no section {where}.'
+                 if child is None else
+                 f'--set {dotted}: {where} is not a section of the recipe '
+                 f'(it holds {short(child)}).')
+        node = child
+    old = node.get(path[-1], ABSENT)
+    if isinstance(old, dict):
+        fail(f'--set {dotted} would replace a whole section: set its keys '
+             'one by one.')
+    node[path[-1]] = copy.deepcopy(value)
+    return old
+
+
+def panel_subsample_keys(data):
+    return [k for k in data if str(k).startswith(PANEL_SUBSAMPLE_PREFIX)]
+
+
+def check_panel_subsampling(data, config):
+    """
+    The gene-panel subsampler that TERRA's train() builds from the expanded
+    data section `data` of the model config `config` (None when the option
+    is off), with train()'s start-up checks: of the keys
+    (panel_subsampler_from_config) and, with the option on, of the options
+    it refuses (train._check_panel_subsampling). Fails with TERRA's message,
+    or when the TERRA in use has no gene-panel subsampling; prints TERRA's
+    warnings.
+    """
+    import terra
+    keys = panel_subsample_keys(data)
+    try:
+        from terra.datasets.panel_subsampling import (
+            panel_subsampler_from_config)
+        from terra.training.train import _check_panel_subsampling
+    except ImportError as e:
+        fail(f'the data section sets {keys}, but the TERRA in use '
+             f'({os.path.dirname(os.path.abspath(terra.__file__))}) has no '
+             f'gene-panel subsampling ({e}); its train() would ignore these '
+             'keys. Run this script with the venv of a TERRA checkout that '
+             'has it (branch review/panel-subsampling until it is merged).')
+    seed = config.get('seed')
+    seed = 0 if seed is None else int(seed)   # as train()'s resolve_seed
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        try:
+            subsampler = panel_subsampler_from_config(
+                data, seed=seed, seq_len_cell=int(data['seq_len_cell']))
+            if subsampler is not None:
+                _check_panel_subsampling(
+                    config, data.get('tokenizer_type'),
+                    data.get('sampling_strategy'),
+                    bool(data.get('use_sampler', False)))
+        except ValueError as e:
+            fail(f'gene-panel subsampling (the check train() runs at '
+                 f'start-up): {e}')
+    for w in caught:
+        print(f'WARNING: {w.message}')
+    return subsampler
+
+
 def gpu_model_value(value, what):
     """The GPU model a GPU_MODEL value pins the job to, as the TERRA submit
     scripts read it: None for no GPU model; fails for a value they refuse."""
@@ -277,6 +476,18 @@ def gpu_model_value(value, what):
 def main(args):
     from terra.tokenizers.params import (NORM_METHOD_KEYS, OPTIONAL_KEYS,
                                          reconcile_tokenizer_params)
+
+    # ---- the --set values: syntax and refused keys, before anything is read
+    overrides = [parse_override(text) for text in args.overrides]
+    seen = set()
+    for path, _ in overrides:
+        dotted = '.'.join(path)
+        if path in seen:
+            fail(f'--set {dotted} is given twice.')
+        seen.add(path)
+        reason = override_refusal(path, NORM_METHOD_KEYS, OPTIONAL_KEYS)
+        if reason:
+            fail(f'--set {dotted} is refused: {reason}.')
 
     # ---- the job config and the recipe it names
     with open(args.job_config) as f:
@@ -358,6 +569,9 @@ def main(args):
         state['log_freq'] = args.log_freq
     if args.epochs is not None:
         test['optimization']['epochs'] = args.epochs
+    # ---- the --set values (after the layout keys and --epochs)
+    applied = [(path, value, apply_override(test, path, value))
+               for path, value in overrides]
 
     # ---- train()'s start-up check of the data section against the corpus
     check = expand(copy.deepcopy(data))
@@ -371,6 +585,10 @@ def main(args):
     except ValueError as e:
         fail(f'the test config does not fit the corpus (the check train() '
              f'runs at start-up):\n{e}')
+    # ---- gene-panel subsampling: train()'s start-up check of its keys
+    panel_keys = panel_subsample_keys(data)
+    panel_subsampler = (check_panel_subsampling(check, expand(
+        copy.deepcopy(test))) if panel_keys else None)
 
     meta = test.get('meta') or {}
     if meta.get('count_encoding') == 'value_bins' and not data.get('nz_spc'):
@@ -385,6 +603,15 @@ def main(args):
     if not os.path.isdir(os.path.join(terra_dir, 'configs')):
         fail(f"'{terra_dir}' has no configs folder (--terra_dir is the TERRA "
              'checkout).')
+    if (panel_subsampler is not None and not os.path.isfile(
+            os.path.join(terra_dir, PANEL_SUBSAMPLING_FILE))):
+        # The job trains with the checkout's TERRA, whose train() would
+        # ignore the panel_subsample keys without the module
+        fail(f"'{terra_dir}' has no {PANEL_SUBSAMPLING_FILE}: the job would "
+             'train with this TERRA checkout, which ignores the '
+             'panel_subsample keys (no gene-panel subsampling). Pull a TERRA '
+             'with gene-panel subsampling there first (branch '
+             'review/panel-subsampling until it is merged).')
     if gpu_model is not None:
         # An older submit script ignores GPU_MODEL: the job would run anywhere
         submit_script = os.path.join(terra_dir, SUBMIT_SCRIPT)
@@ -452,9 +679,12 @@ def main(args):
                   'make_test_run_configs.py)')
     gpus_text = f'1 node x {args.gpus} GPU(s)' + (
         f' {gpu_model}' if gpu_model is not None else '')
+    set_lines = ''.join(f"# and --set {'.'.join(path)}={yaml_text(value)}\n"
+                        for path, value, _ in applied)
     with open(model_out, 'w') as f:
         f.write(f'# Copy of {recipe_path}\n'
-                f'# with the data keys of {layout_path}\n# {written_by}\n')
+                f'# with the data keys of {layout_path}\n{set_lines}'
+                f'# {written_by}\n')
         yaml.safe_dump(test, f, sort_keys=False, width=1000)
     with open(job_out, 'w') as f:
         f.write(f'# Copy of {args.job_config}: {gpus_text}, RUN_NAME '
@@ -468,6 +698,30 @@ def main(args):
         old, new = r_data.get(k, '<absent>'), data.get(k, '<absent>')
         if old != new:
             print(f'  {k}: {short(old)} -> {short(new)}')
+    if applied:
+        print('Set with --set:')
+        for path, value, old in applied:
+            print(f"  {'.'.join(path)}: "
+                  f"{ABSENT if old is ABSENT else short(old)} -> "
+                  f'{short(value)}')
+        added = ['.'.join(path) for path, _, old in applied
+                 if old is ABSENT and not (
+                     path[0] == 'data' and len(path) == 2
+                     and path[1].startswith(PANEL_SUBSAMPLE_PREFIX))]
+        if added:
+            print(f"NOTE: keys the recipe does not have: {', '.join(added)}. "
+                  'TERRA ignores keys it does not read: check their '
+                  'spelling.')
+    if panel_subsampler is not None:
+        settings = ', '.join(f'{k} {v!r}' for k, v in
+                             panel_subsampler.as_data_keys().items())
+        print(f'Gene-panel subsampling: on ({settings}); checked as train() '
+              'checks it at start-up, which records these values in '
+              'params.yaml. Check the config on the corpus rows with '
+              'check_panel_subsampling.lsf before the GPU job.')
+    elif panel_keys:
+        print('Gene-panel subsampling: off (data.panel_subsample is not '
+              f"true); train() ignores {', '.join(panel_keys)}.")
     print('State: ' + ', '.join(
         f'{k} {state.get(k)!r}' for k in (
             'folder_path', 'load_checkpoint', 'read_checkpoint',
@@ -551,5 +805,13 @@ if __name__ == '__main__':
                         'bsub_script_tiger*.sh turn into an LSF gmodel '
                         "requirement. Default: the job config's GPU_MODEL, if "
                         'it has one; otherwise any GPU with 80 GB.')
+    p.add_argument('--set', dest='overrides', action='append', default=[],
+                   metavar='SECTION.KEY=YAML_VALUE',
+                   help='Set one key of the new model config (repeatable; '
+                        'the value is read with yaml.safe_load), e.g. '
+                        '--set data.panel_subsample=true. Keys of the corpus '
+                        'layout and tokenization, precomputed files, keys '
+                        'with their own option and the resume keys are '
+                        'refused (see above).')
     p.add_argument('--overwrite', action='store_true')
     main(p.parse_args())
