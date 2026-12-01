@@ -13,6 +13,10 @@
 # Load your environment
 source /nfs/team361/sb75/.venvs/terra/bin/activate
 
+# Genes the model is given: 'auto' (default) the run's training-gene list (training_genes.json in the run folder;
+# runs without one use all genes), 'none' all genes, or a list file (set at submission: TRAINING_GENES=none bsub < ...)
+TRAINING_GENES=${TRAINING_GENES:-auto}
+
 # Define your datasets
 datasets=(--include_xhs49 --include_xhs1000 --include_xhk1007 --include_xhb1002 --include_chl59 --include_chr78)
 
@@ -25,5 +29,6 @@ python test_model_checkpoint.py \
     --load_timestamp 14112025_074547_785 \
     --read_checkpoint terra-ep3_3.pth.tar \
     --datasets_path /nfs/team361/sb75/DATASETS \
+    --training_genes "$TRAINING_GENES" \
     "$dataset"  
 

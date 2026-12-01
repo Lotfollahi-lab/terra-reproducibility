@@ -1396,7 +1396,11 @@ def _check_runs(corpora, root, fmt):
                 clustering_record_name=eval_utils.clustering_record_name,
                 write_json=eval_utils.write_json,
                 prepare_eval_dataset=eval_utils.prepare_eval_dataset,
-                prepare_dataset=prepare_dataset, infer=infer)
+                prepare_dataset=prepare_dataset, infer=infer,
+                # main()'s training genes of the run (--training_genes auto:
+                # the tiny model has no list)
+                eval_genes=eval_utils.resolve_eval_training_genes(
+                    'auto', str(scratch), params, LOGGER))
             adata = _script_function('run_inference', namespace)(
                 CHECKED, copy.deepcopy(params), CKPT, obs_cols=['niche'],
                 write_to_disk=True)

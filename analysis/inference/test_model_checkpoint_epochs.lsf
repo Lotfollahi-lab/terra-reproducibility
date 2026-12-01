@@ -36,6 +36,10 @@
 # slightly) or CLUSTERING=leiden (the former Leiden resolution search, at most
 # LEIDEN_MAX_ITERATIONS calls, default 50; reproduces past runs whose search matched
 # within them).
+# TRAINING_GENES: 'auto' (default) gives the model only the genes of the run's training-gene list
+# (training_genes.json in the run folder; runs without one use all genes), 'none' all genes, or a list file;
+# a choice other than the run default adds '_allgenes' / '_traingenes<sha>' to the output names, e.g.
+#   LOAD_TIMESTAMP=03112026_165611_219 TRAINING_GENES=none bsub < test_model_checkpoint_epochs.lsf
 
 # Load your environment
 source /nfs/team361/sb75/.venvs/terra/bin/activate
@@ -58,6 +62,8 @@ EVAL_FILES_FOLDER=${EVAL_FILES_FOLDER:-}
 CLUSTERING=${CLUSTERING:-kmeans}
 KMEANS_THREADS=${KMEANS_THREADS:-2}
 LEIDEN_MAX_ITERATIONS=${LEIDEN_MAX_ITERATIONS:-50}
+# Genes the model is given (see the header)
+TRAINING_GENES=${TRAINING_GENES:-auto}
 
 # Define your datasets
 DATASETS=(--include_xhs49 --include_xhs1000 --include_xhk1007 --include_xhb1002 --include_chl59 --include_chr78)
@@ -84,4 +90,5 @@ python test_model_checkpoint.py \
     --clustering "$CLUSTERING" \
     --kmeans_threads "$KMEANS_THREADS" \
     --leiden_max_iterations "$LEIDEN_MAX_ITERATIONS" \
+    --training_genes "$TRAINING_GENES" \
     "$dataset"

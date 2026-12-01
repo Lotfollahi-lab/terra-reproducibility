@@ -21,6 +21,14 @@ Clustering: k-means (scikit-learn KMeans) of the embedding the Leiden graph
 is built from, with as many clusters as there are distinct labels among the
 evaluated cells, or test_model_checkpoint.py's former Leiden resolution
 search, capped (--clustering leiden), which reproduces past results.
+
+Training genes: the training-gene list an evaluation gives the model
+(--training_genes, `resolve_eval_training_genes`; by default the run's
+training_genes.json), the output-name suffix of a choice other than the
+run's default, the check of cached inference results and the side file of
+the genes left out. The list composes with the evaluation inputs: the split
+selects the rows, the list drops genes within them (see the section at the
+end).
 """
 from __future__ import annotations
 
@@ -818,3 +826,222 @@ def write_json(path, obj):
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
+
+
+# ------------------------------------------------------------ training genes
+#
+# The genes the model is given in an evaluation (--training_genes). TERRA's
+# infer() leaves out the genes outside a training-gene list (a run's
+# training_genes.json, terra.tokenizers.training_genes): it removes them from
+# each stored segment of the rows it reads and moves the segment's other
+# stored genes up (a compact 16 x 512 corpus read as 10 x 256 refills the
+# segment). It composes with the precomputed evaluation inputs above: the
+# evaluation split selects the rows, the list drops genes within them. The
+# lengths list holds the lengths of the stored (unrestricted) rows in the
+# model's layout, as the cell dataset derives them without the list:
+# TERRA's check_n_nonzero_tokens compares it with the stored rows, so a list
+# is accepted or refused regardless of the training genes, and infer() reads
+# the cells in their order without grouping them by length, so the lengths
+# (which still count the dropped genes) do not change the embeddings.
+
+TRAINING_GENES_UNS_KEY = 'terra_training_genes'
+TRAINING_GENES_FILE = 'training_genes.json'
+
+
+def training_genes_argument(value):
+    """
+    TERRA's `training_genes` argument for a --training_genes value: 'auto'
+    (the run folder's training_genes.json, if the run has one), None
+    ('none': all genes) or the path of a list file.
+    """
+    if value is None or str(value).lower() == 'none':
+        return None
+    return 'auto' if str(value) == 'auto' else str(value)
+
+
+def _terra_resolve_training_genes():
+    """TERRA's resolve_training_genes, None for a TERRA without
+    training-gene lists."""
+    try:
+        from terra.tokenizers.training_genes import resolve_training_genes
+    except ImportError:
+        return None
+    return resolve_training_genes
+
+
+def training_genes_suffix(default, effective) -> str:
+    """
+    Suffix of the output names (the dataset name) for the training-gene list
+    an evaluation uses: '' when it is the run's default (no list, or the
+    run's own list), so that default evaluations keep their names;
+    '_traingenes<sha256[:8]>' for another list; '_allgenes' for all genes
+    when the run has a list. `default` and `effective` are TERRA
+    `TrainingGenes` (or None).
+    """
+    if effective is None:
+        return '' if default is None else '_allgenes'
+    if default is not None and default.sha256 == effective.sha256:
+        return ''
+    return f'_traingenes{effective.sha256[:8]}'
+
+
+def cached_restriction(adata) -> dict:
+    """
+    The training-gene restriction an inference result was computed with:
+    {'applied': bool, 'list_sha256': str}. A result without TERRA's record
+    (adata.uns['terra_training_genes']: TERRA before training-gene lists, or
+    a run without a list) used all genes.
+    """
+    record = adata.uns.get(TRAINING_GENES_UNS_KEY)
+    applied = bool(record is not None and record.get('applied', False))
+    return {'applied': applied,
+            'list_sha256': (str(record.get('list_sha256', '')) if applied
+                            else '')}
+
+
+@dataclasses.dataclass
+class EvalTrainingGenes:
+    """
+    The training-gene list of an evaluation (`resolve_eval_training_genes`).
+
+    genes: TERRA `TrainingGenes` the model is given, None for all genes.
+    default: the run's default list ('auto'), None if it has none.
+    choice: the --training_genes value as TERRA's argument ('auto', None or
+    a path). reason: why no list applies ('' with a list). supported: the
+    TERRA in use has training-gene lists (else infer() is called as before).
+    """
+    genes: object = None
+    default: object = None
+    choice: object = 'auto'
+    reason: str = ''
+    supported: bool = True
+
+    @property
+    def suffix(self) -> str:
+        """Output name suffix (`training_genes_suffix`)."""
+        return training_genes_suffix(self.default, self.genes)
+
+    def expected(self) -> dict:
+        """The restriction as `cached_restriction` reads it from a result."""
+        return {'applied': self.genes is not None,
+                'list_sha256': (self.genes.sha256 if self.genes is not None
+                                else '')}
+
+    def infer_kwargs(self) -> dict:
+        """Keyword arguments of TERRA's infer(): the list (or None: all
+        genes), nothing with a TERRA without training-gene lists."""
+        return {'training_genes': self.genes} if self.supported else {}
+
+    def describe(self, state=None) -> str:
+        state = self.expected() if state is None else state
+        if not state['applied']:
+            return 'all genes'
+        return f"the training-gene list {state['list_sha256'][:12]}"
+
+    def check_cache(self, adata, path) -> None:
+        """
+        Refuse a cached inference result (adata_<epoch>_<dataset>.h5ad)
+        computed with another restriction than this evaluation's, e.g. one
+        written before a training-gene list was added to the run folder.
+        """
+        cached = cached_restriction(adata)
+        if cached != self.expected():
+            raise ValueError(
+                f'{path} was computed with {self.describe(cached)}, but this '
+                f'evaluation uses {self.describe()}. Move the file away to '
+                'recompute it, or pass the --training_genes it was computed '
+                'with.')
+
+    def write_excluded_genes(self, adata, h5ad_path) -> str | None:
+        """
+        The genes the list left out of the evaluation data (TERRA's record in
+        adata.uns) as a TSV (ensembl_id, gene_name, n_cells) next to the
+        h5ad: <h5ad stem>_excluded_genes.tsv. Nothing without a list or
+        without left-out genes. Returns the path written, or None.
+        """
+        record = adata.uns.get(TRAINING_GENES_UNS_KEY)
+        if record is None or not record.get('applied', False):
+            return None
+        genes = [str(gene) for gene in record.get('excluded_genes', [])]
+        if not genes:
+            return None
+        n_cells = [int(n) for n in record.get('excluded_genes_n_cells', [])]
+        path = str(h5ad_path)
+        path = (path[:-len('.h5ad')] if path.endswith('.h5ad')
+                else path) + '_excluded_genes.tsv'
+        pd.DataFrame({'ensembl_id': genes, 'gene_name': [''] * len(genes),
+                      'n_cells': n_cells}).to_csv(path, sep='\t', index=False)
+        return path
+
+    def record(self, adata=None) -> dict:
+        """
+        The restriction for the record of the test set (<ep>_<dataset>_
+        test_set.json): the choice, the list and, with the inference result,
+        TERRA's counts of the genes it left out.
+        """
+        genes = self.genes
+        out = {'choice': ('none' if self.choice is None
+                          else str(self.choice)),
+               'applied': genes is not None,
+               'suffix': self.suffix,
+               'reason': self.reason,
+               'list_path': getattr(genes, 'path', '') if genes else '',
+               'list_sha256': genes.sha256 if genes is not None else '',
+               'list_source': getattr(genes, 'source', '') if genes else '',
+               'n_training_genes': genes.n_genes if genes is not None else 0}
+        uns = (adata.uns.get(TRAINING_GENES_UNS_KEY) if adata is not None
+               else None)
+        if uns is not None:
+            for key in ('stage', 'n_dataset_genes', 'n_excluded_genes',
+                        'n_rows', 'n_read_segments',
+                        'n_read_segments_changed', 'n_read_segments_short',
+                        'mean_genes_per_read_window_before',
+                        'mean_genes_per_read_window_after'):
+                if key in uns:
+                    value = uns[key]
+                    out[key] = (value.item() if hasattr(value, 'item')
+                                else value)
+        return out
+
+
+def resolve_eval_training_genes(value, folder_path, params,
+                                logger) -> EvalTrainingGenes:
+    """
+    The training-gene list of an evaluation of the run folder `folder_path`
+    (its params.yaml as `params`) for a --training_genes value: 'auto' (the
+    run's training_genes.json, written by train() or added with
+    make_training_gene_list.py; runs without one use all genes), 'none' (all
+    genes) or a list file. A choice other than the run's default gives the
+    output names a suffix (`training_genes_suffix`). With a TERRA without
+    training-gene lists, only 'auto' without a list in the run folder and
+    'none' run (as before); anything else is an error.
+    """
+    choice = training_genes_argument(value)
+    resolve = _terra_resolve_training_genes()
+    if resolve is None:
+        if choice is not None and (choice != 'auto' or os.path.exists(
+                os.path.join(folder_path, TRAINING_GENES_FILE))):
+            raise ValueError(
+                f'--training_genes {value}: the TERRA in use '
+                f'({_terra_location()}) has no training-gene lists '
+                '(terra.tokenizers.training_genes): update it, or pass '
+                '--training_genes none (all genes).')
+        logger.info('Training genes: the TERRA in use has no training-gene '
+                    'lists; all genes are used.')
+        return EvalTrainingGenes(choice=choice, supported=False,
+                                 reason='TERRA without training-gene lists')
+    default, _ = resolve('auto', folder_path, params)
+    genes, reason = resolve(choice, folder_path, params)
+    resolved = EvalTrainingGenes(genes=genes, default=default, choice=choice,
+                                 reason=reason)
+    if genes is None:
+        logger.info(f'Training genes: {reason}.')
+    else:
+        logger.info(
+            f'Training genes: {genes.n_genes:,} genes ({genes.source}, '
+            f"'{genes.path}', sha256 {genes.sha256[:12]}); infer() leaves the "
+            'other genes out of the evaluation data.')
+    if resolved.suffix:
+        logger.info(f"Output names get the suffix '{resolved.suffix}' (not "
+                    "the run's default genes).")
+    return resolved

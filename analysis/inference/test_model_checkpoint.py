@@ -39,7 +39,8 @@ from terra.utils.evaluation import clustering_metrics, classification_metrics
 
 from analysis_utils import *
 from eval_utils import (cluster_embedding, clustering_record_name,
-                        prepare_eval_dataset, write_json)
+                        prepare_eval_dataset, resolve_eval_training_genes,
+                        write_json)
 
 
 def layout_mismatches(data_config, recorded):
@@ -245,6 +246,17 @@ def main(args):
     # A layout that does not fit the rows is misread without an error
     check_layout(params['data'], logger)
 
+    # The genes the model is given (--training_genes): by default the run's
+    # training-gene list (training_genes.json in the run folder, written by
+    # train() or added with make_training_gene_list.py); runs without one
+    # use all genes. infer() leaves the other genes out of the rows of the
+    # test set (after the evaluation split selected them). An evaluation
+    # with another choice than the run's default writes its outputs under
+    # the dataset name + '_allgenes' or '_traingenes<sha>'.
+    eval_genes = resolve_eval_training_genes(args.training_genes, folder_path,
+                                             params, logger)
+    dataset_name_suffix = eval_genes.suffix
+
     global layer
     layer = params['meta']['enc_depth']
     ###################
@@ -271,9 +283,12 @@ def main(args):
                       obs_cols,
                       rerun_inference=False,
                       write_to_disk=True):
-        # Load inference results if they exist
-        if os.path.exists(f'{folder_path}/adata_{read_checkpoint.split("-")[1].split(".")[0]}_{dataset_name}.h5ad') and not rerun_inference:
-            adata = sc.read_h5ad(f'{folder_path}/adata_{read_checkpoint.split("-")[1].split(".")[0]}_{dataset_name}.h5ad')
+        adata_file_path = f'{folder_path}/adata_{read_checkpoint.split("-")[1].split(".")[0]}_{dataset_name}.h5ad'
+        # Load inference results if they exist (computed with the same
+        # training-gene restriction)
+        if os.path.exists(adata_file_path) and not rerun_inference:
+            adata = sc.read_h5ad(adata_file_path)
+            eval_genes.check_cache(adata, adata_file_path)
         else:
             # Load data: the rows of the test batches, from the dataset's
             # precomputed evaluation split and lengths list when they exist
@@ -299,12 +314,16 @@ def main(args):
                           masked_tokens=None,
                           agg_excluded_genes=None,
                           cell_gene_ids=[],
-                          neighborhood_gene_ids=[])
-            # Record of the test set: the path taken, the selected cells and
-            # the time of the selection and of infer() (which includes the
-            # cell dataset's lengths)
+                          neighborhood_gene_ids=[],
+                          # The genes it is given (the run's training-gene
+                          # list by default; nothing for an older TERRA)
+                          **eval_genes.infer_kwargs())
+            # Record of the test set: the path taken, the selected cells, the
+            # training genes and the time of the selection and of infer()
+            # (which includes the cell dataset's lengths)
             test_set.update(read_checkpoint=read_checkpoint,
-                            seconds_inference=round(time.time() - t_infer, 1))
+                            seconds_inference=round(time.time() - t_infer, 1),
+                            training_genes=eval_genes.record(adata))
             write_json(f'{folder_path}/{read_checkpoint.split("-")[1].split(".")[0]}_{dataset_name}_test_set.json',
                        test_set)
             logger.info(f"[timing] {dataset_name}: test set of {test_set['n_cells']:,} cells "
@@ -320,7 +339,9 @@ def main(args):
 
         if write_to_disk:
             # Save adata
-            adata.write(f'{folder_path}/adata_{read_checkpoint.split("-")[1].split(".")[0]}_{dataset_name}.h5ad')
+            adata.write(adata_file_path)
+            # The genes the training-gene list left out, next to it
+            eval_genes.write_excluded_genes(adata, adata_file_path)
 
         return adata
 
@@ -484,7 +505,7 @@ def main(args):
             del(params['data']['precomputed_epoch_splits'])
 
         # Set dataset params
-        dataset_name = 'xhs49-1b_1p'
+        dataset_name = 'xhs49-1b_1p' + dataset_name_suffix
         niche_key = 'niche_name'
         latent_leiden_resolution_cell = 1.0
         latent_leiden_resolution_neighborhood = 0.4
@@ -537,7 +558,7 @@ def main(args):
             del(params['data']['precomputed_epoch_splits'])
 
         # Set dataset params
-        dataset_name = 'xhs1000-39b_1p'
+        dataset_name = 'xhs1000-39b_1p' + dataset_name_suffix
         niche_key = 'niche_type'
         batch_key = 'sample'
         latent_leiden_resolution_cell = 1.0
@@ -591,7 +612,7 @@ def main(args):
             del(params['data']['precomputed_epoch_splits'])
 
         # Set dataset params
-        dataset_name = 'xhk1007-41b_1p'
+        dataset_name = 'xhk1007-41b_1p' + dataset_name_suffix
         cell_type_key = 'level_1_cell_type'
         batch_key = 'batch'
         latent_leiden_resolution_cell = 0.75
@@ -645,7 +666,7 @@ def main(args):
             del(params['data']['precomputed_epoch_splits'])
 
         # Set dataset params
-        dataset_name = 'xhb1002-75b_3p'
+        dataset_name = 'xhb1002-75b_3p' + dataset_name_suffix
         cell_type_key = 'leiden_log1pnorm_res-1'
         batch_key = 'batch'
         latent_leiden_resolution_cell = 1.0
@@ -705,7 +726,7 @@ def main(args):
             del(params['data']['precomputed_epoch_splits'])
 
         # Set dataset params
-        dataset_name = 'chl59-8b_1p'
+        dataset_name = 'chl59-8b_1p' + dataset_name_suffix
         niche_key = 'niche'
         batch_key = 'batch'
         latent_leiden_resolution_cell = 1.0
@@ -767,7 +788,7 @@ def main(args):
             del(params['data']['precomputed_epoch_splits'])
 
         # Set dataset params
-        dataset_name = 'chr78-11b_1p'
+        dataset_name = 'chr78-11b_1p' + dataset_name_suffix
         niche_key = 'broad_anatomy'
         batch_key = 'batch'
         latent_leiden_resolution_cell = 1.0
@@ -911,6 +932,17 @@ if __name__ == '__main__':
                              'search that matches within them is unchanged; otherwise the tried '
                              'resolution whose number of clusters is closest to the number of '
                              'labels (the earliest on a tie) is scored, with a warning.')
+    parser.add_argument('--training_genes',
+                        type=str,
+                        default='auto',
+                        help="Genes the model is given: 'auto' (default) the run folder's "
+                             'training_genes.json (runs trained with a training-gene list, or '
+                             'with a list added by make_training_gene_list.py; runs without one '
+                             "use all genes), 'none' all genes, or the path of a list file (e.g. "
+                             "for a released model). infer() leaves the other genes out of the "
+                             'rows of the test set; the genes it left out are written next to the '
+                             "h5ad (<h5ad stem>_excluded_genes.tsv). A choice other than the run's "
+                             "default adds '_allgenes' or '_traingenes<sha>' to the output names.")
     parser.add_argument('--overwrite_tokenized_data_folder_path',
                         type=str,
                         default='/lustre/scratch126/cellgen/lotfollahi/DATASETS/gold/cell-graph-tokenizer/hst_corpus_110m/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_10.dataset',

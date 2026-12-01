@@ -13,6 +13,10 @@
 # Load your environment
 source /nfs/team361/sb75/.venvs/terra/bin/activate
 
+# Genes the model is given: 'auto' (default) the run's training-gene list (training_genes.json in the run folder;
+# runs without one use all genes), 'none' all genes, or a list file (set at submission: TRAINING_GENES=none bsub < ...)
+TRAINING_GENES=${TRAINING_GENES:-auto}
+
 # Run your Python script
 python test_model_checkpoint.py \
     --cohort_name hst_corpus_110m \
@@ -25,4 +29,4 @@ python test_model_checkpoint.py \
     --no-include_xhb1002 \
     --include_chl59 \
     --no-include_chr78 \
-
+    --training_genes "$TRAINING_GENES"
