@@ -1,0 +1,122 @@
+#!/bin/bash
+#BSUB -G team361
+#BSUB -J check_panel_subsampling                                                               # Job name
+#BSUB -o ../../logs/model_training/check_panel_subsampling/check_panel_subsampling_%J.out      # Standard output (the report and RESULT)
+#BSUB -e ../../logs/model_training/check_panel_subsampling/check_panel_subsampling_%J.err      # Standard error (the progress log)
+#BSUB -q normal                                                                                # Queue (CPU only)
+#BSUB -n 16                                                                                    # CPU cores: one per worker process
+#BSUB -M 64G                                                                                   # Memory
+#BSUB -R "select[mem>64G] rusage[mem=64G] span[hosts=1]"                                       # One host
+#BSUB -W 8:00                                                                                  # Walltime (hh:mm)
+
+# Dry run of gene-panel subsampling on the corpus rows (check_panel_subsampling.py),
+# before the GPU job of a run with data.panel_subsample: true: builds the training
+# cell dataset as train() does from the run's model config (CONFIG), reads
+# MAX_ROWS evenly spaced rows of the training split at epochs 0 and 1 and reports
+# the subsampling statistics (overall, per epoch, by panel class), the floor and
+# consistency checks (2,000 spot-check rows against a static drop of the same
+# genes), the CPU time per item without and with the option and the token use of
+# trimmed masks with the sampler keys, then the gates of DESIGN.md section 6.2.
+# The .out file ends with the gates and 'RESULT: PASS' or 'RESULT: FAIL' (exit
+# code 1); the .json next to it holds every number. Expected: under an hour for
+# 200,000 rows (not yet measured on the farm).
+#
+# Settings (bsub passes the environment on):
+#   CONFIG             the run's model config (required), e.g. the one
+#                      make_test_run_configs.py --set data.panel_subsample=true ...
+#                      wrote into the TERRA checkout
+#   BASELINE_S_PER_IT  the baseline run's measured s/it (wandb), for the batch-time
+#                      gate (NOT EVALUATED without it)
+#   MAX_ROWS           rows of the training split read (default 200000; a quick
+#                      run: 5000)
+#   EPOCHS             default "0 1"
+#   S_LENGTHS_LIST     lengths list of the full stored segments of the cells read
+#                      (the 10 x 512 list of the 10 x 256 runs), checked against the
+#                      rows; the keys (c) use the rows' own lengths without it
+#   WORKERS            worker processes (default: the job's cores)
+#   TERRA_REF          TERRA commit to run with: exported with `git archive` from
+#                      TERRA_CHECKOUT to node scratch and put first on PYTHONPATH,
+#                      so the checkout (and any job pending on it) is not touched
+#                      (default origin/review/panel-subsampling; after the merge
+#                      origin/feat/compact-tokenized-data; empty = the venv's TERRA).
+#                      Fetch first on the head node: git -C $TERRA_CHECKOUT fetch origin
+#   TERRA_SRC          instead of TERRA_REF: the src folder of a TERRA export made
+#                      beforehand (git -C $TERRA_CHECKOUT archive <ref> src | tar -x -C <dir>)
+#   TERRA_CHECKOUT     default /nfs/team361/sb75/terra (its scripts/cluster_env.sh
+#                      gives the ${TERRA_*} paths of the config)
+#   VENV               default /nfs/team361/sb75/.venvs/terra
+# Submit from this folder; the logs directory must exist first:
+#   cd /nfs/team361/sb75/terra && git fetch origin && cd /nfs/team361/sb75/terra-reproducibility && git pull && cd analysis/model_training && mkdir -p ../../logs/model_training/check_panel_subsampling && CONFIG=/nfs/team361/sb75/terra/configs/model/hst_corpus_110m/hst_corpus_110m_terra96m_corpus16x512_psub_a.yaml BASELINE_S_PER_IT=<s/it> bsub < check_panel_subsampling.lsf
+
+if [[ -z "${CONFIG:-}" ]]; then
+    echo "ERROR: set CONFIG (the run's model config)." >&2
+    exit 2
+fi
+JOB_ID=${LSB_JOBID:-local}
+MAX_ROWS=${MAX_ROWS:-200000}
+read -ra EPOCH_LIST <<< "${EPOCHS:-0 1}"
+WORKERS=${WORKERS:-${LSB_DJOB_NUMPROC:-16}}
+TERRA_REF=${TERRA_REF-origin/review/panel-subsampling}
+TERRA_SRC=${TERRA_SRC:-}
+TERRA_CHECKOUT=${TERRA_CHECKOUT:-/nfs/team361/sb75/terra}
+VENV=${VENV:-/nfs/team361/sb75/.venvs/terra}
+LOG_DIR="$(pwd)/../../logs/model_training/check_panel_subsampling"
+OPTIONS=()
+[[ -n "${BASELINE_S_PER_IT:-}" ]] && OPTIONS+=(--baseline_s_per_it "$BASELINE_S_PER_IT")
+[[ -n "${S_LENGTHS_LIST:-}" ]] && OPTIONS+=(--s_lengths_list "$S_LENGTHS_LIST")
+
+set -euo pipefail
+
+EXPECTED=""  # the folder 'import terra' must resolve to
+if [[ -n "$TERRA_SRC" ]]; then
+    if [[ ! -f "$TERRA_SRC/terra/__init__.py" ]]; then
+        echo "ERROR: TERRA_SRC='$TERRA_SRC' holds no terra package (give the src folder of a TERRA export)." >&2
+        exit 2
+    fi
+    EXPECTED=$(cd "$TERRA_SRC" && pwd -P)  # canonical path, to compare with Python's below
+    export PYTHONPATH="$EXPECTED${PYTHONPATH:+:$PYTHONPATH}"
+    echo "TERRA from $EXPECTED (TERRA_SRC)"
+elif [[ -n "$TERRA_REF" ]]; then
+    COMMIT=$(git -C "$TERRA_CHECKOUT" rev-parse --verify --quiet "${TERRA_REF}^{commit}") || {
+        echo "ERROR: '$TERRA_REF' is not a commit of $TERRA_CHECKOUT. Run 'git -C $TERRA_CHECKOUT fetch origin' on the head node first." >&2
+        exit 2
+    }
+    WORK=$(mktemp -d "${TMPDIR:-/tmp}/check_panel_subsampling_${JOB_ID}_XXXXXX")
+    WORK=$(cd "$WORK" && pwd -P)  # canonical path, to compare with Python's below
+    trap 'rm -rf "$WORK"' EXIT
+    git -C "$TERRA_CHECKOUT" archive "$COMMIT" src | tar -x -C "$WORK"
+    export PYTHONPATH="$WORK/src${PYTHONPATH:+:$PYTHONPATH}"
+    EXPECTED="$WORK"
+    echo "TERRA commit: $COMMIT ($TERRA_REF), exported to $WORK"
+fi
+
+# The ${TERRA_*} paths of the config; some scripts read unset variables
+set +u
+# shellcheck disable=SC1091
+source "$TERRA_CHECKOUT/scripts/cluster_env.sh"
+# shellcheck disable=SC1091
+source "$VENV/bin/activate"
+set -u
+# Prints reach the logs as they happen; one thread per process (the timing of an
+# item is measured with one thread, as a DataLoader worker runs)
+export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+
+TERRA_FILE=$(python -c "import os, terra; print(os.path.realpath(terra.__file__))")
+echo "TERRA imported from $TERRA_FILE"
+if [[ -n "$EXPECTED" ]]; then
+    case "$TERRA_FILE" in
+        "$EXPECTED"/*) ;;
+        *) echo "ERROR: 'import terra' resolves to $TERRA_FILE, not to the exported TERRA in $EXPECTED (the venv's install takes precedence over PYTHONPATH)." >&2
+           exit 2 ;;
+    esac
+fi
+echo "Config: $CONFIG"
+echo "Host: $(hostname), started $(date -u +%FT%TZ)"
+
+python check_panel_subsampling.py \
+    --config "$CONFIG" \
+    --max_rows "$MAX_ROWS" \
+    --epochs "${EPOCH_LIST[@]}" \
+    --num_workers "$WORKERS" \
+    --output_json "$LOG_DIR/check_panel_subsampling_${JOB_ID}.json" \
+    ${OPTIONS[@]+"${OPTIONS[@]}"}
