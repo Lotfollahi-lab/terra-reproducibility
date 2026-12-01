@@ -1,0 +1,71 @@
+#!/bin/bash
+#BSUB -G team361                                                                       # LSF group
+#BSUB -J kmeans_row_order[1-6]                                                         # Array job: one job per dataset
+#BSUB -o ../../logs/inference/kmeans_row_order/kmeans_row_order_%J_%I.out             # Standard output (%J = job ID, %I = array index)
+#BSUB -e ../../logs/inference/kmeans_row_order/kmeans_row_order_%J_%I.err             # Standard error
+#BSUB -q normal                                                                        # Queue (farm22, CPU)
+#BSUB -n 2                                                                             # CPU cores (k-means on 2 threads, as the evaluation)
+#BSUB -M 32GB                                                                          # Memory
+#BSUB -R "select[mem>32GB] rusage[mem=32GB] span[hosts=1]"                             # One host
+#BSUB -W 12:00                                                                         # Walltime (hh:mm)
+
+# Row-order noise of the k-means scores (kmeans_row_order.py): re-clusters the cached
+# embeddings (adata_<epoch>_<dataset>.h5ad, only read) of one or two run folders with the
+# evaluation's k-means in the stored order, in cell-id order and in PERMUTATIONS seeded
+# random orders, and, for two folders, on their shared cells in the same orders. Array index
+# i (1..6) is dataset i of xhs49, xhs1000, xhk1007, xhb1002, chl59, chr78; a dataset without
+# a cached file in every folder exits with an error. The JSON / CSV results are written next
+# to the h5ad files (OUTPUT_FOLDER: elsewhere).
+# Settings (bsub passes the environment on):
+#   FOLDERS        one or two run folders (names under ARTIFACTS/COHORT_NAME, or paths), e.g.
+#                  "01112025_081731_614_rescore 01112025_081731_614_rescore_newtok"
+#   EPOCH          epoch tag of the cached files (default ep2)
+#   PERMUTATIONS   random orders (default 5), SEED their first seed (default 0)
+#   KMEANS_THREADS default 2 (the evaluation's; reruns give the same clusters)
+#   COHORT_NAME (default hst_corpus_110m), ARTIFACTS (default
+#   /nfs/team361/sb75/terra-reproducibility/artifacts), OUTPUT_FOLDER, VENV
+# The 'stored' scores equal the evaluation's metrics files only on the same software and CPU
+# type (tiger GPU nodes vs farm22 may differ in the last bits of the sums, which can move
+# boundary cells); compare them with the permutations' spread.
+# Submit from this folder (farm22 head node); the logs directory must exist first:
+#   mkdir -p ../../logs/inference/kmeans_row_order
+#   FOLDERS="<run A> <run B>" bsub < kmeans_row_order.lsf
+
+FOLDERS=${FOLDERS:-}
+EPOCH=${EPOCH:-ep2}
+PERMUTATIONS=${PERMUTATIONS:-5}
+SEED=${SEED:-0}
+KMEANS_THREADS=${KMEANS_THREADS:-2}
+COHORT_NAME=${COHORT_NAME:-hst_corpus_110m}
+ARTIFACTS=${ARTIFACTS:-/nfs/team361/sb75/terra-reproducibility/artifacts}
+OUTPUT_FOLDER=${OUTPUT_FOLDER:-}
+VENV=${VENV:-/nfs/team361/sb75/.venvs/terra}
+DATASETS=(xhs49-1b_1p xhs1000-39b_1p xhk1007-41b_1p xhb1002-75b_3p chl59-8b_1p chr78-11b_1p)
+
+if [[ -z "$FOLDERS" ]]; then
+    echo "ERROR: set FOLDERS (one or two run folders)." >&2
+    exit 2
+fi
+idx=$((LSB_JOBINDEX-1))
+if (( idx < 0 || idx >= ${#DATASETS[@]} )); then
+    echo "LSB_JOBINDEX=${LSB_JOBINDEX} out of range" >&2
+    exit 1
+fi
+read -ra FOLDER_LIST <<< "$FOLDERS"
+OPTIONS=()
+[[ -n "$OUTPUT_FOLDER" ]] && OPTIONS+=(--output_folder_path "$OUTPUT_FOLDER")
+
+# shellcheck disable=SC1091
+source "$VENV/bin/activate"
+export PYTHONUNBUFFERED=1
+
+python kmeans_row_order.py \
+    --folders "${FOLDER_LIST[@]}" \
+    --epoch "$EPOCH" \
+    --datasets "${DATASETS[$idx]}" \
+    --permutations "$PERMUTATIONS" \
+    --seed "$SEED" \
+    --kmeans_threads "$KMEANS_THREADS" \
+    --cohort_name "$COHORT_NAME" \
+    --artifacts_folder_path "$ARTIFACTS" \
+    ${OPTIONS[@]+"${OPTIONS[@]}"}
