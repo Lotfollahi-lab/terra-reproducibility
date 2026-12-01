@@ -430,12 +430,13 @@ def test_folder(made, toy):
              '../../logs/inference/test_model_checkpoint && ')
     lines = [line.strip() for line in out.out.splitlines()]
     assert (start + f'COHORT_NAME=toy LOAD_TIMESTAMP={NAME} WRITE_TAG=terra '
-            f'EPOCHS=2 EVAL_FILES=auto TERRA_SRC={terra_src} bsub -J '
+            f'EPOCHS=2 EVAL_FILES=auto CLUSTERING=kmeans TOKENIZED_DATA= '
+            f'TERRA_SRC={terra_src} bsub -J '
             '"test_model_checkpoint_epochs[1-6]" < '
             'test_model_checkpoint_epochs.lsf') in lines
     assert (start + f'COHORT_NAME=toy LOAD_TIMESTAMP={NAME} WRITE_TAG=terra '
             f'EPOCHS=2 CLUSTERING=leiden LEIDEN_MAX_ITERATIONS=100000 '
-            f'TERRA_SRC={terra_src} bsub -J '
+            f'TOKENIZED_DATA= TERRA_SRC={terra_src} bsub -J '
             '"test_model_checkpoint_epochs[1-6]" < '
             'test_model_checkpoint_epochs.lsf') in lines
     assert 'test_model_checkpoint_epochs.lsf reads run folders under' in out.out

@@ -73,7 +73,9 @@ find_eval_inputs) and whether the TERRA in use reads them; the printed
 submit commands then use EVAL_FILES=require, else auto. They run
 test_model_checkpoint_epochs.lsf from this script's terra-reproducibility
 tree, with TERRA_SRC the TERRA the checks imported: k-means (the default
-clustering), and optionally the Leiden search as before its cap.
+clustering), and optionally the Leiden search as before its cap; CLUSTERING
+and an empty TOKENIZED_DATA are set explicitly, so that values exported in
+the shell do not reach the jobs.
 
 Needs PyYAML, torch and a TERRA with init_model_from_config
 (feat/compact-tokenized-data or later; put an export first on PYTHONPATH
@@ -517,13 +519,17 @@ def submit_commands(repo, cohort, name, checkpoints, eval_files, terra_src):
         tail = (f'TERRA_SRC={shlex.quote(terra_src)} bsub -J '
                 f'"test_model_checkpoint_epochs[1-{N_DATASETS * len(epochs)}]"'
                 f' < {LSF}')
+        # CLUSTERING and TOKENIZED_DATA explicit: a value exported in the
+        # shell would otherwise reach the jobs
         commands.append(('k-means, the default clustering', start + ' '.join(
-            settings + [f'EVAL_FILES={eval_files}', tail])))
+            settings + [f'EVAL_FILES={eval_files}', 'CLUSTERING=kmeans',
+                        'TOKENIZED_DATA=', tail])))
         commands.append((
             'optional, once those jobs have finished: the Leiden search as '
             'before its cap, on their cached embeddings', start + ' '.join(
                 settings + ['CLUSTERING=leiden',
-                            f'LEIDEN_MAX_ITERATIONS={LEIDEN_UNCAPPED}', tail])))
+                            f'LEIDEN_MAX_ITERATIONS={LEIDEN_UNCAPPED}',
+                            'TOKENIZED_DATA=', tail])))
     return commands, notes
 
 
