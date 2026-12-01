@@ -523,6 +523,13 @@ REFUSALS = {
         None, "data keys with relative paths: ['raw_data_folder_path']"),
     'missing_corpus': (lambda t, p: ['--terra_data_dir', str(p)], None,
                        'data.tokenized_data_folder_path'),
+    # the labels and spatial data are read from the silver folder after
+    # inference: a missing one is refused before anything is written
+    'missing_silver': (
+        lambda t, p: ['--corpus_config', _config_variant(
+            t, p, lambda d: d.update(
+                raw_data_folder_path='${TERRA_DATA_DIR}/silver/missing'))],
+        None, "data.raw_data_folder_path '"),
     'other_norm_factors': (
         lambda t, p: ['--corpus_config', _config_variant(
             t, p, lambda d: d.update(
@@ -738,6 +745,36 @@ def argparse_namespace():
     return argparse.Namespace(lr=1e-4)
 
 
+@pytest.mark.parametrize('part', ['encoder', 'predictor'])
+def test_checkpoint_parts(toy, tmp_path, capsys, part):
+    """--check_checkpoint compares the checkpoint's encoder and predictor
+    with the model too, not only its target encoder."""
+    checkpoint = _checkpoint(toy)
+    state = dict(checkpoint[part])
+    name = next(n for n in sorted(state) if state[n].ndim >= 1)
+    shape = tuple(state[name].shape)
+    state[name] = torch.zeros((shape[0] + 1,) + shape[1:])
+    checkpoint[part] = state
+    run = _source_variant(toy, tmp_path, checkpoint=checkpoint)
+    argv = _argv(toy) + ['--dry_run', '--check_checkpoint']
+    argv[argv.index('--source') + 1] = run.name
+    try:
+        assert mef.main(argv) == 1
+        err = capsys.readouterr().err
+        assert f'{part} does not fit the model of the new params.yaml' in err
+        assert name.replace('module.', '') in err
+    finally:
+        shutil.rmtree(run)
+
+
+def test_module_table_buffers():
+    """The model comparison covers buffers too (TERRA-96M has none; models
+    with ALiBi slopes or 2-D RoPE frequencies have them)."""
+    table = mef.module_table(torch.nn.BatchNorm1d(3))
+    assert table[('buffer', 'running_mean')] == ((3,), 'torch.float32')
+    assert table[('parameter', 'weight')] == ((3,), 'torch.float32')
+
+
 def test_other_model_checkpoint(toy, tiny, tmp_path, capsys):
     """The checkpoint of another architecture (the tiny TERRA-112M-like
     model) does not fit the model of the params.yaml."""
@@ -757,21 +794,145 @@ def test_other_model_checkpoint(toy, tiny, tmp_path, capsys):
 
 
 def test_training_genes_linked(toy, tmp_path, capsys):
-    """A source run's training-gene list is linked into the folder."""
+    """A source run's training-gene list is linked into the folder, with a
+    warning (a folder made without it gives the model all genes)."""
     run = _source_variant(toy, tmp_path)
     (run / 'training_genes.json').write_text('{"genes": []}\n')
     argv = _argv(toy)
     argv[argv.index('--source') + 1] = run.name
     try:
         assert mef.main(argv) == 0
+        out = capsys.readouterr().out
         target = toy['artifacts'] / 'toy' / NAME
         link = target / 'training_genes.json'
         assert os.readlink(link) == os.path.realpath(run / 'training_genes.json')
         record = json.loads((target / mef.RECORD_FILE).read_text())
         assert record['source']['training_genes'] == os.readlink(link)
+        assert ('WARNING: the source run has a training-gene list, which the '
+                'folder links (training_genes.json -> '
+                f"{os.readlink(link)})") in out
+        assert (f'Wrote {target}: params.yaml, eval_folder.json and links '
+                f'{CKPT}, training_genes.json') in out
     finally:
         shutil.rmtree(run)
         _cleanup(toy)
+    # Without a list: no warning, only the checkpoint is linked
+    try:
+        assert mef.main(_argv(toy)) == 0
+        out = capsys.readouterr().out
+        assert 'training-gene list' not in out
+        assert [line for line in out.splitlines()
+                if line.startswith('Wrote ')] == [
+            f"Wrote {toy['artifacts'] / 'toy' / NAME}: params.yaml, "
+            f'eval_folder.json and links {CKPT}']
+    finally:
+        _cleanup(toy)
+
+
+def test_two_checkpoints(toy, tmp_path, capsys):
+    """Two checkpoints: each is linked to its real file (a symbolic link in
+    the source folder is followed), read_checkpoint is the first one given,
+    and the submit lines evaluate both epochs (6 array jobs each)."""
+    run = _source_variant(toy, tmp_path)
+    (run / CKPT).unlink()
+    (run / CKPT).symlink_to(toy['run'] / CKPT)
+    shutil.copy(toy['run'] / CKPT, run / 'terra-ep0.pth.tar')
+    argv = _argv(toy) + ['--checkpoint', CKPT]
+    argv[argv.index('--source') + 1] = run.name
+    argv[argv.index('--checkpoint') + 1] = 'terra-ep0.pth.tar'
+    target = toy['artifacts'] / 'toy' / NAME
+    try:
+        assert mef.main(argv) == 0
+        out = capsys.readouterr().out
+        assert os.readlink(target / CKPT) == os.path.realpath(toy['run'] / CKPT)
+        assert os.readlink(target / 'terra-ep0.pth.tar') == os.path.realpath(
+            run / 'terra-ep0.pth.tar')
+        params = yaml.safe_load((target / 'params.yaml').read_text())
+        assert toy['source']['state']['read_checkpoint'] == CKPT
+        assert params['state']['read_checkpoint'] == 'terra-ep0.pth.tar'
+        record = json.loads((target / mef.RECORD_FILE).read_text())
+        assert [(e['name'], e['source_path'], e['link_target'])
+                for e in record['source']['checkpoints']] == [
+            ('terra-ep0.pth.tar', str(run / 'terra-ep0.pth.tar'),
+             os.path.realpath(run / 'terra-ep0.pth.tar')),
+            (CKPT, str(run / CKPT), os.path.realpath(toy['run'] / CKPT))]
+        submit = [line.strip() for line in out.splitlines()
+                  if 'bsub -J' in line]
+        assert len(submit) == 2
+        for line in submit:
+            assert "EPOCHS='0 2'" in line
+            assert '"test_model_checkpoint_epochs[1-12]"' in line
+    finally:
+        shutil.rmtree(run)
+        _cleanup(toy)
+
+
+def test_source_with_variables(toy, tmp_path, capsys):
+    """A source params.yaml with ${TERRA_DATA_DIR} paths: they are expanded
+    before its token dictionary is compared."""
+    run = _source_variant(toy, tmp_path, lambda p: p['data'].update(
+        token_dict_folder_path='${TERRA_DATA_DIR}/tokenizer/'
+                               'token_dictionary.pkl'))
+    argv = _argv(toy) + ['--dry_run']
+    argv[argv.index('--source') + 1] = run.name
+    try:
+        code = mef.main(argv)
+        assert code == 0, capsys.readouterr().err
+    finally:
+        shutil.rmtree(run)
+
+
+def test_target_refusals(toy, tmp_path, capsys):
+    """The target: a symbolic link (dangling, or to an empty folder), a
+    folder of a missing cohort and the source folder itself are refused,
+    with nothing written."""
+    target = toy['artifacts'] / 'toy' / NAME
+    _cleanup(toy)
+    empty = tmp_path / 'empty'
+    empty.mkdir()
+    for link_to in (tmp_path / 'nowhere', empty):
+        target.symlink_to(link_to)
+        try:
+            assert mef.main(_argv(toy)) == 1
+            err = capsys.readouterr().err
+            assert f"'{target}' is a symbolic link: use a new --name." in err
+            assert 'Nothing written.' in err
+            assert not list(empty.iterdir())
+            assert not list(target.parent.glob(f'.{NAME}.tmp-*'))
+        finally:
+            target.unlink()
+    # A missing cohort folder (the source given as a path)
+    argv = _argv(toy)
+    argv[argv.index('--source') + 1] = str(toy['run'])
+    argv[argv.index('--cohort_name') + 1] = 'missing_cohort'
+    assert mef.main(argv) == 1
+    err = capsys.readouterr().err
+    assert (f"the cohort folder '{toy['artifacts'] / 'missing_cohort'}' does "
+            'not exist') in err
+    assert not (toy['artifacts'] / 'missing_cohort').exists()
+    # The source folder itself (defensive: a source holds params.yaml, so
+    # from the command line the 'not empty' refusal comes first)
+    assert mef.check_target(empty, empty) == (
+        f"'{empty}' is or holds the source folder '{empty}'.")
+    argv = _argv(toy, 'run_released')
+    assert mef.main(argv) == 1
+    assert 'exists and is not empty (params.yaml' in capsys.readouterr().err
+
+
+def test_write_folder_rechecks(toy):
+    """The target is checked again right before the rename: a folder that
+    was filled meanwhile is refused, and the temporary folder is removed."""
+    target = toy['artifacts'] / 'toy' / 'run_recheck'
+    target.mkdir()
+    (target / 'notes.txt').write_text('meanwhile\n')
+    try:
+        with pytest.raises(mef.Refused, match='exists and is not empty'):
+            mef.write_folder(target, toy['run'], {'data': {}}, '# header\n',
+                             {}, {})
+        assert sorted(p.name for p in target.iterdir()) == ['notes.txt']
+        assert not list(target.parent.glob('.run_recheck.tmp-*'))
+    finally:
+        shutil.rmtree(target)
 
 
 # ------------------------------------------------ the evaluation files

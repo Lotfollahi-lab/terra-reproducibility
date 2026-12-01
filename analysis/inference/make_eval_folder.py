@@ -773,6 +773,15 @@ def run(args, argv):
     print(f'Evaluation files (the TERRA in use reads them: {terra_reads}):')
     for dataset, text in eval_files.items():
         print(f'  {dataset}: {text}')
+    if eval_utils.TRAINING_GENES_FILE in links:
+        print(f'WARNING: the source run has a training-gene list, which the '
+              f'folder links ({eval_utils.TRAINING_GENES_FILE} -> '
+              f'{links[eval_utils.TRAINING_GENES_FILE]}): with '
+              'TRAINING_GENES=auto (the default of the evaluation jobs) the '
+              'model gets only those genes, while a folder without the list '
+              "(e.g. one made with 'cp params.yaml' and a checkpoint link) "
+              'gives it all genes. Evaluate folders that are compared with '
+              'the same TRAINING_GENES.')
     if args.dry_run:
         print(f'Dry run: nothing written to {target}.')
         return 0
