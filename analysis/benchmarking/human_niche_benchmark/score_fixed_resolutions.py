@@ -25,10 +25,10 @@ import pandas as pd
 import scanpy as sc
 
 sys.path.append(str(Path(__file__).parent))
-from bench_utils import FINAL_OUTPUT_FOLDER_PATH, METHODS, NOT_APPLICABLE  # noqa: E402
+from bench_utils import ALL_DATASETS, FINAL_OUTPUT_FOLDER_PATH, METHODS, NOT_APPLICABLE  # noqa: E402
 import scoring  # noqa: E402
 
-DATASETS = ['xhs1000-39b_1p', 'xhs49-1b_1p', 'chr78-11b_1p', 'chl59-8b_1p']   # main figure datasets
+DATASETS = ALL_DATASETS   # every registered dataset (bench_utils.DATASETS)
 RESOLUTIONS = [round(0.1 * k, 1) for k in range(1, 11)]
 RESULTS = Path(FINAL_OUTPUT_FOLDER_PATH)
 

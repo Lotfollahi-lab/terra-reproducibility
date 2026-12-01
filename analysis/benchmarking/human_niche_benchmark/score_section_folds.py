@@ -41,11 +41,11 @@ from anndata.io import read_elem
 from sklearn.decomposition import PCA
 
 sys.path.append(str(Path(__file__).parent))
-from bench_utils import (FINAL_OUTPUT_FOLDER_PATH, METHODS, N_NEIGHS, NOT_APPLICABLE,  # noqa: E402
+from bench_utils import (MULTI_SECTION_DATASETS, FINAL_OUTPUT_FOLDER_PATH, METHODS, N_NEIGHS, NOT_APPLICABLE,  # noqa: E402
                          SECTION_KEY, MIN_CELLS_PER_NICHE, load_benchmark_dataset)
 import scoring  # noqa: E402
 
-DATASETS = ['xhs1000-39b_1p', 'chr78-11b_1p', 'chl59-8b_1p']   # main datasets with > 1 section
+DATASETS = MULTI_SECTION_DATASETS   # every registered dataset with > 1 section
 REFIT = ['neigh_expr_pca', 'banksy']
 EXCLUDED = ['cellcharter', 'nichecompass']                       # section covariate; not run here
 N_PCS = 20

@@ -125,8 +125,53 @@ DATASETS = {
         drop_unlabeled=True,
         coord_scale=1.0,
         spot_size=20),
+    'vhl3002-1b_1p': dict(
+        label='Visium HD lung (LUAD, segmented cells)',
+        # Built by analysis/data_preparation/process_visium_hd_luad.py (one
+        # section; cells = segmented objects, counts summed over their 2-um
+        # bins and rounded; coordinates in um; niche = pathologist region).
+        silver_folder='/nfs/team361/me13/DATASETS/silver',
+        file_patterns=['adata_batch0.h5ad'],
+        niche_key='niche',
+        drop_unlabeled=True,
+        coord_scale=1.0,
+        spot_size=10),
+    'xhb3005-7b_1p': dict(
+        label='Xenium breast (CAMEO)',
+        # Built from theislab/CAMEO-Breast by
+        # analysis/data_preparation/process_cameo_lung.py (7 samples; niche =
+        # pathologist label of the 224-px patches containing the cell).
+        silver_folder='/nfs/team361/me13/DATASETS/silver',
+        file_patterns=[f'adata_batch{k}.h5ad' for k in range(7)],
+        niche_key='niche',
+        drop_unlabeled=True,
+        coord_scale=1.0,
+        spot_size=20),
+    'vht3006-22b_1p': dict(
+        label='Visium thymus (CAMEO)',
+        # Built from theislab/CAMEO-Thymus and the original Visium objects
+        # (Yayon et al. 2024) by analysis/data_preparation/process_cameo_thymus.py
+        # (22 samples; all in-tissue spots, whole transcriptome; coordinates in
+        # um; niche = cortico-medullary axis region).
+        silver_folder='/nfs/team361/me13/DATASETS/silver',
+        file_patterns=[f'adata_batch{k}.h5ad' for k in range(22)],
+        niche_key='niche',
+        drop_unlabeled=True,
+        coord_scale=1.0,
+        spot_size=55,
+        # Visium spots hold several cells, so there is no cell-type label per spot. The cell-type composition
+        # baseline uses the per-spot cell-type abundances of the original objects instead (obs columns
+        # 'B-memory' ... 'pDC'; adult samples 63 types, fetal samples 79, the 56 shared types are used), matched
+        # on obs['barcode'] and normalised to fractions per spot.
+        cell_type_levels=dict(fine='abundance'),
+        cell_type_abundance=dict(
+            source_folder='/lustre/scratch126/cellgen/lotfollahi/me13/DATASETS/bronze/thymus_yayon',
+            first_column='B-memory', last_column='pDC')),
 }
 DATASET_LABELS = {name: cfg['label'] for name, cfg in DATASETS.items()}
+# Every registered dataset, and those with more than one section (section k-fold analyses)
+ALL_DATASETS = list(DATASETS)
+MULTI_SECTION_DATASETS = [name for name, cfg in DATASETS.items() if len(cfg['file_patterns']) > 1]
 # Datasets of the main figure (plot_results.py); the others get their own
 # figures (plot_results.py --dataset).
 MAIN_DATASETS = ['xhs1000-39b_1p', 'xhs49-1b_1p', 'chr78-11b_1p', 'chl59-8b_1p']
@@ -158,6 +203,22 @@ METHODS = {
                                                'neigh. avg.)', color='#82a59d',
                                          note='no-neighbour model, cell_emb averaged over '
                                               '10 spatial neighbours'),
+    'terra_ssl': dict(label='TERRA SSL fine-tuned, repo recipe (EMA enc.)', color='#a8d5c6',
+                      note='self-supervised (no labels) LoRA fine-tuning on the dataset (run_terra_ssl.py); '
+                           'EMA target encoder, collapses with this recipe'),
+    'terra_ssl_context': dict(label='TERRA SSL fine-tuned, repo recipe (context enc.)', color='#1f6f5c',
+                              note='same fine-tuning, embedded with the context encoder (LoRA merged)'),
+    # SSL fine-tuning with the non-collapsing recipes of the eczema sweep (run_terra_ssl.py --recipe a16 / lr1e-4);
+    # fine-tuned on all cells of the dataset without labels (transductive, as the baselines trained on the dataset)
+    'terra_ssl_a16': dict(label='TERRA SSL fine-tuned', color='#2f9e7e',
+                          note='self-supervised LoRA fine-tuning on the dataset (lr 1e-3, LoRA alpha 16, EMA 0.996); '
+                               'EMA target encoder'),
+    'terra_ssl_a16_context': dict(label='TERRA SSL fine-tuned (context enc.)', color='#16584a',
+                                  note='same fine-tuning (alpha 16), embedded with the context encoder'),
+    'terra_ssl_lr1e-4': dict(label='TERRA SSL fine-tuned (lr 1e-4)', color='#5fb89c',
+                             note='fallback recipe (lr 1e-4, LoRA alpha 256, EMA 0.996); EMA target encoder'),
+    'terra_ssl_lr1e-4_context': dict(label='TERRA SSL fine-tuned (lr 1e-4, context enc.)', color='#3f7f6e',
+                                     note='fallback recipe, embedded with the context encoder'),
     'neigh_expr_pca': dict(label='Neigh. Expr. PCA', color='#f4a6a6', note=''),
     # Left out of the figures (results kept on disk): scVI latent averaged over 10
     # spatial neighbours ('scvi_nbavg'), TERRA-96M cell embedding with and without
@@ -190,6 +251,11 @@ NOT_APPLICABLE = {
     ('nicheformer_rerun', 'chr78-11b_1p'): 'ISS not supported by Nicheformer',
     # Visium HD: no technology token and no technology mean in Nicheformer.
     ('nicheformer_rerun', 'vhb3003-3b_1p'): 'Visium HD not supported by Nicheformer',
+    ('nicheformer_rerun', 'vhl3002-1b_1p'): 'Visium HD not supported by Nicheformer',
+    # Visium spots (several cells each): Nicheformer is a single-cell model; its released technology means cover
+    # only MERFISH, Xenium, CosMx, ISS and dissociated data, and the 'visium' assay token (9) is the same id the
+    # Xenium tokenization notebooks use for Xenium.
+    ('nicheformer_rerun', 'vht3006-22b_1p'): 'Visium (spots) not supported by Nicheformer',
 }
 
 

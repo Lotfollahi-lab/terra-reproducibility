@@ -13,4 +13,4 @@
 source /nfs/team361/sb75/.venvs/terra/bin/activate
 
 # Run the Python script (unbuffered so that progress shows up in the log)
-python -u process_cameo_lung.py
+python -u process_cameo_lung.py ${EXTRA_ARGS:-}

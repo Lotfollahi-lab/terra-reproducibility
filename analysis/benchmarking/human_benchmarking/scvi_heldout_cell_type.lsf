@@ -1,0 +1,20 @@
+#!/bin/bash
+# Held-out scVI for the eczema cell-type comparison (scvi_heldout_cell_type.py), CPU, one job per fold. Submit from
+# this folder:
+#   bsub < scvi_heldout_cell_type.lsf
+#
+#BSUB -G team361
+#BSUB -J scvi_heldout_ct[1-3]                                               # Job name (folds 1-3)
+#BSUB -q normal                                                             # Queue name
+#BSUB -n 8                                                                  # CPU cores
+#BSUB -M 32GB                                                               # Memory
+#BSUB -R "select[mem>32GB] rusage[mem=32GB] span[hosts=1]"                  # 32GB RAM on one host
+#BSUB -W 12:00                                                              # Walltime (hh:mm)
+#BSUB -o ../../../artifacts/benchmarking/human_cell_type/logs/scvi_heldout_cell_type_%J_%I.out
+#BSUB -e ../../../artifacts/benchmarking/human_cell_type/logs/scvi_heldout_cell_type_%J_%I.err
+set -euo pipefail
+PYTHON=/nfs/team361/sb75/.venvs/cellcharter/bin/python   # environment of scvi_cell_type_benchmarking.py
+export NUMBA_CPU_NAME=generic
+export OMP_NUM_THREADS=${LSB_DJOB_NUMPROC:-8}
+echo "Host: $(hostname) | Job: $LSB_JOBID[$LSB_JOBINDEX]"
+"$PYTHON" scvi_heldout_cell_type.py --fold "$LSB_JOBINDEX"

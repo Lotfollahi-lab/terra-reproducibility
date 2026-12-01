@@ -109,7 +109,8 @@ def main(args):
     print(adata)
 
     n_sections = adata.obs[SECTION_KEY].nunique()
-    params = dict(PARAMS, n_epochs=args.n_epochs or PARAMS['n_epochs'])
+    params = dict(PARAMS, n_epochs=args.n_epochs or PARAMS['n_epochs'],
+                  edge_batch_size=args.edge_batch_size or PARAMS['edge_batch_size'])
 
     with Timer() as t_embed:
         gp_dict, n_omnipath_dropped = build_gene_programs()
@@ -186,4 +187,7 @@ if __name__ == '__main__':
                         help='Random subset of cells (smoke tests only).')
     parser.add_argument('--n_epochs', type=int, default=None,
                         help='Override n_epochs (smoke tests only).')
+    parser.add_argument('--edge_batch_size', type=int, default=None,
+                        help='Override edge_batch_size (default 4096); smaller values reduce GPU memory for '
+                             'whole-transcriptome data (recorded in the run info).')
     main(parser.parse_args())

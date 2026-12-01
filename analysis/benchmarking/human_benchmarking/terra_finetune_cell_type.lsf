@@ -1,0 +1,25 @@
+#!/bin/bash
+# Fine-tuned TERRA for the cell-type benchmark (terra_finetune_cell_type.py), GPU on tiger. Submit from this folder:
+#   export LSB_DEFAULT_USERGROUP=s10396
+#   STEP=prepare bsub -J terra_ft_ct_prepare < terra_finetune_cell_type.lsf
+#   STEP=fold bsub -J 'terra_ft_ct_fold[1-6]' < terra_finetune_cell_type.lsf     # 1-3 spatial, 4-6 cell context
+# Batch size 500 runs under bf16 autocast (finetune_args) to fit any GPU of the queue; jobs used < 6 GB host RAM.
+# STEP=check (context check on 300 cells) also runs on CPU: bsub -q normal -G team361 ... without -gpu.
+#
+#BSUB -q inference                                                          # Queue name
+#BSUB -G s10396                                                             # Group
+#BSUB -n 4                                                                  # CPU cores (data loader workers)
+#BSUB -M 32GB                                                               # Memory
+#BSUB -R "select[mem>32GB] rusage[mem=32GB] span[hosts=1]"                  # 32GB RAM on one host
+#BSUB -gpu "num=1:mode=exclusive_process"                                   # 1 GPU (any)
+#BSUB -W 12:00                                                              # Walltime (hh:mm)
+#BSUB -o ../../../artifacts/benchmarking/human_cell_type/logs/terra_finetune_cell_type_%J_%I.out
+#BSUB -e ../../../artifacts/benchmarking/human_cell_type/logs/terra_finetune_cell_type_%J_%I.err
+set -euo pipefail
+: "${STEP:?Set STEP=prepare, check or fold}"
+PYTHON=/nfs/team361/sb75/.venvs/terra/bin/python
+export NUMBA_CPU_NAME=generic
+export OMP_NUM_THREADS=${LSB_DJOB_NUMPROC:-8}
+echo "Host: $(hostname) | Job: $LSB_JOBID[$LSB_JOBINDEX] | Step: $STEP"
+nvidia-smi --query-gpu=name,memory.total --format=csv 2>/dev/null || echo 'No GPU'
+"$PYTHON" terra_finetune_cell_type.py --step "$STEP"   # fold: fold and context from LSB_JOBINDEX (1-6)

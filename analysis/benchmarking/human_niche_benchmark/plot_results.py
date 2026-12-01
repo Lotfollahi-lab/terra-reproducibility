@@ -49,7 +49,8 @@ from bench_utils import DATASET_LABELS, MAIN_DATASETS, METHODS  # noqa: E402
 
 UNMATCHED = '#c3c2b7'
 # TERRA variants of the ablation figure; the model-comparison figure has TERRA and every other method
-ABLATION = ['terra', 'terra_hvg', 'terra_112m', 'terra_random', 'terra_noneigh', 'terra_noneigh_cell_emb_nbavg']
+ABLATION = ['terra', 'terra_hvg', 'terra_112m', 'terra_random', 'terra_noneigh', 'terra_noneigh_cell_emb_nbavg',
+            'terra_ssl', 'terra_ssl_context', 'terra_ssl_a16_context', 'terra_ssl_lr1e-4', 'terra_ssl_lr1e-4_context']
 # Datasets of the split figures (no ISS reproductive tract)
 SPLIT_DATASETS = ['xhs1000-39b_1p', 'xhs49-1b_1p', 'chl59-8b_1p']
 

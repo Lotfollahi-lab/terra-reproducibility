@@ -69,6 +69,40 @@ def cell_type_labels(adata, dataset, level):
     return key, labels.values
 
 
+def cell_type_abundances(adata, dataset):
+    """Per-spot cell-type fractions for spot data (DATASETS[...]['cell_type_abundance']).
+
+    Reads the abundance columns (first_column ... last_column, in source order) of each sample's source object and
+    matches the benchmark spots on obs['barcode']. Samples deconvolved with different references (thymus: adult
+    samples 63 types, fetal samples 79 types) are restricted to the cell types shared by all samples, so that the
+    reference itself does not separate the spots. Every spot is then normalised to fractions summing to 1.
+    """
+    cfg = DATASETS[dataset]['cell_type_abundance']
+    tables = {}
+    for sample in pd.unique(adata.obs['sample'].astype(str)):
+        source = ad.read_h5ad(Path(cfg['source_folder']) / f'{sample}.h5ad', backed='r')
+        cols = list(source.obs.columns)
+        sample_types = cols[cols.index(cfg['first_column']):cols.index(cfg['last_column']) + 1]
+        values = source.obs[sample_types].astype(np.float32)
+        source.file.close()
+        barcodes = adata.obs.loc[adata.obs['sample'].astype(str) == sample, 'barcode'].astype(str)
+        values = values.reindex(barcodes.values)
+        if values.isna().any().any():
+            raise ValueError(f'{sample}: {values.isna().any(axis=1).sum()} spots not found in the source object.')
+        values.index = barcodes.index
+        tables[sample] = values
+    first = next(iter(tables.values()))
+    types = [t for t in first.columns if all(t in v.columns for v in tables.values())]
+    for sample, values in tables.items():
+        dropped = values.drop(columns=types).to_numpy().sum() / values.to_numpy().sum()
+        print(f'{sample}: {values.shape[1]} types, {len(types)} shared; abundance in non-shared types {dropped:.1%}')
+    abundance = pd.concat([v[types] for v in tables.values()]).loc[adata.obs_names].to_numpy()
+    total = abundance.sum(1, keepdims=True)
+    if (total <= 0).any():
+        raise ValueError(f'{int((total <= 0).sum())} spots with zero total abundance.')
+    return types, abundance / total
+
+
 def main(args):
     method = EMB_KEY if args.level == 'fine' else f'{EMB_KEY}_{args.level}'
     if args.clustering != 'leiden':
@@ -78,10 +112,18 @@ def main(args):
     adata.uns['benchmark']['dataset_name'] = dataset
     print(adata)
 
-    key, labels = cell_type_labels(adata, args.dataset, args.level)
-    types = sorted(set(labels))
-    print(f'Cell types ({key}, level {args.level}): {len(types)}; '
-          f'unlabelled cells: {np.mean(labels == UNLABELLED):.1%}')
+    soft = 'cell_type_abundance' in DATASETS[args.dataset]
+    if soft:
+        # Spot data: cell-type fractions per spot instead of one label per cell.
+        key = 'abundance'
+        types, fractions = cell_type_abundances(adata, args.dataset)
+        labels = np.array([types[i] for i in fractions.argmax(1)])   # dominant type, for reference only
+        print(f'Cell types (per-spot abundances, normalised to fractions): {len(types)}')
+    else:
+        key, labels = cell_type_labels(adata, args.dataset, args.level)
+        types = sorted(set(labels))
+        print(f'Cell types ({key}, level {args.level}): {len(types)}; '
+              f'unlabelled cells: {np.mean(labels == UNLABELLED):.1%}')
 
     with Timer() as t_embed:
         sq.gr.spatial_neighbors(adata, library_key=SECTION_KEY,
@@ -89,11 +131,14 @@ def main(args):
                                 n_neighs=N_NEIGHS, set_diag=True)
         W = (adata.obsp['spatial_connectivities'] > 0).astype(np.float32)
         W = sp.diags(1 / np.asarray(W.sum(1)).ravel()) @ W
-        codes = pd.Categorical(labels, categories=types).codes
-        one_hot = sp.csr_matrix((np.ones(len(codes), dtype=np.float32),
-                                 (np.arange(len(codes)), codes)),
-                                shape=(len(codes), len(types)))
-        adata.obsm[EMB_KEY] = np.asarray((W @ one_hot).todense(), dtype=np.float32)
+        if soft:
+            adata.obsm[EMB_KEY] = np.asarray(W @ fractions, dtype=np.float32)
+        else:
+            codes = pd.Categorical(labels, categories=types).codes
+            one_hot = sp.csr_matrix((np.ones(len(codes), dtype=np.float32),
+                                     (np.arange(len(codes)), codes)),
+                                    shape=(len(codes), len(types)))
+            adata.obsm[EMB_KEY] = np.asarray((W @ one_hot).todense(), dtype=np.float32)
         adata.obs['cell_type_label'] = pd.Categorical(labels)
         adata.obsp = {}
 
@@ -101,10 +146,11 @@ def main(args):
         clustering=args.clustering,
         embedding_seconds=t_embed.seconds,
         n_cell_types=len(types), cell_types=types,
-        frac_unlabelled=float(np.mean(labels == UNLABELLED)),
+        frac_unlabelled=0.0 if soft else float(np.mean(labels == UNLABELLED)),
         params=dict(cell_type_key=key, level=args.level, n_neighs=N_NEIGHS,
                     self_loop=True, per_section=True,
-                    source=DATASETS[args.dataset].get('cell_type_source', 'silver'),
+                    source=(DATASETS[args.dataset]['cell_type_abundance']['source_folder'] if soft
+                            else DATASETS[args.dataset].get('cell_type_source', 'silver')),
                     integration='none')))
 
 

@@ -1,0 +1,19 @@
+#!/bin/bash
+# Per-section cell-type scores (score_cell_type_sections.py), CPU. Submit from this folder:
+#   bsub < score_cell_type_sections.lsf
+#
+#BSUB -G team361
+#BSUB -J score_cell_type_sections                                           # Job name
+#BSUB -q normal                                                             # Queue name
+#BSUB -n 16                                                                 # CPU cores (one (method, section) per process)
+#BSUB -M 64GB                                                               # Memory
+#BSUB -R "select[mem>64GB] rusage[mem=64GB] span[hosts=1]"                  # 64GB RAM on one host
+#BSUB -W 12:00                                                              # Walltime (hh:mm)
+#BSUB -o ../../../artifacts/benchmarking/human_cell_type/logs/score_cell_type_sections_%J.out
+#BSUB -e ../../../artifacts/benchmarking/human_cell_type/logs/score_cell_type_sections_%J.err
+set -euo pipefail
+PYTHON=/nfs/team361/sb75/.venvs/cellcharter/bin/python   # environment of scvi_cell_type_benchmarking.py
+export NUMBA_CPU_NAME=generic
+export OMP_NUM_THREADS=1   # parallel over (method, section) pairs instead
+echo "Host: $(hostname) | Job: $LSB_JOBID"
+"$PYTHON" score_cell_type_sections.py ${EXTRA_ARGS:-}   # EXTRA_ARGS=--reuse: only new (method, section) pairs

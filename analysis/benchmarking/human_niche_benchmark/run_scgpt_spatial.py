@@ -4,7 +4,9 @@ The embedding step of human_benchmarking/scgpt-spatial_benchmarking.ipynb as a
 script, so that it runs on any benchmark dataset: checkpoint
 ``scGPT_spatial_v1``, ``scgpt_spatial.tasks.embed_data`` on the dense raw
 counts with gene symbols as ``feature_name``, batch size 64. The embedding is
-per cell; there is no spatial context.
+per cell; there is no spatial context. Cells without counts in scGPT's gene
+vocabulary cannot be embedded (scGPT-spatial's binning fails on them); they get
+an all-zero embedding and are counted in run_info (n_cells_without_vocab_counts).
 
 Environment: the scgpt-spatial venv does not import scgpt_spatial (its
 flash-attn 1.0.4 is built for CUDA 11, its torch for CUDA 12); the scgpt venv
@@ -15,6 +17,7 @@ Writes the embedding only; job_wrapper.sh then clusters and scores it with
 score.py. Run on a GPU (run_method.lsf, PYTHON_ENV=PYTHON_SCGPT_SPATIAL).
 """
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -39,13 +42,19 @@ def main(args):
     adata.uns['benchmark']['dataset_name'] = dataset
     print(adata)
 
+    vocab = set(json.load(open(f'{MODEL_FOLDER_PATH}/vocab.json')))
+    in_vocab = adata.var_names.astype(str).isin(vocab)
+    has_counts = np.asarray((adata.X[:, in_vocab] > 0).sum(1)).ravel() > 0
+    print(f'{in_vocab.sum()} of {adata.n_vars} genes in the scGPT vocabulary; '
+          f'{(~has_counts).sum()} cells without counts in them (zero embedding).', flush=True)
+
     with Timer() as t_embed:
         # Cells are embedded independently, so sections are embedded one at a
         # time (the dense count matrix of a whole Visium HD dataset does not
         # fit in memory)
         parts = []
         for section in adata.obs[SECTION_KEY].cat.categories:
-            mask = (adata.obs[SECTION_KEY] == section).values
+            mask = (adata.obs[SECTION_KEY] == section).values & has_counts
             adata_in = adata[mask].copy()
             adata_in.var[GENE_COL] = adata_in.var_names.astype(str)
             if sp.issparse(adata_in.X):
@@ -66,7 +75,8 @@ def main(args):
     save_embedding(adata, args.method, EMB_KEY, dict(
         embedding_seconds=t_embed.seconds,
         params=dict(model_folder=MODEL_FOLDER_PATH, gene_col=GENE_COL, batch_size=args.batch_size,
-                    spatial_context='none', integration='none')))
+                    spatial_context='none', integration='none'),
+        n_cells_without_vocab_counts=int((~has_counts).sum())))
 
 
 if __name__ == '__main__':

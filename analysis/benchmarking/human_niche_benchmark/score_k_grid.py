@@ -4,13 +4,11 @@ Instead of matching each method to the ground-truth niche number (scoring.py), e
 cluster numbers, and NMI/ARI are averaged over the grid. Same steps as scoring.cluster_and_score otherwise: 15-NN
 graph on the method's embedding (run_info emb_key), Leiden (igraph, 2 iterations, seed 0), global NMI/ARI.
 
-Resolution search per k, with the rules of scoring.scan_resolutions:
-1. one upward scan on the 0.01 grid until the cluster count has been above max(k) for SCAN_PATIENCE consecutive
-   steps (or SCAN_MAX_RES);
-2. for every k without an exact hit, the first interval where the count crosses k is refined on a 0.001 grid; if the
-   lowest grid resolution already overshoots k, resolutions down to 1e-6 are tried;
-3. per k, the lowest resolution giving exactly k clusters is selected; if k is never reached, the run with the
-   closest cluster number (lowest resolution on ties) is used and flagged ``matched = False``.
+Resolution search: scoring.scan_resolutions with the list of k values (one upward scan on the 0.01 grid until the
+cluster count has been above max(k) for SCAN_PATIENCE consecutive steps; for every k without an exact hit, the first
+crossing refined on a 0.001 grid, or resolutions down to 1e-6 if the lowest grid resolution overshoots k). Per k, the
+lowest resolution giving exactly k clusters is selected (select()); if k is never reached, the run with the closest
+cluster number (lowest resolution on ties) is used and flagged ``matched = False``.
 Methods clustered with k-means in the main protocol (cell-type composition) use k-means at each k (seed 0).
 
 Writes ``<FINAL_OUTPUT_FOLDER_PATH>/<method>/<dataset>_<method>_k_grid_scores.csv`` (one row per k) and
@@ -22,8 +20,6 @@ Writes ``<FINAL_OUTPUT_FOLDER_PATH>/<method>/<dataset>_<method>_k_grid_scores.cs
 """
 import argparse
 import json
-import multiprocessing as mp
-import os
 import sys
 from pathlib import Path
 
@@ -32,11 +28,10 @@ import pandas as pd
 import scanpy as sc
 
 sys.path.append(str(Path(__file__).parent))
-from bench_utils import FINAL_OUTPUT_FOLDER_PATH, METHODS, NOT_APPLICABLE  # noqa: E402
+from bench_utils import ALL_DATASETS, FINAL_OUTPUT_FOLDER_PATH, METHODS, NOT_APPLICABLE  # noqa: E402
 import scoring  # noqa: E402
 
-DATASETS = ['xhs1000-39b_1p', 'xhs49-1b_1p', 'chr78-11b_1p', 'chl59-8b_1p',
-            'xhl3001-22b_1p']   # xhl3001 = CAMEO lung (Xenium; results from before it left bench_utils.DATASETS)
+DATASETS = ALL_DATASETS   # every registered dataset (bench_utils.DATASETS)
 K_GRID = [3, 5, 10, 15, 20]
 RESULTS = Path(FINAL_OUTPUT_FOLDER_PATH)
 
@@ -46,47 +41,6 @@ def pairs(datasets=None):
     return [(m, d) for m in METHODS for d in DATASETS if datasets is None or d in datasets
             if (m, d) not in NOT_APPLICABLE
             and (RESULTS / m / f'{d}_{m}_embedded_clustered.h5ad').exists()]
-
-
-def leiden_scan(pool, k_grid):
-    """All Leiden runs needed to select a resolution for every k (rules in the module docstring)."""
-    return refine_scan(pool, coarse_scan(pool, k_grid), k_grid)
-
-
-def coarse_scan(pool, k_grid):
-    """Step 1: upward scan on the 0.01 grid."""
-    grid = np.round(np.arange(scoring.GRID_STEP, scoring.SCAN_MAX_RES + scoring.GRID_STEP / 2, scoring.GRID_STEP), 6)
-    chunk = pool._processes * 2
-    rows = []
-    for i in range(0, len(grid), chunk):
-        rows += [dict(r, grid='coarse') for r in scoring._run_resolutions(pool, grid[i:i + chunk])]
-        counts = [r['n_niches'] for r in rows]
-        if len(counts) >= scoring.SCAN_PATIENCE and min(counts[-scoring.SCAN_PATIENCE:]) > max(k_grid):
-            break
-    return pd.DataFrame(rows)
-
-
-def refine_scan(pool, df, k_grid):
-    """Step 2: 0.001-grid refinement (or resolutions below the grid) for every k without an exact hit."""
-    df = df.sort_values('leiden_resolution').reset_index(drop=True)
-    rows = df.to_dict('records')
-    refine, below_grid = set(), False
-    for k in k_grid:
-        if (df['n_niches'] == k).any():
-            continue
-        below = df['n_niches'] < k
-        cross = np.flatnonzero(below.values[:-1] & ~below.values[1:])
-        if len(cross):
-            lo = df['leiden_resolution'].iloc[cross[0]]
-            refine.update(np.round(np.arange(lo + scoring.FINE_STEP, lo + scoring.GRID_STEP, scoring.FINE_STEP), 6))
-        elif df['n_niches'].iloc[0] > k:
-            below_grid = True
-    refine -= set(df['leiden_resolution'].round(6))
-    if refine:
-        rows += [dict(r, grid='fine') for r in scoring._run_resolutions(pool, sorted(refine))]
-    if below_grid and not (df['grid'] == 'below_grid').any():
-        rows += [dict(r, grid='below_grid') for r in scoring._run_resolutions(pool, [1e-3, 1e-4, 1e-5, 1e-6])]
-    return pd.DataFrame(rows).sort_values('leiden_resolution').reset_index(drop=True)
 
 
 def select(scan, k_grid):
@@ -152,17 +106,9 @@ def main(args):
         neighbors_key = f'{emb_key}_neighbors'
         sc.pp.neighbors(adata, n_neighbors=scoring.N_LATENT_NEIGHBORS, use_rep=emb_key, key_added=neighbors_key,
                         random_state=0)
-        n_workers = max(1, int(os.environ.get('LSB_DJOB_NUMPROC', os.cpu_count() or 1)))
-        scoring._SCAN_STATE.update(adata=adata, neighbors_key=neighbors_key)
-        try:
-            with mp.get_context('fork').Pool(processes=n_workers) as pool:
-                if args.reuse_scan:
-                    saved = pd.read_csv(scan_path).drop(columns=['method', 'dataset'])
-                    scan = refine_scan(pool, saved, k_grid)
-                else:
-                    scan = leiden_scan(pool, k_grid)
-        finally:
-            scoring._SCAN_STATE.clear()
+        start = (pd.read_csv(scan_path).drop(columns=['method', 'dataset']).to_dict('records')
+                 if args.reuse_scan else None)
+        scan = scoring.scan_resolutions(adata, neighbors_key, k_grid, start=start)
         scan.insert(0, 'method', method)
         scan.insert(1, 'dataset', dataset)
         scan.to_csv(scan_path, index=False)

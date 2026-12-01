@@ -22,6 +22,7 @@ Usage (cellcharter environment, which has scvi-tools; via LSF):
 import argparse
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -33,55 +34,12 @@ import pandas as pd
 import scanpy as sc
 import scvi
 from lightning.pytorch import seed_everything
-from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score
 
-SILVER = '/lustre/scratch126/cellgen/lotfollahi/DATASETS/silver'
+sys.path.append(str(Path(__file__).resolve().parent))
+from cell_type_scoring import (DATASETS, MIN_CELLS_PER_TYPE, N_NEIGHBORS, SWEEP,  # noqa: E402
+                               base_resolution, leiden_scores, load)
+
 SEED = 12345
-MIN_CELLS_PER_TYPE = 100
-N_NEIGHBORS = 15
-SWEEP = [0.0, -0.04, -0.03, -0.02, -0.01, 0.01, 0.02, 0.03, 0.04]
-
-# Sections and label keys from terra_benchmarking.ipynb (cell-type sections)
-DATASETS = {
-    'xhs1000-39b_1p': dict(batches=['batch11', 'batch19', 'batch32'], cell_type_key='new_annotation'),
-    'chl59-8b_1p': dict(batches=['Lung9_Rep1', 'Lung9_Rep2', 'Lung5_Rep1', 'Lung5_Rep2', 'Lung6', 'Lung12'],
-                        cell_type_key='cell_type'),
-    'xhp1016-18b_1p': dict(batches=['output-XETG00055__0073068__Hml4-PNC-0-FFPE-1-s4__20250814__132610',
-                                    'output-XETG00055__0073075__Hml7-PNC-0-FFPE-1-s4__20250814__132610'],
-                           cell_type_key='Annotation_high'),
-    'shp75-4b_1p': dict(batches=['STARmap-ISS_sample_W11_', 'STARmap-ISS_sample_W7_', 'STARmap-ISS_sample_W8-2_',
-                                 'STARmap-ISS_sample_W9_'],
-                        cell_type_key='leiden'),
-}
-
-
-def load(dataset):
-    cfg = DATASETS[dataset]
-    key = cfg['cell_type_key']
-    files = sorted(f for f in os.listdir(f'{SILVER}/{dataset}')
-                   if f.endswith('.h5ad') and any(b in f for b in cfg['batches']))
-    if len(files) != len(cfg['batches']):
-        raise ValueError(f'Expected {len(cfg["batches"])} files for {dataset}, found {files}.')
-    adata_list = []
-    for file in files:
-        adata = sc.read_h5ad(f'{SILVER}/{dataset}/{file}')
-        adata = adata[~adata.obs[key].isna()].copy()
-        adata.obs['section'] = adata.obs['cell_id'].apply(lambda x: '_'.join(x.split('_')[:2]))
-        adata_list.append(adata)
-        print(file, adata.n_obs, flush=True)
-    adata = ad.concat(adata_list, join='outer', index_unique=None)
-    adata.obs_names = adata.obs['cell_id'].astype(str).values
-    adata.obs['cell_type_gt'] = adata.obs[key].astype(str).astype('category')
-    adata.obs['section'] = adata.obs['section'].astype('category')
-    return adata, key
-
-
-def leiden_scores(adata, resolution, labels):
-    sc.tl.leiden(adata, neighbors_key='scvi', key_added='leiden_scvi', resolution=resolution)
-    pred = adata.obs['leiden_scvi'].astype(str).values
-    return dict(leiden_resolution=round(resolution, 2), n_cell_types=len(set(pred)),
-                NMI=normalized_mutual_info_score(labels, pred, average_method='arithmetic'),
-                ARI=adjusted_rand_score(labels, pred))
 
 
 def main(args):
@@ -111,19 +69,7 @@ def main(args):
     labels = adata.obs['cell_type_gt'].astype(str).values
 
     # Base resolution: lowest 0.01-grid resolution giving the target; else the closest cluster count
-    scan, base = [], None
-    for res in np.round(np.arange(0.05, 3.001, 0.01), 2):
-        row = leiden_scores(adata, float(res), labels)
-        scan.append(row)
-        print(row, flush=True)
-        if row['n_cell_types'] == target:
-            base = float(res)
-            break
-        if row['n_cell_types'] > target + 5:
-            break
-    if base is None:
-        base = min(scan, key=lambda r: (abs(r['n_cell_types'] - target), r['leiden_resolution']))['leiden_resolution']
-        print(f'Target {target} not reached; base = {base} (closest cluster count).', flush=True)
+    base, scan = base_resolution(adata, labels, target)
 
     rows = [leiden_scores(adata, base + d, labels) for d in SWEEP]
     df = pd.DataFrame(rows)

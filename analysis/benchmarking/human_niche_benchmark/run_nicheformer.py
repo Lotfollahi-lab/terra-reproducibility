@@ -60,6 +60,7 @@ TECHNOLOGY = {
     'chl59-8b_1p': ('cosmx', 8),
     'chln3004-1b_1p': ('cosmx', 8),
     'xhl3001-22b_1p': ('xenium', 9),
+    'xhb3005-7b_1p': ('xenium', 9),
 }
 
 

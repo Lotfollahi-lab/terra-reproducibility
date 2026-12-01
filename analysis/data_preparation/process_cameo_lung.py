@@ -1,5 +1,5 @@
 """
-This script converts CAMEO-Lung (theislab/CAMEO-Lung, downloaded by download_cameo_data.py) into silver-tier
+This script converts CAMEO-Lung (and, with the options below, CAMEO-Breast) (theislab/CAMEO-Lung, downloaded by download_cameo_data.py) into silver-tier
 AnnData files, one per sample (section), for cell-level niche benchmarking.
 
 CAMEO-Lung stores 224 x 224 px H&E patches ("niches") of the LungPF Xenium cohort (Vannan et al., Nat. Genet. 2025;
@@ -20,9 +20,16 @@ label. Steps:
 Centroids are in microns (CAMEO stores them truncated to integers; + 0.5 is added). Output:
 `<output_directory_path>/<dataset_name>/adata_batch<k>.h5ad` (samples in alphabetical order) and `samples.csv`.
 
+CAMEO-Breast (theislab/CAMEO-Breast; 7 public 10x Xenium breast samples, 280 genes of the pre-designed breast
+panel; label 'NOANNOT' as for the lung): the gene names are recovered in the same way from the cell-level 10x output of
+TENX95 (FFPE Human Breast with Pre-designed Panel, IDC; the same 280 genes), --reference_h5ad. No duplicated samples.
+
 Usage:
 ```bash
 bsub < process_cameo_lung.lsf
+EXTRA_ARGS="--cameo_path /nfs/team361/sb75/DATASETS/bronze/cameo/CAMEO-Breast --reference_sample TENX95_vectorized_annotated_allpolys_noCT \
+  --reference_h5ad /nfs/team361/sb75/DATASETS/bronze/xhb26-2b_1p/Xenium_V1_FFPE_Human_Breast_IDC_outs.h5ad \
+  --tissue breast --dataset_name xhb3005-7b_1p --dataset_id 3005" bsub -J process_cameo_breast < process_cameo_lung.lsf
 ```
 """
 
@@ -76,13 +83,23 @@ def signatures(X):
     return [tuple(np.sort(row)[::-1][:40]) + (int(row.sum()),) for row in X]
 
 
-def recover_gene_names(cells, transcripts_path):
-    """CAMEO column -> gene name, from one sample's GEO transcripts (exact, one-to-one match required)."""
-    tx = pd.read_csv(transcripts_path, usecols=['cell_id', 'feature_name', 'qv'])
+def reference_counts(reference_path):
+    """Cell x gene counts and gene names of the reference sample: a transcripts table (GEO, counted per cell with
+    qv >= 20, controls removed) or a cell-level AnnData of the sample (raw counts, gene names as var_names)."""
+    if str(reference_path).endswith('.h5ad'):
+        ref = ad.read_h5ad(reference_path)
+        X = ref.X.toarray() if sp.issparse(ref.X) else np.asarray(ref.X)
+        keep = ~ref.var_names.str.startswith(CONTROL_PREFIXES)
+        return X[:, keep].astype(np.int32), ref.var_names[keep].values
+    tx = pd.read_csv(reference_path, usecols=['cell_id', 'feature_name', 'qv'])
     tx = tx[(tx.cell_id != 'UNASSIGNED') & (tx.qv >= 20) & ~tx.feature_name.str.startswith(CONTROL_PREFIXES)]
     geo = tx.groupby(['cell_id', 'feature_name']).size().unstack(fill_value=0)
-    genes = geo.columns.values
-    G = geo.values.astype(np.int32)
+    return geo.values.astype(np.int32), geo.columns.values
+
+
+def recover_gene_names(cells, reference_path):
+    """CAMEO column -> gene name, from one sample's reference counts (exact, one-to-one match required)."""
+    G, genes = reference_counts(reference_path)
 
     _, keep = np.unique(np.hstack([cells['coords'], cells['X']]), axis=0, return_index=True)
     X = cells['X'][keep]
@@ -106,17 +123,32 @@ def main(args):
     data, label_names = read_samples(args.cameo_path)
     print(f'CAMEO samples: {sorted(data)}', flush=True)
 
-    reference = next(iter(glob.glob(f'{args.geo_path}/GSM*_{args.reference_sample}_*transcripts.csv.gz')))
+    reference = args.reference_h5ad or next(iter(
+        glob.glob(f'{args.geo_path}/GSM*_{args.reference_sample}_*transcripts.csv.gz')))
     gene_names = recover_gene_names(data[args.reference_sample], reference)
     name_to_ensembl = pickle.load(open(args.gene_mapping_dict_file_path, 'rb'))
     gene_names = np.array([RENAMED_GENES.get(g, g) for g in gene_names])
-    ensembl_ids = np.array([name_to_ensembl.get(g, EXTRA_ENSEMBL_IDS.get(g)) for g in gene_names])
+    # Genes missing from the dictionary (outdated panel names, e.g. KARS for KARS1 in the breast panel) take the
+    # Ensembl ID that 10x gives in the reference AnnData, when there is one
+    reference_ids = {}
+    if args.reference_h5ad:
+        reference_var = ad.read_h5ad(args.reference_h5ad, backed='r').var
+        if 'ensembl_id' in reference_var:
+            reference_ids = reference_var['ensembl_id'].to_dict()
+    ensembl_ids = np.array([name_to_ensembl.get(g, EXTRA_ENSEMBL_IDS.get(g, reference_ids.get(g)))
+                            for g in gene_names])
+    from_reference = [g for g in gene_names if g not in name_to_ensembl and g not in EXTRA_ENSEMBL_IDS
+                      and g in reference_ids]
+    if from_reference:
+        print(f'Ensembl IDs from the reference AnnData for {from_reference}.', flush=True)
     if any(e is None for e in ensembl_ids):
         raise ValueError(f'No Ensembl ID for {gene_names[[e is None for e in ensembl_ids]]}.')
     var = pd.DataFrame({'gene_name': gene_names, 'ensembl_id': ensembl_ids}, index=gene_names)
     var.index.name = None
 
     for copy, original in DUPLICATE_SAMPLES.items():
+        if copy not in data:   # CAMEO-Lung only
+            continue
         same = all(np.array_equal(data[copy][k], data[original][k]) for k in ['X', 'coords', 'label'])
         if not same:
             raise ValueError(f'{copy} is no longer a copy of {original}; check DUPLICATE_SAMPLES.')
@@ -148,8 +180,8 @@ def main(args):
         adata = ad.AnnData(X=sp.csr_matrix(d['X'][first].astype(np.int64)), obs=obs, var=var.copy())
         adata.layers['counts'] = adata.X.copy()
         adata.obsm['spatial'] = d['coords'][first].astype(float) + 0.5
-        adata.uns.update(dataset_id=args.dataset_id, assay='Xenium', species='human', tissue='lung',
-                         source='theislab/CAMEO-Lung', sample=sample)
+        adata.uns.update(dataset_id=args.dataset_id, assay='Xenium', species='human', tissue=args.tissue,
+                         source=f'theislab/{Path(args.cameo_path).name}', sample=sample)
         adata.write_h5ad(output_path / f'adata_batch{k}.h5ad', compression='gzip')
         labelled = obs['niche'].notna()
         summary.append(dict(batch=k, sample=sample, n_patch_rows=len(d['X']), n_cells=len(uniq),
@@ -170,6 +202,10 @@ if __name__ == '__main__':
                         help='Folder with the GEO transcripts of --reference_sample.')
     parser.add_argument('--reference_sample', type=str, default='VUHD095',
                         help='Sample whose GEO transcripts are used to recover the gene names.')
+    parser.add_argument('--reference_h5ad', type=str, default=None,
+                        help='Cell-level AnnData of --reference_sample (raw counts, gene names) used instead of the '
+                             'GEO transcripts, e.g. for CAMEO-Breast.')
+    parser.add_argument('--tissue', type=str, default='lung')
     parser.add_argument('--gene_mapping_dict_file_path', type=str,
                         default='/lustre/scratch126/cellgen/lotfollahi/DATASETS/genes/'
                                 'homo_sapiens_gene_name_to_ensembl_id_dict.pkl')

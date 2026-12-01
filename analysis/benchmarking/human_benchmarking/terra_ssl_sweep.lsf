@@ -1,0 +1,22 @@
+#!/bin/bash
+# SSL fine-tuning sweep with per-epoch collapse check (terra_ssl_sweep.py), GPU on tiger. One config per array index
+# (1 = repo recipe). Submit from this folder:
+#   export LSB_DEFAULT_USERGROUP=s10396
+#   bsub -J 'ssl_sweep[1-24]%8' < terra_ssl_sweep.lsf          # at most 8 at a time
+#
+#BSUB -q inference                                                          # Queue name
+#BSUB -G s10396                                                             # Group
+#BSUB -n 4                                                                  # CPU cores (data loader workers)
+#BSUB -M 32GB                                                               # Memory
+#BSUB -R "select[mem>32GB && hname!='farm-gpu0405' && hname!='farm-gpu0407' && hname!='farm-gpu0408'] rusage[mem=32GB] span[hosts=1]"
+#BSUB -gpu "num=1:mode=exclusive_process"                                   # 1 GPU
+#BSUB -W 4:00                                                               # Walltime (hh:mm)
+#BSUB -o ../../../artifacts/benchmarking/human_cell_type/logs/ssl_sweep_%J_%I.out
+#BSUB -e ../../../artifacts/benchmarking/human_cell_type/logs/ssl_sweep_%J_%I.err
+set -euo pipefail
+PYTHON=/nfs/team361/sb75/.venvs/terra/bin/python
+export NUMBA_CPU_NAME=generic
+export OMP_NUM_THREADS=${LSB_DJOB_NUMPROC:-4}
+echo "Host: $(hostname) | Job: $LSB_JOBID[$LSB_JOBINDEX]"
+nvidia-smi --query-gpu=name,memory.total --format=csv 2>/dev/null || echo 'No GPU'
+"$PYTHON" terra_ssl_sweep.py ${EXTRA_ARGS:-}

@@ -87,78 +87,116 @@ def _run_resolutions(pool, resolutions):
     return pool.map(_scan_worker, [round(float(r), 6) for r in resolutions])
 
 
-def scan_resolutions(adata, neighbors_key, n_target, n_workers=None):
-    """Single upward Leiden scan on a 0.01 grid; every run is kept and scored.
+def _coarse_scan(pool, n_stop):
+    """Upward scan on the 0.01 grid until the cluster count has been above
+    ``n_stop`` for ``SCAN_PATIENCE`` consecutive steps (or ``SCAN_MAX_RES``)."""
+    grid = np.round(np.arange(GRID_STEP, SCAN_MAX_RES + GRID_STEP / 2,
+                              GRID_STEP), 6)
+    chunk = pool._processes * 2
+    rows = []
+    for i in range(0, len(grid), chunk):
+        rows += [dict(r, grid='coarse')
+                 for r in _run_resolutions(pool, grid[i:i + chunk])]
+        counts = [r['n_niches'] for r in rows]
+        if (len(counts) >= SCAN_PATIENCE
+                and min(counts[-SCAN_PATIENCE:]) > n_stop):
+            break
+    return rows
+
+
+def _refine_scan(pool, rows, targets):
+    """For every target without an exact hit: refine the first interval where
+    the count crosses it on the 0.001 grid; if even the lowest grid resolution
+    overshoots it, try resolutions down to 1e-6 (once). Resolutions already in
+    ``rows`` are not run again."""
+    df = pd.DataFrame(rows).sort_values('leiden_resolution').reset_index(drop=True)
+    refine, below_grid = set(), False
+    for k in targets:
+        if (df['n_niches'] == k).any():
+            continue
+        below = df['n_niches'] < k
+        cross = np.flatnonzero(below.values[:-1] & ~below.values[1:])
+        if len(cross):
+            lo = df['leiden_resolution'].iloc[cross[0]]
+            refine.update(np.round(np.arange(lo + FINE_STEP, lo + GRID_STEP,
+                                             FINE_STEP), 6))
+        elif df['n_niches'].iloc[0] > k:
+            below_grid = True
+    refine -= set(df['leiden_resolution'].round(6))
+    rows = df.to_dict('records')
+    if refine:
+        rows += [dict(r, grid='fine')
+                 for r in _run_resolutions(pool, sorted(refine))]
+    if below_grid and not (df['grid'] == 'below_grid').any():
+        # Best reachable below the grid (e.g. disconnected graph)
+        rows += [dict(r, grid='below_grid') for r in
+                 _run_resolutions(pool, [1e-3, 1e-4, 1e-5, 1e-6])]
+    return rows
+
+
+def scan_resolutions(adata, neighbors_key, n_target, n_workers=None,
+                     start=None):
+    """Upward Leiden scan on a 0.01 grid; every run is kept and scored.
 
     - Resolutions 0.01, 0.02, ... are clustered (in parallel, in order) until
-      the cluster count has been above the target for ``SCAN_PATIENCE``
-      consecutive steps (counts are not monotonic in the resolution, so one
-      overshoot is not enough) or ``SCAN_MAX_RES`` is reached.
-    - If no grid point gives exactly the target, the first interval where the
-      count crosses the target is refined on a 0.001 grid.
-    - If the target is still not reached and even the lowest grid resolution
-      overshoots (graph split into more components than the target), lower
+      the cluster count has been above the (largest) target for
+      ``SCAN_PATIENCE`` consecutive steps (counts are not monotonic in the
+      resolution, so one overshoot is not enough) or ``SCAN_MAX_RES`` is
+      reached.
+    - For every target that no grid point gives exactly, the first interval
+      where the count crosses it is refined on a 0.001 grid.
+    - If a target is not reached and even the lowest grid resolution
+      overshoots it (graph split into more components than the target), lower
       resolutions down to 1e-6 are tried (best reachable).
-    The ±``N_SWEEP_STEPS`` grid points around the median matching resolution
-    are always included. Returns a DataFrame with one row per run.
+
+    ``n_target``: one cluster number (the headline protocol of
+    ``cluster_and_score``) or a list of them (score_k_grid.py). With one
+    number, the ±``N_SWEEP_STEPS`` grid points around the median matching
+    resolution are always included and the runs are flagged (``n_target``,
+    ``matched``, ``in_sweep``, ``headline``). With a list, the scan is
+    returned as it is (one row per run, sorted by resolution; selection per
+    target in score_k_grid.select).
+    ``start``: rows of a saved scan (records with a ``grid`` field); the
+    upward scan is skipped and only the refinement runs for targets the saved
+    scan does not cover.
     """
     import multiprocessing as mp
 
+    single = isinstance(n_target, (int, np.integer))
+    targets = [int(n_target)] if single else [int(k) for k in n_target]
     if n_workers is None:
         n_workers = int(os.environ.get('LSB_DJOB_NUMPROC', os.cpu_count() or 1))
     n_workers = max(1, n_workers)
-    chunk = n_workers * 2
     _SCAN_STATE.update(adata=adata, neighbors_key=neighbors_key)
-    rows = []
     try:
         with mp.get_context('fork').Pool(processes=n_workers) as pool:
-            # 1. Upward scan on the grid
-            grid = np.round(np.arange(GRID_STEP, SCAN_MAX_RES + GRID_STEP / 2,
-                                      GRID_STEP), 6)
-            for i in range(0, len(grid), chunk):
-                rows += [dict(r, grid='coarse')
-                         for r in _run_resolutions(pool, grid[i:i + chunk])]
-                counts = [r['n_niches'] for r in rows]
-                if (len(counts) >= SCAN_PATIENCE
-                        and min(counts[-SCAN_PATIENCE:]) > n_target):
-                    break
+            rows = (list(start) if start is not None
+                    else _coarse_scan(pool, max(targets)))
+            rows = _refine_scan(pool, rows, targets)
             df = pd.DataFrame(rows)
 
-            # 2. Refine the first crossing if the grid never hits the target
-            if not (df['n_niches'] == n_target).any():
-                below = df['n_niches'] < n_target
-                cross = np.flatnonzero(below.values[:-1] & ~below.values[1:])
-                if len(cross):
-                    lo = df['leiden_resolution'].iloc[cross[0]]
-                    fine = np.round(np.arange(lo + FINE_STEP,
-                                              lo + GRID_STEP, FINE_STEP), 6)
-                    rows += [dict(r, grid='fine')
-                             for r in _run_resolutions(pool, fine)]
-                elif df['n_niches'].iloc[0] > n_target:
-                    # 3. Best reachable below the grid (e.g. disconnected graph)
-                    rows += [dict(r, grid='below_grid') for r in
-                             _run_resolutions(pool, [1e-3, 1e-4, 1e-5, 1e-6])]
-                df = pd.DataFrame(rows)
-
-            # 4. Make sure the full sweep window exists on the grid
-            matched = df[df['n_niches'] == n_target]['leiden_resolution']
-            centre = (matched.median() if len(matched)
-                      else df.loc[(df['n_niches'] - n_target).abs().idxmin(),
-                                  'leiden_resolution'])
-            centre = max(GRID_STEP, round(centre / GRID_STEP) * GRID_STEP)
-            window = [round(centre + k * GRID_STEP, 6)
-                      for k in range(-N_SWEEP_STEPS, N_SWEEP_STEPS + 1)
-                      if centre + k * GRID_STEP > GRID_STEP / 2]
-            missing = [r for r in window
-                       if not np.isclose(df['leiden_resolution'], r).any()]
-            if missing:
-                rows += [dict(r, grid='coarse')
-                         for r in _run_resolutions(pool, missing)]
-                df = pd.DataFrame(rows)
+            if single:
+                # Make sure the full sweep window exists on the grid
+                matched = df[df['n_niches'] == n_target]['leiden_resolution']
+                centre = (matched.median() if len(matched)
+                          else df.loc[(df['n_niches'] - n_target).abs().idxmin(),
+                                      'leiden_resolution'])
+                centre = max(GRID_STEP, round(centre / GRID_STEP) * GRID_STEP)
+                window = [round(centre + k * GRID_STEP, 6)
+                          for k in range(-N_SWEEP_STEPS, N_SWEEP_STEPS + 1)
+                          if centre + k * GRID_STEP > GRID_STEP / 2]
+                missing = [r for r in window
+                           if not np.isclose(df['leiden_resolution'], r).any()]
+                if missing:
+                    rows += [dict(r, grid='coarse')
+                             for r in _run_resolutions(pool, missing)]
+                    df = pd.DataFrame(rows)
     finally:
         _SCAN_STATE.clear()
 
     df = df.sort_values('leiden_resolution').reset_index(drop=True)
+    if not single:
+        return df
     df['n_target'] = n_target
     df['matched'] = df['n_niches'] == n_target
     df['in_sweep'] = df['leiden_resolution'].apply(

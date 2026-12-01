@@ -1,0 +1,22 @@
+#!/bin/bash
+# Self-supervised TERRA fine-tuning on the eczema sections (terra_ssl_finetune.py), GPU on tiger. Submit from this
+# folder:
+#   export LSB_DEFAULT_USERGROUP=s10396
+#   bsub -J 'terra_ssl[1-4]' < terra_ssl_finetune.lsf      # 1-3: leave one section out, 4: all 3 sections
+#
+#BSUB -q inference                                                          # Queue name
+#BSUB -G s10396                                                             # Group
+#BSUB -n 4                                                                  # CPU cores (data loader workers)
+#BSUB -M 32GB                                                               # Memory
+#BSUB -R "select[mem>32GB] rusage[mem=32GB] span[hosts=1]"                  # 32GB RAM on one host
+#BSUB -gpu "num=1:mode=exclusive_process"                                   # 1 GPU
+#BSUB -W 24:00                                                              # Walltime (hh:mm)
+#BSUB -o ../../../artifacts/benchmarking/human_cell_type/logs/terra_ssl_finetune_%J_%I.out
+#BSUB -e ../../../artifacts/benchmarking/human_cell_type/logs/terra_ssl_finetune_%J_%I.err
+set -euo pipefail
+PYTHON=/nfs/team361/sb75/.venvs/terra/bin/python
+export NUMBA_CPU_NAME=generic
+export OMP_NUM_THREADS=${LSB_DJOB_NUMPROC:-4}
+echo "Host: $(hostname) | Job: $LSB_JOBID[$LSB_JOBINDEX]"
+nvidia-smi --query-gpu=name,memory.total --format=csv 2>/dev/null || echo 'No GPU'
+"$PYTHON" terra_ssl_finetune.py ${EXTRA_ARGS:-}   # run from LSB_JOBINDEX: 1-3 fold1-3, 4 all; EXTRA_ARGS="--encoder context": embed only

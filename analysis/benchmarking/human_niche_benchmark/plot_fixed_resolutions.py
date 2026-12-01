@@ -22,11 +22,11 @@ import pandas as pd
 
 sys.path.append(str(Path(__file__).parent))
 import plot_results as P  # noqa: E402
-from bench_utils import DATASET_LABELS, FINAL_OUTPUT_FOLDER_PATH, METHODS  # noqa: E402
+from bench_utils import ALL_DATASETS, MULTI_SECTION_DATASETS, DATASET_LABELS, FINAL_OUTPUT_FOLDER_PATH, METHODS  # noqa: E402
 
 RESULTS = Path(FINAL_OUTPUT_FOLDER_PATH)
 # Main-figure datasets of score_fixed_resolutions.py without the ISS reproductive tract (left out here)
-DATASETS = ['xhs1000-39b_1p', 'xhs49-1b_1p', 'chl59-8b_1p']
+DATASETS = ALL_DATASETS   # every registered dataset with results
 OUT = RESULTS / 'summary' / 'figures' / 'fixed_resolution'
 # Clustered with Leiden here, not k-means
 P.METHODS['cell_type_composition_kmeans'] = dict(P.METHODS['cell_type_composition_kmeans'],

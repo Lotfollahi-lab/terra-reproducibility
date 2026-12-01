@@ -8,7 +8,7 @@ Reads ``<method>/<dataset>_<method>_k_grid_scores.csv`` and writes to ``<FINAL_O
 - ``figures/k_grid/niche_{NMI,ARI}_k_grid_{models,ablation}.*``: the same bars split into TERRA vs the other methods
   and TERRA and its variants (plot_results.ABLATION);
 - ``figures/k_grid/{NMI,ARI}_vs_k.{svg,png}``: one line per method and dataset; dashed line = ground-truth niche
-  number.
+  number; ``{NMI,ARI}_vs_k_{models,ablation}.*``: the same split as the bars.
 
 Usage (terra environment):
     python plot_k_grid.py
@@ -23,11 +23,11 @@ import pandas as pd
 
 sys.path.append(str(Path(__file__).parent))
 import plot_results as P  # noqa: E402
-from bench_utils import DATASET_LABELS, FINAL_OUTPUT_FOLDER_PATH, METHODS  # noqa: E402
+from bench_utils import ALL_DATASETS, MULTI_SECTION_DATASETS, DATASET_LABELS, FINAL_OUTPUT_FOLDER_PATH, METHODS  # noqa: E402
 
 RESULTS = Path(FINAL_OUTPUT_FOLDER_PATH)
 OUT = RESULTS / 'summary' / 'figures' / 'k_grid'
-DATASETS = ['xhs1000-39b_1p', 'xhs49-1b_1p', 'chr78-11b_1p', 'chl59-8b_1p', 'xhl3001-22b_1p']   # as score_k_grid
+DATASETS = ALL_DATASETS   # every registered dataset with results
 LABELS = DATASET_LABELS
 
 
@@ -105,6 +105,8 @@ def main():
                 plt.close(fig)
     for metric in ['NMI', 'ARI']:
         curves(df, metric, methods, labels, OUT / f'{metric}_vs_k')
+        for group, group_methods in P.split_methods(methods).items():
+            curves(df, metric, group_methods, labels, OUT / f'{metric}_vs_k{group}')
     print(f'Wrote {OUT}')
 
 

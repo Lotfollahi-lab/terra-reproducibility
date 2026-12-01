@@ -1,0 +1,16 @@
+#!/bin/bash
+#BSUB -G team361
+#BSUB -J download_thymus_yayon                                                                          # Job name
+#BSUB -o ../../logs/data_preparation/download_thymus_yayon/download_thymus_yayon_%J.out                 # Standard output (%J = job ID)
+#BSUB -e ../../logs/data_preparation/download_thymus_yayon/download_thymus_yayon_%J.err                 # Standard error
+#BSUB -q normal                                                                                         # Queue name
+#BSUB -n 1                                                                                              # Number of CPU cores
+#BSUB -M 8GB                                                                                            # Memory
+#BSUB -R "select[mem>8GB] rusage[mem=8GB] span[hosts=1]"                                                # Resource requirements
+#BSUB -W 6:00                                                                                           # Walltime (hh:mm)
+
+# Load your environment
+source /nfs/team361/sb75/.venvs/terra/bin/activate
+
+# Run the Python script (unbuffered so that progress shows up in the log)
+python -u download_thymus_yayon.py ${EXTRA_ARGS:-}
