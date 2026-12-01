@@ -869,15 +869,23 @@ def _terra_resolve_training_genes():
     return resolve_training_genes
 
 
+# The run's default list could not be resolved (e.g. params.yaml records a
+# list whose file is gone): every explicit choice gets a suffix
+UNKNOWN_DEFAULT = 'unknown'
+
+
 def training_genes_suffix(default, effective) -> str:
     """
     Suffix of the output names (the dataset name) for the training-gene list
     an evaluation uses: '' when it is the run's default (no list, or the
     run's own list), so that default evaluations keep their names;
     '_traingenes<sha256[:8]>' for another list; '_allgenes' for all genes
-    when the run has a list. `default` and `effective` are TERRA
-    `TrainingGenes` (or None).
+    when the run has a list (or its default is `UNKNOWN_DEFAULT`).
+    `default` and `effective` are TERRA `TrainingGenes` (or None).
     """
+    if isinstance(default, str) and default == UNKNOWN_DEFAULT:
+        return ('_allgenes' if effective is None
+                else f'_traingenes{effective.sha256[:8]}')
     if effective is None:
         return '' if default is None else '_allgenes'
     if default is not None and default.sha256 == effective.sha256:
@@ -897,6 +905,64 @@ def cached_restriction(adata) -> dict:
     return {'applied': applied,
             'list_sha256': (str(record.get('list_sha256', '')) if applied
                             else '')}
+
+
+def _h5ad_restriction(path) -> dict:
+    """
+    `cached_restriction` of an h5ad, read from its uns with h5py (the
+    matrices are not read).
+    """
+    import h5py
+    with h5py.File(path, 'r') as file:
+        group = file.get('uns', {}).get(TRAINING_GENES_UNS_KEY) if (
+            'uns' in file) else None
+        if group is None or 'applied' not in group:
+            return {'applied': False, 'list_sha256': ''}
+        applied = bool(np.asarray(group['applied'][()]).item())
+        sha256 = group['list_sha256'][()] if 'list_sha256' in group else b''
+        if isinstance(sha256, bytes):
+            sha256 = sha256.decode()
+        return {'applied': applied,
+                'list_sha256': str(sha256) if applied else ''}
+
+
+def earlier_restrictions(folder_path, dataset_name):
+    """
+    (epoch tag, restriction) of the evaluations of `dataset_name` in a run
+    folder: from <epoch>_<dataset>_test_set.json ('training_genes'; without
+    it, all genes) or, without that file, from adata_<epoch>_<dataset>.h5ad.
+    """
+    import re
+    folder = Path(folder_path)
+    if not folder.is_dir():
+        return []
+    # Epoch tags are the read_checkpoint without 'terra-' and '.pth.tar',
+    # e.g. ep3, ep0_1 or latest
+    pattern_json = re.compile(rf'(.+)_{re.escape(dataset_name)}'
+                              r'_test_set\.json')
+    pattern_h5ad = re.compile(rf'adata_(.+)_{re.escape(dataset_name)}'
+                              r'\.h5ad')
+    states = {}
+    for path in folder.iterdir():
+        match = pattern_json.fullmatch(path.name)
+        if match:
+            try:
+                with open(path) as file:
+                    record = json.load(file).get('training_genes') or {}
+            except (OSError, ValueError):
+                continue
+            states[match.group(1)] = {
+                'applied': bool(record.get('applied', False)),
+                'list_sha256': (str(record.get('list_sha256', ''))
+                                if record.get('applied', False) else '')}
+    for path in folder.iterdir():
+        match = pattern_h5ad.fullmatch(path.name)
+        if match and match.group(1) not in states:
+            try:
+                states[match.group(1)] = _h5ad_restriction(path)
+            except OSError:
+                continue
+    return sorted(states.items())
 
 
 @dataclasses.dataclass
@@ -952,6 +1018,60 @@ class EvalTrainingGenes:
                 'list was added to the run folder after the file was '
                 'written). Move the file away to recompute it.')
 
+    def check_run_outputs(self, folder_path, dataset_name,
+                          epoch_tag) -> None:
+        """
+        Refuse to evaluate when the run folder holds outputs of the same
+        dataset name (other epochs) computed with another restriction:
+        their metric files share the names of this evaluation's, e.g.
+        epochs evaluated with all genes before a training-gene list was
+        added to the run folder (make_training_gene_list.py) and epochs
+        evaluated with the list after. The restriction of an earlier
+        evaluation is read from its <epoch>_<dataset>_test_set.json
+        ('training_genes'; files without it used all genes) or, for older
+        evaluations, from the uns of its adata_<epoch>_<dataset>.h5ad (TERRA's
+        record, read with h5py; none: all genes). The current epoch is left
+        to `check_cache`.
+        """
+        expected = self.expected()
+        found = {}
+        for tag, state in earlier_restrictions(folder_path, dataset_name):
+            if tag != epoch_tag and state != expected:
+                found[tag] = state
+        if not found:
+            return
+        listed = ', '.join(f'{tag} ({self.describe(state)})'
+                           for tag, state in sorted(found.items())[:10])
+        if len(found) > 10:
+            listed += f', ... ({len(found)} epochs)'
+        raise ValueError(
+            f'The run folder {folder_path} holds evaluations of '
+            f'{dataset_name} computed with another training-gene restriction '
+            f'than this one ({self.describe()}): {listed}. Their metric files '
+            'have the names of this evaluation\'s, so the epochs would not be '
+            'comparable (e.g. a training-gene list was added to the run '
+            'folder after they were evaluated). Re-evaluate those epochs with '
+            'this restriction (move their outputs adata_<epoch>_'
+            f'{dataset_name}.h5ad, <epoch>_{dataset_name}_* away first), or '
+            'evaluate with their restriction (--training_genes none for all '
+            'genes, whose outputs are named with the suffix _allgenes when '
+            'the run has a list).')
+
+    def check_vocabulary(self, token_dict) -> None:
+        """
+        Refuse a list without a gene of the model's vocabulary (e.g. a CSV or
+        a file of another model) before any data are read, with TERRA's
+        check (a TERRA without it checks when infer() applies the list).
+        """
+        if self.genes is None:
+            return
+        try:
+            from terra.tokenizers.gene_panels import vocabulary_gene_ids
+            from terra.tokenizers.training_genes import check_training_genes
+        except ImportError:
+            return
+        check_training_genes(self.genes, vocabulary_gene_ids(token_dict))
+
     def write_excluded_genes(self, adata, h5ad_path) -> str | None:
         """
         The genes the list left out of the evaluation data (TERRA's record in
@@ -996,7 +1116,8 @@ class EvalTrainingGenes:
                         'n_rows', 'n_read_segments',
                         'n_read_segments_changed', 'n_read_segments_short',
                         'mean_genes_per_read_window_before',
-                        'mean_genes_per_read_window_after'):
+                        'mean_genes_per_read_window_after',
+                        'n_rows_cell_emptied', 'n_rows_all_emptied'):
                 if key in uns:
                     value = uns[key]
                     out[key] = (value.item() if hasattr(value, 'item')
@@ -1030,8 +1151,19 @@ def resolve_eval_training_genes(value, folder_path, params,
                     'lists; all genes are used.')
         return EvalTrainingGenes(choice=choice, supported=False,
                                  reason='TERRA without training-gene lists')
-    default, _ = resolve('auto', folder_path, params)
+    # The requested choice first: 'none' or a list file must work also when
+    # the run's own list cannot be resolved (e.g. its recorded file is gone)
     genes, reason = resolve(choice, folder_path, params)
+    if choice == 'auto':
+        default = genes
+    else:
+        try:
+            default, _ = resolve('auto', folder_path, params)
+        except (ValueError, OSError) as error:
+            logger.warning(
+                f"Training genes: the run's own list cannot be resolved "
+                f'({error}); the outputs of this choice get a suffix.')
+            default = UNKNOWN_DEFAULT
     resolved = EvalTrainingGenes(genes=genes, default=default, choice=choice,
                                  reason=reason)
     if genes is None:

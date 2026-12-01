@@ -265,6 +265,9 @@ def main(args):
     ### Load token dict ###
     with open(token_dict_path, 'rb') as f:
         token_dict = pickle.load(f)
+    # A training-gene list without a gene of the model is refused now,
+    # before any data are read
+    eval_genes.check_vocabulary(token_dict)
 
     token_dict_reverse =  {value: key for key, value in token_dict.items()}
 
@@ -284,6 +287,11 @@ def main(args):
                       rerun_inference=False,
                       write_to_disk=True):
         adata_file_path = f'{folder_path}/adata_{read_checkpoint.split("-")[1].split(".")[0]}_{dataset_name}.h5ad'
+        # The run folder's evaluations of other epochs under this dataset
+        # name must have used the same training-gene restriction (e.g. not
+        # all genes before a list was added to the run folder)
+        eval_genes.check_run_outputs(folder_path, dataset_name,
+                                     read_checkpoint.split("-")[1].split(".")[0])
         # Load inference results if they exist (computed with the same
         # training-gene restriction)
         if os.path.exists(adata_file_path) and not rerun_inference:

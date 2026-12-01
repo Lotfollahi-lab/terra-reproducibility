@@ -40,6 +40,9 @@
 # (training_genes.json in the run folder; runs without one use all genes), 'none' all genes, or a list file;
 # a choice other than the run default adds '_allgenes' / '_traingenes<sha>' to the output names, e.g.
 #   LOAD_TIMESTAMP=03112026_165611_219 TRAINING_GENES=none bsub < test_model_checkpoint_epochs.lsf
+# An evaluation refuses to run when the run folder holds evaluations of the same dataset (other epochs)
+# under the same names but with other genes, e.g. epochs evaluated with all genes before a training-gene
+# list was added to the run folder (make_training_gene_list.py): re-evaluate them, or use TRAINING_GENES=none.
 
 # Load your environment
 source /nfs/team361/sb75/.venvs/terra/bin/activate
