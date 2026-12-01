@@ -265,3 +265,18 @@ python analysis/data_preparation/save_dataset_n_nonzero_tokens.py \
 --tokenized_data_folder_path '/lustre/scratch126/cellgen/team361/DATASETS/gold/cell-graph-tokenizer/hst_corpus_70m/hst_corpus_70m_32_gene_corrected_read_depth_nonzero_mean_None_None_None_shifted_log_knn_6.dataset' \
 --cohort_name "hst_corpus_70m"
 ```
+
+### Model Training
+Write the model and job config of a training run from a job config (the recipe it names) and a layout config of the corpus, into the TERRA checkout (`analysis/model_training/make_test_run_configs.py`; it checks the data section against the corpus record as `train()` does at start-up). `--set SECTION.KEY=YAML_VALUE` (repeatable) changes other recipe values, e.g. the keys of a pilot arm; the new model config then differs from the one without `--set` by exactly these keys. Keys of the corpus layout and tokenization, precomputed files, keys with their own option and the resume keys are refused. A gene-panel subsampling arm (TERRA `data.panel_subsample`, which needs TERRA with `terra.datasets.panel_subsampling`) is checked as `train()` checks it:
+```
+python analysis/model_training/make_test_run_configs.py \
+--job_config /nfs/team361/sb75/terra/configs/job/hst_corpus_110m/hst_corpus_110m_terra96m.yaml \
+--run_name terra96m_corpus16x512_psub_a --config_name hst_corpus_110m_terra96m_corpus16x512_psub_a \
+--gpus 8 --cores 64 --mem_gb 1024 --checkpoint_freq_iter 10000 --gpu_model NVIDIAH200 \
+--precomputed_n_nonzero_tokens '${TERRA_DATA_DIR}/tokenizer/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704_n_nonzero_tokens_train_10x256.pkl' \
+--set data.panel_subsample=true --set data.panel_subsample_prob=0.5 \
+--set data.panel_subsample_min_ratio=0.25 --set data.panel_subsample_max_ratio=1.0 \
+--set data.panel_subsample_min_index_genes=10 --set data.derive_training_genes=false
+```
+
+Before the GPU job of a gene-panel subsampling run, its dry run on the corpus rows (`analysis/model_training/check_panel_subsampling.py`): the subsampling statistics overall and by panel class, the floor and consistency checks, the CPU time per item and the gene tokens trimmed masks keep with the sampler keys, with PASS/FAIL gates. On farm22, from `analysis/model_training`: `mkdir -p ../../logs/model_training/check_panel_subsampling && CONFIG=[MODEL_CONFIG] BASELINE_S_PER_IT=[S_PER_IT] bsub < check_panel_subsampling.lsf`.
