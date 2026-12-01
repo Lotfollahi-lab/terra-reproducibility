@@ -43,6 +43,17 @@
 # An evaluation refuses to run when the run folder holds evaluations of the same dataset (other epochs)
 # under the same names but with other genes, e.g. epochs evaluated with all genes before a training-gene
 # list was added to the run folder (make_training_gene_list.py): re-evaluate them, or use TRAINING_GENES=none.
+# TERRA: the venv's by default (the shared checkout). TERRA_SRC, the src folder of a TERRA export
+# made on the head node (no git needed on the GPU node), or TERRA_REF, a commit of TERRA_CHECKOUT
+# (default /nfs/team361/sb75/terra; fetch it on the head node first) that the job exports with
+# git archive to node scratch (needs git on the node), is put first on PYTHONPATH instead, so
+# another branch is evaluated without switching the shared checkout, e.g. for a folder <dir>
+#   git -C /nfs/team361/sb75/terra archive <ref> src | tar -x -C <dir>
+#   git -C /nfs/team361/sb75/terra rev-parse <ref> > <dir>/TERRA_COMMIT
+#   TERRA_SRC=<dir>/src LOAD_TIMESTAMP=... EPOCHS="2" bsub -J "test_model_checkpoint_epochs[1-6]" < test_model_checkpoint_epochs.lsf
+# The job prints the commit (TERRA_COMMIT next to src, if present) and refuses to run when
+# 'import terra' does not resolve to the export (as ../checks/eval_precomputed_check.lsf).
+# A folder for evaluating a checkpoint on a corpus of another layout: make_eval_folder.py.
 
 # Load your environment
 source /nfs/team361/sb75/.venvs/terra/bin/activate
@@ -80,6 +91,57 @@ fi
 epoch=${EPOCHS[$((idx / ${#DATASETS[@]}))]}
 dataset=${DATASETS[$((idx % ${#DATASETS[@]}))]}
 echo "Evaluating ${LOAD_TIMESTAMP} ${WRITE_TAG}-ep${epoch}.pth.tar on ${dataset}"
+
+# TERRA to evaluate with (see the header). Both unset: the venv's TERRA, as before.
+TERRA_SRC=${TERRA_SRC:-}
+TERRA_REF=${TERRA_REF:-}
+if [[ -n "$TERRA_SRC" || -n "$TERRA_REF" ]]; then
+    if [[ -n "$TERRA_SRC" && -n "$TERRA_REF" ]]; then
+        echo "ERROR: set TERRA_SRC or TERRA_REF, not both." >&2
+        exit 2
+    fi
+    if [[ -n "$TERRA_SRC" ]]; then
+        if [[ ! -f "$TERRA_SRC/terra/__init__.py" ]]; then
+            echo "ERROR: TERRA_SRC='$TERRA_SRC' holds no terra package (give the src folder of a TERRA export)." >&2
+            exit 2
+        fi
+        EXPECTED=$(cd "$TERRA_SRC" && pwd -P)  # canonical path, to compare with Python's below
+        if [[ -f "$EXPECTED/../TERRA_COMMIT" ]]; then
+            echo "TERRA commit: $(cat "$EXPECTED/../TERRA_COMMIT"), exported to $EXPECTED (TERRA_SRC)"
+        else
+            echo "TERRA from $EXPECTED (TERRA_SRC)"
+        fi
+    else
+        TERRA_CHECKOUT=${TERRA_CHECKOUT:-/nfs/team361/sb75/terra}
+        if ! command -v git > /dev/null; then
+            echo "ERROR: git is not available on $(hostname): export TERRA on the head node and pass TERRA_SRC instead of TERRA_REF (see the header)." >&2
+            exit 2
+        fi
+        COMMIT=$(git -C "$TERRA_CHECKOUT" rev-parse --verify --quiet "${TERRA_REF}^{commit}") || {
+            echo "ERROR: '$TERRA_REF' is not a commit of $TERRA_CHECKOUT. Run 'git -C $TERRA_CHECKOUT fetch origin' on the head node first." >&2
+            exit 2
+        }
+        WORK=$(mktemp -d "${TMPDIR:-/tmp}/test_model_checkpoint_${LSB_JOBID:-local}_${LSB_JOBINDEX:-0}_XXXXXX")
+        WORK=$(cd "$WORK" && pwd -P)  # canonical path, to compare with Python's below
+        trap 'rm -rf "$WORK"' EXIT
+        mkdir -p "$WORK/terra"
+        git -C "$TERRA_CHECKOUT" archive "$COMMIT" src | tar -x -C "$WORK/terra"
+        EXPECTED="$WORK/terra/src"
+        echo "TERRA commit: $COMMIT ($TERRA_REF), exported to $EXPECTED (TERRA_REF)"
+    fi
+    export PYTHONPATH="$EXPECTED${PYTHONPATH:+:$PYTHONPATH}"
+    # The venv's own TERRA must not take precedence over the export
+    TERRA_FILE=$(python -c "import os, terra; print(os.path.realpath(terra.__file__))") || {
+        echo "ERROR: 'import terra' fails with PYTHONPATH=$PYTHONPATH." >&2
+        exit 2
+    }
+    echo "TERRA imported from $TERRA_FILE"
+    case "$TERRA_FILE" in
+        "$EXPECTED"/*) ;;
+        *) echo "ERROR: 'import terra' resolves to $TERRA_FILE, not to the exported TERRA in $EXPECTED (the venv's install takes precedence over PYTHONPATH)." >&2
+           exit 2 ;;
+    esac
+fi
 
 # Run your Python script
 python test_model_checkpoint.py \
