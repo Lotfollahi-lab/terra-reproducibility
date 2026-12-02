@@ -1,0 +1,103 @@
+#!/bin/bash
+#BSUB -G team361
+#BSUB -J subsample_train_split                                                                  # Job name
+#BSUB -o ../../logs/data_preparation/subsample_train_split/subsample_train_split_%J.out        # Standard output (the summary)
+#BSUB -e ../../logs/data_preparation/subsample_train_split/subsample_train_split_%J.err        # Standard error (the progress log)
+#BSUB -q normal                                                                                 # Queue name (CPU only)
+#BSUB -n 32                                                                                     # One core per worker process
+#BSUB -M 64G                                                                                    # Memory (estimate: main process about 9 GB, each scanning process about 0.6 GB of imports)
+#BSUB -R "select[mem>64G] rusage[mem=64G] span[hosts=1]"                                        # Resource requirements: one host
+#BSUB -W 4:00                                                                                   # Walltime (hh:mm)
+
+# Section-stratified, nested random subsets of the corpus's training split (default 1 %
+# and 10 %), made in one pass over its cell ids (one process per job slot; expected
+# about 10-30 min, not yet measured on the farm), then the parent's lengths lists at
+# the subsets' positions. Writes to $OUT (default $TOK, next to the parent split), per
+# fraction (SPLIT = train_sub1pct, train_sub10pct, ...):
+#   <corpus name>_precomputed_split_SPLIT.pkl (+ .json, the subset record, written last)
+#   <corpus name>_n_nonzero_tokens_SPLIT_<layout>.pkl (+ .json)
+#   <corpus name>_subsample_SPLIT_composition.tsv and _summary.json
+# Train on a subset with data.precomputed_split and data.precomputed_n_nonzero_tokens
+# (make_test_run_configs.py --precomputed_split ... --precomputed_n_nonzero_tokens ...).
+# Settings (bsub passes the environment on):
+#   CORPUS, TOK, OUT          corpus, tokenizer folder (parent split and lists), output
+#   FRACTIONS                 default "0.01 0.1"
+#   SEED                      default 0 (another seed: other cells, e.g. replicates)
+#   MIN_PER_SECTION           default 1 (every section keeps a cell; 0 = proportional)
+#   ALPHA                     tempered allocation N_s ** ALPHA (default: proportional)
+#   LAYOUTS                   default "16x512 16x256 10x512 10x256 6x256"
+#   SECTION_TABLE             optional TSV/CSV of section annotations (and
+#                             SECTION_TABLE_COLUMNS, e.g. "assay tissue condition")
+#   OVERWRITE=1               replace existing outputs
+#   DRY_RUN=1                 check everything, write nothing
+#   TERRA_SRC                 the src folder of a TERRA export to run with, put first on
+#                             PYTHONPATH (default: the venv's TERRA; any feat commit since
+#                             88a04b8 has every function the script uses)
+#   VENV                      default /nfs/team361/sb75/.venvs/terra
+# Run from a `git archive` export of this repository (e.g. a review branch), write its
+# commit to REPRO_COMMIT at the top of the export, so that the records name the script's
+# commit. Submit from this folder; the logs directory must exist first:
+#   mkdir -p ../../logs/data_preparation/subsample_train_split && DRY_RUN=1 bsub < subsample_train_split.lsf
+#   mkdir -p ../../logs/data_preparation/subsample_train_split && bsub < subsample_train_split.lsf
+
+D=/lustre/scratch126/cellgen/lotfollahi/DATASETS
+TOK=${TOK:-$D/tokenizer}
+OUT=${OUT:-$TOK}
+CORPUS=${CORPUS:-$D/gold/cell-graph-tokenizer/hst_corpus_110m/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704.dataset}
+VENV=${VENV:-/nfs/team361/sb75/.venvs/terra}
+TERRA_SRC=${TERRA_SRC:-}
+read -ra FRACTION_LIST <<< "${FRACTIONS:-0.01 0.1}"
+read -ra LAYOUT_LIST <<< "${LAYOUTS:-16x512 16x256 10x512 10x256 6x256}"
+OPTIONS=(--seed "${SEED:-0}" --min_per_section "${MIN_PER_SECTION:-1}")
+if [[ -n "${ALPHA:-}" ]]; then
+    OPTIONS+=(--allocation tempered --alpha "$ALPHA")
+fi
+if [[ -n "${SECTION_TABLE:-}" ]]; then
+    OPTIONS+=(--section_table "$SECTION_TABLE")
+    if [[ -n "${SECTION_TABLE_COLUMNS:-}" ]]; then
+        read -ra TABLE_COLUMN_LIST <<< "$SECTION_TABLE_COLUMNS"
+        OPTIONS+=(--section_table_columns "${TABLE_COLUMN_LIST[@]}")
+    fi
+fi
+[[ "${OVERWRITE:-0}" == 1 ]] && OPTIONS+=(--overwrite)
+[[ "${DRY_RUN:-0}" == 1 ]] && OPTIONS+=(--dry_run)
+
+set -euo pipefail
+
+EXPECTED=""  # the folder 'import terra' must resolve to
+if [[ -n "$TERRA_SRC" ]]; then
+    if [[ ! -f "$TERRA_SRC/terra/__init__.py" ]]; then
+        echo "ERROR: TERRA_SRC='$TERRA_SRC' holds no terra package (give the src folder of a TERRA export)." >&2
+        exit 2
+    fi
+    EXPECTED=$(cd "$TERRA_SRC" && pwd -P)  # canonical path, to compare with Python's below
+    export PYTHONPATH="$EXPECTED${PYTHONPATH:+:$PYTHONPATH}"
+fi
+
+# Load your environment (some activate scripts read unset variables)
+set +u
+# shellcheck disable=SC1091
+source "$VENV/bin/activate"
+set -u
+# Progress lines reach the log as they happen
+export PYTHONUNBUFFERED=1
+
+TERRA_FILE=$(python -c "import os, terra; print(os.path.realpath(terra.__file__))")
+echo "TERRA imported from $TERRA_FILE"
+if [[ -n "$EXPECTED" ]]; then
+    case "$TERRA_FILE" in
+        "$EXPECTED"/*) ;;
+        *) echo "ERROR: 'import terra' resolves to $TERRA_FILE, not to the exported TERRA in $EXPECTED (the venv's install takes precedence over PYTHONPATH)." >&2
+           exit 2 ;;
+    esac
+fi
+
+# Run the Python script
+python subsample_train_split.py \
+    --tokenized_data_folder_path "$CORPUS" \
+    --tokenizer_folder_path "$TOK" \
+    --output_folder_path "$OUT" \
+    --fractions "${FRACTION_LIST[@]}" \
+    --layouts "${LAYOUT_LIST[@]}" \
+    --workers "${LSB_DJOB_NUMPROC:-32}" \
+    "${OPTIONS[@]}"
