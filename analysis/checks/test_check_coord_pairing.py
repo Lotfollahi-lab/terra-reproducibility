@@ -197,8 +197,11 @@ def test_segment_length_from_the_rows(corpora, capsys):
     segments are cut at model_input_size / 11, with one coordinate per
     segment or per token."""
     _, c = corpora
-    assert _verdict(_run(capsys, '--corpus', c['index_8'])).startswith(
-        'VERDICT: INDEX ORDER')
+    # one coordinate per segment: the verdict alone would also follow from
+    # unread gene segments (no pair identified, so none antisymmetric)
+    out = _run(capsys, '--corpus', c['index_8'])
+    assert _verdict(out).startswith('VERDICT: INDEX ORDER')
+    assert '"neighbour_segments_identified": 900' in out
     out = _run(capsys, '--corpus', c['distance_8'])
     assert _verdict(out).startswith('VERDICT: ALIGNED')
     assert '"neighbour_segments_identified": 900' in out
