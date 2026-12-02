@@ -38,7 +38,8 @@ For each --corpus it prints
           neighbours i <-> k the offset stored with k's genes in row i must be
           exactly minus the offset stored with i's genes in row k (float
           subtraction is antisymmetric): ~100 % when the pairing is right,
-          ~10 % (chance) for index order; shifted coordinate indices (-1, +1)
+          ~1 % for index order (both offsets of a pair must be right by
+          chance, about 1 in 10 each); shifted coordinate indices (-1, +1)
           are tried too (ecddc34).
   3. with --silver_dir (the section's silver h5ad files, obs cell_id and
      obsm spatial): the 10 nearest neighbours recomputed (ties by cell
