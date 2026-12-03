@@ -52,7 +52,9 @@ non-default settings):
       from the corpus's special-value columns with the token dictionary),
       parent and subset cells, inclusion probability, quota rule, row
       ranges, tokens per layout, context exposure; read it with
-      pandas.read_csv(path, sep='\\t', comment='#')
+      pandas.read_csv(path, sep='\\t', skiprows=1, quoting=3) (its first
+      line is a comment; comment='#' would cut any cell that holds a '#',
+      quoting=3 reads quote characters of --section_table values as text)
   NAME_subsample_SPLIT_summary.json
       totals, allocation statistics, context exposure, tokens per layout,
       and the composition by dataset, assay, species, tissue and panel size
@@ -63,36 +65,44 @@ non-default settings):
 Checks before anything is written (exit 1 otherwise): the corpus has a
 cell_id column and its files hold its rows; the parent split passes TERRA's
 identity check and equals the corpus rows outside its excluded batch ids;
-the parent lists' records name the corpus, the parent split and their
-layout, and the lists pass TERRA's check_n_nonzero_tokens; per fraction the
-exact total, the per-section counts recounted from the selected rows, rows
-strictly ascending and in the parent, no row of an excluded batch, every
-parent section present (minimum >= 1), nesting in the next larger fraction,
-the cell ids of 1000 subset rows read back through the corpus, and each
-sliced list passes check_n_nonzero_tokens at the rows train() checks. After
-writing, every file is read back before the subset record is written: the
-split through TERRA (identity check against the corpus), with the row checks
-and the nesting in the previous fraction again on the rows read back; each
-lengths list and its record, with check_n_nonzero_tokens on the corpus at
-those rows (as train() runs it); the tables; then the record. Existing
-outputs are kept unless --overwrite (checked before the corpus is read);
---dry_run runs every step and check before writing and writes nothing.
+before the scan, the parent lists' records name the corpus, the parent split
+and their layout, and the lists have one entry per parent row, the sum their
+records give and pass TERRA's check_n_nonzero_tokens (a list whose record
+names another corpus record warns); per fraction the exact total, the
+per-section counts recounted from the selected rows, rows strictly ascending
+and in the parent, no row of an excluded batch, every parent section present
+(minimum >= 1), nesting in the next larger fraction, the cell ids of 1000
+subset rows read back through the corpus, and each sliced list passes
+check_n_nonzero_tokens at the rows train() checks. After writing, every file
+is read back before the subset record is written: the split through TERRA
+(identity check against the corpus), which must hold exactly the rows
+checked before; each lengths list and its record, with
+check_n_nonzero_tokens on the corpus at those rows (as train() runs it); the
+tables; then the record. Existing outputs are kept unless --overwrite
+(checked before the corpus is read); --dry_run runs every step and check
+before writing and writes nothing (it warns if the output folder is not
+writable). The scan stops with an error if no file result comes for
+SCAN_RESULT_TIMEOUT seconds (e.g. a scanning process was killed).
 
 Training on a subset: give the model config the subset split and the list of
 its layout, e.g. with analysis/model_training/make_test_run_configs.py
 --precomputed_split <NAME_precomputed_split_SPLIT.pkl>
 --precomputed_n_nonzero_tokens <NAME_n_nonzero_tokens_SPLIT_10x256.pkl>
-(it checks the list against the split). Keep the config's val_batch_ids and
-test_batch_ids. Schedules count in epochs of the run's own split (at 8 x 256
-an epoch is 468 iterations at 1 % and 4,689 at 10 %): set epochs, warmup,
-EMA and checkpoint frequency for the step budget (README, Data Preparation).
+(it checks the list against the split) and data.derive_training_genes false
+(as the full-corpus runs it is compared with). Keep the config's
+val_batch_ids and test_batch_ids. Schedules count in epochs of the run's own
+split (at 8 x 256 an epoch is 468 iterations at 1 % and 4,689 at 10 %): set
+epochs, warmup, EMA and checkpoint frequency for the step budget (README,
+Data Preparation).
 
 Context exposure: each training row also carries its neighbours' tokens
 (10 of them in the 10x256 layout), so a subset of a fraction f of the index
 cells exposes about 1 - (1 - f) ** (K + 1) of the training cells (about 10 %
 at 1 % and 69 % at 10 % for K = 10). The summary reports this upper bound
-per section and for the corpus. Harmless for compute savings and paired
-comparisons on one subset; report it for data-scaling claims.
+per section and for the corpus; a run that keeps a random number of
+neighbours per batch (mask.sample_segments) reads fewer of them (README).
+Harmless for compute savings and paired comparisons on one subset; report it
+for data-scaling claims.
 
 usage (farm22 CPU node, TERRA venv): see subsample_train_split.lsf
 """
@@ -142,6 +152,11 @@ DEFAULT_TEMPERED_ALPHA = '0.5'
 DEFAULT_TOKEN_DICTIONARY = 'token_dictionary_homo_sapiens.pkl'
 # Subset rows whose cell ids are read back through the corpus, per fraction
 N_READ_BACK = 1000
+# Seconds the scan waits for the next file's result before it stops: a file
+# takes seconds (farm22, 2 Dec 2026: at most 2 s), and a Pool never returns
+# the result of a task whose process was killed (it would wait until the
+# job's walltime)
+SCAN_RESULT_TIMEOUT = 1800
 # Environment of the scanning processes (as save_eval_splits.py): the
 # parallelism comes from the processes
 WORKER_ENV = {'TERRA_PREFETCH_THREADS': '0', 'OMP_NUM_THREADS': '1',
@@ -276,12 +291,21 @@ def subset_split_name(parent, fraction, alpha, min_per_section, seed):
 
 
 def section_weights(sizes, alpha=None):
-    """W_s: N_s (proportional), else max(1, round(N_s ** alpha * 2**20))."""
+    """W_s: N_s (proportional), else max(1, round(N_s ** alpha * 2**20)),
+    half to even, of the decimal alpha from a 60-digit decimal power (N_s
+    >= 1): the same weights on every platform, where a float pow can differ
+    by an ulp and round a weight the other way."""
     if alpha is None:
         return [int(n) for n in sizes]
-    a = float(alpha)
-    return [max(1, round(math.pow(int(n), a) * (1 << WEIGHT_SCALE_BITS)))
-            for n in sizes]
+    a = decimal.Decimal(str(alpha))
+    context = decimal.Context(prec=60, rounding=decimal.ROUND_HALF_EVEN)
+    scale = decimal.Decimal(1 << WEIGHT_SCALE_BITS)
+    out = []
+    for n in sizes:
+        w = context.multiply(context.power(decimal.Decimal(int(n)), a), scale)
+        out.append(max(1, int(w.to_integral_value(
+            rounding=decimal.ROUND_HALF_EVEN))))
+    return out
 
 
 def _counts_at(a, weights, sizes, floors):
@@ -483,7 +507,8 @@ def scan_file(task):
 @contextlib.contextmanager
 def scanner(workers):
     """`map` over the files: in this process for one worker, else in a pool
-    of spawned processes started with WORKER_ENV (results unordered)."""
+    of spawned processes started with WORKER_ENV (results unordered; a
+    Failure when no result comes for SCAN_RESULT_TIMEOUT seconds)."""
     if workers <= 1:
         yield map
         return
@@ -498,8 +523,21 @@ def scanner(workers):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+    def imap(fn, tasks):
+        results = pool.imap_unordered(fn, tasks)
+        while True:
+            try:
+                yield results.next(timeout=SCAN_RESULT_TIMEOUT)
+            except StopIteration:
+                return
+            except mp.TimeoutError:
+                raise Failure(
+                    f'no scan result for {SCAN_RESULT_TIMEOUT} s: a scanning '
+                    'process may have died (memory, signal); nothing was '
+                    'written.') from None
     with pool:
-        yield pool.imap_unordered
+        yield imap
 
 
 # ---------------------------------------------------------------------------
@@ -703,10 +741,17 @@ def _rows_array(indices, what):
 
 def _read_list(path):
     """A pickled array.array('i') lengths list: (int32 array, sha256)."""
-    with open(path, 'rb') as f:
-        data = f.read()
+    try:
+        with open(path, 'rb') as f:
+            data = f.read()
+    except OSError as e:
+        raise Failure(f"'{path}': {e}") from None
     digest = _sha256_bytes(data)
-    obj = pickle.loads(data)
+    try:
+        obj = pickle.loads(data)
+    except Exception as e:   # truncated, or not a pickle
+        raise Failure(f"'{path}' cannot be unpickled ({type(e).__name__}: "
+                      f'{e}).') from None
     del data
     if not isinstance(obj, array.array) or obj.typecode != 'i' or \
             obj.itemsize != 4:
@@ -827,10 +872,12 @@ def _verify_written_tables(composition_path, summary_path, sections, sizes,
                            fraction):
     """Read the composition table and the summary back: one row per parent
     section, in order, with its parent cells and quota; the summary's
-    split and total."""
-    with open(composition_path, encoding='utf-8') as fh:
-        lines = [line for line in fh.read().splitlines()
-                 if not line.startswith('#')]
+    split and total. Lines are split at '\\n' only, as written (splitlines
+    would also split at other characters a --section_table value may
+    hold)."""
+    with open(composition_path, encoding='utf-8', newline='') as fh:
+        lines = [line for line in fh.read().split('\n')
+                 if line and not line.startswith('#')]
     header = lines[0].split('\t') if lines else []
     table = [dict(zip(header, line.split('\t'))) for line in lines[1:]]
     try:
@@ -1056,8 +1103,12 @@ def run(args, command):
           for q in (p, p + '.json')])]
     if not os.path.isdir(out_dir):
         raise Failure(f"--output_folder_path '{out_dir}' is not a folder.")
-    if not args.dry_run and not os.access(out_dir, os.W_OK):
-        raise Failure(f"--output_folder_path '{out_dir}' is not writable.")
+    if not os.access(out_dir, os.W_OK):
+        if not args.dry_run:
+            raise Failure(f"--output_folder_path '{out_dir}' is not "
+                          'writable.')
+        logger.warning(f"--output_folder_path '{out_dir}' is not writable: "
+                       'the run without --dry_run would stop here.')
     existing = [p for p in outputs if os.path.lexists(p)]
     if existing and not args.overwrite:
         raise Failure('outputs exist (--overwrite replaces them):\n  '
@@ -1108,6 +1159,10 @@ def run(args, command):
     # ---- the parent lists' records (no corpus pass)
     parent_size = os.path.getsize(parent_path)
     parent_sha256 = sha256(parent_path)
+    corpus_record_path = os.path.join(corpus, TOKENIZER_PARAMS_FILE)
+    corpus_record_sha256 = (sha256(corpus_record_path)
+                            if os.path.isfile(corpus_record_path) else None)
+    other_corpus_record = []
     parent_list_records = {}
     for lay in layouts:
         key = lay['name']
@@ -1145,7 +1200,21 @@ def run(args, command):
             raise Failure(f"'{parent_lists[key]}' was not made for this "
                           'corpus, parent split and layout:\n  '
                           + '\n  '.join(problems))
+        if (rec.get('corpus_record_sha256') and corpus_record_sha256
+                and rec['corpus_record_sha256'] != corpus_record_sha256):
+            other_corpus_record.append(key)
         parent_list_records[key] = rec
+    if other_corpus_record:
+        # A warning, not a refusal: the record can change without the rows
+        # (the lists are checked against the corpus rows below)
+        logger.warning(
+            f'the records of the parent lists {other_corpus_record} name '
+            f"another {TOKENIZER_PARAMS_FILE} of the corpus (their "
+            'corpus_record_sha256; the corpus has '
+            f'{corpus_record_sha256[:12]}...): the corpus record changed '
+            'after the lists were counted. They are checked against the '
+            'corpus at 1,000 rows each; if the rows were re-tokenized, '
+            'recount the lists (save_layout_n_nonzero_tokens.py) first.')
 
     # ---- the parent split, through TERRA (identity record vs the corpus)
     t0 = time.time()
@@ -1155,6 +1224,9 @@ def run(args, command):
         indices, parent_record = reader(parent_path, ds)
     except ValueError as e:
         raise Failure(f'{what} does not fit the corpus: {e}') from None
+    except Exception as e:   # truncated, or not a pickle
+        raise Failure(f'{what} cannot be read ({type(e).__name__}: {e}).') \
+            from None
     if parent_record is None:
         raise Failure(f'{what} is a bare list (no TERRA record): rebuild it '
                       'with split_dataset.py.')
@@ -1193,6 +1265,42 @@ def run(args, command):
                 'at start-up.')
     except ImportError:
         pass
+
+    # ---- the parent lists, before the scan (a damaged list stops the job
+    # here, not after it): one entry per parent row, the sum of the record,
+    # and the check train() runs on a given list, at the parent's rows
+    parent_list_stats = {}
+    if layouts:
+        t0 = time.time()
+        check = _evenly_spaced(n_par)
+        check_ds = ds.select(parent_rows[check].tolist())
+        for lay in layouts:
+            key = lay['name']
+            full, digest = _read_list(parent_lists[key])
+            rec = parent_list_records[key]
+            if not len(full) == n_par == rec.get('n_cells'):
+                raise Failure(f"'{parent_lists[key]}' has {len(full):,} "
+                              f"entries (record: n_cells "
+                              f"{rec.get('n_cells')}), the parent split "
+                              f'{n_par:,} rows.')
+            total_tokens = int(full.sum(dtype=np.int64))
+            if rec.get('sum') not in (None, total_tokens):
+                raise Failure(f"'{parent_lists[key]}': its entries sum to "
+                              f'{total_tokens}, its record says '
+                              f"{rec['sum']}.")
+            try:
+                check_n_nonzero_tokens(full[check].tolist(), check_ds,
+                                       n_check=len(check),
+                                       **layout_kwargs(lay))
+            except ValueError as e:
+                raise Failure(f"'{parent_lists[key]}': {e}") from None
+            parent_list_stats[key] = {'sha256': digest, 'sum': total_tokens,
+                                      'mean': float(full.mean())}
+            del full
+        del check_ds
+        logger.info(f'{len(layouts)} parent lengths lists read and checked '
+                    f'({time.time() - t0:.0f} s): '
+                    + ', '.join(lay['name'] for lay in layouts))
 
     # ---- one pass over the cell ids, the files in parallel
     t0 = time.time()
@@ -1355,7 +1463,7 @@ def run(args, command):
 
     def row_problems(rows, f):
         # recounted from the rows' own sections (not from the positions
-        # that selected them); also run on the rows read back from the files
+        # that selected them)
         return _row_problems(rows, f['total'], f['quotas'], parent_rows,
                              remap, sec_all, name_excluded,
                              args.min_per_section)
@@ -1397,28 +1505,16 @@ def run(args, command):
         t1 = time.time()
         key = lay['name']
         full, digest = _read_list(parent_lists[key])
+        stats = parent_list_stats[key]
+        if digest != stats['sha256']:
+            raise Failure(f"'{parent_lists[key]}' changed while the job ran "
+                          '(its sha256 is not that of the list checked '
+                          'before the scan).')
         rec = parent_list_records[key]
-        if not len(full) == n_par == rec.get('n_cells'):
-            raise Failure(f"'{parent_lists[key]}' has {len(full):,} entries "
-                          f"(record: n_cells {rec.get('n_cells')}), the "
-                          f'parent split {n_par:,} rows.')
-        total_tokens = int(full.sum(dtype=np.int64))
-        if rec.get('sum') not in (None, total_tokens):
-            raise Failure(f"'{parent_lists[key]}': its entries sum to "
-                          f"{total_tokens}, its record says {rec['sum']}.")
-        parent_tokens[key] = {'sum': total_tokens,
-                              'mean': float(full.mean())}
+        parent_tokens[key] = {'sum': stats['sum'], 'mean': stats['mean']}
         derived_from[key] = {'path': parent_lists[key],
                              'size_bytes': os.path.getsize(parent_lists[key]),
                              'sha256': digest, 'created': rec.get('created')}
-        # the parent list at the rows train() would check of the parent
-        check = _evenly_spaced(n_par)
-        try:
-            check_n_nonzero_tokens(full[check].tolist(),
-                                   ds.select(parent_rows[check].tolist()),
-                                   n_check=len(check), **layout_kwargs(lay))
-        except ValueError as e:
-            raise Failure(f"'{parent_lists[key]}': {e}") from None
         for f in fractions:
             sub = full[f['pos']]
             # the check train() runs on a given list, at its rows
@@ -1435,8 +1531,9 @@ def run(args, command):
                 sec[f['pos']], weights=sub.astype(np.float64),
                 minlength=n_sec).astype(np.int64)
         del full
-        logger.info(f'{key}: parent list read and checked, subsets sliced '
-                    f'and checked ({time.time() - t1:.0f} s)')
+        logger.info(f'{key}: subsets sliced from the parent list (read '
+                    f'again, unchanged) and checked ({time.time() - t1:.0f} '
+                    's)')
 
     # ---- annotations
     annotations_source = 'none'
@@ -1657,7 +1754,6 @@ def run(args, command):
                                                   f['quotas'])).encode()
                                                   ).hexdigest()
     summary_lines = []
-    previous_back = None   # the rows of the previous fraction, read back
     for i, f in enumerate(fractions):
         paths = f['paths']
         rows = f['rows']
@@ -1683,8 +1779,14 @@ def run(args, command):
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
-        # read back as train() reads it (identity record vs the corpus)
-        back, back_record = reader(paths['split'], ds)
+        # read back as train() reads it (identity record vs the corpus); the
+        # file must hold exactly the rows that passed the checks above (row
+        # checks, nesting), so they hold for the file
+        try:
+            back, back_record = reader(paths['split'], ds)
+        except Exception as e:   # truncated, not a pickle, another dataset
+            raise Failure(f"'{paths['split']}', read back: "
+                          f'{type(e).__name__}: {e}') from None
         back = _rows_array(back, f"'{paths['split']}'")
         if not np.array_equal(back, rows):
             raise Failure(f"'{paths['split']}' does not read back as the "
@@ -1697,14 +1799,6 @@ def run(args, command):
         if (back_record or {}).get('excluded_batch_ids') != excluded_ids:
             raise Failure(f"'{paths['split']}': its excluded_batch_ids are "
                           "not the parent split's.")
-        # the checks of the selection again, on the rows read back
-        problems = row_problems(back, f)
-        if previous_back is not None and not _is_subset(previous_back, back):
-            problems.append(f"the rows of {fractions[i - 1]['split']} (read "
-                            'back) are not all in it')
-        if problems:
-            raise Failure(f"'{paths['split']}', read back: "
-                          + '; '.join(problems))
         split_size = os.path.getsize(paths['split'])
         split_sha256 = sha256(paths['split'])
         subsample = {'fraction': f['text'], 'seed': args.seed,
@@ -1826,7 +1920,6 @@ def run(args, command):
             raise Failure(f"'{paths['record']}' does not read back as the "
                           'record of the split file (removed: the fraction '
                           'is incomplete).')
-        previous_back = back
         logger.info(f"{f['split']}: wrote {paths['split']} (+ .json), the "
                     f"tables and {len(paths['lengths'])} lengths lists, and "
                     f'read them back ({time.time() - t0:.0f} s)')
