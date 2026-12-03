@@ -1320,10 +1320,11 @@ def test_write_faults_leave_the_fraction_incomplete(toy, tmp_path,
 def test_damaged_parent_files_stop_the_job_before_the_scan(tmp_path,
                                                           monkeypatch,
                                                           caplog):
-    """A parent list that cannot be read, or that has another length or
-    other lengths at the checked rows, and a parent split that cannot be
-    read stop the job before the cell ids are scanned, with an error (not a
-    traceback); a list record that names another corpus record only warns."""
+    """A parent list that cannot be read, or that has another length,
+    another sum than its record or other lengths at the checked rows, and a
+    parent split that cannot be read stop the job before the cell ids are
+    scanned, with an error (not a traceback), each from its own check; a
+    list record that names another corpus record only warns."""
     bad = build_corpus(tmp_path / 'lists', layouts=['3x8'])
     list_path = Path(f"{bad['tok']}/{NAME}_n_nonzero_tokens_train_3x8.pkl")
     good = list_path.read_bytes()
@@ -1335,10 +1336,24 @@ def test_damaged_parent_files_stop_the_job_before_the_scan(tmp_path,
     # truncated
     list_path.write_bytes(good[:len(good) // 2])
     _refused(bad, tmp_path, 'cannot be unpickled', layouts=['3x8'])
-    # one entry short (its record: n_cells)
+    # one entry short: the length check (its record: n_cells)
     lengths = pickle.loads(good)
+    n = len(lengths)
     list_path.write_bytes(pickle.dumps(lengths[:-1]))
-    _refused(bad, tmp_path, 'entries', layouts=['3x8'])
+    _refused(bad, tmp_path, rf'has {n - 1:,} entries \(record: n_cells {n}\)',
+             layouts=['3x8'])
+    # one entry too many, with the sum of the record and the right lengths
+    # at every checked row: only the length check sees it
+    longer = array.array('i', lengths)
+    longer.append(0)
+    list_path.write_bytes(pickle.dumps(longer))
+    _refused(bad, tmp_path, rf'has {n + 1:,} entries \(record: n_cells {n}\)',
+             layouts=['3x8'])
+    # one entry changed: the sum of the record
+    changed = array.array('i', lengths)
+    changed[-1] += 1
+    list_path.write_bytes(pickle.dumps(changed))
+    _refused(bad, tmp_path, 'its entries sum to', layouts=['3x8'])
     # two different entries swapped: same length and sum, other lengths at
     # checked rows (every row of the toy's 911 is checked)
     swapped = array.array('i', lengths)
