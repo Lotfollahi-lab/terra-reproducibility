@@ -24,7 +24,11 @@ tiny test model.
   lists equal TERRA's and are accepted by make_test_run_configs.py and
   validate_split.py; composition, annotations, exposure and token columns;
   the overwrite guard (before the corpus is read), the dry run and the
-  refusals; the job script.
+  refusals; --seed, --min_per_section and the seeded tie order end to end
+  (and the tie order pinned); faults injected into every write (each leaves
+  its fraction without a record), damaged parent lists stopping the job
+  before the scan, the scan's timeout on a dead process; the job script;
+  checks/check_subsample_split.py on the outputs and on changed copies.
 
   local:   PYTHONPATH=<terra>/src python -m pytest analysis/checks/test_subsample_train_split.py -q
   farm22:  analysis/checks/run_terra_tests.lsf runs pytest in an export of
@@ -37,6 +41,7 @@ tiny test model.
 import array
 import contextlib
 import copy
+import decimal
 import hashlib
 import importlib.util
 import json
@@ -48,6 +53,7 @@ import random
 import shutil
 import subprocess
 import sys
+import time
 from argparse import Namespace
 from fractions import Fraction
 from pathlib import Path
@@ -68,6 +74,7 @@ from terra.tokenizers.params import TOKENIZER_PARAMS_FILE  # noqa: E402
 REPO = Path(__file__).resolve().parents[2]
 DATA_PREPARATION = REPO / 'analysis' / 'data_preparation'
 SCRIPT = DATA_PREPARATION / 'subsample_train_split.py'
+CHECKER = DATA_PREPARATION / 'checks' / 'check_subsample_split.py'
 GENERATOR = REPO / 'analysis' / 'model_training' / 'make_test_run_configs.py'
 TINY_CONFTEST = (Path(terra.__file__).resolve().parents[2] / 'tests'
                  / 'test_inference' / 'conftest.py')
@@ -317,8 +324,10 @@ def _paths(folder, split, layouts=LAYOUTS, name=NAME):
 
 
 def _read_tsv(path):
-    lines = [line for line in Path(path).read_text().splitlines()
-             if not line.startswith('#')]
+    # split at '\n' only, as the job writes and reads it back
+    with open(path, encoding='utf-8', newline='') as fh:
+        lines = [line for line in fh.read().split('\n')
+                 if line and not line.startswith('#')]
     header = lines[0].split('\t')
     return [dict(zip(header, line.split('\t'))) for line in lines[1:]]
 
@@ -942,28 +951,43 @@ def test_planted_batch_mismatch_and_raw_values(tmp_path, caplog):
 def test_section_table(toy, tmp_path):
     table = tmp_path / 'stats.csv'
     lines = ['dataset_id,batch,assay,condition,n_cells']
+    # a tab, a '#', and a vertical tab (a line break to str.splitlines, not
+    # to the job's TSV reader nor to pandas)
+    conditions = {'59_batch1': '"early\tstage"', '1000_batch11': 'tumour #2',
+                  '78_batch3': 'late\x0bstage'}
     for s in {s for s, _ in ROW_RUNS}:
         d, b = s.split('_')
-        condition = '"early\tstage"' if s == '59_batch1' else 'healthy'
+        condition = conditions.get(s, 'healthy')
         lines.append(f'{d},{b},{ANNOTATION[s][0]},{condition},1')
     lines.append('1000,batch7,merscope,tumour,2')       # two rows: mixed
     lines.append('999,batch0,xenium,healthy,5')        # no parent rows
-    table.write_text('\n'.join(lines) + '\n')
+    table.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     out = tmp_path / 'out'
     out.mkdir()
     _run(toy, out, '--section_table', str(table), '--section_table_columns',
          'condition', fractions=['0.25'])
-    rows = {r['section']: r for r in _read_tsv(
-        _paths(out, 'train_sub25pct')['composition'])}
+    composition = _paths(out, 'train_sub25pct')['composition']
+    rows = {r['section']: r for r in _read_tsv(composition)}
     assert rows['1000_batch7']['table_condition'] == 'mixed'
     assert rows['23_batch0']['table_condition'] == 'healthy'
     # a tab in a value would shift the table's columns
     assert rows['59_batch1']['table_condition'] == 'early stage'
     assert rows['59_batch1']['N_parent'] == '2'
+    assert rows['1000_batch11']['table_condition'] == 'tumour #2'
+    assert rows['78_batch3']['table_condition'] == 'late\x0bstage'
     assert 'table_n_cells' not in rows['23_batch0']
     summary = json.loads(_paths(out, 'train_sub25pct')['summary'].read_text())
     assert {g['value'] for g in summary['groups']['table_condition']} == {
-        'healthy', 'mixed', 'early stage'}
+        'healthy', 'mixed', 'early stage', 'tumour #2', 'late\x0bstage'}
+    # the reader the docstring recommends keeps every row and cell
+    pd = pytest.importorskip('pandas')
+    frame = pd.read_csv(composition, sep='\t', skiprows=1, quoting=3)
+    assert list(frame['section']) == list(rows)
+    assert [int(n) for n in frame['N_parent']] == [
+        int(r['N_parent']) for r in rows.values()]
+    by = dict(zip(frame['section'], frame['table_condition']))
+    assert by['1000_batch11'] == 'tumour #2'
+    assert by['78_batch3'] == 'late\x0bstage'
     with pytest.raises(sts.Failure, match='no columns'):
         _run(toy, tmp_path, '--section_table', str(table),
              '--section_table_columns', 'nope', '--dry_run')
@@ -1075,6 +1099,422 @@ def test_read_back_catches_bad_writes(toy, tmp_path, monkeypatch):
     assert not _paths(out, 'train_sub5pct')['record'].exists()
 
 
+# ---------------------------------------- the options and the tie order
+
+def _seeded_ranks(sections, seed):
+    """The tie rank of each section under `seed` (the job's tie order)."""
+    order = sorted(range(len(sections)),
+                   key=lambda s: (sts.tie_key(sections[s], seed), sections[s]))
+    rank = [0] * len(sections)
+    for r, s in enumerate(order):
+        rank[s] = r
+    return rank
+
+
+@pytest.mark.parametrize('extra, seed, m, fractions', [
+    (('--seed', '1'), 1, 1, ('0.05', '0.5')),
+    (('--min_per_section', '0'), 0, 0, ('0.05',)),
+    (('--min_per_section', '5'), 0, 5, ('0.25', '0.5')),
+    ((), 0, 1, ('0.5',)),            # T = 456: the seeded tie order decides
+])
+def test_options_end_to_end(toy, tmp_path, extra, seed, m, fractions):
+    """--seed and --min_per_section reach the keys, the floors and the tie
+    order: the cells per section equal the seat-by-seat allocation with
+    floors min(m, N_s) and the seed's tie order, and within a section the
+    cells with the smallest keys of that seed are taken."""
+    res = _run(toy, tmp_path, *extra, fractions=list(fractions),
+               layouts=['3x8'])
+    cell_ids = _cell_ids(toy['corpus'])
+    sections, sizes = _parent_sizes(cell_ids)
+    rank = _seeded_ranks(sections, seed)
+    floors = [min(m, n) for n in sizes]
+    for split, f in res['fractions'].items():
+        rows = f['rows'].tolist()
+        selected = [_batch_id(cell_ids[r]) for r in rows]
+        counts = [selected.count(s) for s in sections]
+        assert counts == brute_quotas(sizes, sizes, floors, f['total'],
+                                      rank), split
+        for s, q in zip(sections, counts):
+            cells = [c for c in cell_ids if _batch_id(c) == s]
+            keys = sts.row_keys(sts.id64_many(cells), seed)
+            chosen = {cells[i] for i in np.argsort(keys, kind='stable')[:q]}
+            assert chosen == {cell_ids[r] for r in rows
+                              if _batch_id(cell_ids[r]) == s}, (split, s)
+
+
+def test_tie_order_golden(toy, tmp_path):
+    """The quotas where the seeded tie order decides (50 % of the toy: 4
+    sections tie for 2 seats), pinned: change ALLOCATION_VERSION together
+    with these values."""
+    res = _run(toy, tmp_path, fractions=['0.5'], layouts=['3x8'])
+    f = res['fractions']['train_sub50pct']
+    assert len(f['info']['tied']) == 4
+    assert [res['sections'][s] for s in f['info']['tie_in']] == [
+        '1000_batch7', '1000_batch11']
+    record = json.loads(_paths(tmp_path, 'train_sub50pct', layouts=['3x8'])
+                        ['record'].read_text())
+    assert record['sampling']['quotas_sha256'] == (
+        'a8e2014a78be72c2be10488fc3ed9eecf09456a76b71c6d1b828a0abaa9c21db')
+    assert record['sampling']['allocation']['tie_in_sections'] == [
+        '1000_batch7', '1000_batch11']
+
+
+def test_tempered_weights_are_exact():
+    """N ** alpha * 2**20, rounded half to even from a 60-digit decimal
+    power: exact for perfect powers, the correctly rounded value where a
+    float pow is an ulp off (alpha 0.9), and the float values at alpha 0.5
+    (the default), where no weight lies within an ulp of a half."""
+    assert sts.section_weights([16, 1, 1_000_000], '0.5') == [
+        4 << 20, 1 << 20, 1000 << 20]
+    assert sts.section_weights([27, 8], '1') == [27 << 20, 8 << 20]
+    assert sts.section_weights([5, 7], decimal.Decimal('0')) == [
+        1 << 20, 1 << 20]
+    context = decimal.Context(prec=120)
+    for n, alpha in ((1116105, '0.9'), (844236, '0.9'), (3885, '0.5'),
+                     (1617614, '0.75')):
+        exact = context.multiply(
+            context.power(decimal.Decimal(n), decimal.Decimal(alpha)),
+            decimal.Decimal(1 << 20))
+        assert sts.section_weights([n], alpha) == [int(
+            exact.to_integral_value(rounding=decimal.ROUND_HALF_EVEN))]
+    # the float formula rounds this one up (float('0.9') is not 0.9; the
+    # double and both its neighbours round to ...066, so on any platform)
+    assert sts.section_weights([1116105], '0.9') == [290759867065]
+    assert round(math.pow(1116105, 0.9) * (1 << 20)) == 290759867066
+    # alpha 0.5: these sizes lie at least 1.3e-4 from a half, far beyond an
+    # ulp, so the float formula gives the same weights on any platform
+    rng = random.Random(1)
+    sizes = [rng.randint(1, 2_000_000) for _ in range(2000)]
+    assert sts.section_weights(sizes, '0.5') == [
+        max(1, round(math.pow(n, 0.5) * (1 << 20))) for n in sizes]
+
+
+# ------------------------------------------------- faults in the writes
+
+T_SMALL, T_LARGE = 46, 228     # 5 % and 25 % of the toy's 911 parent rows
+
+
+def _complete(folder, split, total, layouts=('3x8',)):
+    """A fraction is complete when its record names its split file."""
+    paths = _paths(folder, split, layouts=list(layouts))
+    if not paths['record'].is_file():
+        return False
+    record = json.loads(paths['record'].read_text())
+    return (record['split_sha256'] == _sha256(paths['split'])
+            and record['n_rows'] == total)
+
+
+def _save_without_excluded_ids(real):
+    def save(dataset, indices, file_path, **kwargs):
+        if len(indices) == T_LARGE:
+            kwargs.pop('excluded_batch_ids', None)
+        return real(dataset, indices, file_path, **kwargs)
+    return save
+
+
+def _save_truncated(real):
+    def save(dataset, indices, file_path, **kwargs):
+        real(dataset, indices, file_path, **kwargs)
+        if len(indices) == T_LARGE:
+            with open(file_path, 'r+b') as fh:
+                fh.truncate(os.path.getsize(file_path) // 2)
+    return save
+
+
+def _list_wrong_everywhere(real):
+    """Wrong lengths in memory and in the file alike: only TERRA's check
+    against the corpus can see them."""
+    def int_list(values):
+        if len(values) == T_LARGE:
+            values[0] += 1
+        return real(values)
+    return int_list
+
+
+def _list_wrong_in_file(real):
+    def int_list(values):
+        out = real(values)
+        if len(values) == T_LARGE:
+            out[0] += 1
+        return out
+    return int_list
+
+
+def _json_changed(suffix, change):
+    def make(real):
+        def write_json(path, obj):
+            if str(path).endswith(suffix):
+                obj = dict(obj)
+                change(obj)
+            return real(path, obj)
+        return write_json
+    return make
+
+
+def _plus_one(key):
+    def change(obj):
+        obj[key] += 1
+    return change
+
+
+def _zero_split_sha(obj):
+    obj['split_sha256'] = '0' * 64
+
+
+WRITE_FAULTS = {
+    # case: (what is patched, the wrapper, the error expected)
+    'split_without_excluded_ids': (
+        'save', _save_without_excluded_ids,
+        "its excluded_batch_ids are not the parent split's"),
+    'split_truncated': ('save', _save_truncated, 'read back: '),
+    'list_wrong_in_memory_and_file': (
+        'int_list', _list_wrong_everywhere,
+        'does not hold the lengths of the layout'),
+    'list_record_n_cells': ('json', _json_changed(
+        '_train_sub25pct_3x8.pkl.json', _plus_one('n_cells')), 'n_cells'),
+    'list_record_split_sha256': ('json', _json_changed(
+        '_train_sub25pct_3x8.pkl.json', _zero_split_sha),
+        'split_sha256 / split_size_bytes are not those of the split file'),
+    'summary_total': ('json', _json_changed(
+        '_subsample_train_sub25pct_summary.json', _plus_one('T')),
+        'does not read back as the summary of train_sub25pct'),
+    'subset_record_split_sha256': ('json', _json_changed(
+        '_precomputed_split_train_sub25pct.pkl.json', _zero_split_sha),
+        'does not read back as the record of the split file'),
+    'overwrite_then_list_fault': (
+        'int_list', _list_wrong_in_file,
+        'does not read back as the written lengths'),
+}
+
+
+@pytest.mark.parametrize('case', sorted(WRITE_FAULTS))
+def test_write_faults_leave_the_fraction_incomplete(toy, tmp_path,
+                                                    monkeypatch, case):
+    """A fault in any write of the 25 % fraction stops the job with an error
+    (not a traceback), leaves that fraction without a record (incomplete;
+    with --overwrite the previous run's record is removed first), the 5 %
+    fraction complete and no temporary file."""
+    import terra.datasets.utils as terra_utils
+    target, make, match = WRITE_FAULTS[case]
+    out = tmp_path / 'out'
+    out.mkdir()
+    overwrite = case.startswith('overwrite')
+    if overwrite:
+        _run(toy, out, layouts=['3x8'])
+        assert _complete(out, 'train_sub25pct', T_LARGE)
+    owner, name = {'save': (terra_utils, 'save_precomputed_split'),
+                   'int_list': (sts, '_int_list'),
+                   'json': (sts, '_write_json')}[target]
+    monkeypatch.setattr(owner, name, make(getattr(owner, name)))
+    with pytest.raises(sts.Failure, match=match):
+        _run(toy, out, *(['--overwrite'] if overwrite else []),
+             layouts=['3x8'])
+    assert _complete(out, 'train_sub5pct', T_SMALL)
+    assert not _paths(out, 'train_sub25pct', layouts=['3x8'])[
+        'record'].exists()
+    assert not [p.name for p in out.iterdir() if '.tmp-' in p.name]
+
+
+# ------------------------------------- the parent's files, before the scan
+
+def test_damaged_parent_files_stop_the_job_before_the_scan(tmp_path,
+                                                          monkeypatch,
+                                                          caplog):
+    """A parent list that cannot be read, or that has another length or
+    other lengths at the checked rows, and a parent split that cannot be
+    read stop the job before the cell ids are scanned, with an error (not a
+    traceback); a list record that names another corpus record only warns."""
+    bad = build_corpus(tmp_path / 'lists', layouts=['3x8'])
+    list_path = Path(f"{bad['tok']}/{NAME}_n_nonzero_tokens_train_3x8.pkl")
+    good = list_path.read_bytes()
+    real_scan = sts.scan_file
+
+    def no_scan(task):
+        raise AssertionError('the corpus was scanned')
+    monkeypatch.setattr(sts, 'scan_file', no_scan)
+    # truncated
+    list_path.write_bytes(good[:len(good) // 2])
+    _refused(bad, tmp_path, 'cannot be unpickled', layouts=['3x8'])
+    # one entry short (its record: n_cells)
+    lengths = pickle.loads(good)
+    list_path.write_bytes(pickle.dumps(lengths[:-1]))
+    _refused(bad, tmp_path, 'entries', layouts=['3x8'])
+    # two different entries swapped: same length and sum, other lengths at
+    # checked rows (every row of the toy's 911 is checked)
+    swapped = array.array('i', lengths)
+    j = next(i for i in range(1, len(swapped)) if swapped[i] != swapped[0])
+    swapped[0], swapped[j] = swapped[j], swapped[0]
+    list_path.write_bytes(pickle.dumps(swapped))
+    _refused(bad, tmp_path, 'does not hold the lengths of the layout',
+             layouts=['3x8'])
+    # a parent split that cannot be read (no lists, whose records name the
+    # split's sha256)
+    split_bytes = bad['parent'].read_bytes()
+    bad['parent'].write_bytes(split_bytes[:len(split_bytes) // 2])
+    _refused(bad, tmp_path, 'cannot be read', '--no_lengths', layouts=None)
+    bad['parent'].write_bytes(split_bytes)
+    # the list as made, its record naming another corpus record: a warning
+    list_path.write_bytes(good)
+    record_path = Path(f'{list_path}.json')
+    record = json.loads(record_path.read_text())
+    record['corpus_record_sha256'] = 'f' * 64
+    record_path.write_text(json.dumps(record))
+    monkeypatch.setattr(sts, 'scan_file', real_scan)
+    out = tmp_path / 'warned'
+    out.mkdir()
+    with caplog.at_level(logging.WARNING):
+        res = _run(bad, out, layouts=['3x8'])
+    assert f'name another {TOKENIZER_PARAMS_FILE}' in caplog.text
+    assert res['fractions']['train_sub25pct']['total'] == T_LARGE
+    assert _complete(out, 'train_sub25pct', T_LARGE)
+
+
+def test_dry_run_warns_when_it_could_not_write(toy, tmp_path, caplog):
+    if not hasattr(os, 'geteuid') or os.geteuid() == 0:
+        pytest.skip('root writes to read-only folders')
+    locked = tmp_path / 'locked'
+    locked.mkdir()
+    locked.chmod(0o555)
+    try:
+        with caplog.at_level(logging.WARNING):
+            _run(toy, locked, '--dry_run', layouts=['3x8'])
+        assert 'is not writable: the run without --dry_run would stop' \
+            in caplog.text
+        assert not list(locked.iterdir())
+    finally:
+        locked.chmod(0o755)
+
+
+def test_scan_stops_when_a_process_dies(monkeypatch):
+    """A Pool never returns the result of a task whose process died: the
+    scan stops after SCAN_RESULT_TIMEOUT seconds instead of waiting for the
+    job's walltime."""
+    monkeypatch.setattr(sts, 'SCAN_RESULT_TIMEOUT', 20)
+    with sts.scanner(2) as imap:
+        assert sorted(imap(abs, [-3, 1, -2])) == [1, 2, 3]
+    t0 = time.time()
+    with pytest.raises(sts.Failure, match='no scan result for 20 s'):
+        with sts.scanner(2) as imap:
+            for _ in imap(os._exit, [3]):
+                pass
+    assert time.time() - t0 < 120
+
+
+# ------------------------------------- checks/check_subsample_split.py
+
+def _check_subsets(folder, *extra):
+    return subprocess.run(
+        [sys.executable, str(CHECKER), '--tokenizer_folder_path', str(folder),
+         '--name', NAME, *extra], capture_output=True, text=True, timeout=300)
+
+
+def test_check_subsample_split(written, tmp_path):
+    """The independent check passes the job's outputs, and fails a list
+    entry, a quota of the table and a split changed after the job; without
+    --no_heldout_file it holds the parent to heldout_batch_ids.py."""
+    folder = tmp_path / 'tok'
+    shutil.copytree(written['out'], folder)
+    result = _check_subsets(folder, '--no_heldout_file')
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[-1] == 'RESULT: PASS'
+    assert lines[0] == "subsets: ['train_sub25pct', 'train_sub5pct']"
+    assert sum(line.startswith('PASS ') for line in lines) == 38
+    assert 'PASS train_sub5pct is nested in train_sub25pct (rows and ' \
+        'quotas)' in lines
+    # the toy's held-out ids are not those of heldout_batch_ids.py, which
+    # holds some of the toy's training sections (1000_batch11, ...)
+    result = _check_subsets(folder)
+    assert result.returncode == 1
+    failed = [line for line in result.stdout.splitlines()
+              if line.startswith('FAIL')]
+    assert failed[0] == ('FAIL train: excludes exactly the 219 held-out '
+                         'batch ids of heldout_batch_ids.py')
+    assert [line.split(':')[0] for line in failed[1:]] == [
+        'FAIL train_sub25pct', 'FAIL train_sub5pct']
+    assert all('none held out' in line for line in failed[1:])
+
+    def failures(change):
+        copy_folder = tmp_path / f'changed_{len(list(tmp_path.iterdir()))}'
+        shutil.copytree(written['out'], copy_folder)
+        change(copy_folder)
+        result = _check_subsets(copy_folder, '--no_heldout_file')
+        assert result.returncode == 1, result.stdout[-3000:]
+        return [line for line in result.stdout.splitlines()
+                if line.startswith('FAIL')]
+
+    def list_entry(folder):
+        path = folder / f'{NAME}_n_nonzero_tokens_train_sub25pct_3x8.pkl'
+        lengths = pickle.loads(path.read_bytes())
+        lengths[0] += 1
+        path.write_bytes(pickle.dumps(lengths))
+    failed = failures(list_entry)
+    assert 'FAIL train_sub25pct 3x8: the list is the parent list at the ' \
+        'subset rows' in failed
+
+    def quota(folder):
+        path = _paths(folder, 'train_sub5pct')['composition']
+        lines = path.read_text().split('\n')
+        header = lines[1].split('\t')
+        row = lines[2].split('\t')
+        n = header.index('n')
+        row[n] = str(int(row[n]) + 1)
+        lines[2] = '\t'.join(row)
+        path.write_text('\n'.join(lines))
+    failed = failures(quota)
+    assert 'FAIL train_sub5pct: quotas_sha256 of the record, recomputed ' \
+        'from the table' in failed
+
+    def split_row(folder):
+        # a 5 % row replaced by a parent row outside the 25 % subset
+        path = _paths(folder, 'train_sub5pct')['split']
+        split = pickle.loads(path.read_bytes())
+        large = set(pickle.loads(_paths(folder, 'train_sub25pct')['split']
+                                 .read_bytes())['indices'])
+        parent = pickle.loads((folder / f'{NAME}_precomputed_split_train.pkl')
+                              .read_bytes())['indices']
+        outside = next(r for r in parent if r not in large)
+        split['indices'] = sorted(split['indices'][1:] + [outside])
+        path.write_bytes(pickle.dumps(split))
+    failed = failures(split_row)
+    assert 'FAIL train_sub5pct is nested in train_sub25pct (rows and ' \
+        'quotas)' in failed
+    assert 'FAIL train_sub5pct: the subset record names this split file ' \
+        '(sha256, size, rows)' in failed
+
+    def row_outside_parent(folder):
+        # a 5 % row replaced by a corpus row outside the train split
+        path = _paths(folder, 'train_sub5pct')['split']
+        split = pickle.loads(path.read_bytes())
+        parent = set(pickle.loads(
+            (folder / f'{NAME}_precomputed_split_train.pkl').read_bytes())[
+                'indices'])
+        outside = next(r for r in range(len(parent) + 1) if r not in parent)
+        split['indices'] = sorted(split['indices'][1:] + [outside])
+        path.write_bytes(pickle.dumps(split))
+    failed = failures(row_outside_parent)
+    assert 'FAIL train_sub5pct: rows strictly ascending, all rows of train' \
+        in failed
+    assert 'FAIL train_sub5pct 3x8: the list is the parent list at the ' \
+        'subset rows' in failed
+    assert not [line for line in failed if 'cannot be checked' in line]
+
+    # a split file that cannot be read: a FAIL line, the other subset is
+    # still checked
+    folder = tmp_path / 'truncated'
+    shutil.copytree(written['out'], folder)
+    path = _paths(folder, 'train_sub25pct')['split']
+    path.write_bytes(path.read_bytes()[:100])
+    result = _check_subsets(folder, '--no_heldout_file')
+    assert result.returncode == 1, result.stdout[-3000:] + result.stderr
+    lines = result.stdout.splitlines()
+    assert [line.split(' (')[0] for line in lines
+            if line.startswith('FAIL')] == [
+        'FAIL train_sub25pct: its files cannot be checked']
+    assert 'PASS train_sub5pct: rows_sha256 of the record' in lines
+    assert lines[-1].startswith('RESULT: FAIL (1)')
+
+
 def _refused(toy, tmp_path, match, *extra, **kwargs):
     out = tmp_path / f'refused_{len(list(tmp_path.iterdir()))}'
     out.mkdir()
@@ -1142,7 +1582,8 @@ def test_refusals(toy, tmp_path):
 
 def test_python_310_and_lsf():
     import ast
-    ast.parse(SCRIPT.read_text(), feature_version=(3, 10))
+    for path in (SCRIPT, CHECKER):
+        ast.parse(path.read_text(), feature_version=(3, 10))
     lsf = DATA_PREPARATION / 'subsample_train_split.lsf'
     subprocess.run(['bash', '-n', str(lsf)], check=True)
     text = lsf.read_text()
