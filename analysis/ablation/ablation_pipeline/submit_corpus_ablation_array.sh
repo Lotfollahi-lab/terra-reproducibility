@@ -10,8 +10,9 @@
 # running array's limit first (bmod -J "%4" <job id>) and submit the new rows with MAX_CONCURRENT=4.
 #
 # Usage: bash submit_corpus_ablation_array.sh ENV_FILE [ROWS]
-#   ROWS: manifest indices, e.g. "1-67" or "1,4,9-12" (default: all); of these, only rows that need training, are not
-#   queued and whose data exist are submitted
+#   ROWS: manifest indices, e.g. "1-67" or "1,4,9-12", and/or names of ablation categories (every variant and
+#   replicate of the category, e.g. "base,masking_ratio") or variants (e.g. "08_mask"), comma-separated (default: all);
+#   of these, only rows that need training, are not queued and whose data exist are submitted. DRY_RUN=1 lists them.
 # Options (environment, or the env file): MAX_CONCURRENT (8), RUN_LIMIT (bsub -W [hours:]minutes; empty: the queue's
 #   limit, 7 days on training-parallel), RESERVATION (bsub -U, e.g. lotfollahi-training-parallel), GPU_MODEL (e.g.
 #   NVIDIAH200, as lshosts -gpu -w prints it; empty: any GPU with 80 GB), DRY_RUN=1 (print the bsub command only).
@@ -92,6 +93,7 @@ QUEUED_ROWS=$(printf '%s\n' "${BJOBS_OUTPUT}" \
 # Rows to submit: not trained, not queued and with data
 INDICES=$("${ENV_PATH}/bin/python" - "${MANIFEST_FILE_PATH}" "${ROWS}" "${QUEUED_ROWS}" <<'PY'
 import csv
+import os
 import sys
 from pathlib import Path
 
@@ -99,30 +101,43 @@ import yaml
 
 manifest_file_path, rows_spec, queued_spec = sys.argv[1], sys.argv[2], sys.argv[3]
 rows = list(csv.DictReader(open(manifest_file_path), delimiter="\t"))
+categories = sorted({row["category"] for row in rows})
+names = set(categories) | {row["variant"] for row in rows}
 wanted = None
 if rows_spec:
+    # Row numbers and ranges, or names: an ablation category (all its variants and replicates) or a variant
     wanted = set()
-    for part in rows_spec.split(","):
+    for part in (part.strip() for part in rows_spec.split(",")):
         first, _, last = part.partition("-")
-        wanted.update(range(int(first), int(last or first) + 1))
+        if first.isdigit() and (last.isdigit() or not last):
+            wanted.update(range(int(first), int(last or first) + 1))
+        elif part in names:
+            wanted.update(int(row["index"]) for row in rows if part in (row["category"], row["variant"]))
+        else:
+            sys.exit(f"ERROR: {part!r} is neither a row range nor a category or variant of the manifest. Categories: "
+                     f"{', '.join(categories)}.")
 queued = {int(index) for index in queued_spec.split(",") if index}
-selected, counts = [], {"trained": 0, "queued or running": 0, "waiting for data": 0, "to submit": 0}
+selected, counts, table = [], {"trained": 0, "queued or running": 0, "waiting for data": 0, "to submit": 0}, []
 for row in rows:
     index = int(row["index"])
     if wanted is not None and index not in wanted:
         continue
     if (Path(row["run_folder_path"]) / "training_complete").exists():
-        counts["trained"] += 1
-        continue
-    if index in queued:
-        counts["queued or running"] += 1
-        continue
-    data = yaml.safe_load(open(row["config_file_path"]))["data"]
-    if not all(Path(data[key]).exists() for key in ["tokenized_data_folder_path", "precomputed_split"]):
-        counts["waiting for data"] += 1
-        continue
-    counts["to submit"] += 1
-    selected.append(index)
+        state = "trained"
+    elif index in queued:
+        state = "queued or running"
+    else:
+        data = yaml.safe_load(open(row["config_file_path"]))["data"]
+        state = ("to submit" if all(Path(data[key]).exists() for key in ["tokenized_data_folder_path", "precomputed_split"])
+                 else "waiting for data")
+    counts[state] += 1
+    table.append((index, row["category"], row["variant"], row["replicate"], row["source"], state))
+    if state == "to submit":
+        selected.append(index)
+if os.environ.get("DRY_RUN") == "1":
+    print(f"{'row':>4}  {'category':<34} {'variant':<46} rep  {'source':<10} state", file=sys.stderr)
+    for line in table:
+        print(f"{line[0]:>4}  {line[1]:<34} {line[2]:<46} {line[3]:>3}  {line[4]:<10} {line[5]}", file=sys.stderr)
 print(", ".join(f"{key}: {value}" for key, value in counts.items()), file=sys.stderr)
 ranges, start = [], None
 for i, index in enumerate(selected):

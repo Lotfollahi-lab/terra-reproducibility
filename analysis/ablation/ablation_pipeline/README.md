@@ -580,8 +580,21 @@ Steps (from an export of this folder; the env file sets the paths and the schedu
 ```bash
 bash setup_code.sh datasets/corpus_sub0p1pct.env   # pinned TERRA 3a620d7 at /nfs/team361/sb75/terra_corpus_ablation
 bash generate_corpus_ablation_runs.sh datasets/corpus_sub0p1pct.env   # every value of the env file
-bash submit_corpus_ablation_array.sh datasets/corpus_sub0p1pct.env 1-67   # GPU head node; DRY_RUN=1 to preview
+DRY_RUN=1 bash submit_corpus_ablation_array.sh datasets/corpus_sub0p1pct.env base,masking_ratio   # GPU head node
 ```
+The submit script takes row numbers or names of ablation categories (or variants) and lists the selected runs in a
+dry run. Suggested order, one ablated component at a time (all replicates of a category per stage, the base first):
+1. `base,masking_ratio` (21 runs): the JEPA masking ratio; the base masks 0.6, the TERRA-96M recipe 0.8.
+2. `metatoken` (6): TERRA-96M trains without the batch metatoken, the base with it.
+3. `spatial_encoding` (3): TERRA-96M encodes coordinates, the base segment ranks.
+4. `sequence_length` (12): TERRA-96M reads 256 genes per cell, the base 64 (the 128- and 256-gene arms are the
+   slowest). Stages 1-4 cover the settings in which the base and TERRA-96M differ, apart from size and optimizer.
+5. `tokenizer` (15): cell-graph rank / counts (corpus) and the cell-neighborhood tokenizer (mini-corpus).
+6. `expression_encoding` (9), then `architecture` (10; one replicate per variant except 3 predictor layers).
+7. The normalization categories (mini-corpus, 63 runs): `normalization_unnormalized_ranks` (27),
+   `normalization_full` (18), `normalization_unnormalized_counts` (18).
+Each stage is one array of at most `MAX_CONCURRENT` runs; submit the next stage when the previous one has finished
+(or, to fill GPUs that free up while it runs, with `MAX_CONCURRENT` set to the number of free GPUs).
 Rerun the submit line to resubmit unfinished rows: rows pending or running in an array of the campaign are skipped,
 so rows can be added while another array runs (each array has its own `MAX_CONCURRENT`; lower a running array's limit
 with `bmod -J "%4" <job id>` to keep 8 GPUs in all).

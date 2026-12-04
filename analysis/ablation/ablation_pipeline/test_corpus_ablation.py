@@ -191,6 +191,29 @@ def test_submit(root: Path, args, rows):
     status, out = submit("1-10,60-70", env={"GPU_MODEL": "NVIDIAH200", "RESERVATION": "lotfollahi-training-parallel"})
     check(status == 0 and "[3-10,60-67]" in out.replace("\\", ""), "a row selection is honoured")
     check("gmodel=NVIDIAH200" in out and "-U lotfollahi-training-parallel" in out, "GPU model and reservation options")
+
+    # Rows by ablation category or variant (stages of one ablated component at a time)
+    def ranges(indices):
+        indices, parts = sorted(indices), []
+        for index in indices:
+            if parts and parts[-1][1] == index - 1:
+                parts[-1][1] = index
+            else:
+                parts.append([index, index])
+        return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in parts)
+
+    trained = {int(row["index"]) for row in rows[:2]}
+    for spec, members in [("base,masking_ratio", lambda row: row["category"] in ("base", "masking_ratio")),
+                          ("08_mask", lambda row: row["variant"] == "08_mask"),
+                          ("1-3,metatoken", lambda row: int(row["index"]) <= 3 or row["category"] == "metatoken")]:
+        expected = {int(row["index"]) for row in rows if members(row)} - trained
+        status, out = submit(spec)
+        check(status == 0 and f"[{ranges(expected)}]" in out.replace("\\", ""),
+              f"rows selected by {spec!r}: [{ranges(expected)}]")
+    check("category" in out and "metatoken_dropout" in out and "to submit" in out, "the dry run lists the selected runs")
+    status, out = submit("masking")
+    check(status != 0 and "neither a row range nor a category" in out and "masking_ratio" in out,
+          "an unknown name is refused, with the categories")
     bjobs_output = root / "bjobs.txt"
     bjobs_output.write_text("corpus0p1_train[5] RUN\ncorpus0p1_train[7] PEND\ncorpus0p1_train[8] UNKWN\n"
                             "corpus0p1_train[9] DONE\ncorpus0p1_train[10] EXIT\nother_train[11] RUN\n"
