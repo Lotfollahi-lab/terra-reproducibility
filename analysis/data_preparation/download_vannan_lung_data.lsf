@@ -17,5 +17,5 @@ source /nfs/team361/sb75/.venvs/terra/bin/activate
 
 # Run the Python script (unbuffered so that download progress shows up in the log)
 python -u download_vannan_lung_data.py \
-    --output_directory_path '/lustre/scratch126/cellgen/lotfollahi/DATASETS/bronze/vannan_lung_fibrosis' \
+    --output_directory_path '/nfs/team361/sb75/DATASETS/bronze/vannan_lung_fibrosis' \
     --max_workers 4

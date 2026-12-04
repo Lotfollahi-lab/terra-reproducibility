@@ -52,7 +52,7 @@ sizes and checks, and
 
 Usage:
 ```bash
-python download_vannan_lung_data.py --output_directory_path /lustre/scratch126/cellgen/lotfollahi/DATASETS/bronze/vannan_lung_fibrosis
+python download_vannan_lung_data.py --output_directory_path /nfs/team361/sb75/DATASETS/bronze/vannan_lung_fibrosis
 python download_vannan_lung_data.py --tmas 1 4 --skip_xenium_bundles   # e.g. only TMA1 and TMA4, without the bundles
 ```
 """
@@ -697,7 +697,7 @@ if __name__ == '__main__':
         description='Processing command line arguments...')
     parser.add_argument('--output_directory_path',
                         type=str,
-                        default="/lustre/scratch126/cellgen/lotfollahi/DATASETS/bronze/vannan_lung_fibrosis",
+                        default="/nfs/team361/sb75/DATASETS/bronze/vannan_lung_fibrosis",
                         help='Bronze directory path to download the GSE250346 data to.')
     parser.add_argument('--tmas',
                         type=int,

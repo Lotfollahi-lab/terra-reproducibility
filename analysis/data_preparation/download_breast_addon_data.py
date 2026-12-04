@@ -28,7 +28,7 @@ polygon classes.
 
 Usage:
 ```bash
-python download_breast_addon_data.py --output_directory_path /lustre/scratch126/cellgen/lotfollahi/DATASETS/bronze/xenium_breast_addon
+python download_breast_addon_data.py --output_directory_path /nfs/team361/sb75/DATASETS/bronze/xenium_breast_addon
 ```
 """
 
@@ -369,7 +369,7 @@ if __name__ == '__main__':
         description='Processing command line arguments...')
     parser.add_argument('--output_directory_path',
                         type=str,
-                        default="/lustre/scratch126/cellgen/lotfollahi/DATASETS/bronze/xenium_breast_addon",
+                        default="/nfs/team361/sb75/DATASETS/bronze/xenium_breast_addon",
                         help='Bronze directory path to download the breast add-on data to.')
     parser.add_argument('--full_bundles',
                         action='store_true',

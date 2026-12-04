@@ -17,4 +17,4 @@ source /nfs/team361/sb75/.venvs/terra/bin/activate
 
 # Run the Python script (unbuffered so that download progress shows up in the log)
 python -u download_breast_addon_data.py \
-    --output_directory_path '/lustre/scratch126/cellgen/lotfollahi/DATASETS/bronze/xenium_breast_addon'
+    --output_directory_path '/nfs/team361/sb75/DATASETS/bronze/xenium_breast_addon'
