@@ -33,7 +33,7 @@ dataset-specific defaults. Two datasets are defined:
 | `CODE_REVIEW.md` | Code review of the mouse ablations and where each fix is in TERRA. |
 | `tie_order_diagnostic.py` / `.lsf` | Whether a trained model uses the order of tied genes ([Tie-order diagnostic](#tie-order-diagnostic)). |
 | `datasets/corpus_sub0p1pct.env`, `corpus_ablation_utils.py` | Corpus campaign ([Corpus campaign](#corpus-campaign-01--of-the-terra-96m-corpus)): parameters; which variants read the corpus and which the mini-corpus. |
-| `generate_corpus_ablation_runs.py` | Corpus campaign: run configs, `manifest.tsv` (with `source`) and `campaign.env`. |
+| `generate_corpus_ablation_runs.py` / `.sh` | Corpus campaign: run configs, `manifest.tsv` (with `source`) and `campaign.env` (the `.sh` passes every value of the env file). |
 | `submit_corpus_ablation_array.sh`, `run_corpus_ablation_array.lsf` | Corpus campaign: training and packaging only, one 1-GPU element per run (8 at a time). |
 | `test_corpus_ablation.py` | Offline tests of the corpus campaign scripts (generator, submit guards, manifest parsing of the job). |
 | `datasets/minicorpus_sub0p1pct.env`, `build_minicorpus.py` / `.lsf` | Corpus campaign, mini-corpus ([Mini-corpus](#mini-corpus-rows-68-139)): per section the subset's index cells and their 10 nearest neighbours as silver files, the factor copy and the mini-corpus plan. |
@@ -569,15 +569,17 @@ about 96,000 index cells from all 416 training sections; `analysis/data_preparat
   tokenization of the subset's index cells and their neighbours (`MINICORPUS_NAME`; [Mini-corpus](#mini-corpus-rows-68-139)).
   Their configs are written with the others; the submit script skips them until their tokenized dataset and index
   split exist.
-- **Training**: one GPU per run (batch 128 = the global batch of the mouse runs), 300 epochs of about 750 steps,
-  `training-parallel` (group `s10396`), 8 runs at a time. Rows are ordered so that replicate 1 of every variant comes
-  first. A run resumes from `terra-latest.pth.tar` when resubmitted; a finished run is packaged and gets
-  `training_complete`. No evaluation yet.
+- **Training**: one GPU per run with the optimizer schedule of the TERRA-96M recipe instead of the mouse runs': batch
+  288 (the recipe's per-GPU batch; the global batch here, against 8-16 x 288 there), lr 1e-6 -> 6e-5 -> 1e-6 with
+  20 % warmup, EMA [0.9995, 1.0] (weight decay 0.04 -> 0.4 and ipe_scale 1.25 are the same in both). 300 epochs of
+  333 steps (99,900 steps), `training-parallel` (group `s10396`), 8 runs at a time. Rows are ordered so that
+  replicate 1 of every variant comes first. A run resumes from `terra-latest.pth.tar` when resubmitted; a finished run
+  is packaged and gets `training_complete`. No evaluation yet.
 
-Steps (from an export of this folder; the env file sets the paths):
+Steps (from an export of this folder; the env file sets the paths and the schedule):
 ```bash
 bash setup_code.sh datasets/corpus_sub0p1pct.env   # pinned TERRA 3a620d7 at /nfs/team361/sb75/terra_corpus_ablation
-source datasets/corpus_sub0p1pct.env && "${ENV_PATH}/bin/python" generate_corpus_ablation_runs.py ...  # docstring
+bash generate_corpus_ablation_runs.sh datasets/corpus_sub0p1pct.env   # every value of the env file
 bash submit_corpus_ablation_array.sh datasets/corpus_sub0p1pct.env 1-67   # GPU head node; DRY_RUN=1 to preview
 ```
 Rerun the submit line to resubmit unfinished rows: rows pending or running in an array of the campaign are skipped,

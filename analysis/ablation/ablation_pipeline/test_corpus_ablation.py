@@ -212,6 +212,65 @@ def test_submit(root: Path, args, rows):
         Path(args.plan_file_path).write_text(text.removesuffix("\n# changed\n"))
 
 
+def test_schedule(root: Path, args):
+    """The campaign-wide optimizer schedule (--start_lr/--lr/--final_lr/--ema), the env file's values and the wrapper
+    generate_corpus_ablation_runs.sh (in their own artifact folders: the submit tests use the first manifest)."""
+    schedule = {"batch_size": 288, "warmup": 60, "start_lr": 1e-06, "lr": 6e-05, "final_lr": 1e-06, "ema": [0.9995, 1.0]}
+    direct = argparse.Namespace(**{**vars(args), **schedule,
+                                   "artifact_folder_path": str(root / "artifacts" / "schedule_direct")})
+    with contextlib.redirect_stdout(io.StringIO()) as log:
+        gen.main(direct)
+    rows = read_manifest(Path(direct.artifact_folder_path) / "manifest.tsv")
+    configs = {row["variant"] + "_" + row["replicate"]: yaml.safe_load(open(row["config_file_path"])) for row in rows}
+    base_config = yaml.safe_load(open(args.base_config_file_path))["optimization"]
+    for name in ("base_1", "combined_256_seq_len_1", "mean_1", "cell_neigh_tokenizer_rank_1"):
+        optimization, data = configs[name]["optimization"], configs[name]["data"]
+        check((data["batch_size"], optimization["warmup"], optimization["start_lr"], optimization["lr"],
+               optimization["final_lr"], optimization["ema"]) == (288, 60, 1e-06, 6e-05, 1e-06, [0.9995, 1.0])
+              and all(optimization[key] == base_config[key]
+                      for key in ("weight_decay", "final_weight_decay", "ipe_scale", "clip_grad", "epochs")),
+              f"{name}: the campaign schedule, the rest of the base config's optimization")
+    check("lr 1e-06 -> 6e-05 -> 1e-06, EMA [0.9995, 1.0]" in log.getvalue(), "the schedule is printed")
+    for bad, text in [({"warmup": 300}, "below --epochs"), ({"ema": [0.999, 0.99]}, "start <= end"),
+                      ({"lr": 0.0}, "must be positive")]:
+        check(raises(lambda: gen.main(argparse.Namespace(**{**vars(direct), **bad})), ValueError, text),
+              f"refuses {bad}")
+    # The repository's env file holds this schedule
+    env_path = HERE / "datasets" / "corpus_sub0p1pct.env"
+    values = subprocess.run(["bash", "-c", 'source "$1" && echo "$BATCH_SIZE|$WARMUP|$START_LR|$LR|$FINAL_LR|$EMA|$EPOCHS"',
+                             "bash", str(env_path)], capture_output=True, text=True, check=True).stdout.strip()
+    check(values == "288|60|1.0e-06|6.0e-05|1.0e-06|0.9995 1.0|300", f"datasets/corpus_sub0p1pct.env schedule: {values}")
+    # The wrapper passes every value of an env file: the same run ids as the direct call
+    env_file = root / "schedule.env"
+    env_file.write_text("\n".join([
+        f'EXPERIMENT_TAG="{args.experiment_tag}"',
+        f'ARTIFACT_FOLDER_PATH="{root / "artifacts" / "schedule_wrapper"}"',
+        f'PLAN_FILE_PATH="{args.plan_file_path}"', f'BASE_CONFIG_FILE_PATH="{args.base_config_file_path}"',
+        f'CORPUS_CONFIG_FILE_PATH="{args.corpus_config_file_path}"', f'DATA_DIRECTORY_PATH="{args.data_directory_path}"',
+        f'SUBSET_SPLIT_FILE_PATH="{args.subset_split_file_path}"', f'MINICORPUS_NAME="{args.minicorpus_name}"',
+        f'TOKEN_DICTIONARY_FILE_PATH="{args.token_dictionary_file_path}"',
+        f'NORM_FACTOR_FILE_PATH="{args.norm_factor_file_path}"', f'CODE_PATH="{args.code_path}"',
+        f'ENV_PATH="{Path(sys.executable).parent.parent}"', "EPOCHS=300", "WARMUP=60", "BATCH_SIZE=288",
+        "START_LR=1.0e-06", "LR=6.0e-05", "FINAL_LR=1.0e-06", 'EMA="0.9995 1.0"', "NUM_WORKERS=12",
+        "N_SPECIAL_VALUES=1448"]) + "\n")
+    result = subprocess.run(["bash", str(HERE / "generate_corpus_ablation_runs.sh"), str(env_file)],
+                            capture_output=True, text=True)
+    check(result.returncode == 0, f"the wrapper runs ({result.stderr.strip()[-300:]})")
+    wrapper_rows = read_manifest(root / "artifacts" / "schedule_wrapper" / "manifest.tsv")
+    check([row["run_id"] for row in wrapper_rows] == [row["run_id"] for row in rows],
+          "the wrapper writes the configs of the direct call (same run ids)")
+    # Without the schedule values: the base config's (the defaults of the direct call)
+    env_file.write_text("\n".join(line for line in env_file.read_text().splitlines()
+                                  if not line.startswith(("START_LR=", "LR=", "FINAL_LR=", "EMA="))) + "\n")
+    result = subprocess.run(["bash", str(HERE / "generate_corpus_ablation_runs.sh"), str(env_file)],
+                            capture_output=True, text=True)
+    unset = yaml.safe_load(open(read_manifest(root / "artifacts" / "schedule_wrapper" / "manifest.tsv")[0]
+                                ["config_file_path"]))["optimization"]
+    check(result.returncode == 0 and (unset["start_lr"], unset["lr"], unset["final_lr"], unset["ema"])
+          == (base_config["start_lr"], base_config["lr"], base_config["final_lr"], base_config["ema"]),
+          "an env file without the schedule keeps the base config's")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--corpus_config", required=True)
@@ -221,6 +280,7 @@ def main():
     shutil.rmtree(root, ignore_errors=True)
     root.mkdir(parents=True)
     args, rows = test_generator(root, Path(cli.corpus_config))
+    test_schedule(root, args)
     test_submit(root, args, rows)
     print(f"\nAll {N_PASS} checks passed.")
 

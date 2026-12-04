@@ -20,8 +20,14 @@ differences:
   their tokenization of the plan, ties broken by the corpus `tie_break_mean` (`corpus_ablation_utils`), restricted to
   the index cells by the split file next to each dataset. Their configs are written now; the submit script launches a
   row only when its dataset and split file exist.
-- One GPU per run with the global batch of the mouse runs (`--batch_size`, default 128 = 4 GPUs x 32), so that the
-  schedule per optimizer step is the one of the mouse runs: 300 epochs of about 750 steps for 0.1 %.
+- One GPU per run (`--batch_size` on that GPU is the global batch; default 128 = the mouse runs' 4 GPUs x 32). The
+  optimizer schedule can be set for the whole campaign (`--start_lr`, `--lr`, `--final_lr`, `--ema`; default: the
+  base config's, i.e. the mouse runs'); no variant of the plan changes these keys. datasets/corpus_sub0p1pct.env uses
+  the TERRA-96M recipe: batch 288 (its per-GPU batch on the farm, 8 or 16 GPUs x 288; one GPU here, so the global
+  batch is 288 instead of 2,304-4,608), lr 1e-6 -> 6e-5 -> 1e-6 with 20 % warmup
+  (60 of 300 epochs), EMA [0.9995, 1.0], weight decay 0.04 -> 0.4 and ipe_scale 1.25 (the base config's), so that
+  the schedules end where the recipe's do (last step: lr 8.875e-06, weight decay 0.3656, EMA 0.9999); 300 epochs of
+  333 steps for 0.1 %.
 - `n_special_values` must cover every batch special value of the token dictionary (the subset has cells of every
   training section; the batch metatoken of the base config marks the section).
 - The coordinate arm encodes positions in fp32 (`meta.fp32_position_encoding`), as decided for the reruns in the round
@@ -32,7 +38,8 @@ every variant, then replicate 2, then 3, each in the plan's launch order; the co
 `source`) and `campaign.env` (the values the job array reads, with
 md5 sums of the plan, base config and corpus config, which the submit script compares with the current files).
 
-Usage (`source datasets/corpus_sub0p1pct.env` first):
+Usage: `bash generate_corpus_ablation_runs.sh datasets/corpus_sub0p1pct.env` passes every value of the env file;
+by hand (`source datasets/corpus_sub0p1pct.env` first):
 ```bash
 python generate_corpus_ablation_runs.py --plan_file_path "${PLAN_FILE_PATH}" \
     --base_config_file_path "${BASE_CONFIG_FILE_PATH}" --corpus_config_file_path "${CORPUS_CONFIG_FILE_PATH}" \
@@ -40,6 +47,7 @@ python generate_corpus_ablation_runs.py --plan_file_path "${PLAN_FILE_PATH}" \
     --minicorpus_name "${MINICORPUS_NAME}" --token_dictionary_file_path "${TOKEN_DICTIONARY_FILE_PATH}" \
     --norm_factor_file_path "${NORM_FACTOR_FILE_PATH}" --artifact_folder_path "${ARTIFACT_FOLDER_PATH}" \
     --experiment_tag "${EXPERIMENT_TAG}" --epochs "${EPOCHS}" --warmup "${WARMUP}" --batch_size "${BATCH_SIZE}" \
+    --start_lr "${START_LR}" --lr "${LR}" --final_lr "${FINAL_LR}" --ema ${EMA} \
     --num_workers "${NUM_WORKERS}" --n_special_values "${N_SPECIAL_VALUES}" --code_path "${CODE_PATH}"
 ```
 """
@@ -155,6 +163,13 @@ def make_run_config(base_config: dict,
     config["data"]["vocab_size"] = args.vocab_size
     config["optimization"]["epochs"] = args.epochs
     config["optimization"]["warmup"] = args.warmup
+    # Campaign-wide optimizer schedule (unset: the base config's); before the variant settings, none of which sets
+    # these keys
+    for key in ("start_lr", "lr", "final_lr"):
+        if getattr(args, key, None) is not None:
+            config["optimization"][key] = float(getattr(args, key))
+    if getattr(args, "ema", None) is not None:
+        config["optimization"]["ema"] = [float(value) for value in args.ema]
     config["state"]["folder_path"] = None
     config["state"]["load_checkpoint"] = True
     config["state"]["read_checkpoint"] = f"{config['state']['write_tag']}-latest.pth.tar"
@@ -214,6 +229,14 @@ def main(args):
         raise ValueError(f"--experiment_tag {args.experiment_tag!r} may only contain letters, digits, '_' and '-'.")
     if not os.path.isabs(args.data_directory_path):
         raise ValueError("--data_directory_path must be absolute.")
+    if not 0 <= args.warmup < args.epochs:
+        raise ValueError(f"--warmup {args.warmup} must be at least 0 and below --epochs {args.epochs}.")
+    lr_values = {key: getattr(args, key, None) for key in ("start_lr", "lr", "final_lr")}
+    if any(value is not None and not value > 0 for value in lr_values.values()):
+        raise ValueError(f"Learning rates must be positive: {lr_values}.")
+    ema = getattr(args, "ema", None)
+    if ema is not None and not 0 < ema[0] <= ema[1] <= 1:
+        raise ValueError(f"--ema {ema} must be two momenta with 0 < start <= end <= 1.")
     args.code_version = read_code_version(args.code_path)
     with open(args.token_dictionary_file_path, "rb") as file:
         token_dict = pickle.load(file)
@@ -281,9 +304,13 @@ def main(args):
     print(f"Rows 1-{n_corpus}: corpus ({len({row['variant'] for row in rows[:n_corpus]})} variants), reading "
           f"{corpus_name} restricted to {Path(args.subset_split_file_path).name}; rows {n_corpus + 1}-{len(rows)}: "
           f"mini-corpus {args.minicorpus_name} (launchable once its tokenized datasets and split files exist).")
-    print(f"Schedule: {args.epochs} epochs, {args.warmup} warmup, batch {args.batch_size} on one GPU; "
-          f"n_special_values {args.n_special_values} (largest batch special value {max_batch_value}); vocabulary "
-          f"{args.vocab_size} tokens.")
+    optimization = yaml.safe_load(open(rows[0]["config_file_path"]))["optimization"]
+    print(f"Schedule: {args.epochs} epochs, {args.warmup} warmup, batch {args.batch_size} on one GPU; lr "
+          f"{optimization['start_lr']:g} -> {optimization['lr']:g} -> {optimization['final_lr']:g}, EMA "
+          f"{optimization['ema']}, weight decay {optimization['weight_decay']:g} -> "
+          f"{optimization['final_weight_decay']:g}, ipe_scale {optimization['ipe_scale']:g}; n_special_values "
+          f"{args.n_special_values} (largest batch special value {max_batch_value}); vocabulary {args.vocab_size} "
+          "tokens.")
 
 
 if __name__ == '__main__':
@@ -308,6 +335,14 @@ if __name__ == '__main__':
     parser.add_argument('--epochs', type=int, required=True, help='Training epochs (e.g. 300).')
     parser.add_argument('--warmup', type=int, required=True, help='Warmup epochs (e.g. 3).')
     parser.add_argument('--batch_size', type=int, default=128, help='Batch size on the one GPU (global batch).')
+    parser.add_argument('--start_lr', type=float, default=None,
+                        help='Learning rate at the start of the warmup (default: the base config\'s).')
+    parser.add_argument('--lr', type=float, default=None, help='Peak learning rate (default: the base config\'s).')
+    parser.add_argument('--final_lr', type=float, default=None,
+                        help='Learning rate the cosine decay ends at (default: the base config\'s).')
+    parser.add_argument('--ema', type=float, nargs=2, default=None, metavar=('START', 'END'),
+                        help='Target-encoder EMA momentum at the start and end of the schedule (default: the base '
+                             'config\'s).')
     parser.add_argument('--num_workers', type=int, default=12, help='DataLoader workers per run.')
     parser.add_argument('--n_special_values', type=int, required=True,
                         help='Rows of the special value embedding; must cover the batch special values.')
