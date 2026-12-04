@@ -109,6 +109,18 @@ DATASETS = {
         drop_unlabeled=True,
         coord_scale=1.0,
         spot_size=8),
+    'xhl3001-22b_1p': dict(
+        label='Xenium lung (fibrosis, CAMEO)',
+        # Built from theislab/CAMEO-Lung by
+        # analysis/data_preparation/process_cameo_lung.py (22 samples; niche =
+        # pathologist label of the 224-px patches containing the cell).
+        # Definition copied from me13's working copy (human-niche-benchmark).
+        silver_folder='/nfs/team361/me13/DATASETS/silver',
+        file_patterns=[f'adata_batch{k}.h5ad' for k in range(22)],
+        niche_key='niche',
+        drop_unlabeled=True,
+        coord_scale=1.0,
+        spot_size=20),
 }
 DATASET_LABELS = {name: cfg['label'] for name, cfg in DATASETS.items()}
 # Datasets of the main figure (plot_results.py); the others get their own
