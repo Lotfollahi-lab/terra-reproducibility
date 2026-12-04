@@ -1,0 +1,53 @@
+#!/bin/bash
+# Mini-corpus of the corpus ablation campaign, after its tokenization: the index-cell split of every tokenized
+# mini-corpus dataset (write_minicorpus_index_splits.py; the training rows of the mini-corpus runs), then the check of
+# the shifted_log mini-corpus dataset against the corpus at the index cells (check_minicorpus.py; skipped until that
+# dataset and its split exist). Takes the mini-corpus env file through bsub -env; submit from this directory, e.g.
+# after the tokenization array:
+#   mkdir -p ../../../logs/ablation/minicorpus
+#   bsub -w "ended(corpus0p1mini_tokenize_standard)" -env "all,DATASET_ENV_FILE_PATH=datasets/minicorpus_sub0p1pct.env" < minicorpus_splits.lsf
+# CHECK_OPTIONS (environment, e.g. "--n_cells 5000") are passed to the check.
+#BSUB -G team361
+#BSUB -J minicorpus_splits                                                             # Job name
+#BSUB -o ../../../logs/ablation/minicorpus/minicorpus_splits_%J.out                    # Standard output (%J = job ID)
+#BSUB -e ../../../logs/ablation/minicorpus/minicorpus_splits_%J.err                    # Standard error
+#BSUB -q normal                                                                        # Queue name
+#BSUB -n 4                                                                             # CPU cores (read-ahead threads)
+#BSUB -M 64GB                                                                          # Memory
+#BSUB -R "select[mem>64GB] rusage[mem=64GB] span[hosts=1]"                             # Resource requirements
+#BSUB -W 6:00                                                                          # Walltime (hh:mm)
+
+set -euo pipefail
+
+if [ -z "${DATASET_ENV_FILE_PATH:-}" ] || [ ! -f "${DATASET_ENV_FILE_PATH}" ]; then
+    echo "ERROR: pass the env file: bsub -env \"all,DATASET_ENV_FILE_PATH=datasets/minicorpus_sub0p1pct.env\" <" \
+         "minicorpus_splits.lsf" >&2
+    exit 1
+fi
+source "${DATASET_ENV_FILE_PATH}"
+
+set +u
+source "${ENV_PATH}/bin/activate"
+set -u
+export PYTHONPATH="${CODE_PATH}/src${PYTHONPATH:+:${PYTHONPATH}}"
+export HDF5_USE_FILE_LOCKING=FALSE
+python3 -c "import terra; assert terra.__file__.startswith('${CODE_PATH}/'), terra.__file__"
+
+python -u write_minicorpus_index_splits.py --plan_file_path "${PLAN_FILE_PATH}" \
+    --data_directory_path "${DATA_DIRECTORY_PATH}" --minicorpus_name "${DATASET_NAME}"
+
+# The check needs the shifted_log dataset (and its split, i.e. it is complete)
+SHIFTED_LOG_SPLIT=$(python3 -c '
+import sys
+from ablation_utils import load_plan, get_tokenized_dataset_path
+from corpus_ablation_utils import index_split_path
+tokenizations, _ = load_plan(sys.argv[1])
+print(index_split_path(get_tokenized_dataset_path(tokenizations["shifted_log"], sys.argv[2], sys.argv[3])))
+' "${PLAN_FILE_PATH}" "${DATA_DIRECTORY_PATH}" "${DATASET_NAME}")
+if [ -f "${SHIFTED_LOG_SPLIT}" ]; then
+    # CHECK_OPTIONS unquoted: one argument per option
+    python -u check_minicorpus.py --corpus_dataset_path "${CORPUS_DATASET_PATH}" --plan_file_path "${PLAN_FILE_PATH}" \
+        --data_directory_path "${DATA_DIRECTORY_PATH}" --minicorpus_name "${DATASET_NAME}" ${CHECK_OPTIONS:-}
+else
+    echo "The shifted_log mini-corpus dataset is not tokenized yet (${SHIFTED_LOG_SPLIT} missing): no check."
+fi

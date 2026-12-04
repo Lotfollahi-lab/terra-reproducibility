@@ -191,9 +191,11 @@ def test_submit(root: Path, args, rows):
     check(status == 0 and "[3-10,60-67]" in out.replace("\\", ""), "a row selection is honoured")
     check("gmodel=NVIDIAH200" in out and "-U lotfollahi-training-parallel" in out, "GPU model and reservation options")
     bjobs_output = root / "bjobs.txt"
-    bjobs_output.write_text("RUN\n")
+    bjobs_output.write_text("corpus0p1_train[5] RUN\ncorpus0p1_train[7] PEND\ncorpus0p1_train[9] DONE\n"
+                            "corpus0p1_train[10] EXIT\nother_train[11] RUN\ncorpus0p1_train_x[12] RUN\n")
     status, out = submit(env={"BJOBS_OUTPUT": str(bjobs_output)})
-    check(status != 0 and "pending or running" in out, "refuses while an array of the campaign runs")
+    check(status == 0 and "queued or running: 2" in out and "[3-4,6,8-67]" in out.replace("\\", ""),
+          "rows pending or running in an array of the campaign are skipped, finished or failed ones submitted")
     with open(args.plan_file_path, "a") as file:
         file.write("\n# changed\n")
     try:

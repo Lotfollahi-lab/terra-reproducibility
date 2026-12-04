@@ -119,10 +119,13 @@ def minicorpus_data(tokenization: dict,
     """Data keys of a mini-corpus run: its tokenized mini-corpus dataset (all cells of the mini sections), restricted
     to the index cells by the split file next to it."""
     dataset_path = minicorpus_dataset_path(tokenization, args.data_directory_path, args.minicorpus_name)
+    # The factors the mini-corpus was tokenized with: the corpus file, or a copy with filled factors
+    # (build_minicorpus.py --fill_undetected_factors); TERRA's train() compares their sha256 with the dataset's record
+    norm_factor_file_path = getattr(args, "minicorpus_norm_factor_file_path", None) or args.norm_factor_file_path
     data = {"dataset_name": args.minicorpus_name,
             "raw_data_folder_path": str(Path(args.data_directory_path) / "silver" / args.minicorpus_name),
             "token_dict_folder_path": args.token_dictionary_file_path,
-            "norm_factor_file_path": args.norm_factor_file_path,
+            "norm_factor_file_path": norm_factor_file_path,
             "tokenized_data_folder_path": str(dataset_path),
             "precomputed_split": str(index_split_path(dataset_path)),
             "precomputed_n_nonzero_tokens": None,
@@ -178,6 +181,15 @@ def make_run_config(base_config: dict,
     return config
 
 
+def write_text_atomic(file_path: Path, text: str):
+    """Write a file under a temporary name and rename it: a job that reads it meanwhile (a regeneration while runs
+    start) sees the old or the new file, never a partial one."""
+    file_path = Path(file_path)
+    temporary_file_path = file_path.with_name(f".{file_path.name}.tmp")
+    temporary_file_path.write_text(text)
+    os.replace(temporary_file_path, file_path)
+
+
 def write_campaign_env(args, campaign_env_file_path: Path):
     """Campaign-level values of the job array (sourced by run_corpus_ablation_array.lsf and the submit script)."""
     values = {"EXPERIMENT_TAG": args.experiment_tag,
@@ -191,11 +203,10 @@ def write_campaign_env(args, campaign_env_file_path: Path):
               "PLAN_MD5": file_md5(args.plan_file_path),
               "BASE_CONFIG_MD5": file_md5(args.base_config_file_path),
               "CORPUS_CONFIG_MD5": file_md5(args.corpus_config_file_path)}
-    with open(campaign_env_file_path, "w") as file:
-        file.write("# Written by generate_corpus_ablation_runs.py: campaign-level values, sourced by every element of\n"
-                   "# run_corpus_ablation_array.lsf and by submit_corpus_ablation_array.sh (regenerate instead of editing).\n")
-        for key, value in values.items():
-            file.write(f"{key}={shlex.quote(str(value))}\n")
+    write_text_atomic(campaign_env_file_path,
+                      "# Written by generate_corpus_ablation_runs.py: campaign-level values, sourced by every element of\n"
+                      "# run_corpus_ablation_array.lsf and by submit_corpus_ablation_array.sh (regenerate instead of "
+                      "editing).\n" + "".join(f"{key}={shlex.quote(str(value))}\n" for key, value in values.items()))
 
 
 def main(args):
@@ -249,8 +260,7 @@ def main(args):
         run_folder_path = artifact_folder_path / "runs" / run_id
         config["state"]["folder_path"] = str(run_folder_path)
         config_file_path = config_folder_path / f"{run_id}.yaml"
-        with open(config_file_path, "w") as file:
-            yaml.dump(config, file, sort_keys=False)
+        write_text_atomic(config_file_path, yaml.dump(config, sort_keys=False))
         rows.append({"index": index, "run_id": run_id,
                      **{key: run[key] for key in ["run_name", "variant", "category", "label", "replicate", "seed"]},
                      "code_version": args.code_version, "config_file_path": config_file_path,
@@ -262,10 +272,8 @@ def main(args):
             if not value.strip() or any(character in value for character in "\t\n\r"):
                 raise ValueError(f"Manifest row {row['index']}: {column} {value!r} is empty or holds a tab/newline.")
     manifest_file_path = artifact_folder_path / "manifest.tsv"
-    with open(manifest_file_path, "w") as file:
-        file.write("\t".join(CORPUS_MANIFEST_COLUMNS) + "\n")
-        for row in rows:
-            file.write("\t".join(str(row[column]) for column in CORPUS_MANIFEST_COLUMNS) + "\n")
+    write_text_atomic(manifest_file_path, "\t".join(CORPUS_MANIFEST_COLUMNS) + "\n" + "".join(
+        "\t".join(str(row[column]) for column in CORPUS_MANIFEST_COLUMNS) + "\n" for row in rows))
     write_campaign_env(args, artifact_folder_path / "campaign.env")
     n_corpus = sum(row["source"] == "corpus" for row in rows)
     print(f"Wrote {len(rows)} run configs to {config_folder_path}, the manifest to {manifest_file_path} and "
@@ -292,6 +300,9 @@ if __name__ == '__main__':
     parser.add_argument('--token_dictionary_file_path', type=str, required=True, help='Human token dictionary.')
     parser.add_argument('--norm_factor_file_path', type=str, required=True,
                         help='Norm factors of the corpus training split (tie_break_mean, mean, nonzero_mean, ...).')
+    parser.add_argument('--minicorpus_norm_factor_file_path', type=str, default=None,
+                        help='Only if build_minicorpus.py filled factors (--fill_undetected_factors): its factor copy, '
+                             'for the mini-corpus rows (default: --norm_factor_file_path; corpus rows always use it).')
     parser.add_argument('--artifact_folder_path', type=str, required=True, help='Folder of the campaign.')
     parser.add_argument('--experiment_tag', type=str, required=True, help='Prefix of the wandb run ids.')
     parser.add_argument('--epochs', type=int, required=True, help='Training epochs (e.g. 300).')

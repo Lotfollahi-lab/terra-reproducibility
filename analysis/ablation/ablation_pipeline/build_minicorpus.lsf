@@ -1,0 +1,49 @@
+#!/bin/bash
+# Mini-corpus of the corpus ablation campaign (build_minicorpus.py): per section of the training subset, its index cells
+# and their nearest neighbours as a silver file, the index table, the build record, the mini-corpus plan and the norm
+# factor copy with its .done (written last; submit_tokenization.sh waits for it). Takes the mini-corpus env file
+# through bsub -env; submit from this directory:
+#   mkdir -p ../../../logs/ablation/minicorpus
+#   bsub -env "all,DATASET_ENV_FILE_PATH=datasets/minicorpus_sub0p1pct.env" < build_minicorpus.lsf
+# BUILD_OPTIONS (environment, e.g. "--dry_run", "--overwrite", "--fill_undetected_factors") are passed on.
+# Peak memory: about 1-3 GB per process for the largest sections (1.6M cells); one process per job slot.
+#BSUB -G team361
+#BSUB -J build_minicorpus                                                              # Job name
+#BSUB -o ../../../logs/ablation/minicorpus/build_minicorpus_%J.out                     # Standard output (%J = job ID)
+#BSUB -e ../../../logs/ablation/minicorpus/build_minicorpus_%J.err                     # Standard error
+#BSUB -q normal                                                                        # Queue name
+#BSUB -n 16                                                                            # One section per core
+#BSUB -M 128GB                                                                         # Memory
+#BSUB -R "select[mem>128GB] rusage[mem=128GB] span[hosts=1]"                           # Resource requirements
+#BSUB -W 12:00                                                                         # Walltime (hh:mm)
+
+set -euo pipefail
+
+if [ -z "${DATASET_ENV_FILE_PATH:-}" ] || [ ! -f "${DATASET_ENV_FILE_PATH}" ]; then
+    echo "ERROR: pass the env file: bsub -env \"all,DATASET_ENV_FILE_PATH=datasets/minicorpus_sub0p1pct.env\" <" \
+         "build_minicorpus.lsf" >&2
+    exit 1
+fi
+source "${DATASET_ENV_FILE_PATH}"
+if [ "$(cat "${CODE_PATH}/CODE_VERSION" 2>/dev/null)" = "" ]; then
+    echo "ERROR: ${CODE_PATH}/CODE_VERSION does not exist; run setup_code.sh datasets/corpus_sub0p1pct.env first." >&2
+    exit 1
+fi
+
+# TERRA environment with the pinned TERRA code (graph, tokenizer and split functions); one thread per process
+set +u
+source "${ENV_PATH}/bin/activate"
+set -u
+export PYTHONPATH="${CODE_PATH}/src${PYTHONPATH:+:${PYTHONPATH}}"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMBA_NUM_THREADS=1 HDF5_USE_FILE_LOCKING=FALSE
+python3 -c "import terra; assert terra.__file__.startswith('${CODE_PATH}/'), terra.__file__"
+mkdir -p "${ARTIFACT_FOLDER_PATH}"
+
+# BUILD_OPTIONS unquoted: one argument per option
+python -u build_minicorpus.py --corpus_dataset_path "${CORPUS_DATASET_PATH}" \
+    --subset_split_file_path "${SUBSET_SPLIT_FILE_PATH}" --silver_directory_path "${DATA_DIRECTORY_PATH}/silver" \
+    --corpus_dataset_names_file_path "${CORPUS_DATASET_NAMES_FILE_PATH}" --minicorpus_name "${DATASET_NAME}" \
+    --n_neighs "${N_NEIGHS}" --token_dictionary_file_path "${TOKEN_DICTIONARY_FILE_PATH}" \
+    --norm_factor_file_path "${CORPUS_NORM_FACTOR_FILE_PATH}" --minicorpus_norm_factor_file_path "${NORM_FACTOR_FILE_PATH}" \
+    --plan_file_path "${SOURCE_PLAN_FILE_PATH}" --minicorpus_plan_file_path "${PLAN_FILE_PATH}" \
+    --workers "${LSB_DJOB_NUMPROC:-1}" ${BUILD_OPTIONS:-}

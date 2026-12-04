@@ -15,7 +15,11 @@ an existing dataset is skipped only if it was made from the same inputs, otherwi
 not encode the code or the input files, so a changed pin or recomputed factors would otherwise reuse stale datasets).
 With `--gene_set shared_genes`, it tokenizes the shared-gene evaluation data of the dataset instead (the same cells
 restricted to the genes of every section, `filter_shared_genes.py`: dataset `<dataset_name>_shared_genes`, its silver
-files named as `--silver_file_paths`), with the same tokenization, token dictionary and factor file.
+files named as `--silver_file_paths`), with the same tokenization, token dictionary and factor file. With
+`--gcrd_constants A B` (env GCRD_CONSTANTS of the mini-corpus of the corpus campaign), the gene-corrected read depth
+normalization targets A + B * genes instead of the tokenizer's default (153.4768, 0.0487): the constants the factor
+file's gene_corrected_read_depth_* columns were computed with (corpus factors: compute_cohort_norm_factors.py). They are
+recorded in the provenance (only when given, so the provenance of the other datasets is unchanged).
 
 Usage (`submit_tokenization.sh` runs the first two; `tokenize_dataset.lsf` the last):
 ```bash
@@ -96,6 +100,8 @@ def main(args):
     # The pinned TERRA copy (first on PYTHONPATH in tokenize_dataset.lsf)
     provenance = get_tokenization_provenance(tokenization, get_code_version(), silver_file_paths,
                                              args.norm_factor_file_path, args.token_dictionary_file_path)
+    if args.gcrd_constants is not None:
+        provenance["gcrd_constants"] = list(args.gcrd_constants)
     if output_path.exists():
         differences = provenance_differences(output_path, provenance)
         if differences:
@@ -116,6 +122,9 @@ def main(args):
         tokenizer_kwargs["rank_tie_break_norm_factor"] = tokenization["rank_tie_break_norm_factor"]
     if tokenization["seurat_loess_span"] is not None:
         tokenizer_kwargs["seurat_loess_span"] = tokenization["seurat_loess_span"]
+    if args.gcrd_constants is not None:
+        tokenizer_kwargs["gcrd_basis_target_read_depth"] = args.gcrd_constants[0]
+        tokenizer_kwargs["gcrd_target_read_depth_per_gene"] = args.gcrd_constants[1]
     if tokenization["tokenizer"] == "cell-neighborhood-tokenizer":
         # seq_len_cell is model_input_size / 2 (equal split) or None (n_neighs + 1 blocks; checked by load_plan)
         tokenizer_kwargs["split_cell_neigh_equally"] = tokenization["seq_len_cell"] is not None
@@ -197,6 +206,13 @@ if __name__ == '__main__':
     parser.add_argument('--token_dictionary_file_path',
                         type=str,
                         help='Token dictionary of the species (tokenization).')
+    parser.add_argument('--gcrd_constants',
+                        type=float,
+                        nargs=2,
+                        default=None,
+                        metavar=('BASIS', 'PER_GENE'),
+                        help='Gene-corrected read depth target constants of the factor file (default: the '
+                             'tokenizer\'s, 153.4768 and 0.0487).')
     args = parser.parse_args()
     if args.tokenization_index is not None:
         for name in ["silver_file_paths", "norm_factor_file_path", "token_dictionary_file_path"]:

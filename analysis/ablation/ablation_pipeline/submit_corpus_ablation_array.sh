@@ -1,14 +1,17 @@
 #!/bin/bash
 # Submit the training job array of the corpus ablation campaign (run_corpus_ablation_array.lsf): one element per
-# manifest row that is not trained yet (no training_complete in its run folder) and whose data exist (corpus rows once
-# the subset split exists, mini-corpus rows once their tokenized dataset and index split exist), at most
-# MAX_CONCURRENT at a time (default 8), each on one GPU of training-parallel (group s10396). Refuses while an array of
-# the campaign is pending or running, and if the configs were generated from another plan, base config or corpus
-# config, or for another pinned code version (regenerate with generate_corpus_ablation_runs.py).
+# manifest row that is not trained yet (no training_complete in its run folder), not pending or running in an array
+# of the campaign already (elements <tag>_train[<row>] in bjobs), and whose data exist (corpus rows once the subset
+# split exists, mini-corpus rows once their tokenized dataset and index split exist), at most MAX_CONCURRENT at a time
+# (default 8), each on one GPU of training-parallel (group s10396). Refuses if the configs were generated from another
+# plan, base config or corpus config, or for another pinned code version (regenerate with
+# generate_corpus_ablation_runs.py). Rows can thus be submitted while another array of the campaign runs (e.g. the
+# mini-corpus rows, or failed rows again); each array has its own MAX_CONCURRENT, so to keep 8 GPUs in all, lower the
+# running array's limit first (bmod -J "%4" <job id>) and submit the new rows with MAX_CONCURRENT=4.
 #
 # Usage: bash submit_corpus_ablation_array.sh ENV_FILE [ROWS]
-#   ROWS: manifest indices, e.g. "1-67" or "1,4,9-12" (default: all); of these, only rows that need training and
-#   whose data exist are submitted
+#   ROWS: manifest indices, e.g. "1-67" or "1,4,9-12" (default: all); of these, only rows that need training, are not
+#   queued and whose data exist are submitted
 # Options (environment, or the env file): MAX_CONCURRENT (8), RUN_LIMIT (bsub -W [hours:]minutes; empty: the queue's
 #   limit, 7 days on training-parallel), RESERVATION (bsub -U, e.g. lotfollahi-training-parallel), GPU_MODEL (e.g.
 #   NVIDIAH200, as lshosts -gpu -w prints it; empty: any GPU with 80 GB), DRY_RUN=1 (print the bsub command only).
@@ -71,21 +74,22 @@ CURRENT_TAG="${EXPERIMENT_TAG}" CURRENT_CODE_PATH="${CODE_PATH}"
     exit "${status}"
 )
 
-# (bjobs -w columns shift for pending jobs, which have no execution host: ask for the job name instead)
-if bjobs -J "${JOB_NAME}*" -o "stat" -noheader 2>/dev/null | grep -q -E "PEND|RUN|SUSP"; then
-    echo "ERROR: an array of ${JOB_NAME} is pending or running (bjobs -w); wait for it or kill it first." >&2
-    exit 1
-fi
+# Rows pending, running or suspended in any array of the campaign: elements named <tag>_train[<row>] (ask bjobs for
+# the job name and state; the columns of bjobs -w shift for pending jobs, which have no execution host)
+QUEUED_ROWS=$(bjobs -J "${JOB_NAME}*" -o "job_name stat" -noheader 2>/dev/null \
+    | awk -v name="${JOB_NAME}" '$2 ~ /^(PEND|PROV|WAIT|RUN|PSUSP|USUSP|SSUSP)$/ && match($1, /\[[0-9]+\]$/) \
+          && substr($1, 1, RSTART - 1) == name { print substr($1, RSTART + 1, RLENGTH - 2) }' \
+    | sort -n -u | paste -s -d, - || true)
 
-# Rows to submit: not trained and with data
-INDICES=$("${ENV_PATH}/bin/python" - "${MANIFEST_FILE_PATH}" "${ROWS}" <<'PY'
+# Rows to submit: not trained, not queued and with data
+INDICES=$("${ENV_PATH}/bin/python" - "${MANIFEST_FILE_PATH}" "${ROWS}" "${QUEUED_ROWS}" <<'PY'
 import csv
 import sys
 from pathlib import Path
 
 import yaml
 
-manifest_file_path, rows_spec = sys.argv[1], sys.argv[2]
+manifest_file_path, rows_spec, queued_spec = sys.argv[1], sys.argv[2], sys.argv[3]
 rows = list(csv.DictReader(open(manifest_file_path), delimiter="\t"))
 wanted = None
 if rows_spec:
@@ -93,13 +97,17 @@ if rows_spec:
     for part in rows_spec.split(","):
         first, _, last = part.partition("-")
         wanted.update(range(int(first), int(last or first) + 1))
-selected, counts = [], {"trained": 0, "waiting for data": 0, "to submit": 0}
+queued = {int(index) for index in queued_spec.split(",") if index}
+selected, counts = [], {"trained": 0, "queued or running": 0, "waiting for data": 0, "to submit": 0}
 for row in rows:
     index = int(row["index"])
     if wanted is not None and index not in wanted:
         continue
     if (Path(row["run_folder_path"]) / "training_complete").exists():
         counts["trained"] += 1
+        continue
+    if index in queued:
+        counts["queued or running"] += 1
         continue
     data = yaml.safe_load(open(row["config_file_path"]))["data"]
     if not all(Path(data[key]).exists() for key in ["tokenized_data_folder_path", "precomputed_split"]):

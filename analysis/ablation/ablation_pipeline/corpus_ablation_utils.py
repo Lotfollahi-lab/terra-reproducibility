@@ -1,7 +1,8 @@
 """
-Shared definitions of the corpus ablation campaign (`generate_corpus_ablation_runs.py`, the mini-corpus tokenization
-of the variants the tokenized corpus does not hold, and their checks): which variants read the tokenized TERRA-96M
-corpus and in which layout, how the other tokenizations are named, and where their index-cell splits are.
+Shared definitions of the corpus ablation campaign (`generate_corpus_ablation_runs.py`, the mini-corpus of the
+variants the tokenized corpus does not hold: `build_minicorpus.py`, `write_minicorpus_index_splits.py`,
+`check_minicorpus.py`): which variants read the tokenized TERRA-96M corpus and in which layout, how the other
+tokenizations and the mini-corpus files are named, and where their index-cell splits are.
 """
 
 from __future__ import annotations
@@ -31,6 +32,17 @@ CORPUS_DATA_KEYS = ["dataset_name", "tokenizer_type", "model_input_size", "n_nei
 CORPUS_TIE_BREAK_NORM_FACTOR = "tie_break_mean"
 INDEX_SPLIT_SUFFIX = "_precomputed_split_index_cells.pkl"
 SOURCES = ("corpus", "minicorpus")
+# The mini-corpus (build_minicorpus.py): one silver file per section with its index cells (obs column
+# MINICORPUS_INDEX_COLUMN) and their nearest neighbours, the table of the index cells and the build record (written
+# last), all in <data directory>/silver/<mini-corpus name>/
+MINICORPUS_INDEX_COLUMN = "minicorpus_index"
+MINICORPUS_INDEX_FILE_NAME = "minicorpus_index_cells.tsv"
+MINICORPUS_PROVENANCE_FILE_NAME = "minicorpus_provenance.json"
+# Gene-corrected read depth constants (a, b) of the corpus norm factors: compute_cohort_norm_factors.py computed the
+# gene_corrected_read_depth_* columns of hst_corpus_110m_train_norm_factors.csv with its defaults (its .lsf passes
+# none), norm_factors.GCRD_CONSTANTS["terra_110m"]. The mini-corpus is tokenized with them (GCRD_CONSTANTS of its env
+# file), so that the tokenizer's gcrd normalization matches the factors it divides by.
+CORPUS_GCRD_CONSTANTS = (151.1754621380761, 0.04705053555567159)
 
 
 def data_source(tokenization_name: str) -> str:
@@ -60,18 +72,43 @@ def index_split_path(dataset_path: Path | str) -> Path:
     return dataset_path.parent / f"{dataset_path.name.removesuffix('.dataset')}{INDEX_SPLIT_SUFFIX}"
 
 
-def write_minicorpus_plan(plan_file_path: Path | str,
-                          output_file_path: Path | str) -> Path:
-    """The plan with the corpus tie-break, for `tokenize_dataset.py` on the mini-corpus (same dataset names as the
-    generator's `minicorpus_dataset_path`)."""
-    with open(plan_file_path) as file:
-        plan = yaml.safe_load(file)
+def minicorpus_silver_folder_path(data_directory_path: Path | str,
+                                  minicorpus_name: str) -> Path:
+    """Silver folder of the mini-corpus (its section files, index table and build record)."""
+    return Path(data_directory_path) / "silver" / minicorpus_name
+
+
+def minicorpus_plan(plan: dict) -> dict:
+    """
+    The plan as `tokenize_dataset.py` tokenizes the mini-corpus: only the tokenizations the corpus does not hold (and
+    the variants that use them, which `load_plan` checks), ties broken by the corpus tie-break column. Its datasets are
+    named as the generator's `minicorpus_dataset_path` names them, and its tokenization indices (1-based, in this
+    order) are those of the mini-corpus only, so that `submit_tokenization.sh` submits exactly these.
+    """
+    plan = copy.deepcopy(plan)
     options = plan.setdefault("tokenizer_options", {})
     if options.get("stable_rank_ties"):
         options["rank_tie_break_norm_factor"] = CORPUS_TIE_BREAK_NORM_FACTOR
+    plan["tokenizations"] = {name: spec for name, spec in plan["tokenizations"].items()
+                             if data_source(name) == "minicorpus"}
+    plan["variants"] = {name: variant for name, variant in plan["variants"].items()
+                        if data_source(variant.get("tokenization", "base")) == "minicorpus"}
+    return plan
+
+
+def write_minicorpus_plan(plan_file_path: Path | str,
+                          output_file_path: Path | str) -> Path:
+    """`minicorpus_plan` of the plan file, written atomically to `output_file_path` (unchanged if equal)."""
+    with open(plan_file_path) as file:
+        plan = minicorpus_plan(yaml.safe_load(file))
     output_file_path = Path(output_file_path)
-    with open(output_file_path, "w") as file:
-        yaml.safe_dump(plan, file, sort_keys=False)
+    text = yaml.safe_dump(plan, sort_keys=False)
+    if output_file_path.exists() and output_file_path.read_text() == text:
+        return output_file_path
+    output_file_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_file_path = output_file_path.with_name(f".{output_file_path.name}.tmp")
+    temporary_file_path.write_text(text)
+    temporary_file_path.replace(output_file_path)
     return output_file_path
 
 

@@ -36,6 +36,9 @@ dataset-specific defaults. Two datasets are defined:
 | `generate_corpus_ablation_runs.py` | Corpus campaign: run configs, `manifest.tsv` (with `source`) and `campaign.env`. |
 | `submit_corpus_ablation_array.sh`, `run_corpus_ablation_array.lsf` | Corpus campaign: training and packaging only, one 1-GPU element per run (8 at a time). |
 | `test_corpus_ablation.py` | Offline tests of the corpus campaign scripts (generator, submit guards, manifest parsing of the job). |
+| `datasets/minicorpus_sub0p1pct.env`, `build_minicorpus.py` / `.lsf` | Corpus campaign, mini-corpus ([Mini-corpus](#mini-corpus-rows-68-139)): per section the subset's index cells and their 10 nearest neighbours as silver files, the factor copy and the mini-corpus plan. |
+| `write_minicorpus_index_splits.py`, `check_minicorpus.py`, `minicorpus_splits.lsf` | Mini-corpus: the index-cell split of each tokenized dataset; its shifted_log rows checked against the corpus. |
+| `test_minicorpus.py`, `FARM_minicorpus.md` | Mini-corpus: end-to-end test on synthetic data with the pinned TERRA; the farm steps. |
 
 ## Dataset parameter file
 
@@ -563,8 +566,9 @@ about 96,000 index cells from all 416 training sections; `analysis/data_preparat
   subset. The corpus tokenization (ranks with the corpus `tie_break_mean`, shifted-log values) replaces the plan's
   base tokenization.
 - **Mini-corpus rows** (68-139): the normalization arms and the cell-neighborhood tokenizer need their own
-  tokenization of the subset's index cells and their neighbours (`MINICORPUS_NAME`). Their configs are written with the
-  others; the submit script skips them until their tokenized dataset and index split exist.
+  tokenization of the subset's index cells and their neighbours (`MINICORPUS_NAME`; [Mini-corpus](#mini-corpus-rows-68-139)).
+  Their configs are written with the others; the submit script skips them until their tokenized dataset and index
+  split exist.
 - **Training**: one GPU per run (batch 128 = the global batch of the mouse runs), 300 epochs of about 750 steps,
   `training-parallel` (group `s10396`), 8 runs at a time. Rows are ordered so that replicate 1 of every variant comes
   first. A run resumes from `terra-latest.pth.tar` when resubmitted; a finished run is packaged and gets
@@ -576,4 +580,30 @@ bash setup_code.sh datasets/corpus_sub0p1pct.env   # pinned TERRA 3a620d7 at /nf
 source datasets/corpus_sub0p1pct.env && "${ENV_PATH}/bin/python" generate_corpus_ablation_runs.py ...  # docstring
 bash submit_corpus_ablation_array.sh datasets/corpus_sub0p1pct.env 1-67   # GPU head node; DRY_RUN=1 to preview
 ```
-Rerun the submit line to resubmit unfinished rows (it refuses while an array of the campaign is pending or running).
+Rerun the submit line to resubmit unfinished rows: rows pending or running in an array of the campaign are skipped,
+so rows can be added while another array runs (each array has its own `MAX_CONCURRENT`; lower a running array's limit
+with `bmod -J "%4" <job id>` to keep 8 GPUs in all).
+
+### Mini-corpus (rows 68-139)
+
+The 22 tokenizations the corpus does not hold are tokenized on a mini-corpus of the subset: per training section, its
+index cells and their 10 nearest neighbours (everything the tokenization of an index cell reads), about 10 x the
+index cells (`build_minicorpus.py`, docstring). Each section file keeps the source silver file's obs, var, uns and obsm
+for these cells and its raw counts without stored zeros; the neighbours are computed as the tokenizer does (TERRA's
+`construct_neighbor_graph` on the cells with `filter_pass == 1`), and each index cell's neighbours recomputed on its
+mini-corpus file are checked to equal those on the full section. The mini-corpus is then a dataset of this pipeline
+(`datasets/minicorpus_sub0p1pct.env`): `submit_tokenization.sh` tokenizes it with the derived mini-corpus plan (only
+these 22 tokenizations, ties broken by the corpus `tie_break_mean`), the corpus norm factors (a copy, checked to give
+every probed gene a finite positive factor) and the gcrd constants those factors were computed with
+(`GCRD_CONSTANTS`, passed to the tokenizer). `write_minicorpus_index_splits.py` writes each dataset's index-cell split
+(TERRA's split format; the rows the runs train on), and `check_minicorpus.py` compares the shifted_log mini-corpus
+rows with the corpus rows the corpus runs read (identical up to neighbours that tie in distance at the 10th).
+- **Exact:** the cells, neighbours, counts and every per-cell or factor-based normalization (shifted log, read depth,
+  gene-corrected read depth, mean, nonzero mean) of the index cells' rows.
+- **Approximate:** Seurat v3 and analytic Pearson residuals compute gene statistics (and the Pearson clip at
+  sqrt(cells)) over the cells of a file, here the mini-corpus section instead of the full section.
+- Genes that the corpus training cells never detect have no factors (NaN); the build stops on them, or fills them in
+  its copy with `--fill_undetected_factors` (their counts are zero in every mini-corpus cell), after which the
+  mini-corpus configs must be regenerated with `--minicorpus_norm_factor_file_path` (corpus rows unchanged).
+
+Steps: `FARM_minicorpus.md`.
