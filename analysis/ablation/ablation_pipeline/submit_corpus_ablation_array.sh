@@ -74,12 +74,20 @@ CURRENT_TAG="${EXPERIMENT_TAG}" CURRENT_CODE_PATH="${CODE_PATH}"
     exit "${status}"
 )
 
-# Rows pending, running or suspended in any array of the campaign: elements named <tag>_train[<row>] (ask bjobs for
-# the job name and state; the columns of bjobs -w shift for pending jobs, which have no execution host)
-QUEUED_ROWS=$(bjobs -J "${JOB_NAME}*" -o "job_name stat" -noheader 2>/dev/null \
-    | awk -v name="${JOB_NAME}" '$2 ~ /^(PEND|PROV|WAIT|RUN|PSUSP|USUSP|SSUSP)$/ && match($1, /\[[0-9]+\]$/) \
+# Rows pending, running, suspended or in an unknown state in any array of the campaign: elements named
+# <tag>_train[<row>] (ask bjobs for the job name and state; the columns of bjobs -w shift for pending jobs, which have no
+# execution host). bjobs exits non-zero when no job matches; any other failure (e.g. LSF not reachable) stops here,
+# since rows that run already would otherwise be submitted a second time into the same run folder.
+BJOBS_STATUS=0
+BJOBS_OUTPUT=$(bjobs -J "${JOB_NAME}*" -o "job_name stat" -noheader 2>&1) || BJOBS_STATUS=$?
+if [ "${BJOBS_STATUS}" -ne 0 ] && ! printf '%s\n' "${BJOBS_OUTPUT}" | grep -q -i -E "is not found|no unfinished job"; then
+    echo "ERROR: bjobs failed (exit code ${BJOBS_STATUS}), so the queued rows are unknown: ${BJOBS_OUTPUT}" >&2
+    exit 1
+fi
+QUEUED_ROWS=$(printf '%s\n' "${BJOBS_OUTPUT}" \
+    | awk -v name="${JOB_NAME}" '$2 ~ /^(PEND|PROV|WAIT|RUN|PSUSP|USUSP|SSUSP|UNKWN|ZOMBI)$/ && match($1, /\[[0-9]+\]$/) \
           && substr($1, 1, RSTART - 1) == name { print substr($1, RSTART + 1, RLENGTH - 2) }' \
-    | sort -n -u | paste -s -d, - || true)
+    | sort -n -u | paste -s -d, -)
 
 # Rows to submit: not trained, not queued and with data
 INDICES=$("${ENV_PATH}/bin/python" - "${MANIFEST_FILE_PATH}" "${ROWS}" "${QUEUED_ROWS}" <<'PY'

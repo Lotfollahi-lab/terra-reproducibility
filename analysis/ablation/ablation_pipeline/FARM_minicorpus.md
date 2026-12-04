@@ -29,7 +29,7 @@ The end-to-end test on synthetic data with the pinned TERRA and the farm venv (P
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/minicorpus && bsub -G team361 -q normal -n 2 -M 16G -R "select[mem>16G] rusage[mem=16G]" -W 1:00 -o ../../../logs/ablation/minicorpus/test_%J.out -e ../../../logs/ablation/minicorpus/test_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_minicorpus.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_corpus_ablation.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml"
 ```
-**Expected:** the `.out` ends with `All 38 checks passed.` (test_minicorpus.py) and `All 30 checks passed.`
+**Expected:** the `.out` ends with `All 38 checks passed.` (test_minicorpus.py) and `All 32 checks passed.`
 (test_corpus_ablation.py).
 
 ## 2. Dry run of the build (optional, farm22, about 10-20 min, writes nothing)

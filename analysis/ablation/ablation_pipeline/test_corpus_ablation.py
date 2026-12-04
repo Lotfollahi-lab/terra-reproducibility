@@ -153,7 +153,8 @@ def test_generator(root: Path, corpus_config: Path):
 def test_submit(root: Path, args, rows):
     bin_folder = root / "bin"
     bin_folder.mkdir()
-    (bin_folder / "bjobs").write_text("#!/bin/bash\ncat \"${BJOBS_OUTPUT:-/dev/null}\"\n")
+    (bin_folder / "bjobs").write_text("#!/bin/bash\nif [ -n \"${BJOBS_ERROR:-}\" ]; then echo \"${BJOBS_ERROR}\" >&2; "
+                                      "exit 255; fi\ncat \"${BJOBS_OUTPUT:-/dev/null}\"\n")
     md5 = shutil.which("md5sum")
     (bin_folder / "md5sum").write_text("#!/bin/bash\n" + (f'exec {md5} "$@"\n' if md5 else
                                                           'printf "%s  %s\\n" "$(md5 -q "$1")" "$1"\n'))
@@ -191,11 +192,16 @@ def test_submit(root: Path, args, rows):
     check(status == 0 and "[3-10,60-67]" in out.replace("\\", ""), "a row selection is honoured")
     check("gmodel=NVIDIAH200" in out and "-U lotfollahi-training-parallel" in out, "GPU model and reservation options")
     bjobs_output = root / "bjobs.txt"
-    bjobs_output.write_text("corpus0p1_train[5] RUN\ncorpus0p1_train[7] PEND\ncorpus0p1_train[9] DONE\n"
-                            "corpus0p1_train[10] EXIT\nother_train[11] RUN\ncorpus0p1_train_x[12] RUN\n")
+    bjobs_output.write_text("corpus0p1_train[5] RUN\ncorpus0p1_train[7] PEND\ncorpus0p1_train[8] UNKWN\n"
+                            "corpus0p1_train[9] DONE\ncorpus0p1_train[10] EXIT\nother_train[11] RUN\n"
+                            "corpus0p1_train_x[12] RUN\n")
     status, out = submit(env={"BJOBS_OUTPUT": str(bjobs_output)})
-    check(status == 0 and "queued or running: 2" in out and "[3-4,6,8-67]" in out.replace("\\", ""),
-          "rows pending or running in an array of the campaign are skipped, finished or failed ones submitted")
+    check(status == 0 and "queued or running: 3" in out and "[3-4,6,9-67]" in out.replace("\\", ""),
+          "rows pending, running or unknown in an array of the campaign are skipped, finished or failed ones submitted")
+    status, out = submit(env={"BJOBS_ERROR": "Job <corpus0p1_train*> is not found"})
+    check(status == 0 and "queued or running: 0" in out, "no job of the campaign in bjobs: nothing is skipped")
+    status, out = submit(env={"BJOBS_ERROR": "LSF is down. Please wait ..."})
+    check(status != 0 and "bjobs failed" in out, "refuses when bjobs fails (queued rows unknown)")
     with open(args.plan_file_path, "a") as file:
         file.write("\n# changed\n")
     try:
