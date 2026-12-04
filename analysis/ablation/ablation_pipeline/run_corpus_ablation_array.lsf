@@ -1,0 +1,150 @@
+#!/bin/bash
+# Corpus ablations: one job array element trains (or resumes) the run of manifest.tsv row LSB_JOBINDEX on ONE GPU
+# (generate_corpus_ablation_runs.py: batch 128 = the global batch of the mouse runs), with the environment and launcher
+# of the 4-GPU ablation array (run_ablation_array.lsf; TERRA's train_model_lsf_mpirun_sanger.sh, here one MPI rank) on
+# the GPU cluster (group s10396). Training only: a finished run is packaged (package_run.py: model_config.yaml,
+# model_checkpoint.pt, token_dictionary.pkl, norm_factors.csv) for the evaluation later, and marked with
+# training_complete in its run folder. Submit with submit_corpus_ablation_array.sh <env file> from this directory, which
+# sets the job name, the array indices (rows whose data exist and that are not trained), the concurrency (default 8
+# elements = 8 GPUs), the run limit and the log files, and passes ARTIFACT_FOLDER_PATH and ENV_PATH through bsub -env.
+#BSUB -G s10396
+#BSUB -q training-parallel
+#BSUB -n 16
+#BSUB -gpu "num=1:gmem=80000:mode=exclusive_process:block=yes"
+#BSUB -M 64G
+#BSUB -R "select[mem>64G] rusage[mem=64G] span[hosts=1]"
+
+set -euo pipefail
+
+if [ -z "${ARTIFACT_FOLDER_PATH:-}" ] || [ -z "${ENV_PATH:-}" ]; then
+    echo "ERROR: ARTIFACT_FOLDER_PATH and ENV_PATH must be set; submit with submit_corpus_ablation_array.sh." >&2
+    exit 1
+fi
+CAMPAIGN_ENV_FILE_PATH="${ARTIFACT_FOLDER_PATH}/campaign.env"
+MANIFEST_FILE_PATH="${ARTIFACT_FOLDER_PATH}/manifest.tsv"
+for FILE_PATH in "${CAMPAIGN_ENV_FILE_PATH}" "${MANIFEST_FILE_PATH}"; do
+    if [ ! -f "${FILE_PATH}" ]; then
+        echo "ERROR: ${FILE_PATH} does not exist; run generate_corpus_ablation_runs.py first." >&2
+        exit 1
+    fi
+done
+# EXPERIMENT_TAG, CODE_PATH, CODE_VERSION, NORM_FACTOR_FILE_PATH, ... (from the campaign, not the submitting shell)
+source "${CAMPAIGN_ENV_FILE_PATH}"
+if [ "$(cat "${CODE_PATH}/CODE_VERSION" 2>/dev/null)" != "${CODE_VERSION}" ]; then
+    echo "ERROR: ${CODE_PATH}/CODE_VERSION ($(cat "${CODE_PATH}/CODE_VERSION" 2>/dev/null || echo missing)) differs" \
+         "from the code version of the configs (${CODE_VERSION})." >&2
+    exit 1
+fi
+
+# The run of this element: manifest row LSB_JOBINDEX, read by column name
+ROWS=$(awk -F'\t' -v idx="${LSB_JOBINDEX}" 'NR > 1 && $1 == idx' "${MANIFEST_FILE_PATH}")
+if [ "$(printf '%s' "${ROWS}" | grep -c '^' || true)" -ne 1 ]; then
+    echo "ERROR: ${MANIFEST_FILE_PATH} has no single row with index ${LSB_JOBINDEX}." >&2
+    exit 1
+fi
+column() {
+    awk -F'\t' -v name="$1" -v idx="${LSB_JOBINDEX}" \
+        'NR == 1 { for (i = 1; i <= NF; i++) if ($i == name) c = i; next } $1 == idx { print $c }' "${MANIFEST_FILE_PATH}"
+}
+INDEX=$(column index)
+RUN_ID=$(column run_id)
+CONFIG_FILE=$(column config_file_path)
+RUN_FOLDER_PATH=$(column run_folder_path)
+SOURCE=$(column source)
+echo "Run ${INDEX}: ${RUN_ID} ($(column category): $(column label); replicate $(column replicate), seed $(column seed);" \
+     "data: ${SOURCE})"
+CONFIG_HASH="${RUN_ID##*_}"
+if ! [[ "${CONFIG_HASH}" =~ ^[0-9a-f]{8}$ ]] || [ ! -f "${CONFIG_FILE}" ]; then
+    echo "ERROR: run id ${RUN_ID} has no config hash, or its config ${CONFIG_FILE} is missing." >&2
+    exit 1
+fi
+MARKER_FILE_PATH="${RUN_FOLDER_PATH}/training_complete"
+if [ -f "${MARKER_FILE_PATH}" ]; then
+    echo "Already trained: ${MARKER_FILE_PATH}"
+    exit 0
+fi
+
+# Environment as in run_ablation_array.lsf, with one GPU and one MPI rank. wandb: run id ${EXPERIMENT_NAME}_${RUN_NAME}
+# (<tag>_<manifest index>_<config hash>), display name WANDB_NAME (the run id of the manifest); offline unless the
+# submitting shell sets WANDB_MODE (bsub -env all passes it on)
+export CONFIG_FILE
+export EXPERIMENT_NAME="${EXPERIMENT_TAG}"
+RUN_NAME="$(printf '%03d' "${INDEX}")_${CONFIG_HASH}"
+export RUN_NAME
+export WANDB_NAME="${RUN_ID}"
+export WANDB_MODE="${WANDB_MODE:-offline}"
+export BACKEND="nccl"
+export TRAINING_SCRIPT_PATH="${CODE_PATH}/src/terra/training/main.py"
+export NUM_NODES=1 NUM_GPUS_NODE=1 NUM_PROCESSES_NODE=16 TOTAL_NUM_GPUS=1 TOTAL_NUM_CORES=16
+export NCCL_IB_DISABLE=1
+export OUTPUT_DIR="${RUN_FOLDER_PATH}"
+export LOG_DIR="${ARTIFACT_FOLDER_PATH}/logs"
+export TORCH_CPP_LOG_LEVEL="INFO"
+ADVANCED_BASH_SCRIPT_PATH="/software/isg/advanced-bsub-script"
+# Site and venv scripts may read unset variables
+set +u
+. "${ADVANCED_BASH_SCRIPT_PATH}/nccl_setup.sh"
+unset LSB_AFFINITY_HOSTFILE
+. /usr/share/modules/init/sh
+module load ISG/experimental/fg12/openmpi/5.0.4-cuda12.1-lsf
+source "${ADVANCED_BASH_SCRIPT_PATH}/check_and_load_cuda.sh"
+check_and_load_cuda
+source "${ENV_PATH}/bin/activate"
+# The venv's editable install points at the farm checkout, which may change; use the pinned code
+export PYTHONPATH="${CODE_PATH}/src${PYTHONPATH:+:${PYTHONPATH}}"
+python3 -c "import terra; assert terra.__file__.startswith('${CODE_PATH}/'), terra.__file__"
+. "${ADVANCED_BASH_SCRIPT_PATH}/find_master_port.sh"
+. "${ADVANCED_BASH_SCRIPT_PATH}/build_mpi_host_string.sh"
+# find_master_port.sh derives the port from the job ID, which all array elements share
+MASTER_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])')
+export MASTER_PORT
+set -u
+
+# The run's data must exist (the submit script submits only such rows; a mini-corpus dataset may have been removed)
+python3 - "${CONFIG_FILE}" <<'PY'
+import sys
+from pathlib import Path
+
+import yaml
+
+data = yaml.safe_load(open(sys.argv[1]))["data"]
+missing = [data[key] for key in ["tokenized_data_folder_path", "precomputed_split"] if not Path(data[key]).exists()]
+if missing:
+    sys.exit(f"ERROR: the run's data do not exist: {missing}")
+PY
+
+# Train unless finished (the launch config resumes from terra-latest.pth.tar if it exists). Exit code 3 means not
+# finished; any other failure (e.g. an unreadable checkpoint) stops here instead of silently retraining from scratch.
+set +e
+python3 package_run.py --run_folder_path "${RUN_FOLDER_PATH}" --norm_factor_file_path "${NORM_FACTOR_FILE_PATH}" \
+    --check_only
+CHECK_STATUS=$?
+set -e
+if [ "${CHECK_STATUS}" -eq 3 ]; then
+    mkdir -p "${RUN_FOLDER_PATH}"
+    LAUNCH_CONFIG_FILE="${RUN_FOLDER_PATH}/launch_config.yaml"
+    python3 - "${CONFIG_FILE}" "${LAUNCH_CONFIG_FILE}" <<'PY'
+import sys
+from pathlib import Path
+
+import yaml
+
+config = yaml.safe_load(open(sys.argv[1]))
+latest_checkpoint_path = Path(config["state"]["folder_path"]) / config["state"]["read_checkpoint"]
+config["state"]["load_checkpoint"] = latest_checkpoint_path.is_file()
+print(f"{'Resuming from' if latest_checkpoint_path.is_file() else 'Training from scratch; no'} {latest_checkpoint_path}")
+with open(sys.argv[2], "w") as file:
+    yaml.safe_dump(config, file, sort_keys=False)
+PY
+    export CONFIG_FILE="${LAUNCH_CONFIG_FILE}"
+    "${CODE_PATH}/scripts/train_model_lsf_mpirun_sanger.sh"
+elif [ "${CHECK_STATUS}" -ne 0 ]; then
+    echo "Could not check ${RUN_FOLDER_PATH} (exit code ${CHECK_STATUS}); inspect it before resubmitting."
+    exit 1
+fi
+
+# Package (fails if training did not finish) and mark the run as trained
+python3 package_run.py --run_folder_path "${RUN_FOLDER_PATH}" --norm_factor_file_path "${NORM_FACTOR_FILE_PATH}"
+printf 'trained: %s\njob: %s[%s]\nhost: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${LSB_JOBID}" "${LSB_JOBINDEX}" \
+    "$(hostname)" > "${MARKER_FILE_PATH}"
+echo "Trained and packaged: ${RUN_FOLDER_PATH}"

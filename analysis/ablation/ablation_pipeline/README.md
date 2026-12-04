@@ -32,6 +32,10 @@ dataset-specific defaults. Two datasets are defined:
 | `norm_factors.py`, `compute_norm_factors.py` | Per-gene normalization factors with the tokenizer's constants. |
 | `CODE_REVIEW.md` | Code review of the mouse ablations and where each fix is in TERRA. |
 | `tie_order_diagnostic.py` / `.lsf` | Whether a trained model uses the order of tied genes ([Tie-order diagnostic](#tie-order-diagnostic)). |
+| `datasets/corpus_sub0p1pct.env`, `corpus_ablation_utils.py` | Corpus campaign ([Corpus campaign](#corpus-campaign-01--of-the-terra-96m-corpus)): parameters; which variants read the corpus and which the mini-corpus. |
+| `generate_corpus_ablation_runs.py` | Corpus campaign: run configs, `manifest.tsv` (with `source`) and `campaign.env`. |
+| `submit_corpus_ablation_array.sh`, `run_corpus_ablation_array.lsf` | Corpus campaign: training and packaging only, one 1-GPU element per run (8 at a time). |
+| `test_corpus_ablation.py` | Offline tests of the corpus campaign scripts (generator, submit guards, manifest parsing of the job). |
 
 ## Dataset parameter file
 
@@ -547,3 +551,29 @@ noise). `tie_order_embeddings.csv` shows how much the embeddings move (cosine si
 overlap). `tie_order_data.json` also gives the share of gene tokens in tie groups and of the masked genes per class.
 Tie groups are read from the stored values, so tokenizations whose values are not an increasing function of the
 ranking value (e.g. raw-count ranks with gene-normalized values) are refused.
+
+## Corpus campaign (0.1 % of the TERRA-96M corpus)
+
+The variants of the plan trained on a section-stratified 0.1 % subset of the corpus training split (`train_sub0p1pct`,
+about 96,000 index cells from all 416 training sections; `analysis/data_preparation/subsample_train_split.py` with
+`FRACTIONS=0.001`) instead of one dataset, for evaluation on labelled held-out data later. Parameters:
+`datasets/corpus_sub0p1pct.env`; design: the docstring of `generate_corpus_ablation_runs.py`.
+- **Corpus rows** (rows 1-67 of the manifest): the base tokenization and the four sequence-length arms read the
+  tokenized corpus (TERRA feat `3a620d7`, compact rows) as the cell and its 10 nearest neighbours, restricted to the
+  subset. The corpus tokenization (ranks with the corpus `tie_break_mean`, shifted-log values) replaces the plan's
+  base tokenization.
+- **Mini-corpus rows** (68-139): the normalization arms and the cell-neighborhood tokenizer need their own
+  tokenization of the subset's index cells and their neighbours (`MINICORPUS_NAME`). Their configs are written with the
+  others; the submit script skips them until their tokenized dataset and index split exist.
+- **Training**: one GPU per run (batch 128 = the global batch of the mouse runs), 300 epochs of about 750 steps,
+  `training-parallel` (group `s10396`), 8 runs at a time. Rows are ordered so that replicate 1 of every variant comes
+  first. A run resumes from `terra-latest.pth.tar` when resubmitted; a finished run is packaged and gets
+  `training_complete`. No evaluation yet.
+
+Steps (from an export of this folder; the env file sets the paths):
+```bash
+bash setup_code.sh datasets/corpus_sub0p1pct.env   # pinned TERRA 3a620d7 at /nfs/team361/sb75/terra_corpus_ablation
+source datasets/corpus_sub0p1pct.env && "${ENV_PATH}/bin/python" generate_corpus_ablation_runs.py ...  # docstring
+bash submit_corpus_ablation_array.sh datasets/corpus_sub0p1pct.env 1-67   # GPU head node; DRY_RUN=1 to preview
+```
+Rerun the submit line to resubmit unfinished rows (it refuses while an array of the campaign is pending or running).
