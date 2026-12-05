@@ -13,7 +13,8 @@
 # Evaluates one model checkpoint at several epochs on all zero-shot datasets.
 # Array index i (1..24) maps to epoch EPOCHS[(i-1)/6] and dataset DATASETS[(i-1)%6].
 # DATASET_FLAGS replaces the six datasets, e.g. DATASET_FLAGS=--include_xhs1022 (one dataset: the
-# array is [1] per epoch); see 'Define your datasets' below.
+# array is [1] per epoch), and EXTRA_FLAGS adds options to every element (e.g. --cache_adata); see
+# 'Define your datasets' below.
 # COHORT_NAME, LOAD_TIMESTAMP, WRITE_TAG, EPOCHS and TOKENIZED_DATA can be set at
 # submission (bsub passes the environment on); shrink the array to n_epochs x 6, e.g.
 #   LOAD_TIMESTAMP=03112026_165611_219 EPOCHS="0_3" bsub -J "test_model_checkpoint_epochs[1-6]" < test_model_checkpoint_epochs.lsf
@@ -84,11 +85,19 @@ LEIDEN_MAX_ITERATIONS=${LEIDEN_MAX_ITERATIONS:-50}
 # Genes the model is given (see the header)
 TRAINING_GENES=${TRAINING_GENES:-auto}
 
-# Define your datasets: the six benchmark datasets, or DATASET_FLAGS (space-separated flags of
-# test_model_checkpoint.py), e.g. DATASET_FLAGS=--include_xhs1022 for the ablation evaluation set
-# (array [1] per epoch; the array maps index i to epoch EPOCHS[(i-1)/n] and dataset DATASETS[(i-1)%n]
-# for the n datasets, so the default array sizes are unchanged)
+# Define your datasets: the six benchmark datasets, or DATASET_FLAGS, one --include_<dataset> flag of
+# test_model_checkpoint.py per array element, e.g. DATASET_FLAGS=--include_xhs1022 for the ablation
+# evaluation set (array [1] per epoch; the array maps index i to epoch EPOCHS[(i-1)/n] and dataset
+# DATASETS[(i-1)%n] for the n datasets, so the default array sizes are unchanged). EXTRA_FLAGS are
+# added to every element's command, e.g. EXTRA_FLAGS=--cache_adata.
 read -ra DATASETS <<< "${DATASET_FLAGS:---include_xhs49 --include_xhs1000 --include_xhk1007 --include_xhb1002 --include_chl59 --include_chr78}"
+for flag in "${DATASETS[@]}"; do
+    if [[ "$flag" != --include_* ]]; then
+        echo "ERROR: DATASET_FLAGS takes --include_<dataset> flags (one array element each), not '$flag'; put other options in EXTRA_FLAGS." >&2
+        exit 2
+    fi
+done
+read -ra EXTRA <<< "${EXTRA_FLAGS:-}"
 
 # Select epoch and dataset based on job index (LSF arrays start at 1)
 idx=$((LSB_JOBINDEX-1))
@@ -183,4 +192,5 @@ python test_model_checkpoint.py \
     --kmeans_threads "$KMEANS_THREADS" \
     --leiden_max_iterations "$LEIDEN_MAX_ITERATIONS" \
     --training_genes "$TRAINING_GENES" \
+    ${EXTRA[@]+"${EXTRA[@]}"} \
     "$dataset"

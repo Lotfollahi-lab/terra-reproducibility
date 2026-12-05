@@ -1197,10 +1197,106 @@ XHS1022_GROUPS = {'psoriasis': tuple(range(0, 20)),
 XHS1022_BATCH_IDS = [f'1022_batch{batch}'
                      for batches in XHS1022_GROUPS.values() for batch in batches]
 
+# The Leiden protocol of the benchmarks: for each k of the grid, the lowest
+# resolution 0.01, 0.02, ... that gives exactly k clusters; scores per k and
+# their mean over the grid
+LEIDEN_K_GRID = (3, 5, 10, 15, 20)
+LEIDEN_K_GRID_FORMAT = 'terra_leiden_k_grid_v1'
+LEIDEN_K_GRID_STEP = 0.01
+LEIDEN_K_GRID_MAX_RESOLUTION = 5.0
+LEIDEN_K_GRID_STOP_AFTER = 10
+
+
+def leiden_k_grid(adata, emb_key, obs_col, k_grid=LEIDEN_K_GRID,
+                  step=LEIDEN_K_GRID_STEP,
+                  max_resolution=LEIDEN_K_GRID_MAX_RESOLUTION,
+                  stop_after=LEIDEN_K_GRID_STOP_AFTER, leiden=None) -> dict:
+    """
+    For each k of `k_grid`, the Leiden clustering of the neighbors graph
+    `emb_key` at the lowest resolution step, 2 step, ... that gives exactly
+    k clusters (scanpy's sc.tl.leiden with its defaults, as leiden_search
+    calls it), scored against `adata.obs[obs_col]` (NMI arithmetic, ARI),
+    and the mean of the scores over the matched k. The scan goes upwards
+    until every k is matched, the number of clusters has been above
+    max(k_grid) for `stop_after` resolutions in a row, or `max_resolution`.
+    A k that no resolution of the scan gives exactly (the count jumps over
+    it) is reported with the closest counts tried and no score, and the
+    means are over the matched k (n_matched). The matched clusterings are
+    kept as adata.obs['<emb_key>_emb_leiden_k<k>']. `leiden(adata,
+    resolution, key)` replaces the scanpy call (tests). Returns a record.
+    """
+    from sklearn.metrics.cluster import (adjusted_rand_score,
+                                         normalized_mutual_info_score)
+    if leiden is None:
+        import scanpy as sc
+
+        def leiden(data, resolution, key):
+            sc.tl.leiden(data, neighbors_key=emb_key, key_added=key,
+                         resolution=resolution)
+    grid = sorted({int(k) for k in k_grid})
+    if not grid or grid[0] < 2:
+        raise ValueError(f'The k grid needs numbers of clusters of at least 2, '
+                         f'got {list(k_grid)!r}.')
+    t0 = time.time()
+    labels = adata.obs[obs_col].astype(str).to_numpy()
+    scan_key = f'{emb_key}_emb_leiden_kgrid_scan'
+    found, tried, above = {}, [], 0
+    for i in range(1, int(round(max_resolution / step)) + 1):
+        resolution = round(i * step, 6)
+        leiden(adata, resolution, scan_key)
+        n_clusters = int(adata.obs[scan_key].nunique())
+        tried.append((resolution, n_clusters))
+        if n_clusters in grid and n_clusters not in found:
+            cluster_key = f'{emb_key}_emb_leiden_k{n_clusters}'
+            adata.obs[cluster_key] = adata.obs[scan_key].values
+            predicted = adata.obs[scan_key].astype(str).to_numpy()
+            found[n_clusters] = {
+                'k': n_clusters, 'resolution': resolution,
+                'cluster_key': cluster_key,
+                'NMI': float(normalized_mutual_info_score(
+                    labels, predicted, average_method='arithmetic')),
+                'ARI': float(adjusted_rand_score(labels, predicted))}
+        if len(found) == len(grid):
+            break
+        above = above + 1 if n_clusters > grid[-1] else 0
+        if above >= stop_after:
+            break
+    if scan_key in adata.obs:
+        del adata.obs[scan_key]
+    per_k = []
+    for k in grid:
+        if k in found:
+            per_k.append(found[k])
+        else:
+            closest = sorted(tried, key=lambda entry: (abs(entry[1] - k),
+                                                       entry[0]))[:3]
+            per_k.append({'k': k, 'resolution': None, 'cluster_key': None,
+                          'NMI': None, 'ARI': None,
+                          'closest': [{'resolution': resolution,
+                                       'n_clusters': n}
+                                      for resolution, n in closest]})
+    matched = [entry for entry in per_k if entry['resolution'] is not None]
+    return {
+        'format': LEIDEN_K_GRID_FORMAT,
+        'k_grid': grid,
+        'step': step,
+        'max_resolution': max_resolution,
+        'stop_after': stop_after,
+        'n_calls': len(tried),
+        'last_resolution': tried[-1][0] if tried else None,
+        'seconds': round(time.time() - t0, 1),
+        'per_k': per_k,
+        'n_matched': len(matched),
+        'NMI_mean': (float(np.mean([entry['NMI'] for entry in matched]))
+                     if matched else None),
+        'ARI_mean': (float(np.mean([entry['ARI'] for entry in matched]))
+                     if matched else None),
+    }
+
 
 def score_niches(adata, emb_key, use_rep, obs_col, method='kmeans',
-                 groups=None, batch_key='batch', cluster=None,
-                 **cluster_kwargs) -> list[dict]:
+                 groups=None, batch_key='batch', cluster=None, k_grid=None,
+                 k_grid_kwargs=None, **cluster_kwargs) -> list[dict]:
     """
     NMI (arithmetic) and ARI of a clustering of `adata.obsm[use_rep]` against
     `adata.obs[obs_col]`, as test_model_checkpoint.py scores the benchmark
@@ -1208,11 +1304,15 @@ def score_niches(adata, emb_key, use_rep, obs_col, method='kmeans',
     'all') and, for each group of `groups` (name -> batch numbers, as in
     `adata.obs[batch_key]`), for the group's cells clustered on their own,
     so that every scope has as many clusters as labels among its cells. With
-    method 'leiden' the neighbors graph `emb_key` of `use_rep` is computed
-    per group (and for all cells if missing). `cluster` replaces
-    `cluster_embedding` (tests). Returns one record per scope, in order:
-    scope, n_cells, n_labels, cluster_key, NMI, ARI, clustering (the record
-    of the clustering).
+    method 'leiden' the neighbors graph `emb_key` of `use_rep` is built for
+    each group from its own cells (and for all cells if missing; a graph
+    `adata` already has is used for all cells only). `cluster` replaces
+    `cluster_embedding` (tests). With `k_grid` (e.g. LEIDEN_K_GRID), each
+    scope is also scored with the benchmarks' Leiden protocol on the same
+    graph (`leiden_k_grid`, with `k_grid_kwargs`). Returns one record per
+    scope, in order: scope, n_cells, n_labels, cluster_key, NMI, ARI,
+    clustering (the record of the clustering) and, with `k_grid`,
+    leiden_k_grid (its record).
     """
     from sklearn.metrics.cluster import (adjusted_rand_score,
                                          normalized_mutual_info_score)
@@ -1231,7 +1331,15 @@ def score_niches(adata, emb_key, use_rep, obs_col, method='kmeans',
                 raise ValueError(f'No evaluated cell is in the {scope} batches '
                                  f'{sorted(members)}.')
             subset = adata[mask].copy()
-        if method == 'leiden' and f'{emb_key}_connectivities' not in subset.obsp:
+            # The copy carries the graph of all cells (the 'all' scope's),
+            # cut to the group: the group gets its own graph instead
+            for graph_key in (f'{emb_key}_connectivities',
+                              f'{emb_key}_distances'):
+                if graph_key in subset.obsp:
+                    del subset.obsp[graph_key]
+            subset.uns.pop(emb_key, None)
+        if ((method == 'leiden' or k_grid)
+                and f'{emb_key}_connectivities' not in subset.obsp):
             import scanpy as sc
             sc.pp.neighbors(subset, n_neighbors=15, use_rep=use_rep,
                             key_added=emb_key)
@@ -1239,7 +1347,7 @@ def score_niches(adata, emb_key, use_rep, obs_col, method='kmeans',
                               obs_col=obs_col, method=method, **cluster_kwargs)
         labels = subset.obs[obs_col].astype(str).to_numpy()
         predicted = subset.obs[key].astype(str).to_numpy()
-        records.append({
+        scope_record = {
             'scope': scope,
             'n_cells': int(subset.n_obs),
             'n_labels': int(len(set(labels))),
@@ -1248,5 +1356,10 @@ def score_niches(adata, emb_key, use_rep, obs_col, method='kmeans',
                 labels, predicted, average_method='arithmetic')),
             'ARI': float(adjusted_rand_score(labels, predicted)),
             'clustering': record,
-        })
+        }
+        if k_grid:
+            scope_record['leiden_k_grid'] = leiden_k_grid(
+                subset, emb_key, obs_col, k_grid=k_grid,
+                **(k_grid_kwargs or {}))
+        records.append(scope_record)
     return records

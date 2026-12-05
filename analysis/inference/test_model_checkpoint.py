@@ -312,6 +312,16 @@ def main(args):
                                                 logger,
                                                 dataset_name,
                                                 record=test_set)
+            # No test row: the run's tokenized data do not hold these
+            # batches (e.g. a mini-corpus run of a corpus ablation campaign
+            # with --include_xhs1022); stop before the model is loaded
+            if len(test_dataset) == 0:
+                raise ValueError(
+                    f"{dataset_name}: no row of the test batches "
+                    f"{params['data']['test_batch_ids'][:3]}... is in "
+                    f"'{params['data']['tokenized_data_folder_path']}', the "
+                    "run's training data. Only runs trained on data that hold "
+                    "these batches (the corpus) can be scored on them.")
 
             # Run model inference
             t_infer = time.time()
@@ -863,14 +873,17 @@ def main(args):
                               write_to_disk=args.cache_adata)
 
         # The clustering of the benchmark datasets (--clustering) of the
-        # neighborhood embedding against the niches: all cells, then each
+        # neighborhood embedding against the niches, and the benchmarks'
+        # Leiden k-grid protocol (--leiden_k_grid): all cells, then each
         # disease on its own
+        k_grid = tuple(int(k) for k in args.leiden_k_grid.split(',') if k.strip())
         scores = score_niches(adata,
                               'neighborhood',
                               use_rep=f'neighborhood_emb_layer_{layer}',
                               obs_col=niche_key,
                               method=args.clustering,
                               groups=XHS1022_GROUPS,
+                              k_grid=k_grid,
                               leiden_resolution=0.4,
                               leiden_max_iterations=args.leiden_max_iterations,
                               kmeans_n_init=args.kmeans_n_init,
@@ -887,14 +900,39 @@ def main(args):
                 index=False)
             print(f"{scope_name}: {score['n_cells']:,} cells, {score['n_labels']} niche labels, "
                   f"{score['cluster_key']}: NMI {score['NMI']:.4f}, ARI {score['ARI']:.4f}")
-        # Written last: the scores of every scope (summarize_xhs1022_ablation.py)
-        write_json(f'{folder_path}/{epoch_tag}_{dataset_name}_niche_scores.json',
+            if 'leiden_k_grid' in score:
+                grid_record = score['leiden_k_grid']
+                grid_rows = [{'k': entry['k'], 'resolution': entry['resolution'],
+                              'NMI': entry['NMI'], 'ARI': entry['ARI']} for entry in grid_record['per_k']]
+                grid_rows.append({'k': 'mean', 'resolution': None,
+                                  'NMI': grid_record['NMI_mean'], 'ARI': grid_record['ARI_mean']})
+                pd.DataFrame(grid_rows).to_csv(
+                    f'{folder_path}/{epoch_tag}_{scope_name}_neighborhood_emb_leiden_kgrid_metrics.csv',
+                    index=False)
+                unmatched = [entry['k'] for entry in grid_record['per_k'] if entry['resolution'] is None]
+                print(f"{scope_name}: Leiden k-grid {grid_record['k_grid']} in {grid_record['n_calls']} calls "
+                      f"({grid_record['seconds']:.0f} s): mean NMI {grid_record['NMI_mean']}, mean ARI "
+                      f"{grid_record['ARI_mean']} over {grid_record['n_matched']} k"
+                      + (f'; no resolution gives exactly k = {unmatched}' if unmatched else ''))
+        # Written last: the scores of every scope (summarize_xhs1022_ablation.py),
+        # per clustering method; with the checkpoint file the link resolved to
+        # and the metatoken setting (infer() pads metatokens: out of the
+        # training distribution for runs trained with special_token_pad_ratio 0)
+        checkpoint_path = os.path.realpath(f'{folder_path}/{args.read_checkpoint}')
+        write_json(f'{folder_path}/{epoch_tag}_{dataset_name}_niche_scores_{args.clustering}.json',
                    dict(dataset=dataset_name,
                         read_checkpoint=args.read_checkpoint,
+                        checkpoint=dict(path=checkpoint_path,
+                                        bytes=os.path.getsize(checkpoint_path),
+                                        mtime=datetime.fromtimestamp(
+                                            os.path.getmtime(checkpoint_path)).isoformat(timespec='seconds')),
                         label=niche_key,
                         emb_key='neighborhood',
                         layer=layer,
                         clustering=args.clustering,
+                        metatokens=dict(special_tokens=params['meta'].get('special_tokens'),
+                                        special_token_pad_ratio=params.get('mask', {}).get('special_token_pad_ratio'),
+                                        padded_at_inference=True),
                         groups={name: list(batches) for name, batches in XHS1022_GROUPS.items()},
                         scores=[{key: value for key, value in score.items() if key != 'clustering'}
                                 for score in scores]))
@@ -959,7 +997,16 @@ if __name__ == '__main__':
                         help='Ablation evaluation set, not a benchmark: the 36 held-out sections of xhs1022 '
                              'with niche labels (psoriasis 0-19, eczema 22-37; eval_utils.XHS1022_GROUPS). '
                              'Scores (NMI, ARI of --clustering against niche_type) for all cells and per '
-                             'disease; no UMAPs, similarities or plots.')
+                             'disease; no UMAPs, similarities or plots. The rows are read from the run\'s '
+                             'training data, so only runs trained on the corpus can be scored (not the '
+                             'mini-corpus rows of a corpus ablation campaign: their job stops with an error).')
+    parser.add_argument('--leiden_k_grid',
+                        type=str,
+                        default='3,5,10,15,20',
+                        help='--include_xhs1022 also scores the benchmarks\' Leiden protocol: for each k, the '
+                             'lowest resolution 0.01, 0.02, ... giving exactly k clusters (15-NN graph of the '
+                             'neighborhood embedding, scanpy\'s leiden defaults), NMI and ARI per k and their '
+                             'mean. Comma-separated k; empty to skip.')
     parser.add_argument("--cache_adata",
                         action=argparse.BooleanOptionalAction,
                         default=False,
