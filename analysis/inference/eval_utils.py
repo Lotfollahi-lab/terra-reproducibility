@@ -1177,3 +1177,76 @@ def resolve_eval_training_genes(value, folder_path, params,
         logger.info(f"Output names get the suffix '{resolved.suffix}' (not "
                     "the run's default genes).")
     return resolved
+
+
+# ---------------------------------------------------- ablation evaluation set
+#
+# xhs1022-55b_1p (Xenium human skin, 5K panel; eczema and psoriasis) for
+# scoring ablation runs on data that no benchmark of test_model_checkpoint.py
+# uses (the benchmark datasets are the validation batches of xhs49, xhs1000,
+# xhk1007, xhb1002, chl59 and chr78). Its sections are corpus test batches,
+# apart from 20 and 21 (healthy), which are training batches. Checked on the
+# silver files on 5 Dec 2026: batches 0-19 (psoriasis, 231,451 cells) and
+# 22-37 (eczema, 333,681 cells) have a niche_type for every cell; 38-54
+# (eczema) have none. These 36 sections are the evaluation set; it must stay
+# out of the benchmarks.
+XHS1022_DATASET_NAME = 'xhs1022-55b_1p'
+XHS1022_NICHE_KEY = 'niche_type'
+XHS1022_GROUPS = {'psoriasis': tuple(range(0, 20)),
+                  'eczema': tuple(range(22, 38))}
+XHS1022_BATCH_IDS = [f'1022_batch{batch}'
+                     for batches in XHS1022_GROUPS.values() for batch in batches]
+
+
+def score_niches(adata, emb_key, use_rep, obs_col, method='kmeans',
+                 groups=None, batch_key='batch', cluster=None,
+                 **cluster_kwargs) -> list[dict]:
+    """
+    NMI (arithmetic) and ARI of a clustering of `adata.obsm[use_rep]` against
+    `adata.obs[obs_col]`, as test_model_checkpoint.py scores the benchmark
+    datasets (`cluster_embedding`, same arguments): for all cells (scope
+    'all') and, for each group of `groups` (name -> batch numbers, as in
+    `adata.obs[batch_key]`), for the group's cells clustered on their own,
+    so that every scope has as many clusters as labels among its cells. With
+    method 'leiden' the neighbors graph `emb_key` of `use_rep` is computed
+    per group (and for all cells if missing). `cluster` replaces
+    `cluster_embedding` (tests). Returns one record per scope, in order:
+    scope, n_cells, n_labels, cluster_key, NMI, ARI, clustering (the record
+    of the clustering).
+    """
+    from sklearn.metrics.cluster import (adjusted_rand_score,
+                                         normalized_mutual_info_score)
+    cluster = cluster or cluster_embedding
+    batches = pd.to_numeric(adata.obs[batch_key], errors='raise').astype(int)
+    scopes = [('all', None)]
+    scopes += [(name, {int(batch) for batch in members})
+               for name, members in (groups or {}).items()]
+    records = []
+    for scope, members in scopes:
+        if members is None:
+            subset = adata
+        else:
+            mask = batches.isin(members).to_numpy()
+            if not mask.any():
+                raise ValueError(f'No evaluated cell is in the {scope} batches '
+                                 f'{sorted(members)}.')
+            subset = adata[mask].copy()
+        if method == 'leiden' and f'{emb_key}_connectivities' not in subset.obsp:
+            import scanpy as sc
+            sc.pp.neighbors(subset, n_neighbors=15, use_rep=use_rep,
+                            key_added=emb_key)
+        key, record = cluster(subset, emb_key, use_rep=use_rep,
+                              obs_col=obs_col, method=method, **cluster_kwargs)
+        labels = subset.obs[obs_col].astype(str).to_numpy()
+        predicted = subset.obs[key].astype(str).to_numpy()
+        records.append({
+            'scope': scope,
+            'n_cells': int(subset.n_obs),
+            'n_labels': int(len(set(labels))),
+            'cluster_key': key,
+            'NMI': float(normalized_mutual_info_score(
+                labels, predicted, average_method='arithmetic')),
+            'ARI': float(adjusted_rand_score(labels, predicted)),
+            'clustering': record,
+        })
+    return records

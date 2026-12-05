@@ -38,9 +38,11 @@ from terra.utils.embedding import collect_adata_from_folder
 from terra.utils.evaluation import clustering_metrics, classification_metrics
 
 from analysis_utils import *
-from eval_utils import (cluster_embedding, clustering_record_name,
+from eval_utils import (XHS1022_BATCH_IDS, XHS1022_DATASET_NAME,
+                        XHS1022_GROUPS, XHS1022_NICHE_KEY,
+                        cluster_embedding, clustering_record_name,
                         prepare_eval_dataset, resolve_eval_training_genes,
-                        write_json)
+                        score_niches, write_json)
 
 
 def layout_mismatches(data_config, recorded):
@@ -834,6 +836,70 @@ def main(args):
                                         write_to_disk=True)
     ######################################
 
+    ### Ablation evaluation set: xhs1022-55b_1p (not a benchmark dataset) ###
+    if args.include_xhs1022:
+        # Its 36 held-out sections with niche labels (eval_utils
+        # XHS1022_GROUPS: psoriasis 0-19, eczema 22-37)
+        params['data']['precomputed_split'] = False
+        params['data']['test_batch_ids'] = list(XHS1022_BATCH_IDS)
+        params['data']['val_batch_ids'] = None
+        if 'precomputed_epoch_n_nonzero_tokens' in params['data'].keys():
+            del(params['data']['precomputed_epoch_n_nonzero_tokens'])
+        if 'precomputed_epoch_splits' in params['data'].keys():
+            del(params['data']['precomputed_epoch_splits'])
+
+        # Set dataset params
+        dataset_name = XHS1022_DATASET_NAME + dataset_name_suffix
+        niche_key = XHS1022_NICHE_KEY
+        epoch_tag = args.read_checkpoint.split("-")[1].split(".")[0]
+
+        # Run model inference. Only the scores follow: no UMAPs, cosine
+        # similarities or plots for 565,132 cells, and the adata (about
+        # 3.5 GB) is written only with --cache_adata
+        adata = run_inference(dataset_name,
+                              params,
+                              args.read_checkpoint,
+                              obs_cols=[niche_key],
+                              write_to_disk=args.cache_adata)
+
+        # The clustering of the benchmark datasets (--clustering) of the
+        # neighborhood embedding against the niches: all cells, then each
+        # disease on its own
+        scores = score_niches(adata,
+                              'neighborhood',
+                              use_rep=f'neighborhood_emb_layer_{layer}',
+                              obs_col=niche_key,
+                              method=args.clustering,
+                              groups=XHS1022_GROUPS,
+                              leiden_resolution=0.4,
+                              leiden_max_iterations=args.leiden_max_iterations,
+                              kmeans_n_init=args.kmeans_n_init,
+                              kmeans_random_state=args.kmeans_random_state,
+                              kmeans_threads=args.kmeans_threads)
+        for score in scores:
+            scope_name = (dataset_name if score['scope'] == 'all'
+                          else f"{dataset_name}_{score['scope']}")
+            write_json(f'{folder_path}/{epoch_tag}_{scope_name}_{clustering_record_name("neighborhood", args.clustering)}.json',
+                       dict(score['clustering'], dataset=scope_name, read_checkpoint=args.read_checkpoint))
+            pd.DataFrame({'metric': ['NMI', 'ARI'],
+                          'value': [score['NMI'], score['ARI']]}).to_csv(
+                f"{folder_path}/{epoch_tag}_{scope_name}_{score['cluster_key']}_metrics.csv",
+                index=False)
+            print(f"{scope_name}: {score['n_cells']:,} cells, {score['n_labels']} niche labels, "
+                  f"{score['cluster_key']}: NMI {score['NMI']:.4f}, ARI {score['ARI']:.4f}")
+        # Written last: the scores of every scope (summarize_xhs1022_ablation.py)
+        write_json(f'{folder_path}/{epoch_tag}_{dataset_name}_niche_scores.json',
+                   dict(dataset=dataset_name,
+                        read_checkpoint=args.read_checkpoint,
+                        label=niche_key,
+                        emb_key='neighborhood',
+                        layer=layer,
+                        clustering=args.clustering,
+                        groups={name: list(batches) for name, batches in XHS1022_GROUPS.items()},
+                        scores=[{key: value for key, value in score.items() if key != 'clustering'}
+                                for score in scores]))
+    ######################################
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(
@@ -887,6 +953,18 @@ if __name__ == '__main__':
                         action=argparse.BooleanOptionalAction,
                         default=False,
                         help='Flag whether to run inference on chr78.')
+    parser.add_argument("--include_xhs1022",
+                        action=argparse.BooleanOptionalAction,
+                        default=False,
+                        help='Ablation evaluation set, not a benchmark: the 36 held-out sections of xhs1022 '
+                             'with niche labels (psoriasis 0-19, eczema 22-37; eval_utils.XHS1022_GROUPS). '
+                             'Scores (NMI, ARI of --clustering against niche_type) for all cells and per '
+                             'disease; no UMAPs, similarities or plots.')
+    parser.add_argument("--cache_adata",
+                        action=argparse.BooleanOptionalAction,
+                        default=False,
+                        help='Write the inference adata of --include_xhs1022 to the run folder (about '
+                             '3.5 GB per run; the benchmark datasets always write theirs).')
     parser.add_argument('--batch_size',
                         type=int,
                         default=128,
