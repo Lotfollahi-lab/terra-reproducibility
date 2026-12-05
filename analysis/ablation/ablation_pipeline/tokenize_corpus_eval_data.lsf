@@ -1,0 +1,104 @@
+#!/bin/bash
+# Held-out evaluation data of the corpus ablation campaign in the corpus layout (16 x 512 compact rows, corpus training
+# factors, ties by tie_break_mean, no special token columns), the evaluation data of all corpus rows (1-67): checks the
+# tokenizer config, the factors and the label files (check_corpus_eval_dataset.py --config_only), tokenizes the silver
+# files of the held-out data with analysis/tokenization/create_tokenized_dataset.py and the config
+# EVAL_TOKENIZER_CONFIG_FILE (as the corpus parts were tokenized, with the campaign's pinned TERRA), then checks the
+# dataset (check_corpus_eval_dataset.py: record = corpus record, reconcile_tokenizer_params against the trained corpus
+# runs, cells = cells of the label files, gene coverage), which writes corpus_eval_check.json into it if every check
+# passes: only then does the submit script evaluate corpus rows on it. An existing complete dataset (with TERRA's
+# record) is only checked; an incomplete one (no record, e.g. after TERM_MEMLIMIT) stops the job: remove it first.
+# Takes the evaluation env file through bsub -env; submit from this directory of an export that also holds
+# analysis/tokenization/create_tokenized_dataset.py and the two tokenizer configs (FARM_corpus_eval.md):
+#   mkdir -p ../../../logs/ablation/corpus_eval
+#   bsub -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_xhl_gse250346_1p.env" < tokenize_corpus_eval_data.lsf
+# Memory and time: create_tokenized_dataset.py's parallel mode (8 processes) can hold the per-file dicts of all 9
+# section files (about 40,000 cells each) at once, at most about 24 bytes x 17 x detected genes per cell (339-gene
+# panel: <= 140 KB per cell, about 50 GB for all cells in the worst case), plus the workers' own memory. Measured off
+# the farm with these settings on 9 synthetic section files of 16,000 cells (92 detected genes per cell, 339 genes):
+# 5.7 GB summed resident memory of all processes, 4 min on 8 cores, 1.4 GB on disk; so 128 GB is ample and the 360,709
+# lung cells take well under 1 h (UNVERIFIED on the farm: read "Max Memory" and "Run time" in the log).
+#BSUB -G team361
+#BSUB -J tokenize_corpus_eval_data                                                     # Job name
+#BSUB -o ../../../logs/ablation/corpus_eval/tokenize_corpus_eval_data_%J.out           # Standard output (%J = job ID)
+#BSUB -e ../../../logs/ablation/corpus_eval/tokenize_corpus_eval_data_%J.err           # Standard error
+#BSUB -q normal                                                                        # Queue name (12 h limit)
+#BSUB -n 8                                                                             # Tokenizer processes
+#BSUB -M 128GB                                                                         # Memory
+#BSUB -R "select[mem>128GB] rusage[mem=128GB] span[hosts=1]"                           # Resource requirements
+#BSUB -W 12:00                                                                         # Walltime (hh:mm)
+
+set -euo pipefail
+
+if [ -z "${EVAL_ENV_FILE_PATH:-}" ] || [ ! -f "${EVAL_ENV_FILE_PATH}" ]; then
+    echo "ERROR: pass the env file: bsub -env \"all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_xhl_gse250346_1p.env\" <" \
+         "tokenize_corpus_eval_data.lsf" >&2
+    exit 1
+fi
+source "${EVAL_ENV_FILE_PATH}"
+REPO_ROOT="$(cd ../../.. && pwd)"
+CONFIG_FILE_PATH="${REPO_ROOT}/${EVAL_TOKENIZER_CONFIG_FILE}"
+REFERENCE_CONFIG_FILE_PATH="${REPO_ROOT}/${CORPUS_TOKENIZER_CONFIG_FILE}"
+TOKENIZE_SCRIPT_PATH="${REPO_ROOT}/analysis/tokenization/create_tokenized_dataset.py"
+for FILE_PATH in "${CONFIG_FILE_PATH}" "${REFERENCE_CONFIG_FILE_PATH}" "${TOKENIZE_SCRIPT_PATH}"; do
+    if [ ! -f "${FILE_PATH}" ]; then
+        echo "ERROR: ${FILE_PATH} does not exist; export analysis/tokenization/create_tokenized_dataset.py and the" \
+             "tokenizer configs with the ablation pipeline (FARM_corpus_eval.md, section 0)." >&2
+        exit 1
+    fi
+done
+if [ -z "${LABEL_FILE_PATHS// /}" ]; then
+    echo "ERROR: no silver files in ${DATA_DIRECTORY_PATH}/silver/${EVAL_NAME} (prepare_lung_data.py first)." >&2
+    exit 1
+fi
+# The campaign's pinned TERRA (the corpus runs were trained with it; the dataset record stores only its version)
+CAMPAIGN_ENV_FILE_PATH="${ARTIFACT_FOLDER_PATH}/campaign.env"
+if [ ! -f "${CAMPAIGN_ENV_FILE_PATH}" ]; then
+    echo "ERROR: ${CAMPAIGN_ENV_FILE_PATH} does not exist; run generate_corpus_ablation_runs.py first." >&2
+    exit 1
+fi
+CAMPAIGN_CODE_VERSION=$(bash -c 'source "$1" && printf "%s" "${CODE_VERSION}"' _ "${CAMPAIGN_ENV_FILE_PATH}")
+if [ "$(cat "${CODE_PATH}/CODE_VERSION" 2>/dev/null)" != "${CAMPAIGN_CODE_VERSION}" ]; then
+    echo "ERROR: ${CODE_PATH}/CODE_VERSION ($(cat "${CODE_PATH}/CODE_VERSION" 2>/dev/null || echo missing)) is not the" \
+         "campaign's code version (${CAMPAIGN_ENV_FILE_PATH}: ${CAMPAIGN_CODE_VERSION})." >&2
+    exit 1
+fi
+
+# TERRA environment with the pinned TERRA code (the venv's editable install points at the farm checkout)
+set +u
+source "${ENV_PATH}/bin/activate"
+set -u
+export PYTHONPATH="${CODE_PATH}/src${PYTHONPATH:+:${PYTHONPATH}}"
+export HDF5_USE_FILE_LOCKING=FALSE
+python3 -c "import terra; assert terra.__file__.startswith('${CODE_PATH}/'), terra.__file__; print('TERRA', terra.__version__, terra.__file__)"
+cat "${CODE_PATH}/CODE_VERSION"
+
+# The checks of check_corpus_eval_dataset.py; the factor columns of the mini-corpus tokenizations are reported once the
+# mini-corpus plan and factor copy exist
+MINICORPUS_PLAN_FILE_PATH="${ARTIFACT_FOLDER_PATH}/minicorpus/minicorpus_plan.yaml"
+MINICORPUS_NORM_FACTOR_FILE_PATH="${DATA_DIRECTORY_PATH}/tokenizer/${MINICORPUS_NAME}_norm_factors.csv"
+# shellcheck disable=SC2206
+CHECK_ARGS=(--eval_dataset_path "${EVAL_CORPUS_DATASET_PATH}" --corpus_dataset_path "${CORPUS_DATASET_PATH}"
+    --label_file_paths ${LABEL_FILE_PATHS} --token_dictionary_file_path "${TOKEN_DICTIONARY_FILE_PATH}"
+    --norm_factor_file_path "${NORM_FACTOR_FILE_PATH}" --artifact_folder_path "${ARTIFACT_FOLDER_PATH}"
+    --tokenizer_config_file_path "${CONFIG_FILE_PATH}" --reference_config_file_path "${REFERENCE_CONFIG_FILE_PATH}")
+if [ -f "${MINICORPUS_PLAN_FILE_PATH}" ] && [ -f "${MINICORPUS_NORM_FACTOR_FILE_PATH}.done" ]; then
+    CHECK_ARGS+=(--minicorpus_plan_file_path "${MINICORPUS_PLAN_FILE_PATH}"
+                 --minicorpus_norm_factor_file_path "${MINICORPUS_NORM_FACTOR_FILE_PATH}")
+fi
+python3 -u check_corpus_eval_dataset.py "${CHECK_ARGS[@]}" --config_only
+
+# Tokenize unless done (TERRA writes the record last); create_tokenized_dataset.py writes its profile and the offline
+# wandb run into its working directory, and checks the written dataset against the config
+if [ -f "${EVAL_CORPUS_DATASET_PATH}/terra_tokenizer_params.json" ]; then
+    echo "Already tokenized: ${EVAL_CORPUS_DATASET_PATH}"
+elif [ -e "${EVAL_CORPUS_DATASET_PATH}" ]; then
+    echo "ERROR: ${EVAL_CORPUS_DATASET_PATH} exists without terra_tokenizer_params.json (an interrupted tokenization);" \
+         "remove it (FARM_corpus_eval.md, section 1) and resubmit." >&2
+    exit 1
+else
+    WORK_FOLDER_PATH="${EVAL_ARTIFACT_FOLDER_PATH}/tokenization"
+    mkdir -p "${WORK_FOLDER_PATH}"
+    (cd "${WORK_FOLDER_PATH}" && python3 -u "${TOKENIZE_SCRIPT_PATH}" --config_file "${CONFIG_FILE_PATH}")
+fi
+python3 -u check_corpus_eval_dataset.py "${CHECK_ARGS[@]}"

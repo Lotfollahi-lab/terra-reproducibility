@@ -2,17 +2,22 @@
 Shared definitions of the corpus ablation campaign (`generate_corpus_ablation_runs.py`, the mini-corpus of the
 variants the tokenized corpus does not hold: `build_minicorpus.py`, `write_minicorpus_index_splits.py`,
 `check_minicorpus.py`): which variants read the tokenized TERRA-96M corpus and in which layout, how the other
-tokenizations and the mini-corpus files are named, and where their index-cell splits are.
+tokenizations and the mini-corpus files are named, and where their index-cell splits are. For the evaluation of the
+campaign on labelled held-out data (`submit_corpus_evaluation_array.sh`, `evaluate_corpus_ablation_array.lsf`,
+`summarize_corpus_evaluation.py`, `check_corpus_eval_dataset.py`): which tokenized dataset of the held-out data each
+manifest row is evaluated on (`eval_dataset_path`, the one rule all of them use).
 """
 
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 from pathlib import Path
 
 import yaml
 
-from ablation_utils import get_tokenized_dataset_path
+from ablation_utils import NORM_METHOD_KEYS, NUM_SHARDS, get_tokenized_dataset_path, load_plan
 
 # Tokenizations of the plan that the tokenized corpus (16 neighbours x 512 ranked genes per row) holds, as the number of
 # genes per cell the model reads (seq_len_cell); every one reads the cell and its N_SEGMENTS - 1 nearest neighbours.
@@ -43,6 +48,18 @@ MINICORPUS_PROVENANCE_FILE_NAME = "minicorpus_provenance.json"
 # none), norm_factors.GCRD_CONSTANTS["terra_110m"]. The mini-corpus is tokenized with them (GCRD_CONSTANTS of its env
 # file), so that the tokenizer's gcrd normalization matches the factors it divides by.
 CORPUS_GCRD_CONSTANTS = (151.1754621380761, 0.04705053555567159)
+# The corpus layout as its tokenizer configs (config/cell-graph-tokenizer/cell-graph-tokenizer_<corpus dataset>.yaml)
+# write it with create_tokenized_dataset.py: 16 neighbours x 512 ranked genes per row (model_input_size 8704), ranks of
+# raw counts, shifted-log values; dataset names <dataset>_32_None_None_None_None_None_shifted_log_knn_16_8704 without
+# option suffixes (the concatenated corpus is named so, with dataset hst_corpus_110m)
+CORPUS_LAYOUT = {"tokenizer": "cell-graph-tokenizer", "n_neighs": 16, "model_input_size": 8704,
+                 **dict.fromkeys(NORM_METHOD_KEYS), "count_count_norm_method": "shifted_log"}
+# TERRA's record of the tokenizer settings, written last into a tokenized dataset (terra.tokenizers.params
+# TOKENIZER_PARAMS_FILE): a dataset folder without it is incomplete
+TOKENIZER_RECORD_FILE_NAME = "terra_tokenizer_params.json"
+# Written into the held-out data in the corpus layout by check_corpus_eval_dataset.py once every check passed (removed
+# when a check starts), with the md5 of the TERRA record it checked: corpus rows are evaluated only on checked data
+CORPUS_EVAL_CHECK_FILE_NAME = "corpus_eval_check.json"
 
 
 def data_source(tokenization_name: str) -> str:
@@ -122,3 +139,110 @@ def max_batch_special_value(token_dict: dict) -> int:
     batch_ids = [token_id for key, token_id in token_dict.items()
                  if str(key).startswith("spv_") and str(key).split("_")[-1].startswith("batch")]
     return max(batch_ids) - offset
+
+
+def tokenizer_config_dataset_path(config: dict) -> Path:
+    """
+    The dataset that `analysis/tokenization/create_tokenized_dataset.py` writes for a tokenizer config (its naming:
+    `<data directory>/gold/<tokenizer>/<experiment name>/<experiment name>_<shards>_<six norm methods>_<graph><model
+    input size>[_incl_zero_expr].dataset`; no suffix for the tokenizer options).
+    """
+    experiment, tokenization = config["experiment"], config["tokenization"]
+    graph = ""
+    if tokenization.get("n_neighs"):
+        graph += f"knn_{tokenization['n_neighs']}_"
+    if tokenization.get("radius"):
+        graph += f"radius_{tokenization['radius']}_"
+    if tokenization.get("delaunay"):
+        graph += "delaunay_"
+    norm_methods = "_".join(str(tokenization.get(key)) for key in NORM_METHOD_KEYS)
+    zero_expr = "_incl_zero_expr" if tokenization.get("include_zero_expr_genes") else ""
+    name = (f"{experiment['experiment_name']}_{tokenization['num_shards']}_{norm_methods}_{graph}"
+            f"{experiment['model_input_size']}{zero_expr}")
+    return (Path(config["paths"]["data_directory_path"]) / "gold" / experiment["tokenizer"]
+            / experiment["experiment_name"] / f"{name}.dataset")
+
+
+def corpus_layout_dataset_path(data_directory_path: Path | str,
+                               dataset_name: str) -> Path:
+    """Tokenized dataset of `dataset_name` in the corpus layout (CORPUS_LAYOUT), named as create_tokenized_dataset.py
+    names the output of a corpus tokenizer config with experiment name `dataset_name`."""
+    norm_methods = "_".join(str(CORPUS_LAYOUT[key]) for key in NORM_METHOD_KEYS)
+    return (Path(data_directory_path) / "gold" / CORPUS_LAYOUT["tokenizer"] / dataset_name /
+            f"{dataset_name}_{NUM_SHARDS}_{norm_methods}_knn_{CORPUS_LAYOUT['n_neighs']}_"
+            f"{CORPUS_LAYOUT['model_input_size']}.dataset")
+
+
+def eval_dataset_path(row: dict,
+                      tokenizations: dict,
+                      variants: dict,
+                      data_directory_path: Path | str,
+                      eval_name: str,
+                      corpus_eval_dataset_path: Path | str) -> Path:
+    """
+    The tokenized held-out dataset `eval_name` that the run of a manifest row (columns `source`, `variant`) is
+    evaluated on, the one rule of the submit script, the evaluation job and the summary:
+    - source corpus: `corpus_eval_dataset_path`, the held-out data in the corpus layout (16 x 512, corpus factors, ties
+      by tie_break_mean), which every corpus row reads with its config unchanged, as it reads the corpus
+      (truncate_neighbors, tokenized_seq_len_cell);
+    - source minicorpus: the held-out data tokenized like the row's mini-corpus dataset, named as tokenize_dataset.py
+      names the datasets of the mini-corpus plan (`minicorpus_tokenizations` of the plan's tokenization of the row's
+      variant), with the dataset name `eval_name`.
+    `tokenizations` and `variants` are `load_plan` of the campaign's plan.
+    """
+    source = row["source"]
+    variant = variants.get(row["variant"])
+    if variant is None:
+        raise KeyError(f"Variant {row['variant']} of manifest row {row.get('index')} is not in the plan.")
+    tokenization_name = variant["tokenization"]
+    if data_source(tokenization_name) != source:
+        raise ValueError(f"Manifest row {row.get('index')} ({row['variant']}) has source {source!r}, but the plan's "
+                         f"tokenization {tokenization_name} is read from the {data_source(tokenization_name)}.")
+    if source == "corpus":
+        return Path(corpus_eval_dataset_path)
+    return get_tokenized_dataset_path(minicorpus_tokenizations(tokenizations)[tokenization_name], data_directory_path,
+                                      eval_name)
+
+
+def eval_dataset_paths(rows: list,
+                       plan_file_path: Path | str,
+                       data_directory_path: Path | str,
+                       eval_name: str,
+                       corpus_eval_dataset_path: Path | str) -> dict:
+    """`eval_dataset_path` of every manifest row (dicts with the manifest columns), by manifest index (int)."""
+    tokenizations, variants = load_plan(plan_file_path)
+    return {int(row["index"]): eval_dataset_path(row, tokenizations, variants, data_directory_path, eval_name,
+                                                 corpus_eval_dataset_path)
+            for row in rows}
+
+
+def eval_dataset_problem(dataset_path: Path | str,
+                         source: str) -> str | None:
+    """
+    Why the evaluation data of a row of `source` are not ready (None if they are): a tokenized dataset is complete once
+    it has TERRA's record (written last; tokenize_dataset.py also renames the folder only when it is complete); the
+    held-out data in the corpus layout (corpus rows) must also have passed check_corpus_eval_dataset.py since they were
+    tokenized (CORPUS_EVAL_CHECK_FILE_NAME with the md5 of the current record).
+    """
+    record_file_path = Path(dataset_path) / TOKENIZER_RECORD_FILE_NAME
+    if not record_file_path.is_file():
+        return f"no {TOKENIZER_RECORD_FILE_NAME} (not tokenized yet, or incomplete)"
+    if source != "corpus":
+        return None
+    check_file_path = Path(dataset_path) / CORPUS_EVAL_CHECK_FILE_NAME
+    if not check_file_path.is_file():
+        return (f"not checked: no {CORPUS_EVAL_CHECK_FILE_NAME} (check_corpus_eval_dataset.py writes it when all "
+                f"checks pass)")
+    try:
+        checked_md5 = json.loads(check_file_path.read_text()).get("record_md5")
+    except (ValueError, AttributeError):
+        checked_md5 = None
+    if checked_md5 != hashlib.md5(record_file_path.read_bytes()).hexdigest():
+        return f"{CORPUS_EVAL_CHECK_FILE_NAME} was written for another {TOKENIZER_RECORD_FILE_NAME} (tokenized again)"
+    return None
+
+
+def eval_dataset_ready(dataset_path: Path | str,
+                       source: str) -> bool:
+    """Whether the evaluation data of a row of `source` are ready (`eval_dataset_problem`)."""
+    return eval_dataset_problem(dataset_path, source) is None

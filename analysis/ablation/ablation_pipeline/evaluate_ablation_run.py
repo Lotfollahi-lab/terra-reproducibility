@@ -60,7 +60,24 @@ with the training tokenizer settings, not by `harmonize_tokenize_embed_pipeline`
 the dense-path OVCA normalization arms without the ranked-list cut, and broke ties at the top-64 cut
 non-deterministically); the run aborts if its provenance (ablation_provenance.json of tokenize_dataset.py) records
 another TERRA code version, tokenization, token dictionary or factor file than the training dataset's, or if a cell id
-occurs twice in it. The run aborts if the checkpoint
+occurs twice in it.
+
+`--eval_dataset_path` embeds another tokenized dataset instead (e.g. labelled held-out data tokenized like the
+training data: the corpus campaign, `evaluate_corpus_ablation_array.lsf`); without it nothing changes. Such data are
+checked against the run before anything is evaluated (also by `--check_only` if evaluation_complete exists), with
+every check that applies, and refused if none applies (`check_override_dataset`):
+- (i) the dataset has TERRA's record of its tokenizer settings (terra_tokenizer_params.json): TERRA's
+  `reconcile_tokenizer_params` on a copy of the run's data config pointed at the dataset, with the run's packaged
+  norm_factors.csv (resolved): the normalization methods, tokenizer options, gcrd constants, factor file (sha256) and
+  the layout the run reads must fit the dataset; and the record's token dictionary (sha256) must be the packaged one;
+- (ii) the dataset and the run's training dataset both have ablation_provenance.json: the TERRA code version,
+  tokenization, token dictionary, factor file (md5) and gcrd constants must be equal.
+Keeping the metatoken (`keep`) on such data is refused unless the dataset has its own special token values (columns
+`<token>_value`) and `--allow_keep_metatoken` is given: held-out data have no batch the model was trained on, and a
+batch slot borrowed from the corpus (e.g. spv_1020_batch<k> of the lung files) would feed the model the trained
+embedding of unrelated corpus sections. evaluation_complete then records the given path as the evaluation data, the md5
+of its ablation_provenance.json, or of its TERRA record if it has none (a re-tokenization makes the evaluation stale),
+and the checks that ran (`eval_data_checks`, recorded only). The run aborts if the checkpoint
 does not load (`load_checkpoint` otherwise silently returns a randomly initialized model), and, before any metric, if
 an embedding is not finite (with the counts per mode, section and labelled/unlabelled). `NUMBA_CPU_NAME=generic`
 (unless set) compiles the numba kNN code for the same generic CPU on every node, as in the mouse notebooks, so that the
@@ -89,10 +106,10 @@ prefix `<dataset_name>_` (drop) or `<dataset_name>_keep_metatoken_` (keep):
   <value>` lines with what produced the metrics. Compared with the current inputs (MARKER_INPUT_KEYS): the modes, label
   keys, label files and unassigned label of each key, the sha1 of the evaluation code (this script and the part of
   ablation_utils.py it uses, `evaluation_code_sha1s`), the TERRA code version, the checkpoint (epoch and md5), the
-  evaluation data (path, i.e. the training dataset and --eval_gene_set, and md5 of its provenance file; a changed
-  EVAL_GENE_SET thus evaluates the trained run again) and the embedding precision; recorded only: the unassigned
-  label as given, the modes with batch-integration metrics, the number of evaluated cells, the GPU, the torch version
-  and the time.
+  evaluation data (path, i.e. the training dataset and --eval_gene_set or --eval_dataset_path, and md5 of its
+  provenance file; a changed EVAL_GENE_SET thus evaluates the trained run again) and the embedding precision;
+  recorded only: the unassigned label as given, the modes with batch-integration metrics, the number of evaluated
+  cells, the GPU, the torch version and the time.
 All modes are evaluated again unless evaluation_complete matches the current inputs and every output file is complete,
 or always with `--overwrite`. `--check_only` evaluates nothing: exit code 0 if the evaluation is up to date,
 NEEDS_EVALUATION_EXIT_CODE (3) with the reasons if not (also without evaluation_complete or a packaged checkpoint), any
@@ -103,7 +120,7 @@ Usage:
 python evaluate_ablation_run.py --model_folder_path [RUN_FOLDER] --output_folder_path [EVAL_FOLDER] \
     --dataset_name [DATASET_NAME] --label_file_paths [LABEL_FILE ...] --label_keys [KEY ...] \
     --unassigned_label [UNASSIGNED_LABEL] --eval_gene_set [EVAL_GENE_SET] [--fp32_embeddings] \
-    [--overwrite | --check_only]
+    [--eval_dataset_path [TOKENIZED DATASET] [--allow_keep_metatoken]] [--overwrite | --check_only]
 ```
 """
 
@@ -115,6 +132,7 @@ os.environ.setdefault("NUMBA_CPU_NAME", "generic")
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
 import argparse  # noqa: E402
+import copy  # noqa: E402
 import datetime  # noqa: E402
 import hashlib  # noqa: E402
 import json  # noqa: E402
@@ -170,6 +188,11 @@ MARKER_INPUT_KEYS = ["modes",
                      "eval_data_provenance_md5",
                      "embedding_precision"]
 NEEDS_EVALUATION_EXIT_CODE = 3
+# TERRA's record of the tokenizer settings in a tokenized dataset (terra.tokenizers.params.TOKENIZER_PARAMS_FILE)
+TOKENIZER_RECORD_FILE_NAME = "terra_tokenizer_params.json"
+# ablation_provenance.json keys that must be equal between --eval_dataset_path data and the run's training data
+# (check (ii) of check_override_dataset; gcrd_constants is recorded only when given, e.g. for the mini-corpus)
+OVERRIDE_PROVENANCE_KEYS = ["code_version", "tokenization", "token_dictionary_md5", "norm_factor_md5", "gcrd_constants"]
 
 
 def load_labels(label_file_paths: list, label_keys: list, unassigned_labels: dict) -> pd.DataFrame:
@@ -415,9 +438,17 @@ def get_marker_inputs(args, unassigned_labels: dict, model_config: dict) -> dict
     checkpoint = torch.load(checkpoint_file_path, map_location="cpu", mmap=True, weights_only=False)
     checkpoint_epoch = checkpoint["epoch"]
     del checkpoint
-    eval_dataset_path = get_eval_dataset_path(model_config["data"]["tokenized_data_folder_path"],
-                                              model_config["data"]["dataset_name"], args.eval_gene_set)
-    provenance_file_path = Path(eval_dataset_path) / PROVENANCE_FILE_NAME
+    if args.eval_dataset_path:
+        # Another dataset than the run's own (check_override_dataset): without ablation_provenance.json, the md5 of
+        # TERRA's record of its tokenization, so that a re-tokenization makes the evaluation stale
+        eval_dataset_path = Path(args.eval_dataset_path)
+        provenance_file_path = eval_dataset_path / PROVENANCE_FILE_NAME
+        if not provenance_file_path.exists():
+            provenance_file_path = eval_dataset_path / TOKENIZER_RECORD_FILE_NAME
+    else:
+        eval_dataset_path = get_eval_dataset_path(model_config["data"]["tokenized_data_folder_path"],
+                                                  model_config["data"]["dataset_name"], args.eval_gene_set)
+        provenance_file_path = Path(eval_dataset_path) / PROVENANCE_FILE_NAME
     return {"modes": " ".join(get_modes(args, model_config)),
             "label_keys": " ".join(args.label_keys),
             "label_file_paths": " ".join(args.label_file_paths),
@@ -608,6 +639,99 @@ def check_eval_dataset(model_config: dict, eval_dataset_path: str):
                          f"retokenize.")
 
 
+def file_sha256(file_path: "Path | str") -> str:
+    digest = hashlib.sha256()
+    with open(file_path, "rb") as file:
+        for block in iter(lambda: file.read(1 << 23), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def dataset_columns(dataset_path: "Path | str") -> list:
+    """Columns of a saved Hugging Face dataset (the features of its dataset_info.json), without loading it."""
+    info_file_path = Path(dataset_path) / "dataset_info.json"
+    if not info_file_path.exists():
+        raise FileNotFoundError(f"{dataset_path} is not a saved dataset (no dataset_info.json).")
+    with open(info_file_path) as file:
+        return list(json.load(file).get("features", {}))
+
+
+def reconcile_with_run(model_folder_path: "Path | str", model_config: dict, dataset_path: "Path | str") -> dict:
+    """
+    Check (i) of `check_override_dataset`: TERRA's `reconcile_tokenizer_params` on a deep copy of the run's data config
+    whose tokenized_data_folder_path is the dataset and whose norm_factor_file_path is the run's packaged
+    norm_factors.csv (resolved): the normalization methods, tokenizer options (e.g. stable_rank_ties,
+    rank_tie_break_norm_factor, pad_empty_neighbors, gcrd constants), factor file (sha256) and the layout the run reads
+    (n_segments, seq_len_cell, tokenized_seq_len_cell, truncate_neighbors) against the dataset's record; then the
+    record's token dictionary against the packaged token_dictionary.pkl (sha256). Raises ValueError on a mismatch and
+    FileNotFoundError without a record; returns the record.
+    """
+    from terra.tokenizers.params import read_tokenizer_params, reconcile_tokenizer_params
+
+    record = read_tokenizer_params(dataset_path)
+    if record is None:
+        raise FileNotFoundError(f"{dataset_path} has no {TOKENIZER_RECORD_FILE_NAME} (TERRA's record of its "
+                                f"tokenization, written last: an incomplete or pre-record dataset).")
+    data_config = copy.deepcopy(model_config["data"])
+    data_config["tokenized_data_folder_path"] = str(dataset_path)
+    data_config["norm_factor_file_path"] = str((Path(model_folder_path) / "norm_factors.csv").resolve())
+    reconcile_tokenizer_params(data_config)
+    token_dictionary_file_path = (Path(model_folder_path) / "token_dictionary.pkl").resolve()
+    token_dictionary_sha256 = file_sha256(token_dictionary_file_path) if token_dictionary_file_path.exists() else None
+    if record.get("token_dictionary_sha256") != token_dictionary_sha256:
+        raise ValueError(f"{dataset_path} was tokenized with another token dictionary than the run's "
+                         f"{token_dictionary_file_path} (sha256 {record.get('token_dictionary_sha256')} vs "
+                         f"{token_dictionary_sha256}).")
+    return record
+
+
+def check_override_dataset(args, model_config: dict, modes: list) -> list:
+    """
+    The guard of --eval_dataset_path data (instead of check_eval_dataset, which compares the run's own evaluation data
+    with its training data), before anything is evaluated: keeping the metatoken is refused unless the dataset has
+    its own special token values (`<token>_value` columns for each special token of the model) and
+    --allow_keep_metatoken is given; then every check that applies runs: (i) with TERRA's record in the dataset,
+    `reconcile_with_run`; (ii) if the dataset and the run's training dataset both have ablation_provenance.json, their
+    code version, tokenization, token dictionary, factor file and gcrd constants (OVERRIDE_PROVENANCE_KEYS) must be
+    equal. Raises ValueError if a check fails or if none applies (no unguarded evaluation of foreign data); returns
+    the names of the checks that ran.
+    """
+    eval_dataset_path = Path(args.eval_dataset_path)
+    if not eval_dataset_path.is_dir():
+        raise FileNotFoundError(f"--eval_dataset_path {eval_dataset_path} does not exist.")
+    if "keep" in modes:
+        special_tokens = model_config["meta"]["special_tokens"]
+        columns = dataset_columns(eval_dataset_path)
+        missing = [f"{token}_value" for token in special_tokens if f"{token}_value" not in columns]
+        if missing or not args.allow_keep_metatoken:
+            raise ValueError(f"Refusing to keep the metatoken {special_tokens} on --eval_dataset_path data: it needs "
+                             f"the dataset's own special token values (missing columns: {missing or 'none'}) and "
+                             f"--allow_keep_metatoken ({'given' if args.allow_keep_metatoken else 'not given'}). "
+                             f"Held-out data have no batch the model was trained on, and a batch slot borrowed from "
+                             f"the corpus would feed the trained embedding of unrelated corpus sections; use "
+                             f"--metatoken_modes drop.")
+    checks = []
+    if (eval_dataset_path / TOKENIZER_RECORD_FILE_NAME).exists():
+        reconcile_with_run(args.model_folder_path, model_config, eval_dataset_path)
+        checks.append("terra_tokenizer_record")
+    train_dataset_path = Path(model_config["data"]["tokenized_data_folder_path"])
+    provenance_file_paths = [train_dataset_path / PROVENANCE_FILE_NAME, eval_dataset_path / PROVENANCE_FILE_NAME]
+    if all(file_path.exists() for file_path in provenance_file_paths):
+        provenances = [json.loads(file_path.read_text()) for file_path in provenance_file_paths]
+        differences = [key for key in OVERRIDE_PROVENANCE_KEYS if provenances[0].get(key) != provenances[1].get(key)]
+        if differences:
+            raise ValueError(f"The evaluation data {eval_dataset_path} were not tokenized like the run's training "
+                             f"data {train_dataset_path} (ablation_provenance.json differs in: "
+                             f"{', '.join(differences)}).")
+        checks.append("ablation_provenance")
+    if not checks:
+        raise ValueError(f"Refusing to evaluate {eval_dataset_path}: it has no {TOKENIZER_RECORD_FILE_NAME} (TERRA's "
+                         f"record) and no {PROVENANCE_FILE_NAME} to compare with the run's training data "
+                         f"{train_dataset_path}, so nothing shows that it was tokenized like the training data.")
+    print(f"Evaluation data {eval_dataset_path} checked against the run ({', '.join(checks)}).")
+    return checks
+
+
 def main(args):
     logging.basicConfig(level=logging.INFO, stream=sys.stdout, force=True)
     unassigned_labels = parse_unassigned_labels(args.unassigned_label, args.label_keys)
@@ -630,6 +754,10 @@ def main(args):
     with open(model_config_file_path) as file:
         model_config = yaml.safe_load(file)
     marker = get_marker_inputs(args, unassigned_labels, model_config)
+    # Data other than the run's own: checked against the run (and keep mode refused) before anything else, also with
+    # --check_only
+    eval_data_checks = (check_override_dataset(args, model_config, marker["modes"].split())
+                        if args.eval_dataset_path else None)
     reasons = evaluation_differences(args, output_folder_path, marker)
     if args.check_only:
         if reasons:
@@ -647,11 +775,12 @@ def main(args):
 
     from datasets import load_from_disk
 
-    # Evaluation dataset of this run (the training data or its shared-gene re-tokenization), and the labels and
-    # sections of its cells (checked before embedding)
+    # Evaluation dataset of this run (the training data or its shared-gene re-tokenization, or --eval_dataset_path,
+    # checked above), and the labels and sections of its cells (checked before embedding)
     eval_dataset_path = marker["eval_data_path"]
     print(f"Evaluation data: {eval_dataset_path}")
-    check_eval_dataset(model_config, eval_dataset_path)
+    if not args.eval_dataset_path:
+        check_eval_dataset(model_config, eval_dataset_path)
     dataset = load_from_disk(eval_dataset_path)
     cell_ids = [str(cell_id) for cell_id in dataset["cell_id"]]
     if len(set(cell_ids)) != len(cell_ids):
@@ -700,6 +829,7 @@ def main(args):
     marker.update({"unassigned_label": args.unassigned_label,
                    "batch_integration_metrics": " ".join(modes) if batch_integration else "none (one section)",
                    "eval_data_cells": str(len(cell_ids)),
+                   **({"eval_data_checks": " ".join(eval_data_checks)} if eval_data_checks else {}),
                    **get_device_info(),
                    "evaluated_at": datetime.datetime.now().isoformat(timespec="seconds")})
     marker_file_path.write_text("".join(f"{key}: {value}\n" for key, value in marker.items()))
@@ -865,6 +995,17 @@ if __name__ == '__main__':
     parser.add_argument('--fp32_embeddings',
                         action='store_true',
                         help='Embed in fp32 instead of bf16 autocast (meta.use_bfloat16, as in training).')
+    parser.add_argument('--eval_dataset_path',
+                        type=str,
+                        default=None,
+                        help='Tokenized dataset to embed instead of the one that follows from the run\'s training data '
+                             'and --eval_gene_set (e.g. labelled held-out data tokenized like the training data); '
+                             'checked against the run (TERRA record and/or ablation_provenance.json) and refused if '
+                             'no check applies.')
+    parser.add_argument('--allow_keep_metatoken',
+                        action='store_true',
+                        help='With --eval_dataset_path: allow keeping the metatoken (mode keep), which also needs the '
+                             'dataset\'s own <token>_value columns; refused otherwise.')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--overwrite',
                       action='store_true',
@@ -875,5 +1016,7 @@ if __name__ == '__main__':
                            f'metric files are complete, {NEEDS_EVALUATION_EXIT_CODE} (with the reasons) if the run '
                            f'needs its evaluation, any other code on errors.')
     args = parser.parse_args()
+    if args.allow_keep_metatoken and not args.eval_dataset_path:
+        parser.error('--allow_keep_metatoken only applies with --eval_dataset_path.')
 
     main(args)

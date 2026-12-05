@@ -1,0 +1,143 @@
+#!/bin/bash
+# Corpus ablation campaign, evaluation on labelled held-out data: one job array element evaluates the trained run of
+# manifest.tsv row LSB_JOBINDEX on ONE GPU (the embeddings; the metrics on the CPU) with evaluate_ablation_run.py
+# --eval_dataset_path, on the evaluation data of its row (corpus_ablation_utils.eval_dataset_path), into
+# <EVAL_ARTIFACT_FOLDER_PATH>/<variant>/<run id>. The run must have finished training (training_complete; it is never
+# packaged here: run_corpus_ablation_array.lsf packaged it with its config's factor file). The element stops at once if
+# the evaluation is up to date (evaluate_ablation_run.py --check_only; not with FORCE_EVAL=1, which evaluates again with
+# --overwrite). Submit with submit_corpus_evaluation_array.sh <eval env file> from this directory, which sets the job
+# name (<tag>_eval_<EVAL_NAME>), queue, group, cores, memory, GPU request, array indices, concurrency, run limit and log
+# files, and passes EVAL_ENV_FILE_PATH, ENV_PATH, EVAL_FP32 and FORCE_EVAL through bsub -env; the #BSUB lines are the
+# defaults of datasets/corpus_eval_xhl_gse250346_1p.env.
+#BSUB -G s10396
+#BSUB -q inference
+#BSUB -n 12
+#BSUB -gpu "num=1:gmem=40000:mode=exclusive_process:block=yes"
+#BSUB -M 128G
+#BSUB -R "select[mem>128G] rusage[mem=128G] span[hosts=1]"
+
+set -euo pipefail
+
+if [ -z "${EVAL_ENV_FILE_PATH:-}" ] || [ ! -f "${EVAL_ENV_FILE_PATH}" ] || [ -z "${ENV_PATH:-}" ]; then
+    echo "ERROR: EVAL_ENV_FILE_PATH and ENV_PATH must be set; submit with submit_corpus_evaluation_array.sh." >&2
+    exit 1
+fi
+# The options of the submission take precedence over the env file's
+JOB_EVAL_FP32="${EVAL_FP32:-0}" JOB_FORCE_EVAL="${FORCE_EVAL:-0}"
+source "${EVAL_ENV_FILE_PATH}"
+EVAL_FP32="${JOB_EVAL_FP32}" FORCE_EVAL="${JOB_FORCE_EVAL}"
+CAMPAIGN_ENV_FILE_PATH="${ARTIFACT_FOLDER_PATH}/campaign.env"
+MANIFEST_FILE_PATH="${ARTIFACT_FOLDER_PATH}/manifest.tsv"
+for FILE_PATH in "${CAMPAIGN_ENV_FILE_PATH}" "${MANIFEST_FILE_PATH}"; do
+    if [ ! -f "${FILE_PATH}" ]; then
+        echo "ERROR: ${FILE_PATH} does not exist; run generate_corpus_ablation_runs.py first." >&2
+        exit 1
+    fi
+done
+# CODE_PATH, CODE_VERSION, PLAN_MD5, ... of the campaign (not of the submitting shell)
+source "${CAMPAIGN_ENV_FILE_PATH}"
+if [ "$(cat "${CODE_PATH}/CODE_VERSION" 2>/dev/null)" != "${CODE_VERSION}" ]; then
+    echo "ERROR: ${CODE_PATH}/CODE_VERSION ($(cat "${CODE_PATH}/CODE_VERSION" 2>/dev/null || echo missing)) differs" \
+         "from the code version of the configs (${CODE_VERSION})." >&2
+    exit 1
+fi
+# The evaluation data of mini-corpus rows follow from the plan
+if [ "$(md5sum "${PLAN_FILE_PATH}" | cut -d' ' -f1)" != "${PLAN_MD5}" ]; then
+    echo "ERROR: ${PLAN_FILE_PATH} changed since the configs were generated (PLAN_MD5)." >&2
+    exit 1
+fi
+
+# The run of this element: manifest row LSB_JOBINDEX, read by column name
+ROWS=$(awk -F'\t' -v idx="${LSB_JOBINDEX}" 'NR > 1 && $1 == idx' "${MANIFEST_FILE_PATH}")
+if [ "$(printf '%s' "${ROWS}" | grep -c '^' || true)" -ne 1 ]; then
+    echo "ERROR: ${MANIFEST_FILE_PATH} has no single row with index ${LSB_JOBINDEX}." >&2
+    exit 1
+fi
+column() {
+    awk -F'\t' -v name="$1" -v idx="${LSB_JOBINDEX}" \
+        'NR == 1 { for (i = 1; i <= NF; i++) if ($i == name) c = i; next } $1 == idx { print $c }' "${MANIFEST_FILE_PATH}"
+}
+INDEX=$(column index)
+RUN_ID=$(column run_id)
+VARIANT=$(column variant)
+SOURCE=$(column source)
+RUN_FOLDER_PATH=$(column run_folder_path)
+echo "Run ${INDEX}: ${RUN_ID} ($(column category): $(column label); replicate $(column replicate), seed $(column seed);" \
+     "data: ${SOURCE}); evaluation on ${EVAL_NAME}"
+if [ -z "${RUN_ID}" ] || [ -z "${VARIANT}" ] || [ -z "${SOURCE}" ] || [ -z "${RUN_FOLDER_PATH}" ]; then
+    echo "ERROR: manifest row ${LSB_JOBINDEX} lacks run_id, variant, source or run_folder_path." >&2
+    exit 1
+fi
+if [ ! -f "${RUN_FOLDER_PATH}/training_complete" ]; then
+    echo "ERROR: ${RUN_ID} has not finished training (no ${RUN_FOLDER_PATH}/training_complete); train it with" \
+         "submit_corpus_ablation_array.sh first." >&2
+    exit 1
+fi
+EVAL_FOLDER_PATH="${EVAL_ARTIFACT_FOLDER_PATH}/${VARIANT}/${RUN_ID}"
+
+# Environment of the evaluation (run_corpus_ablation_array.lsf without the MPI and NCCL setup of training). Site and
+# venv scripts may read unset variables
+ADVANCED_BASH_SCRIPT_PATH="${ADVANCED_BASH_SCRIPT_PATH:-/software/isg/advanced-bsub-script}"
+MODULES_INIT_FILE_PATH="${MODULES_INIT_FILE_PATH:-/usr/share/modules/init/sh}"
+set +u
+. "${MODULES_INIT_FILE_PATH}"
+source "${ADVANCED_BASH_SCRIPT_PATH}/check_and_load_cuda.sh"
+check_and_load_cuda
+source "${ENV_PATH}/bin/activate"
+set -u
+# The venv's editable install points at the farm checkout, which may change; use the pinned code
+export PYTHONPATH="${CODE_PATH}/src${PYTHONPATH:+:${PYTHONPATH}}"
+python3 -c "import terra; assert terra.__file__.startswith('${CODE_PATH}/'), terra.__file__"
+# numba (kNN of the evaluation) compiles for a generic CPU, so that the graph does not depend on the node
+export NUMBA_CPU_NAME=generic
+
+# The evaluation data of this row (the one rule of corpus_ablation_utils.eval_dataset_path), which must be ready
+# (eval_dataset_problem: tokenized, and for corpus rows checked by check_corpus_eval_dataset.py since); the job stops
+# here otherwise
+EVAL_DATASET_PATH=$(python3 - "${MANIFEST_FILE_PATH}" "${INDEX}" "${PLAN_FILE_PATH}" "${DATA_DIRECTORY_PATH}" \
+    "${EVAL_NAME}" "${EVAL_CORPUS_DATASET_PATH}" <<'PY'
+import csv
+import sys
+
+from corpus_ablation_utils import eval_dataset_paths, eval_dataset_problem
+
+manifest_file_path, index, plan_file_path, data_directory_path, eval_name, corpus_eval_dataset_path = sys.argv[1:]
+rows = [row for row in csv.DictReader(open(manifest_file_path), delimiter="\t") if row["index"] == index]
+dataset_path = eval_dataset_paths(rows, plan_file_path, data_directory_path, eval_name, corpus_eval_dataset_path)[
+    int(index)]
+problem = eval_dataset_problem(dataset_path, rows[0]["source"])
+if problem is not None:
+    sys.exit(f"ERROR: the evaluation data {dataset_path} are not ready: {problem}. Tokenize (and for corpus rows check) "
+             f"them first (FARM_corpus_eval.md).")
+print(dataset_path)
+PY
+)
+echo "Evaluation data: ${EVAL_DATASET_PATH}; output: ${EVAL_FOLDER_PATH}"
+
+# Arguments of evaluate_ablation_run.py, the same for its --check_only (lists are space-separated, hence unquoted;
+# UNASSIGNED_LABEL is one value or <key>=<value> pairs separated by ';', passed as one argument). Dataloader workers
+# of the embedding: EVAL_NUM_WORKERS (environment; default 12, as the dataset campaigns' evaluation)
+# shellcheck disable=SC2206
+EVALUATION_ARGS=(--model_folder_path "${RUN_FOLDER_PATH}" --output_folder_path "${EVAL_FOLDER_PATH}"
+    --dataset_name "${EVAL_NAME}" --label_file_paths ${LABEL_FILE_PATHS} --label_keys ${LABEL_KEYS}
+    --unassigned_label "${UNASSIGNED_LABEL}" --eval_gene_set all_genes --eval_dataset_path "${EVAL_DATASET_PATH}"
+    --metatoken_modes ${METATOKEN_MODES} --num_workers "${EVAL_NUM_WORKERS:-12}")
+if [ "${EVAL_FP32}" = "1" ]; then
+    EVALUATION_ARGS+=(--fp32_embeddings)
+fi
+if [ "${FORCE_EVAL}" = "1" ]; then
+    echo "FORCE_EVAL=1: evaluating again whatever evaluation_complete records."
+    python3 -u evaluate_ablation_run.py "${EVALUATION_ARGS[@]}" --overwrite
+    exit 0
+fi
+CHECK_STATUS=0
+python3 -u evaluate_ablation_run.py "${EVALUATION_ARGS[@]}" --check_only || CHECK_STATUS=$?
+if [ "${CHECK_STATUS}" -eq 0 ]; then
+    echo "Already evaluated on ${EVAL_NAME}: ${EVAL_FOLDER_PATH}/evaluation_complete"
+    exit 0
+elif [ "${CHECK_STATUS}" -ne 3 ]; then
+    echo "ERROR: could not check the evaluation of ${RUN_ID} (exit code ${CHECK_STATUS}); inspect it before" \
+         "resubmitting." >&2
+    exit 1
+fi
+python3 -u evaluate_ablation_run.py "${EVALUATION_ARGS[@]}"

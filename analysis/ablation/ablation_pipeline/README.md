@@ -39,6 +39,12 @@ dataset-specific defaults. Two datasets are defined:
 | `datasets/minicorpus_sub0p1pct.env`, `build_minicorpus.py` / `.lsf` | Corpus campaign, mini-corpus ([Mini-corpus](#mini-corpus-rows-68-139)): per section the subset's index cells and their 10 nearest neighbours as silver files, the factor copy and the mini-corpus plan. |
 | `write_minicorpus_index_splits.py`, `check_minicorpus.py`, `minicorpus_splits.lsf` | Mini-corpus: the index-cell split of each tokenized dataset; its shifted_log rows checked against the corpus. |
 | `test_minicorpus.py`, `FARM_minicorpus.md` | Mini-corpus: end-to-end test on synthetic data with the pinned TERRA; the farm steps. |
+| `datasets/corpus_eval_xhl_gse250346_1p.env`, `../../../config/cell-graph-tokenizer/cell-graph-tokenizer_xhl_gse250346_1p.yaml` | Corpus campaign, evaluation on held-out data ([Evaluation](#evaluation-on-held-out-lung-data)): the lung data, labels, metatoken mode, evaluation folder and job settings; the lung tokenizer config in the corpus layout. |
+| `tokenize_corpus_eval_data.lsf`, `check_corpus_eval_dataset.py` | Evaluation: the lung data tokenized once in the corpus layout (farm22, `create_tokenized_dataset.py` with the pinned TERRA) and checked against the corpus record, the trained corpus runs and the label files (`corpus_eval_check.json` when all pass), with a gene coverage report. |
+| `submit_corpus_evaluation_array.sh`, `evaluate_corpus_ablation_array.lsf` | Evaluation: one 1-GPU element per trained, not yet evaluated row whose evaluation data are ready (tokenized; for corpus rows also checked), on tiger's `inference` queue (`evaluate_ablation_run.py --eval_dataset_path`, drop mode). |
+| `summarize_corpus_evaluation.py` | Evaluation: per-run and per-variant tables (each resolution, resolution mean, best resolution; difference to base) and one figure per category; lists every row left out. |
+| `datasets/corpus_eval_xhl_gse250346_1p_minicorpus.env` | Evaluation, later: the lung data tokenized with the 22 mini-corpus tokenizations (`submit_tokenization.sh`) for rows 68-139. |
+| `test_corpus_eval.py`, `FARM_corpus_eval.md` | Evaluation: offline tests (units, end to end on synthetic data, the guard, the submit script, the summary); the farm steps. |
 
 ## Dataset parameter file
 
@@ -574,7 +580,8 @@ about 96,000 index cells from all 416 training sections; `analysis/data_preparat
   20 % warmup, EMA [0.9995, 1.0] (weight decay 0.04 -> 0.4 and ipe_scale 1.25 are the same in both). 300 epochs of
   333 steps (99,900 steps), `training-parallel` (group `s10396`), 8 runs at a time. Rows are ordered so that
   replicate 1 of every variant comes first. A run resumes from `terra-latest.pth.tar` when resubmitted; a finished run
-  is packaged and gets `training_complete`. No evaluation yet.
+  is packaged and gets `training_complete`. Evaluation: on labelled held-out data
+  ([Evaluation](#evaluation-on-held-out-lung-data)), stage by stage as runs finish.
 
 Steps (from an export of this folder; the env file sets the paths and the schedule):
 ```bash
@@ -622,3 +629,58 @@ rows with the corpus rows the corpus runs read (identical up to neighbours that 
   mini-corpus configs must be regenerated with `--minicorpus_norm_factor_file_path` (corpus rows unchanged).
 
 Steps: `FARM_minicorpus.md`.
+
+### Evaluation on held-out lung data
+
+The trained runs are evaluated on the Vannan et al. (2025) lung fibrosis Xenium sections (`datasets/lung.env`,
+`prepare_lung_data.py`: 9 TMA cores on 3 slides, 360,709 cells, 339 genes with Ensembl ids, the pathologist region
+type `region_type` as label, `Unassigned` not scored), which are not one of the corpus datasets
+(`hst_corpus_110m_dataset_names.txt`), with the protocol of `evaluate_ablation_run.py` (niche identification on the
+Leiden resolution grid, batch integration between the 9 sections, collapse statistics). Parameters:
+`datasets/corpus_eval_xhl_gse250346_1p.env`; steps: `FARM_corpus_eval.md`.
+- **Evaluation data per row** (`corpus_ablation_utils.eval_dataset_path`, the one rule of the submit script, the job and
+  the summary): the corpus rows read one tokenization of the lung data in the corpus layout (16 x 512 compact rows,
+  shifted-log values, ranks of raw counts with ties by the corpus `tie_break_mean`, the corpus training factors), with
+  their packaged configs unchanged: TERRA reads its rows as it reads the corpus (`truncate_neighbors`,
+  `tokenized_seq_len_cell`), so all 67 rows share it. It is tokenized once by `create_tokenized_dataset.py`, as the
+  corpus parts were, with `config/cell-graph-tokenizer/cell-graph-tokenizer_xhl_gse250346_1p.yaml`: a corpus config
+  (all 158 have the same tokenization, paths and wandb sections) with another name and `include_special_tokens:
+  false`. That setting only leaves out the `<token>_value` columns (the special values are separate columns, not part
+  of the gene-token rows, and TERRA's `reconcile_tokenizer_params` does not compare it), so that keeping the metatoken
+  fails instead of using the batch slots that the lung files borrow. The mini-corpus rows read the lung data tokenized
+  with their mini-corpus tokenization (`datasets/corpus_eval_xhl_gse250346_1p_minicorpus.env`, later; named like the
+  mini-corpus datasets with the dataset name `xhl_gse250346_1p`, ties `tiesbytie_break_mean`, distinct from the lung
+  campaign's `tiesbymean` datasets).
+- **Checks of the lung tokenization** (`check_corpus_eval_dataset.py`, before and after tokenizing it in
+  `tokenize_corpus_eval_data.lsf`): the config is the corpus config but for name, description and
+  `include_special_tokens`; every vocabulary gene has a finite `tie_break_mean`; the record equals the corpus record
+  but for the TERRA version, file paths and `include_special_tokens` (factor file and token dictionary by sha256);
+  `reconcile_tokenizer_params` passes for every trained corpus run; the rows are exactly the cells of the label files.
+  It reports the lung genes outside the vocabulary and those never detected in the corpus training cells (their token
+  embeddings are untrained in every run). Only if all checks pass does it write `corpus_eval_check.json` into the
+  dataset, without which the corpus rows wait for their evaluation data.
+- **Guard of the evaluation** (`evaluate_ablation_run.py --eval_dataset_path`, docstring): before anything is
+  evaluated, TERRA's `reconcile_tokenizer_params` on the run's data config pointed at the dataset, with its packaged
+  factors (and the record's token dictionary), and, where both exist, the comparison of the dataset's
+  ablation_provenance.json with the run's training data's; refused if neither applies. A re-tokenization makes the
+  evaluation stale (evaluation_complete records the md5 of the dataset's record or provenance). Without the option,
+  the script works as before.
+- **Metatoken: removed (drop) only.** The lung files carry batch slots of the corpus training dataset 1020
+  (spv_1020_batch0-8), whose embeddings were trained on unrelated sections: keep mode is refused on held-out data
+  (unless the data have their own special token columns and `--allow_keep_metatoken` is given). Removing the metatoken
+  is out of the training distribution for the runs trained with it at special_token_pad_ratio 0 (all but no_metatk and
+  metatoken_dropout), but it is the same input for every variant; the metatoken comparisons are confounded by it.
+- **Outputs:** `<artifact folder>/eval_xhl_gse250346_1p/<variant>/<run id>/` (the files of `evaluate_ablation_run.py`
+  with the prefix `xhl_gse250346_1p_`; not the manifest's `eval/` folder) and `results/` of
+  `summarize_corpus_evaluation.py`. `compare_ablations.py` is not used for this campaign (it derives the evaluation
+  data from the training data and reads dataset.env).
+- **Jobs:** one GPU on tiger's `inference` queue (L40S, 48 GB; group s10396), 8 at a time, 12 cores and 128 GB (the
+  metrics measured off the farm at 5.8 GB resident for 360,709 cells and 9 sections; the rest is margin for the
+  unmeasured embedding stage, see the env file).
+- **Caveats:** the integration metrics treat each of the 9 TMA cores as a batch (they lie on 3 slides), and MMD
+  compares the first two label files only; bf16 embeddings differ slightly between GPU models (the GPU is recorded,
+  the summary warns if it differs); in the normalization categories the corpus-source base is compared with
+  mini-corpus arms (marked in the figures); the per-run best resolution of the summary is chosen with the labels
+  (optimistic; the resolution mean is the main statistic). Editing `evaluate_ablation_run.py` changes its sha1 in
+  `evaluation_complete`, so evaluations of the dataset campaigns made with the previous version count as stale when
+  they are checked again from this code.
