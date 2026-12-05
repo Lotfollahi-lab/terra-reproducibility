@@ -1197,6 +1197,45 @@ XHS1022_GROUPS = {'psoriasis': tuple(range(0, 20)),
 XHS1022_BATCH_IDS = [f'1022_batch{batch}'
                      for batches in XHS1022_GROUPS.values() for batch in batches]
 
+
+def check_eval_tokenization(data_config, logger, read_record=None,
+                            reconcile=None) -> dict:
+    """
+    Refuse to score a run on a tokenized dataset other than its training data
+    unless that dataset was tokenized exactly as the training data, e.g. a
+    mini-corpus run of the corpus ablation campaign scored on xhs1022
+    tokenized with the run's tokenization (submit_xhs1022_ablation_eval.py:
+    TOKENIZED_DATA). The dataset must have a tokenizer record, and TERRA's
+    `reconcile_tokenizer_params` must accept the run's `data` config with it:
+    tokenizer type, normalization methods, the optional settings the config
+    states (tie-break, gcrd constants, ...), the norm-factor and pf-target
+    files by sha256, the gene panel registry and the layout the model reads.
+    `data_config` (with the evaluation dataset as tokenized_data_folder_path)
+    is not changed. Returns the dataset's record.
+    """
+    import copy
+
+    if read_record is None or reconcile is None:
+        from terra.tokenizers.params import (read_tokenizer_params,
+                                             reconcile_tokenizer_params)
+        read_record = read_record or read_tokenizer_params
+        reconcile = reconcile or reconcile_tokenizer_params
+    dataset_path = data_config.get('tokenized_data_folder_path')
+    recorded = read_record(dataset_path) if dataset_path else None
+    if recorded is None:
+        raise ValueError(
+            f"The evaluation dataset '{dataset_path}' has no tokenizer record "
+            f'({TOKENIZER_PARAMS_FILE}), so it cannot be checked against the '
+            "run's tokenization. Score the run on its training data, or on a "
+            'dataset tokenized with its tokenization by a TERRA that writes '
+            'the record.')
+    # Raises a ValueError that names every setting that differs
+    reconcile(copy.deepcopy(data_config))
+    logger.info(f"The evaluation dataset '{dataset_path}' is tokenized as the "
+                "run's training data (its tokenizer record matches the run's "
+                'data config).')
+    return recorded
+
 # The Leiden protocol of the benchmarks: for each k of the grid, the lowest
 # resolution 0.01, 0.02, ... that gives exactly k clusters; scores per k and
 # their mean over the grid

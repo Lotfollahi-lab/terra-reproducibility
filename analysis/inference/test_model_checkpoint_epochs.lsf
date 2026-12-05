@@ -15,7 +15,7 @@
 # DATASET_FLAGS replaces the six datasets, e.g. DATASET_FLAGS=--include_xhs1022 (one dataset: the
 # array is [1] per epoch), and EXTRA_FLAGS adds options to every element (e.g. --cache_adata); see
 # 'Define your datasets' below.
-# COHORT_NAME, LOAD_TIMESTAMP, WRITE_TAG, EPOCHS and TOKENIZED_DATA can be set at
+# COHORT_NAME, LOAD_TIMESTAMP, WRITE_TAG, EPOCHS, TOKENIZED_DATA and RAW_DATA can be set at
 # submission (bsub passes the environment on); shrink the array to n_epochs x 6, e.g.
 #   LOAD_TIMESTAMP=03112026_165611_219 EPOCHS="0_3" bsub -J "test_model_checkpoint_epochs[1-6]" < test_model_checkpoint_epochs.lsf
 # Mid-epoch checkpoints use epoch "<epoch>_<iter>" (terra-ep0_3.pth.tar -> EPOCHS="0_3").
@@ -75,6 +75,11 @@ read -ra EPOCHS <<< "${EPOCHS:-0 1 2 3}"                                        
 # Empty = evaluate on the dataset the run was trained on (tokenized_data_folder_path in params.yaml),
 # so tokenization and number of neighbours match the model. Set a path only to deliberately override.
 TOKENIZED_DATA=${TOKENIZED_DATA:-}
+# Empty = the cells' metadata (labels, coordinates) from the run's data.raw_data_folder_path. With
+# TOKENIZED_DATA of another dataset, its silver folder, e.g. for a mini-corpus run of a corpus ablation
+# campaign scored on xhs1022 (submit_xhs1022_ablation_eval.py sets both); --include_xhs1022
+# then also checks that TOKENIZED_DATA is tokenized as the run's training data.
+RAW_DATA=${RAW_DATA:-}
 
 # Precomputed evaluation inputs and the clustering (see the header)
 EVAL_FILES=${EVAL_FILES:-auto}
@@ -186,6 +191,7 @@ python test_model_checkpoint.py \
     --read_checkpoint "${WRITE_TAG}-ep${epoch}.pth.tar" \
     --datasets_path /nfs/team361/sb75/DATASETS \
     --overwrite_tokenized_data_folder_path "$TOKENIZED_DATA" \
+    --overwrite_raw_data_folder_path "$RAW_DATA" \
     --eval_files "$EVAL_FILES" \
     --eval_files_folder_path "$EVAL_FILES_FOLDER" \
     --clustering "$CLUSTERING" \

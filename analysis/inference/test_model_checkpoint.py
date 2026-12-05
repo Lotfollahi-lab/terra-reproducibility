@@ -40,6 +40,7 @@ from terra.utils.evaluation import clustering_metrics, classification_metrics
 from analysis_utils import *
 from eval_utils import (XHS1022_BATCH_IDS, XHS1022_DATASET_NAME,
                         XHS1022_GROUPS, XHS1022_NICHE_KEY,
+                        check_eval_tokenization,
                         cluster_embedding, clustering_record_name,
                         prepare_eval_dataset, resolve_eval_training_genes,
                         score_niches, write_json)
@@ -245,6 +246,11 @@ def main(args):
             'only meaningful if both use the same tokenization and number of '
             'neighbours. Pass an empty --overwrite_tokenized_data_folder_path to '
             'evaluate on the training dataset unless intended.')
+    # The cells' metadata (labels, coordinates) of another evaluation dataset,
+    # e.g. the xhs1022 silver links of a mini-corpus run (--include_xhs1022)
+    if args.overwrite_raw_data_folder_path:
+        params['data']['raw_data_folder_path'] = args.overwrite_raw_data_folder_path
+        logger.info(f'Metadata of the evaluated cells from: {args.overwrite_raw_data_folder_path}')
     # A layout that does not fit the rows is misread without an error
     check_layout(params['data'], logger)
 
@@ -863,6 +869,14 @@ def main(args):
         niche_key = XHS1022_NICHE_KEY
         epoch_tag = args.read_checkpoint.split("-")[1].split(".")[0]
 
+        # Another dataset than the run's training data (a mini-corpus run: the
+        # sections tokenized with its tokenization, TOKENIZED_DATA): it must
+        # be tokenized exactly as the training data, else stop
+        if (trained_tokenized_data_folder_path is not None
+                and str(params['data']['tokenized_data_folder_path']).rstrip('/')
+                != str(trained_tokenized_data_folder_path).rstrip('/')):
+            check_eval_tokenization(params['data'], logger)
+
         # Run model inference. Only the scores follow: no UMAPs, cosine
         # similarities or plots for 565,132 cells, and the adata (about
         # 3.5 GB) is written only with --cache_adata
@@ -934,6 +948,12 @@ def main(args):
                                         special_token_pad_ratio=params.get('mask', {}).get('special_token_pad_ratio'),
                                         padded_at_inference=True),
                         groups={name: list(batches) for name, batches in XHS1022_GROUPS.items()},
+                        # The tokenized dataset the cells were read from (the
+                        # run's training data, or the sections tokenized with
+                        # its tokenization) and the metadata folder
+                        data=dict(tokenized_data_folder_path=params['data']['tokenized_data_folder_path'],
+                                  trained_tokenized_data_folder_path=trained_tokenized_data_folder_path,
+                                  raw_data_folder_path=params['data'].get('raw_data_folder_path')),
                         scores=[{key: value for key, value in score.items() if key != 'clustering'}
                                 for score in scores]))
     ######################################
@@ -1076,6 +1096,12 @@ if __name__ == '__main__':
                              'rows of the test set; the genes it left out are written next to the '
                              "h5ad (<h5ad stem>_excluded_genes.tsv). A choice other than the run's "
                              "default adds '_allgenes' or '_traingenes<sha>' to the output names.")
+    parser.add_argument('--overwrite_raw_data_folder_path',
+                        type=str,
+                        default='',
+                        help='Folder of the silver files the evaluated cells\' metadata (labels, coordinates) are '
+                             'read from, if not the run\'s data.raw_data_folder_path: with a tokenized dataset of '
+                             'another dataset, e.g. the xhs1022 links of a mini-corpus run (submit_xhs1022_ablation_eval.py).')
     parser.add_argument('--overwrite_tokenized_data_folder_path',
                         type=str,
                         default='/lustre/scratch126/cellgen/lotfollahi/DATASETS/gold/cell-graph-tokenizer/hst_corpus_110m/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_10.dataset',

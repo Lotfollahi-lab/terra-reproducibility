@@ -8,7 +8,8 @@ record has this method) for every row of the campaign's manifest.tsv, and writes
   replicate, source, scope, n_cells, n_labels, cluster_key, NMI, ARI (k-means with as many clusters as niche labels),
   NMI_kgrid, ARI_kgrid (the benchmarks' Leiden protocol: the mean over the k grid 3, 5, 10, 15, 20 of the scores at the
   lowest resolution giving exactly k clusters; kgrid_n_matched k), NMI_k<k>, ARI_k<k> per k, the clustering and the
-  run's metatoken setting
+  run's metatoken setting and the tokenized dataset the cells were read from (the corpus for corpus rows; for
+  mini-corpus rows the sections tokenized with the run's tokenization, submit_xhs1022_ablation_eval.py)
   (infer() pads metatokens, which is out of the training distribution for runs trained with special_token_pad_ratio
   0, e.g. the base);
 - variants.tsv: per variant and scope, the number of runs, and for each metric (NMI, ARI, NMI_kgrid, ARI_kgrid) the
@@ -17,7 +18,7 @@ record has this method) for every row of the campaign's manifest.tsv, and writes
   every variant the seed 1000 r): mean and sd of variant minus base over the replicates both have, n_pairs;
 - status.tsv: every manifest row with its state: evaluated; evaluated before training finished (no
   training_complete: the scores of an unfinished checkpoint, listed but left out of the tables); trained, not
-  evaluated; not evaluable (mini-corpus: its training data do not hold xhs1022); not trained.
+  evaluated; not trained.
 It prints the variant tables, the state counts per category, the rows that are trained but not evaluated, and, for
 the selected categories, the rows not trained and the variants without an evaluated run.
 
@@ -44,8 +45,7 @@ RUN_COLUMNS = ['index', 'run_id', 'category', 'variant', 'label', 'replicate', '
 METRICS = ('NMI', 'ARI', 'NMI_kgrid', 'ARI_kgrid')
 METRIC_BLOCKS = (('k-means, k = number of niche labels', 'NMI', 'ARI'),
                  ('Leiden k-grid, mean over k = 3, 5, 10, 15, 20', 'NMI_kgrid', 'ARI_kgrid'))
-STATES = ('evaluated', 'evaluated before training finished', 'trained, not evaluated',
-          'not evaluable (mini-corpus)', 'not trained')
+STATES = ('evaluated', 'evaluated before training finished', 'trained, not evaluated', 'not trained')
 
 
 def read_manifest(manifest_file_path: Path) -> list[dict]:
@@ -96,10 +96,10 @@ def collect(rows: list[dict], epoch_tag: str, dataset_name: str,
                                'kgrid_n_matched': grid.get('n_matched'), **per_k,
                                'clustering': record.get('clustering', ''),
                                'special_tokens': json.dumps(metatokens.get('special_tokens')),
-                               'special_token_pad_ratio': metatokens.get('special_token_pad_ratio')})
+                               'special_token_pad_ratio': metatokens.get('special_token_pad_ratio'),
+                               'tokenized_data_folder_path': (record.get('data') or {}).get(
+                                   'tokenized_data_folder_path', '')})
             state = 'evaluated'
-        elif trained and row.get('source', 'corpus') != 'corpus':
-            state = 'not evaluable (mini-corpus)'
         elif trained:
             state = 'trained, not evaluated'
         else:
@@ -109,7 +109,8 @@ def collect(rows: list[dict], epoch_tag: str, dataset_name: str,
                              'kgrid_n_matched']
     per_k_columns = sorted({key for score in scores for key in score if '_k' in key and key[-1].isdigit()},
                            key=lambda key: (int(key.rsplit('_k', 1)[1]), key))
-    columns += per_k_columns + ['clustering', 'special_tokens', 'special_token_pad_ratio']
+    columns += per_k_columns + ['clustering', 'special_tokens', 'special_token_pad_ratio',
+                                'tokenized_data_folder_path']
     return pd.DataFrame(scores, columns=columns), pd.DataFrame(status, columns=RUN_COLUMNS + ['state'])
 
 
@@ -154,6 +155,21 @@ def format_value(mean: float, sd: float) -> str:
     if math.isnan(mean):
         return '-'
     return f'{mean:.3f}' + (f' ± {sd:.3f}' if not math.isnan(sd) else '')
+
+
+def cell_count_warnings(scores: pd.DataFrame) -> list[str]:
+    """Scopes whose runs were scored on different numbers of cells (corpus and mini-corpus rows read the same
+    cells of the 36 sections, from the corpus or from the sections tokenized with the run's tokenization)."""
+    warnings = []
+    if scores.empty:
+        return warnings
+    for scope, part in scores.groupby('scope', sort=False):
+        if part['n_cells'].nunique() > 1:
+            detail = '; '.join(f"{int(n_cells):,} cells: {len(group)} runs ({', '.join(sorted(set(group['source'])))})"
+                               for n_cells, group in part.groupby('n_cells'))
+            warnings.append(f'WARNING scope {scope}: the runs were scored on different numbers of cells ({detail}). '
+                            'Their scores are not comparable; check the test_set.json of the runs.')
+    return warnings
 
 
 def print_report(table: pd.DataFrame, status: pd.DataFrame, rows: list[dict], categories: set | None):
@@ -212,6 +228,8 @@ def main(args):
     if table.empty:
         print(f'No run is evaluated on xhs1022 with {args.clustering} yet.')
     print_report(table, status, rows, categories)
+    for warning in cell_count_warnings(scores):
+        print(warning)
     print(f'\nWrote runs.tsv, variants.tsv and status.tsv to {output_folder_path}.')
 
 
