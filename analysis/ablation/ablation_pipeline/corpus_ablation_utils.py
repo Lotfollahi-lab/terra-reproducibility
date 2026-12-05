@@ -13,11 +13,12 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import yaml
 
-from ablation_utils import NORM_METHOD_KEYS, NUM_SHARDS, get_tokenized_dataset_path, load_plan
+from ablation_utils import NORM_METHOD_KEYS, NUM_SHARDS, PROVENANCE_FILE_NAME, get_tokenized_dataset_path, load_plan
 
 # Tokenizations of the plan that the tokenized corpus (16 neighbours x 512 ranked genes per row) holds, as the number of
 # genes per cell the model reads (seq_len_cell); every one reads the cell and its N_SEGMENTS - 1 nearest neighbours.
@@ -55,11 +56,24 @@ CORPUS_GCRD_CONSTANTS = (151.1754621380761, 0.04705053555567159)
 CORPUS_LAYOUT = {"tokenizer": "cell-graph-tokenizer", "n_neighs": 16, "model_input_size": 8704,
                  **dict.fromkeys(NORM_METHOD_KEYS), "count_count_norm_method": "shifted_log"}
 # TERRA's record of the tokenizer settings, written last into a tokenized dataset (terra.tokenizers.params
-# TOKENIZER_PARAMS_FILE): a dataset folder without it is incomplete
+# TOKENIZER_PARAMS_FILE): a dataset folder without it is incomplete. It holds only settings and the sha256 of the factor
+# file and token dictionary, so it is the same for any input files tokenized with the same settings
 TOKENIZER_RECORD_FILE_NAME = "terra_tokenizer_params.json"
+# What the held-out data in the corpus layout were made from, written into the dataset by tokenize_corpus_eval_data.lsf
+# (check_corpus_eval_dataset.py --write_provenance) after TERRA's record, as the last file: the md5 of each silver file
+# (by file name, as ablation_provenance.json of tokenize_dataset.py records them; hashed before the tokenization and
+# unchanged after it), of the tokenizer config, token dictionary and factor file, and the TERRA code version. A dataset
+# folder without it is incomplete
+CORPUS_EVAL_PROVENANCE_FILE_NAME = "corpus_eval_provenance.json"
 # Written into the held-out data in the corpus layout by check_corpus_eval_dataset.py once every check passed (removed
-# when a check starts), with the md5 of the TERRA record it checked: corpus rows are evaluated only on checked data
+# when a check starts), with the md5 of the TERRA record and of the input record it checked, the md5 of the label files
+# and their size and modification time (`label_files_identity`): corpus rows are evaluated only on checked data whose
+# label files are unchanged since (`eval_dataset_problem`)
 CORPUS_EVAL_CHECK_FILE_NAME = "corpus_eval_check.json"
+# The file whose md5 evaluation_complete records as eval_data_provenance_md5 for --eval_dataset_path data, the first of
+# these that exists (as evaluate_ablation_run.EVAL_DATA_PROVENANCE_FILE_NAMES): the input record of the corpus-layout
+# data, ablation_provenance.json of tokenize_dataset.py (mini-corpus rows; both record the silver files), TERRA's record
+EVAL_DATA_PROVENANCE_FILE_NAMES = (CORPUS_EVAL_PROVENANCE_FILE_NAME, PROVENANCE_FILE_NAME, TOKENIZER_RECORD_FILE_NAME)
 
 
 def data_source(tokenization_name: str) -> str:
@@ -216,33 +230,81 @@ def eval_dataset_paths(rows: list,
             for row in rows}
 
 
+def label_files_identity(label_file_paths: list) -> dict:
+    """
+    {absolute path (symbolic links not resolved): [size in bytes, modification time in whole seconds]} of the label
+    files: a cheap fingerprint, recorded in CORPUS_EVAL_CHECK_FILE_NAME and compared for every row by
+    `eval_dataset_problem` (lists, so that it compares equal after a JSON round trip; whole seconds, so that it does not
+    depend on the timestamp resolution of the client). The contents are compared by md5 where it matters: the dataset
+    check (CORPUS_EVAL_PROVENANCE_FILE_NAME) and the guard of evaluate_ablation_run.py.
+    """
+    identity = {}
+    for file_path in sorted(map(str, label_file_paths)):
+        status = os.stat(file_path)
+        identity[os.path.abspath(file_path)] = [status.st_size, status.st_mtime_ns // 1_000_000_000]
+    return identity
+
+
+def eval_data_provenance_file_path(dataset_path: Path | str) -> Path | None:
+    """The file of EVAL_DATA_PROVENANCE_FILE_NAMES whose md5 evaluation_complete records for the dataset (None if it
+    has none)."""
+    for file_name in EVAL_DATA_PROVENANCE_FILE_NAMES:
+        file_path = Path(dataset_path) / file_name
+        if file_path.is_file():
+            return file_path
+    return None
+
+
 def eval_dataset_problem(dataset_path: Path | str,
-                         source: str) -> str | None:
+                         source: str,
+                         label_file_paths: list | None = None) -> str | None:
     """
     Why the evaluation data of a row of `source` are not ready (None if they are): a tokenized dataset is complete once
     it has TERRA's record (written last; tokenize_dataset.py also renames the folder only when it is complete); the
-    held-out data in the corpus layout (corpus rows) must also have passed check_corpus_eval_dataset.py since they were
-    tokenized (CORPUS_EVAL_CHECK_FILE_NAME with the md5 of the current record).
+    held-out data in the corpus layout (corpus rows) are complete once they also have CORPUS_EVAL_PROVENANCE_FILE_NAME,
+    and must have passed check_corpus_eval_dataset.py since they were tokenized (CORPUS_EVAL_CHECK_FILE_NAME with the
+    md5 of the current TERRA record and input record) and, with `label_file_paths` (LABEL_FILE_PATHS of the jobs), for
+    exactly these label files, unchanged since the check (`label_files_identity`).
     """
-    record_file_path = Path(dataset_path) / TOKENIZER_RECORD_FILE_NAME
+    dataset_path = Path(dataset_path)
+    record_file_path = dataset_path / TOKENIZER_RECORD_FILE_NAME
     if not record_file_path.is_file():
         return f"no {TOKENIZER_RECORD_FILE_NAME} (not tokenized yet, or incomplete)"
     if source != "corpus":
         return None
-    check_file_path = Path(dataset_path) / CORPUS_EVAL_CHECK_FILE_NAME
+    provenance_file_path = dataset_path / CORPUS_EVAL_PROVENANCE_FILE_NAME
+    if not provenance_file_path.is_file():
+        return (f"no {CORPUS_EVAL_PROVENANCE_FILE_NAME} (tokenize_corpus_eval_data.lsf writes it last: not tokenized "
+                f"completely)")
+    check_file_path = dataset_path / CORPUS_EVAL_CHECK_FILE_NAME
     if not check_file_path.is_file():
         return (f"not checked: no {CORPUS_EVAL_CHECK_FILE_NAME} (check_corpus_eval_dataset.py writes it when all "
                 f"checks pass)")
     try:
-        checked_md5 = json.loads(check_file_path.read_text()).get("record_md5")
-    except (ValueError, AttributeError):
-        checked_md5 = None
-    if checked_md5 != hashlib.md5(record_file_path.read_bytes()).hexdigest():
-        return f"{CORPUS_EVAL_CHECK_FILE_NAME} was written for another {TOKENIZER_RECORD_FILE_NAME} (tokenized again)"
+        check = json.loads(check_file_path.read_text())
+    except ValueError:
+        check = None
+    if not isinstance(check, dict):
+        check = {}
+    if (check.get("record_md5") != hashlib.md5(record_file_path.read_bytes()).hexdigest()
+            or check.get("provenance_md5") != hashlib.md5(provenance_file_path.read_bytes()).hexdigest()):
+        return (f"{CORPUS_EVAL_CHECK_FILE_NAME} was written for another {TOKENIZER_RECORD_FILE_NAME} or "
+                f"{CORPUS_EVAL_PROVENANCE_FILE_NAME} (tokenized again since the check)")
+    if label_file_paths is not None:
+        try:
+            identity = label_files_identity(label_file_paths)
+        except OSError as error:
+            return f"a label file cannot be read ({error})"
+        if check.get("label_files") != identity:
+            return (f"{CORPUS_EVAL_CHECK_FILE_NAME} was written for other label files than LABEL_FILE_PATHS (files "
+                    f"added, removed or rewritten since the check, e.g. by prepare_lung_data.py): rerun "
+                    f"tokenize_corpus_eval_data.lsf (FARM_corpus_eval.md, section 1); if its check finds that the "
+                    f"dataset was tokenized from other silver files, remove the dataset and tokenize again")
     return None
 
 
 def eval_dataset_ready(dataset_path: Path | str,
-                       source: str) -> bool:
+                       source: str,
+                       label_file_paths: list | None = None) -> bool:
     """Whether the evaluation data of a row of `source` are ready (`eval_dataset_problem`)."""
-    return eval_dataset_problem(dataset_path, source) is None
+    return eval_dataset_problem(dataset_path, source, label_file_paths) is None

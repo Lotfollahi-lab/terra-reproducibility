@@ -65,25 +65,36 @@ occurs twice in it.
 `--eval_dataset_path` embeds another tokenized dataset instead (e.g. labelled held-out data tokenized like the
 training data: the corpus campaign, `evaluate_corpus_ablation_array.lsf`); without it nothing changes. Such data are
 checked against the run before anything is evaluated (also by `--check_only` if evaluation_complete exists), with
-every check that applies, and refused if none applies (`check_override_dataset`):
+every check that applies, and refused if neither (i) nor (ii) applies or if (iii) fails (`check_override_dataset`):
 - (i) the dataset has TERRA's record of its tokenizer settings (terra_tokenizer_params.json): TERRA's
   `reconcile_tokenizer_params` on a copy of the run's data config pointed at the dataset, with the run's packaged
   norm_factors.csv (resolved): the normalization methods, tokenizer options, gcrd constants, factor file (sha256) and
   the layout the run reads must fit the dataset; and the record's token dictionary (sha256) must be the packaged one;
 - (ii) the dataset and the run's training dataset both have ablation_provenance.json: the TERRA code version,
-  tokenization, token dictionary, factor file (md5) and gcrd constants must be equal.
+  tokenization, token dictionary, factor file (md5) and gcrd constants must be equal;
+- (iii) always: the dataset must record the silver files it was tokenized from (`silver_file_md5s` of
+  corpus_eval_provenance.json, written by tokenize_corpus_eval_data.lsf, or of ablation_provenance.json, written by
+  tokenize_dataset.py), and they must be the label files as they are now (same file names, same md5s): TERRA's
+  record holds only settings, so it is the same for any input files tokenized with them, and the label join below
+  accepts any subset of the label files' cell ids (e.g. a corpus part of dataset 1020, whose cell ids the lung files
+  share). A label file changed in place (even only its labels) therefore refuses the data until they are tokenized
+  again from the current files.
 Keeping the metatoken (`keep`) on such data is refused unless the dataset has its own special token values (columns
 `<token>_value`) and `--allow_keep_metatoken` is given: held-out data have no batch the model was trained on, and a
 batch slot borrowed from the corpus (e.g. spv_1020_batch<k> of the lung files) would feed the model the trained
 embedding of unrelated corpus sections. evaluation_complete then records the given path as the evaluation data, the md5
-of its ablation_provenance.json, or of its TERRA record if it has none (a re-tokenization makes the evaluation stale),
-and the checks that ran (`eval_data_checks`, recorded only). The run aborts if the checkpoint
-does not load (`load_checkpoint` otherwise silently returns a randomly initialized model), and, before any metric, if
-an embedding is not finite (with the counts per mode, section and labelled/unlabelled). `NUMBA_CPU_NAME=generic`
-(unless set) compiles the numba kNN code for the same generic CPU on every node, as in the mouse notebooks, so that the
-graph does not depend on the CPU. The embeddings themselves come from the GPU of the job, in bf16 autocast as in
-training (`meta.use_bfloat16`), so they can differ slightly between GPU models; `--fp32_embeddings` embeds in fp32
-instead (a copy of the model folder with `use_bfloat16: false`). evaluation_complete records the GPU and the precision.
+of its input record (eval_data_provenance_md5: the first of corpus_eval_provenance.json, ablation_provenance.json and
+the TERRA record that exists, EVAL_DATA_PROVENANCE_FILE_NAMES), so that data tokenized again from other silver files
+make the evaluation stale, the md5 of every label file (`label_file_md5s`, compared as an input too, so that a change
+of the labels makes it stale), and the checks that ran (`eval_data_checks`, recorded only).
+
+The run aborts if the checkpoint does not load (`load_checkpoint` otherwise silently returns a randomly initialized
+model), and, before any metric, if an embedding is not finite (with the counts per mode, section and
+labelled/unlabelled). `NUMBA_CPU_NAME=generic` (unless set) compiles the numba kNN code for the same generic CPU on
+every node, as in the mouse notebooks, so that the graph does not depend on the CPU. The embeddings themselves come
+from the GPU of the job, in bf16 autocast as in training (`meta.use_bfloat16`), so they can differ slightly between GPU
+models; `--fp32_embeddings` embeds in fp32 instead (a copy of the model folder with `use_bfloat16: false`).
+evaluation_complete records the GPU and the precision.
 
 Outputs in `--output_folder_path` (mouse layout `artifacts/ablation/<variant>/<run>/`), per metatoken mode with the
 prefix `<dataset_name>_` (drop) or `<dataset_name>_keep_metatoken_` (keep):
@@ -107,9 +118,10 @@ prefix `<dataset_name>_` (drop) or `<dataset_name>_keep_metatoken_` (keep):
   keys, label files and unassigned label of each key, the sha1 of the evaluation code (this script and the part of
   ablation_utils.py it uses, `evaluation_code_sha1s`), the TERRA code version, the checkpoint (epoch and md5), the
   evaluation data (path, i.e. the training dataset and --eval_gene_set or --eval_dataset_path, and md5 of its
-  provenance file; a changed EVAL_GENE_SET thus evaluates the trained run again) and the embedding precision;
-  recorded only: the unassigned label as given, the modes with batch-integration metrics, the number of evaluated
-  cells, the GPU, the torch version and the time.
+  provenance file; a changed EVAL_GENE_SET thus evaluates the trained run again) and the embedding precision, and
+  with --eval_dataset_path also the md5 of each label file (OVERRIDE_MARKER_INPUT_KEYS); recorded only: the
+  unassigned label as given, the modes with batch-integration metrics, the number of evaluated cells, the GPU, the
+  torch version and the time.
 All modes are evaluated again unless evaluation_complete matches the current inputs and every output file is complete,
 or always with `--overwrite`. `--check_only` evaluates nothing: exit code 0 if the evaluation is up to date,
 NEEDS_EVALUATION_EXIT_CODE (3) with the reasons if not (also without evaluation_complete or a packaged checkpoint), any
@@ -150,8 +162,8 @@ import yaml  # noqa: E402
 from sklearn.preprocessing import StandardScaler  # noqa: E402
 
 from ablation_utils import (EVAL_GENE_SETS, PROVENANCE_FILE_NAME, SECTION_KEY, file_md5,  # noqa: E402
-                            format_unassigned_labels, get_code_version, get_eval_dataset_path, get_section_names,
-                            parse_unassigned_labels)
+                            file_md5s_by_name, format_file_md5s, format_unassigned_labels, get_code_version,
+                            get_eval_dataset_path, get_section_names, parse_unassigned_labels)
 
 # Same resolution grid as the mouse sweep (base 1.0, 4 steps of 0.1 below and above)
 RESOLUTIONS = [round(step * 0.1, 1) for step in range(6, 15)]
@@ -187,9 +199,22 @@ MARKER_INPUT_KEYS = ["modes",
                      "eval_data_path",
                      "eval_data_provenance_md5",
                      "embedding_precision"]
+# evaluation_complete lines compared as well when they are inputs of the evaluation (--eval_dataset_path: the md5 of
+# each label file), so that markers written without the option keep their keys
+OVERRIDE_MARKER_INPUT_KEYS = ["label_file_md5s"]
 NEEDS_EVALUATION_EXIT_CODE = 3
-# TERRA's record of the tokenizer settings in a tokenized dataset (terra.tokenizers.params.TOKENIZER_PARAMS_FILE)
+# TERRA's record of the tokenizer settings in a tokenized dataset (terra.tokenizers.params.TOKENIZER_PARAMS_FILE): only
+# settings and the sha256 of the factor file and token dictionary, the same for any input files tokenized with them
 TOKENIZER_RECORD_FILE_NAME = "terra_tokenizer_params.json"
+# The record of the input files of the corpus campaign's held-out data in the corpus layout
+# (corpus_ablation_utils.CORPUS_EVAL_PROVENANCE_FILE_NAME, written by tokenize_corpus_eval_data.lsf)
+CORPUS_EVAL_PROVENANCE_FILE_NAME = "corpus_eval_provenance.json"
+# Files of --eval_dataset_path data whose md5 evaluation_complete records (eval_data_provenance_md5): the first that
+# exists (corpus_ablation_utils.EVAL_DATA_PROVENANCE_FILE_NAMES, which the corpus campaign's summary compares)
+EVAL_DATA_PROVENANCE_FILE_NAMES = (CORPUS_EVAL_PROVENANCE_FILE_NAME, PROVENANCE_FILE_NAME, TOKENIZER_RECORD_FILE_NAME)
+# md5 of the label files within this process (file_md5s_by_name; the marker and the input check of
+# check_override_dataset both need them)
+LABEL_FILE_MD5_CACHE = {}
 # ablation_provenance.json keys that must be equal between --eval_dataset_path data and the run's training data
 # (check (ii) of check_override_dataset; gcrd_constants is recorded only when given, e.g. for the mini-corpus)
 OVERRIDE_PROVENANCE_KEYS = ["code_version", "tokenization", "token_dictionary_md5", "norm_factor_md5", "gcrd_constants"]
@@ -428,8 +453,9 @@ def get_device_info() -> dict:
 
 def get_marker_inputs(args, unassigned_labels: dict, model_config: dict) -> dict:
     """
-    The inputs of the evaluation as recorded in evaluation_complete (MARKER_INPUT_KEYS): the checkpoint is the one the
-    packaged run folder links (model_checkpoint.pt), its epoch read without loading the weights.
+    The inputs of the evaluation as recorded in evaluation_complete (MARKER_INPUT_KEYS, and OVERRIDE_MARKER_INPUT_KEYS
+    with --eval_dataset_path): the checkpoint is the one the packaged run folder links (model_checkpoint.pt), its epoch
+    read without loading the weights.
     """
     import torch
 
@@ -439,31 +465,36 @@ def get_marker_inputs(args, unassigned_labels: dict, model_config: dict) -> dict
     checkpoint_epoch = checkpoint["epoch"]
     del checkpoint
     if args.eval_dataset_path:
-        # Another dataset than the run's own (check_override_dataset): without ablation_provenance.json, the md5 of
-        # TERRA's record of its tokenization, so that a re-tokenization makes the evaluation stale
+        # Another dataset than the run's own (check_override_dataset): the md5 of the record of its input files (the
+        # silver files it was tokenized from; TERRA's record of the settings only if it has none), so that data
+        # tokenized again from other silver files make the evaluation stale
         eval_dataset_path = Path(args.eval_dataset_path)
-        provenance_file_path = eval_dataset_path / PROVENANCE_FILE_NAME
-        if not provenance_file_path.exists():
-            provenance_file_path = eval_dataset_path / TOKENIZER_RECORD_FILE_NAME
+        provenance_file_path = next((eval_dataset_path / file_name for file_name in EVAL_DATA_PROVENANCE_FILE_NAMES
+                                     if (eval_dataset_path / file_name).exists()),
+                                    eval_dataset_path / TOKENIZER_RECORD_FILE_NAME)
     else:
         eval_dataset_path = get_eval_dataset_path(model_config["data"]["tokenized_data_folder_path"],
                                                   model_config["data"]["dataset_name"], args.eval_gene_set)
         provenance_file_path = Path(eval_dataset_path) / PROVENANCE_FILE_NAME
-    return {"modes": " ".join(get_modes(args, model_config)),
-            "label_keys": " ".join(args.label_keys),
-            "label_file_paths": " ".join(args.label_file_paths),
-            "unassigned_labels": format_unassigned_labels(unassigned_labels),
-            "eval_code_sha1": hashlib.sha1(" ".join(code_sha1s.values()).encode()).hexdigest(),
-            "eval_code_files": " ".join(f"{file_name}={sha1}" for file_name, sha1 in code_sha1s.items()),
-            "terra_code_version": get_code_version(),
-            "checkpoint": str(checkpoint_file_path),
-            "checkpoint_epoch": str(checkpoint_epoch),
-            "checkpoint_md5": file_md5(checkpoint_file_path),
-            "eval_data_path": str(eval_dataset_path),
-            "eval_data_provenance_md5": (file_md5(provenance_file_path) if provenance_file_path.exists() else
-                                         "none"),
-            "embedding_precision": ("fp32" if args.fp32_embeddings or not model_config["meta"]["use_bfloat16"] else
-                                    "bf16")}
+    marker = {"modes": " ".join(get_modes(args, model_config)),
+              "label_keys": " ".join(args.label_keys),
+              "label_file_paths": " ".join(args.label_file_paths),
+              "unassigned_labels": format_unassigned_labels(unassigned_labels),
+              "eval_code_sha1": hashlib.sha1(" ".join(code_sha1s.values()).encode()).hexdigest(),
+              "eval_code_files": " ".join(f"{file_name}={sha1}" for file_name, sha1 in code_sha1s.items()),
+              "terra_code_version": get_code_version(),
+              "checkpoint": str(checkpoint_file_path),
+              "checkpoint_epoch": str(checkpoint_epoch),
+              "checkpoint_md5": file_md5(checkpoint_file_path),
+              "eval_data_path": str(eval_dataset_path),
+              "eval_data_provenance_md5": (file_md5(provenance_file_path) if provenance_file_path.exists() else
+                                           "none"),
+              "embedding_precision": ("fp32" if args.fp32_embeddings or not model_config["meta"]["use_bfloat16"] else
+                                      "bf16")}
+    if args.eval_dataset_path:
+        # The label contents: the label file paths alone do not show a change of the labels in place
+        marker["label_file_md5s"] = format_file_md5s(file_md5s_by_name(args.label_file_paths, LABEL_FILE_MD5_CACHE))
+    return marker
 
 
 def get_modes(args, model_config: dict) -> list:
@@ -478,16 +509,16 @@ def get_file_prefix(args, mode: str) -> str:
 
 def evaluation_differences(args, output_folder_path: Path, expected: dict) -> list:
     """
-    Why the run must be evaluated (again): evaluation_complete is missing or records other inputs (MARKER_INPUT_KEYS),
-    or an output of a mode it records is missing or incomplete (the niche metrics, collapse statistics, clusters and
-    embeddings, and with batch-integration metrics their file and the cross-section neighbors). Empty if the
-    evaluation is up to date.
+    Why the run must be evaluated (again): evaluation_complete is missing or records other inputs (MARKER_INPUT_KEYS,
+    and those of OVERRIDE_MARKER_INPUT_KEYS that are inputs of this evaluation, i.e. in `expected`), or an output of a
+    mode it records is missing or incomplete (the niche metrics, collapse statistics, clusters and embeddings, and with
+    batch-integration metrics their file and the cross-section neighbors). Empty if the evaluation is up to date.
     """
     recorded = read_marker(output_folder_path / "evaluation_complete")
     if not recorded:
         return [f"no {output_folder_path / 'evaluation_complete'}"]
     reasons = []
-    for key in MARKER_INPUT_KEYS:
+    for key in MARKER_INPUT_KEYS + [key for key in OVERRIDE_MARKER_INPUT_KEYS if key in expected]:
         if recorded.get(key) != expected[key]:
             detail = ""
             if key == "eval_code_sha1":
@@ -693,8 +724,9 @@ def check_override_dataset(args, model_config: dict, modes: list) -> list:
     --allow_keep_metatoken is given; then every check that applies runs: (i) with TERRA's record in the dataset,
     `reconcile_with_run`; (ii) if the dataset and the run's training dataset both have ablation_provenance.json, their
     code version, tokenization, token dictionary, factor file and gcrd constants (OVERRIDE_PROVENANCE_KEYS) must be
-    equal. Raises ValueError if a check fails or if none applies (no unguarded evaluation of foreign data); returns
-    the names of the checks that ran.
+    equal; (iii) `input_file_problem`: the silver files the dataset records must be the label files as they are now.
+    Raises ValueError if a check fails, if neither (i) nor (ii) applies or if the dataset records no input files (no
+    unguarded evaluation of foreign or stale data); returns the names of the checks that ran.
     """
     eval_dataset_path = Path(args.eval_dataset_path)
     if not eval_dataset_path.is_dir():
@@ -728,8 +760,45 @@ def check_override_dataset(args, model_config: dict, modes: list) -> list:
         raise ValueError(f"Refusing to evaluate {eval_dataset_path}: it has no {TOKENIZER_RECORD_FILE_NAME} (TERRA's "
                          f"record) and no {PROVENANCE_FILE_NAME} to compare with the run's training data "
                          f"{train_dataset_path}, so nothing shows that it was tokenized like the training data.")
+    problem = input_file_problem(eval_dataset_path, args.label_file_paths)
+    if problem is not None:
+        raise ValueError(problem)
+    checks.append("input_files")
     print(f"Evaluation data {eval_dataset_path} checked against the run ({', '.join(checks)}).")
     return checks
+
+
+def input_file_problem(dataset_path: "Path | str", label_file_paths: list) -> "str | None":
+    """
+    Check (iii) of `check_override_dataset`: why the dataset cannot be shown to be tokenized from the label files as
+    they are now (None if it can). It must record its silver files (`silver_file_md5s`: file name -> md5) in
+    corpus_eval_provenance.json (tokenize_corpus_eval_data.lsf) or ablation_provenance.json (tokenize_dataset.py), and
+    they must be the label files (same names, same md5s).
+    """
+    dataset_path = Path(dataset_path)
+    recorded, record_name = None, None
+    for file_name in [CORPUS_EVAL_PROVENANCE_FILE_NAME, PROVENANCE_FILE_NAME]:
+        file_path = dataset_path / file_name
+        if file_path.exists():
+            recorded = json.loads(file_path.read_text()).get("silver_file_md5s")
+            if recorded is not None:
+                record_name = file_name
+                break
+    if recorded is None:
+        return (f"Refusing to evaluate {dataset_path}: it records no input silver files (silver_file_md5s of "
+                f"{CORPUS_EVAL_PROVENANCE_FILE_NAME}, written by tokenize_corpus_eval_data.lsf, or of "
+                f"{PROVENANCE_FILE_NAME}, written by tokenize_dataset.py), so nothing shows that it was tokenized from "
+                f"the label files.")
+    current = file_md5s_by_name(label_file_paths, LABEL_FILE_MD5_CACHE)
+    if recorded == current:
+        return None
+    changed = sorted(name for name in set(recorded) & set(current) if recorded[name] != current[name])
+    return (f"The evaluation data {dataset_path} were tokenized from other silver files than the label files as they "
+            f"are now ({record_name}: changed since {changed or 'none'}, only in the dataset "
+            f"{sorted(set(recorded) - set(current)) or 'none'}, only in the label files "
+            f"{sorted(set(current) - set(recorded)) or 'none'}), e.g. because the silver files were made again: remove "
+            f"the dataset and tokenize it again from the current files (FARM_corpus_eval.md, section 1, for the corpus "
+            f"campaign).")
 
 
 def main(args):
@@ -999,9 +1068,10 @@ if __name__ == '__main__':
                         type=str,
                         default=None,
                         help='Tokenized dataset to embed instead of the one that follows from the run\'s training data '
-                             'and --eval_gene_set (e.g. labelled held-out data tokenized like the training data); '
-                             'checked against the run (TERRA record and/or ablation_provenance.json) and refused if '
-                             'no check applies.')
+                             'and --eval_gene_set (e.g. labelled held-out data tokenized like the training data from '
+                             'the label files); checked against the run (TERRA record and/or ablation_provenance.json) '
+                             'and refused if no check applies or if the silver files it records are not the label '
+                             'files.')
     parser.add_argument('--allow_keep_metatoken',
                         action='store_true',
                         help='With --eval_dataset_path: allow keeping the metatoken (mode keep), which also needs the '

@@ -1,8 +1,15 @@
 """
 This script checks the held-out evaluation data of the corpus ablation campaign in the corpus layout (one tokenized
 dataset that all corpus rows of the manifest read with their configs unchanged; `tokenize_corpus_eval_data.lsf` runs it
-before and after tokenizing it with `analysis/tokenization/create_tokenized_dataset.py`). It exits with 1 if a check
-fails; the coverage reports never fail.
+before and after tokenizing it with `analysis/tokenization/create_tokenized_dataset.py`), and records what the dataset
+was made from. It exits with 1 if a check fails; the coverage reports never fail.
+
+The record of the input files (corpus_ablation_utils.CORPUS_EVAL_PROVENANCE_FILE_NAME, corpus_eval_provenance.json:
+TERRA's record holds only settings, so it is the same for any input files tokenized with them): with
+`--save_input_md5s FILE` (before the tokenization) the md5 of every label file is written to FILE; with
+`--write_provenance FILE` (after it) the label files must still have these md5s, and the record is written into the
+dataset as its last file (the md5 of each silver file by file name, of the tokenizer config, token dictionary and factor
+file, and the TERRA code version). tokenize_corpus_eval_data.lsf counts a dataset as complete only with it.
 
 Before tokenization (`--config_only`; also part of the full check when `--tokenizer_config_file_path` is given):
 - config: the tokenizer config of the evaluation data equals a corpus tokenizer config (`--reference_config_file_path`,
@@ -13,8 +20,10 @@ Before tokenization (`--config_only`; also part of the full check when `--tokeni
 - every vocabulary gene of the label files has a finite `tie_break_mean` in the corpus factor file (otherwise TERRA's
   tokenizer stops on it);
 - (d) gene coverage report: the genes of the label files, how many are in the token dictionary, how many of these were
-  never detected in the corpus training cells (`n_nonzero_cells` 0 in the corpus factor file: their token embeddings
-  are untrained) and their share of the detected genes of the held-out cells; with `--minicorpus_plan_file_path` and
+  never detected in the training split of the corpus (`n_nonzero_cells` 0 in the corpus factor file: their token
+  embeddings are untrained in every run) and their share of the detected genes of the held-out cells. A lower bound for
+  the 0.1 % campaign: its runs trained only on the subset's cells and read only the top-ranked genes of each segment,
+  so genes detected elsewhere in the training split can be untrained too; with `--minicorpus_plan_file_path` and
   `--minicorpus_norm_factor_file_path`, also the genes without a finite positive value in the factor columns the
   mini-corpus tokenizations read (for the later mini-corpus tokenization of the held-out data, rows 68-139).
 After tokenization:
@@ -28,17 +37,22 @@ After tokenization:
   manifest (training_complete), at least the first; the run's data config pointed at the dataset, with its packaged
   norm_factors.csv;
 - (c) the dataset's rows are exactly the cells of the label files (same number, same cell ids, no duplicates);
-- (d) as above.
+- (d) as above;
+- (e) the dataset has its record of the input files, and the silver files it records are the label files as they are
+  now (same file names and md5s); otherwise it was tokenized from other silver files (e.g. before prepare_lung_data.py
+  was rerun) and must be removed and tokenized again.
 The full check first removes `corpus_eval_check.json` from the dataset folder and writes it again only if every check
-passed, with the md5 of the record it checked (corpus_ablation_utils.CORPUS_EVAL_CHECK_FILE_NAME): the submit script
-and the evaluation job evaluate corpus rows only on data that passed since they were tokenized
-(corpus_ablation_utils.eval_dataset_problem).
+passed (corpus_ablation_utils.CORPUS_EVAL_CHECK_FILE_NAME), with the md5 of the TERRA record and of the input record it
+checked, the md5 of the label files and their size and modification time (`label_files_identity`): the submit script
+and the evaluation job evaluate corpus rows only on data that passed since they were tokenized, for the current label
+files unchanged since (corpus_ablation_utils.eval_dataset_problem).
 
 Usage:
 ```bash
 python check_corpus_eval_dataset.py --eval_dataset_path ... --corpus_dataset_path ... --label_file_paths ... \
     --token_dictionary_file_path ... --norm_factor_file_path ... (--artifact_folder_path ... | --run_folder_path ...) \
-    [--tokenizer_config_file_path ... --reference_config_file_path ...] [--config_only] \
+    [--tokenizer_config_file_path ... --reference_config_file_path ...] \
+    [--config_only | --save_input_md5s FILE | --write_provenance FILE] \
     [--minicorpus_plan_file_path ... --minicorpus_norm_factor_file_path ...]
 ```
 """
@@ -58,7 +72,9 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from corpus_ablation_utils import CORPUS_EVAL_CHECK_FILE_NAME, TOKENIZER_RECORD_FILE_NAME, tokenizer_config_dataset_path
+from ablation_utils import file_md5, file_md5s_by_name
+from corpus_ablation_utils import (CORPUS_EVAL_CHECK_FILE_NAME, CORPUS_EVAL_PROVENANCE_FILE_NAME,
+                                   TOKENIZER_RECORD_FILE_NAME, label_files_identity, tokenizer_config_dataset_path)
 
 # Record keys that may differ from the corpus record: the TERRA version string (the corpus parts may come from another
 # commit with the same tokenizer; concatenate_datasets.py does not compare it either) and file paths (their contents are
@@ -178,16 +194,18 @@ def tie_break_problems(genes: pd.DataFrame) -> list:
 
 
 def coverage_report(genes: pd.DataFrame, n_files: int):
-    """(d): genes, vocabulary, genes never detected in the corpus training cells (untrained token embeddings)."""
+    """(d): genes, vocabulary, genes never detected in the training split of the corpus (untrained token embeddings; a
+    lower bound for the subset campaign)."""
     vocabulary = genes[genes["in_vocabulary"]]
     untrained = vocabulary[~(vocabulary["n_nonzero_cells"].fillna(0) > 0)]
     detected = vocabulary["n_detected"].sum()
     share = untrained["n_detected"].sum() / detected if detected else float("nan")
     print(f"REPORT gene coverage: {len(genes)} genes in the {n_files} label files; {len(vocabulary)} in the token "
           f"dictionary (tokenized), {len(genes) - len(vocabulary)} not (dropped by the tokenizer); "
-          f"{len(untrained)} of the tokenized genes were never detected in the corpus training cells (n_nonzero_cells "
-          f"0 or no factor row: untrained token embeddings), {share:.2%} of the detected (cell, gene) entries of the "
-          f"tokenized genes in the held-out cells.", flush=True)
+          f"{len(untrained)} of the tokenized genes were never detected in the training split of the corpus "
+          f"(n_nonzero_cells 0 or no factor row: untrained token embeddings in every run; a lower bound for the 0.1 % "
+          f"campaign, whose runs trained only on the subset's cells and their top-ranked genes), {share:.2%} of the "
+          f"detected (cell, gene) entries of the tokenized genes in the held-out cells.", flush=True)
     for gene_id, gene in untrained.iterrows():
         print(f"  untrained: {gene['symbol']} ({gene_id}): detected in {int(gene['n_detected'])} held-out cells",
               flush=True)
@@ -210,9 +228,10 @@ def minicorpus_factor_report(genes: pd.DataFrame, plan_file_path: Path, norm_fac
     for gene_id in without_row:
         print(f"  no factor row: {genes.loc[gene_id, 'symbol']} ({gene_id})", flush=True)
     for column, gene_ids in invalid.items():
-        print(f"  {column}: " + ", ".join(f"{genes.loc[gene_id, 'symbol']} ({gene_id}"
-                                          f"{', detected in held-out cells' if gene_id in detected else ''})"
-                                          for gene_id in gene_ids), flush=True)
+        print(f"  no finite positive {column}: "
+              + ", ".join(f"{genes.loc[gene_id, 'symbol']} ({gene_id}"
+                          f"{', detected in held-out cells' if gene_id in detected else ''})" for gene_id in gene_ids),
+              flush=True)
 
 
 def record_problems(eval_record: dict, corpus_record: dict, norm_factor_file_path: Path,
@@ -288,20 +307,89 @@ def cell_problems(eval_dataset_path: Path, files: list) -> tuple[list, int]:
     return problems, len(dataset_ids)
 
 
+def write_json(file_path: Path, values: dict):
+    """`values` as JSON, written atomically (temporary file in the same folder, then renamed)."""
+    temporary_file_path = file_path.with_name(f".{file_path.name}.tmp")
+    temporary_file_path.write_text(json.dumps(values, indent=1))
+    temporary_file_path.replace(file_path)
+
+
+def save_input_md5s(label_file_paths: list, output_file_path: Path):
+    """--save_input_md5s, before the tokenization: the md5 of every label file (the silver files the tokenizer reads,
+    by file name)."""
+    md5s = file_md5s_by_name(label_file_paths)
+    output_file_path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(output_file_path, md5s)
+    print(f"Saved the md5 of the {len(md5s)} label files (the tokenizer's input files) to {output_file_path}.",
+          flush=True)
+
+
+def write_provenance(eval_dataset_path: Path, saved_md5s_file_path: Path, label_file_paths: list,
+                     tokenizer_config_file_path: Path, token_dictionary_file_path: Path,
+                     norm_factor_file_path: Path) -> bool:
+    """
+    --write_provenance, after the tokenization: if the dataset is complete (TERRA's record) and the label files still
+    have the md5s saved before it, CORPUS_EVAL_PROVENANCE_FILE_NAME (what the dataset was made from) is written into the
+    dataset as its last file. Returns whether it was written.
+    """
+    from ablation_utils import get_code_version
+
+    saved = json.loads(saved_md5s_file_path.read_text())
+    current = file_md5s_by_name(label_file_paths)
+    if not (eval_dataset_path / TOKENIZER_RECORD_FILE_NAME).is_file():
+        print(f"FAIL input record: {eval_dataset_path} has no {TOKENIZER_RECORD_FILE_NAME} (the tokenization did not "
+              f"finish); remove it and resubmit.", flush=True)
+        return False
+    if saved != current:
+        print(f"FAIL input record: the label files changed during the tokenization (md5 before {saved}, now "
+              f"{current}); remove {eval_dataset_path} and resubmit once they are final.", flush=True)
+        return False
+    provenance = {"silver_file_md5s": current,
+                  "tokenizer_config_md5": file_md5(tokenizer_config_file_path),
+                  "code_version": get_code_version(),
+                  "token_dictionary_md5": file_md5(token_dictionary_file_path),
+                  "norm_factor_md5": file_md5(norm_factor_file_path)}
+    write_json(eval_dataset_path / CORPUS_EVAL_PROVENANCE_FILE_NAME, provenance)
+    print(f"Recorded the input files of {eval_dataset_path} ({len(current)} silver files, code "
+          f"{provenance['code_version']}) in {CORPUS_EVAL_PROVENANCE_FILE_NAME}.", flush=True)
+    return True
+
+
+def input_problems(eval_dataset_path: Path, label_md5s: dict) -> list:
+    """(e): the dataset's record of its input files must exist and record exactly the label files (names, md5s)."""
+    provenance_file_path = eval_dataset_path / CORPUS_EVAL_PROVENANCE_FILE_NAME
+    if not provenance_file_path.is_file():
+        return [f"{eval_dataset_path} has no {CORPUS_EVAL_PROVENANCE_FILE_NAME} (tokenize_corpus_eval_data.lsf writes "
+                f"it last): not tokenized completely by it; remove the dataset and resubmit (FARM_corpus_eval.md, "
+                f"section 1)"]
+    recorded = json.loads(provenance_file_path.read_text()).get("silver_file_md5s") or {}
+    if recorded == label_md5s:
+        return []
+    changed = sorted(name for name in set(recorded) & set(label_md5s) if recorded[name] != label_md5s[name])
+    return [f"the dataset was tokenized from other silver files than the label files as they are now (changed since: "
+            f"{changed or 'none'}; only in the dataset: {sorted(set(recorded) - set(label_md5s)) or 'none'}; only in "
+            f"the label files: {sorted(set(label_md5s) - set(recorded)) or 'none'}), e.g. after prepare_lung_data.py "
+            f"was rerun: remove the dataset and resubmit (FARM_corpus_eval.md, section 1)"]
+
+
 def write_check_file(eval_dataset_path: Path, corpus_record_file_path: Path, files: list, n_rows: int,
-                     run_folder_paths: list):
-    """CORPUS_EVAL_CHECK_FILE_NAME in the dataset folder: what passed the checks (the md5 of the record it checked)."""
+                     run_folder_paths: list, label_md5s: dict):
+    """CORPUS_EVAL_CHECK_FILE_NAME in the dataset folder: what passed the checks (the md5 of the TERRA record and of the
+    input record it checked, the label files' md5s and their size and modification time)."""
+    label_file_paths = [file["file"] for file in files]
     check = {"record_md5": hashlib.md5((eval_dataset_path / TOKENIZER_RECORD_FILE_NAME).read_bytes()).hexdigest(),
+             "provenance_md5": hashlib.md5((eval_dataset_path / CORPUS_EVAL_PROVENANCE_FILE_NAME).read_bytes())
+             .hexdigest(),
              "corpus_record": str(corpus_record_file_path),
              "corpus_record_md5": hashlib.md5(corpus_record_file_path.read_bytes()).hexdigest(),
-             "label_file_paths": [file["file"] for file in files],
+             "label_file_paths": label_file_paths,
+             "silver_file_md5s": label_md5s,
+             "label_files": label_files_identity(label_file_paths),
              "n_rows": n_rows,
              "runs_checked": [str(path) for path in run_folder_paths],
              "checked_at": datetime.datetime.now().isoformat(timespec="seconds")}
     check_file_path = eval_dataset_path / CORPUS_EVAL_CHECK_FILE_NAME
-    temporary_file_path = eval_dataset_path / f".{CORPUS_EVAL_CHECK_FILE_NAME}.tmp"
-    temporary_file_path.write_text(json.dumps(check, indent=1))
-    temporary_file_path.replace(check_file_path)
+    write_json(check_file_path, check)
     print(f"Wrote {check_file_path}.", flush=True)
 
 
@@ -309,6 +397,15 @@ def main(args):
     eval_dataset_path = Path(args.eval_dataset_path)
     norm_factor_file_path = Path(args.norm_factor_file_path)
     token_dictionary_file_path = Path(args.token_dictionary_file_path)
+    if args.save_input_md5s:
+        save_input_md5s(args.label_file_paths, Path(args.save_input_md5s))
+        return
+    if args.write_provenance:
+        if not write_provenance(eval_dataset_path, Path(args.write_provenance), args.label_file_paths,
+                                Path(args.tokenizer_config_file_path), token_dictionary_file_path,
+                                norm_factor_file_path):
+            sys.exit(1)
+        return
     checks = Checks()
     if not args.config_only and eval_dataset_path.is_dir():
         # Removed first, so that only data that pass this check keep it
@@ -366,11 +463,15 @@ def main(args):
             problems, n_rows = [f"{eval_dataset_path} is not a saved dataset (no dataset_info.json)"], 0
         checks.result("(c) cells", problems,
                       f"{n_rows} rows, exactly the cells of the {len(files)} label files")
+        label_md5s = file_md5s_by_name(args.label_file_paths)
+        checks.result("(e) input files", input_problems(eval_dataset_path, label_md5s),
+                      f"{CORPUS_EVAL_PROVENANCE_FILE_NAME} records the {len(label_md5s)} label files as they are now "
+                      f"(md5)")
     if checks.failed:
         print("FAIL: the evaluation data do not pass the checks above.", flush=True)
         sys.exit(1)
     if not args.config_only:
-        write_check_file(eval_dataset_path, corpus_record_file_path, files, n_rows, run_folder_paths)
+        write_check_file(eval_dataset_path, corpus_record_file_path, files, n_rows, run_folder_paths, label_md5s)
     print(f"PASS: {'configuration and factors' if args.config_only else eval_dataset_path} checked.", flush=True)
 
 
@@ -393,8 +494,15 @@ if __name__ == '__main__':
                         help='Tokenizer config of the evaluation data (checked against --reference_config_file_path).')
     parser.add_argument('--reference_config_file_path', type=str, default=None,
                         help='A tokenizer config of the corpus, e.g. cell-graph-tokenizer_xhl1020-1-16b_1p.yaml.')
-    parser.add_argument('--config_only', action='store_true',
-                        help='Before tokenization: only the config, the tie-break factors and the coverage reports.')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--config_only', action='store_true',
+                      help='Before tokenization: only the config, the tie-break factors and the coverage reports.')
+    mode.add_argument('--save_input_md5s', type=str, default=None,
+                      help='Before tokenization: only write the md5 of every label file to this JSON file.')
+    mode.add_argument('--write_provenance', type=str, default=None,
+                      help='After tokenization: only write the record of the input files into the dataset, if the '
+                           'label files still have the md5s of this JSON file (--save_input_md5s); needs '
+                           '--tokenizer_config_file_path.')
     parser.add_argument('--minicorpus_plan_file_path', type=str, default=None,
                         help='Optional report: the mini-corpus plan (factor columns of its tokenizations).')
     parser.add_argument('--minicorpus_norm_factor_file_path', type=str, default=None,
@@ -404,6 +512,8 @@ if __name__ == '__main__':
         parser.error('--tokenizer_config_file_path and --reference_config_file_path go together.')
     if args.config_only and not args.tokenizer_config_file_path:
         parser.error('--config_only needs --tokenizer_config_file_path and --reference_config_file_path.')
+    if args.write_provenance and not args.tokenizer_config_file_path:
+        parser.error('--write_provenance needs --tokenizer_config_file_path (its md5 is recorded).')
     if bool(args.minicorpus_plan_file_path) != bool(args.minicorpus_norm_factor_file_path):
         parser.error('--minicorpus_plan_file_path and --minicorpus_norm_factor_file_path go together.')
 

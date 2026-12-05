@@ -2,10 +2,14 @@
 This script summarizes the evaluation of the corpus ablation campaign on labelled held-out data
 (`evaluate_corpus_ablation_array.lsf`: `evaluate_ablation_run.py --eval_dataset_path`, outputs in
 `<EVAL_ARTIFACT_FOLDER_PATH>/<variant>/<run id>/`) for every row of the campaign's manifest, on a partial campaign as
-well: every row that is not trained, not evaluated, evaluated on other data than its current evaluation data
-(`corpus_ablation_utils.eval_dataset_path`, the rule of the jobs: another path, or the same path tokenized again since,
-i.e. the md5 of its ablation_provenance.json or TERRA record is not the one evaluation_complete records) or whose
-outputs are incomplete is listed (all of them) and left out of the tables.
+well: every row that is not trained, not evaluated, evaluated on other data or whose outputs are incomplete is listed
+(all of them) and left out of the tables. "Evaluated on other data" compares what evaluation_complete records with the
+current inputs: the evaluation data (`corpus_ablation_utils.eval_dataset_path`, the rule of the jobs: another path, or
+the same path tokenized again since from other silver files, i.e. the md5 of its input record
+(corpus_eval_provenance.json, else ablation_provenance.json, else TERRA's record:
+corpus_ablation_utils.EVAL_DATA_PROVENANCE_FILE_NAMES) is not the recorded one; for corpus rows also another number of
+rows than the dataset's corpus_eval_check.json), the label files (`--label_file_paths`: paths, and contents by md5) and
+the unassigned labels (`--unassigned_label`).
 
 Read per evaluated run and metatoken mode (file prefix `<eval name>_` for drop, `<eval name>_keep_metatoken_` for keep;
 the modes `evaluation_complete` records, of `--metatoken_modes`):
@@ -33,12 +37,15 @@ Writes to `<EVAL_ARTIFACT_FOLDER_PATH>/results/`:
   and the base (with its setting in the category; mini-corpus variants marked): the replicates as points (colored by
   replicate, i.e. seed), their mean as a line and the base mean as a dashed line, for NMI, ARI and AMI (mean over the
   resolutions; per label key) and iLISI_relative and ASW (if computed). The base is in every figure, not in one of its
-  own.
+  own; while no base run of a mode is included (e.g. not evaluated yet), its figures have no base (with a warning).
+The corpus base reads shifted-log values of the corpus, so its label in the tables ends in "Shifted Log (corpus)"
+instead of the plan's "No Norm" (CORPUS_BASE_NORMALIZATION_LABEL).
 
 Usage (`source` the evaluation env file first; FARM_corpus_eval.md):
 ```bash
 python summarize_corpus_evaluation.py --artifact_folder_path "$ARTIFACT_FOLDER_PATH" \
     --eval_artifact_folder_path "$EVAL_ARTIFACT_FOLDER_PATH" --eval_name "$EVAL_NAME" --label_keys $LABEL_KEYS \
+    --label_file_paths $LABEL_FILE_PATHS --unassigned_label "$UNASSIGNED_LABEL" \
     --plan_file_path "$PLAN_FILE_PATH" --data_directory_path "$DATA_DIRECTORY_PATH" \
     --eval_corpus_dataset_path "$EVAL_CORPUS_DATASET_PATH" [--metatoken_modes $METATOKEN_MODES]
 ```
@@ -49,13 +56,15 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from ablation_utils import CATEGORY_ORDER, PROVENANCE_FILE_NAME
-from corpus_ablation_utils import TOKENIZER_RECORD_FILE_NAME, eval_dataset_paths
+from ablation_utils import (CATEGORY_ORDER, file_md5s_by_name, format_file_md5s, format_unassigned_labels,
+                            parse_unassigned_labels)
+from corpus_ablation_utils import CORPUS_EVAL_CHECK_FILE_NAME, eval_data_provenance_file_path, eval_dataset_paths
 
 RESOLUTIONS = [round(step * 0.1, 1) for step in range(6, 15)]  # evaluate_ablation_run.RESOLUTIONS
 NICHE_METRICS = ["NMI", "ARI", "AMI"]
@@ -74,6 +83,8 @@ BASE_LABELS = {"tokenizer": "Cell Graph (Combined)", "sequence_length": "64", "e
                "normalization_unnormalized_ranks": "Shifted Log (corpus)", "normalization_full": "Shifted Log (corpus)",
                "normalization_unnormalized_counts": "Shifted Log (corpus)",
                "architecture": "768 Dim, 3 Enc., 1 Pred. Layer"}
+# The value normalization of the corpus base in the tables: its plan label ends in the plan base's "No Norm"
+CORPUS_BASE_NORMALIZATION_LABEL = "Shifted Log (corpus)"
 # Figure panels: (metric, which values are better) per panel; the niche scores once per label key
 FIGURE_INTEGRATION_METRICS = [("iLISI_relative", "higher: mixed like random at 1"), ("ASW", "closer to 0: mixed")]
 # Replicate colors (categorical slots 1-3 of the reference palette, validated for all pairs), ink and reference line
@@ -91,12 +102,54 @@ def read_marker(marker_file_path: Path) -> dict:
 
 def eval_data_md5(dataset_path: Path) -> str | None:
     """The md5 that evaluation_complete records for --eval_dataset_path data (evaluate_ablation_run.get_marker_inputs:
-    of ablation_provenance.json, else of TERRA's record); None if the dataset has neither now."""
-    for file_name in [PROVENANCE_FILE_NAME, TOKENIZER_RECORD_FILE_NAME]:
-        file_path = Path(dataset_path) / file_name
-        if file_path.exists():
-            return hashlib.md5(file_path.read_bytes()).hexdigest()
-    return None
+    of the first of EVAL_DATA_PROVENANCE_FILE_NAMES that exists); None if the dataset has none of them now."""
+    file_path = eval_data_provenance_file_path(dataset_path)
+    return hashlib.md5(file_path.read_bytes()).hexdigest() if file_path is not None else None
+
+
+def checked_rows(dataset_path: Path) -> str | None:
+    """The number of rows that corpus_eval_check.json of corpus-layout data records (None without it)."""
+    try:
+        return str(json.loads((Path(dataset_path) / CORPUS_EVAL_CHECK_FILE_NAME).read_text())["n_rows"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def table_label(row: dict) -> str:
+    """The label of a manifest row in the tables: the corpus base reads shifted-log values of the corpus, unlike the
+    plan's raw-count base ("No Norm")."""
+    if row["variant"] != "base" or row["source"] != "corpus":
+        return row["label"]
+    parts = row["label"].split(" | ")
+    if parts[-1] == "No Norm":
+        return " | ".join(parts[:-1] + [CORPUS_BASE_NORMALIZATION_LABEL])
+    return f"{row['label']} ({CORPUS_BASE_NORMALIZATION_LABEL})"
+
+
+def other_data_detail(marker: dict, expected_path: Path, current_md5: str | None, current_inputs: dict,
+                      n_checked_rows: str | None) -> str:
+    """Why an evaluation was made on other data than the row's current evaluation data, label files or unassigned
+    labels (empty if it was not)."""
+    if Path(marker.get("eval_data_path", "")) != expected_path:
+        return f"evaluation_complete records {marker.get('eval_data_path', '<none>')}, now {expected_path}"
+    if current_md5 is not None and marker.get("eval_data_provenance_md5") != current_md5:
+        return (f"{expected_path} was tokenized again since the evaluation (md5 of its input record {current_md5}, "
+                f"evaluation_complete {marker.get('eval_data_provenance_md5', '<none>')})")
+    if n_checked_rows is not None and marker.get("eval_data_cells") != n_checked_rows:
+        return (f"evaluation_complete records {marker.get('eval_data_cells', '<none>')} cells, the checked "
+                f"{expected_path} has {n_checked_rows} rows")
+    for key, text in [("label_file_paths", "label files"), ("unassigned_labels", "unassigned labels")]:
+        if marker.get(key) != current_inputs[key]:
+            return (f"other {text}: evaluation_complete records {marker.get(key, '<none>')!r}, now "
+                    f"{current_inputs[key]!r}")
+    if marker.get("label_file_md5s") != current_inputs["label_file_md5s"]:
+        if "label_file_md5s" not in marker:
+            return "evaluation_complete records no label_file_md5s (the label file contents are unknown)"
+        recorded = dict(item.split("=", 1) for item in marker["label_file_md5s"].split() if "=" in item)
+        current = dict(item.split("=", 1) for item in current_inputs["label_file_md5s"].split())
+        changed = sorted(name for name in set(recorded) | set(current) if recorded.get(name) != current.get(name))
+        return f"the label files changed since the evaluation (md5 differs: {', '.join(changed)})"
+    return ""
 
 
 def collect(args) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -110,24 +163,26 @@ def collect(args) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFram
                                         args.eval_corpus_dataset_path)
     metric_frames, run_records, statuses, data_missing = [], [], [], []
     current_md5s = {path: eval_data_md5(path) for path in set(expected_paths.values())}
+    n_checked_rows = {path: checked_rows(path) for path in set(expected_paths.values())}
+    # The current label files and unassigned labels, as evaluation_complete records them (evaluate_ablation_run.py)
+    current_inputs = {"label_file_paths": " ".join(args.label_file_paths),
+                      "unassigned_labels": format_unassigned_labels(parse_unassigned_labels(args.unassigned_label,
+                                                                                            args.label_keys)),
+                      "label_file_md5s": format_file_md5s(file_md5s_by_name(args.label_file_paths))}
     for row in rows:
         index = int(row["index"])
         eval_folder_path = Path(args.eval_artifact_folder_path) / row["variant"] / row["run_id"]
         marker = read_marker(eval_folder_path / "evaluation_complete")
         status, detail = "evaluated", ""
-        current_md5 = current_md5s[expected_paths[index]]
+        expected_path = expected_paths[index]
+        current_md5 = current_md5s[expected_path]
         if not (Path(row["run_folder_path"]) / "training_complete").exists():
             status = "not trained"
         elif not marker:
             status, detail = "not evaluated", "no evaluation_complete (not submitted, queued, running or failed)"
-        elif Path(marker.get("eval_data_path", "")) != expected_paths[index]:
-            status = "evaluated on other data"
-            detail = (f"evaluation_complete records {marker.get('eval_data_path', '<none>')}, now "
-                      f"{expected_paths[index]}")
-        elif current_md5 is not None and marker.get("eval_data_provenance_md5") != current_md5:
-            status = "evaluated on other data"
-            detail = (f"{expected_paths[index]} was tokenized again since the evaluation (md5 of its record "
-                      f"{current_md5}, evaluation_complete {marker.get('eval_data_provenance_md5', '<none>')})")
+        elif (other := other_data_detail(marker, expected_path, current_md5, current_inputs,
+                                         n_checked_rows[expected_path] if row["source"] == "corpus" else None)):
+            status, detail = "evaluated on other data", other
         else:
             if current_md5 is None:
                 data_missing.append((index, row["run_id"], str(expected_paths[index])))
@@ -147,7 +202,7 @@ def collect(args) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFram
                 if absent_keys:
                     missing.append(f"{mode}: no metrics for label keys {absent_keys}")
                 metrics_df = metrics_df[metrics_df["region_key"].isin(args.label_keys)].copy()
-                run_values = {key: row[key] for key in RUN_COLUMNS}
+                run_values = {key: row[key] for key in RUN_COLUMNS} | {"label": table_label(row)}
                 for key, value in run_values.items():
                     metrics_df[key] = value
                 metrics_df["metatoken_mode"] = mode
@@ -165,8 +220,9 @@ def collect(args) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFram
                 run_records.append(record)
             if missing:
                 status, detail = "incomplete outputs", "; ".join(missing)
-        statuses.append({**{key: row[key] for key in RUN_COLUMNS}, "status": status, "detail": detail,
-                         "eval_folder_path": str(eval_folder_path), "eval_data_path": str(expected_paths[index])})
+        statuses.append({**{key: row[key] for key in RUN_COLUMNS}, "label": table_label(row), "status": status,
+                         "detail": detail, "eval_folder_path": str(eval_folder_path),
+                         "eval_data_path": str(expected_path)})
     status_df = pd.DataFrame(statuses)
     if data_missing:
         print(f"WARNING: the evaluation data of {len(data_missing)} evaluated runs do not exist now, so it cannot be "
@@ -310,7 +366,9 @@ def plot_category(points: pd.DataFrame, category: str, mode: str, panels: list, 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    variants = list(dict.fromkeys(["base"] + [variant for variant in points["variant"] if variant != "base"]))
+    # The base first if it has an included run in this mode (write_figures warns if not)
+    variants = sorted(dict.fromkeys(points["variant"]), key=lambda variant: variant != "base")
+    has_base = "base" in variants
     labels = {variant: tick_label(variant, *points.loc[points["variant"] == variant, ["label", "source"]].iloc[0],
                                   category) for variant in variants}
     width = max(2.4, 0.42 * len(variants) + 0.9)
@@ -350,8 +408,10 @@ def plot_category(points: pd.DataFrame, category: str, mode: str, panels: list, 
                           color=REPLICATE_COLORS[replicate - 1] if replicate - 1 < len(REPLICATE_COLORS)
                           else OTHER_REPLICATE_COLOR, label=f"replicate {replicate} (seed {1000 * replicate})")
                for replicate in replicates]
-    handles += [plt.Line2D([], [], color=INK, linewidth=2, label="mean of the replicates"),
-                plt.Line2D([], [], color=REFERENCE_COLOR, linewidth=1, linestyle=(0, (4, 3)), label="base mean")]
+    handles.append(plt.Line2D([], [], color=INK, linewidth=2, label="mean of the replicates"))
+    if has_base:
+        handles.append(plt.Line2D([], [], color=REFERENCE_COLOR, linewidth=1, linestyle=(0, (4, 3)),
+                                  label="base mean"))
     fig.legend(handles=handles, loc="lower center", ncol=len(handles), frameon=False, fontsize=8,
                bbox_to_anchor=(0.5, -0.02))
     mode_text = "metatoken removed at inference" if mode == "drop" else "metatoken kept at inference"
@@ -386,6 +446,8 @@ def write_figures(table: pd.DataFrame, run_df: pd.DataFrame, args, figures_folde
     for mode in sorted(points["metatoken_mode"].unique()):
         mode_points = points[points["metatoken_mode"] == mode]
         base_points = mode_points[mode_points["variant"] == "base"]
+        if base_points.empty:
+            print(f"WARNING: no base run is evaluated in {mode} mode (all left out); its figures have no base.")
         for category in CATEGORY_ORDER:
             if category == "base":
                 continue
@@ -393,7 +455,8 @@ def write_figures(table: pd.DataFrame, run_df: pd.DataFrame, args, figures_folde
             if category_points.empty:
                 continue
             figure_path = figures_folder_path / f"ablation_{category}_{mode}"
-            plot_category(pd.concat([base_points, category_points]), category, mode, panels, args, figure_path)
+            plot_category(pd.concat([frame for frame in [base_points, category_points] if not frame.empty]),
+                          category, mode, panels, args, figure_path)
             written.append(figure_path.with_suffix(".png"))
     return written
 
@@ -436,6 +499,12 @@ if __name__ == '__main__':
     parser.add_argument('--eval_name', type=str, required=True,
                         help='Dataset name of the evaluation data, the prefix of the output files (EVAL_NAME).')
     parser.add_argument('--label_keys', type=str, nargs='+', required=True, help='Label keys (LABEL_KEYS).')
+    parser.add_argument('--label_file_paths', type=str, nargs='+', required=True,
+                        help='The current label files (LABEL_FILE_PATHS): runs evaluated with other label files or '
+                             'other contents of them are left out.')
+    parser.add_argument('--unassigned_label', type=str, required=True,
+                        help='The current unassigned label(s) (UNASSIGNED_LABEL): runs evaluated with others are left '
+                             'out.')
     parser.add_argument('--plan_file_path', type=str, required=True, help='The campaign\'s plan (PLAN_FILE_PATH).')
     parser.add_argument('--data_directory_path', type=str, required=True, help='DATA_DIRECTORY_PATH.')
     parser.add_argument('--eval_corpus_dataset_path', type=str, required=True,

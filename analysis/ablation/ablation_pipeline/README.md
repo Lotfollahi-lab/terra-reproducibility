@@ -40,7 +40,7 @@ dataset-specific defaults. Two datasets are defined:
 | `write_minicorpus_index_splits.py`, `check_minicorpus.py`, `minicorpus_splits.lsf` | Mini-corpus: the index-cell split of each tokenized dataset; its shifted_log rows checked against the corpus. |
 | `test_minicorpus.py`, `FARM_minicorpus.md` | Mini-corpus: end-to-end test on synthetic data with the pinned TERRA; the farm steps. |
 | `datasets/corpus_eval_xhl_gse250346_1p.env`, `../../../config/cell-graph-tokenizer/cell-graph-tokenizer_xhl_gse250346_1p.yaml` | Corpus campaign, evaluation on held-out data ([Evaluation](#evaluation-on-held-out-lung-data)): the lung data, labels, metatoken mode, evaluation folder and job settings; the lung tokenizer config in the corpus layout. |
-| `tokenize_corpus_eval_data.lsf`, `check_corpus_eval_dataset.py` | Evaluation: the lung data tokenized once in the corpus layout (farm22, `create_tokenized_dataset.py` with the pinned TERRA) and checked against the corpus record, the trained corpus runs and the label files (`corpus_eval_check.json` when all pass), with a gene coverage report. |
+| `tokenize_corpus_eval_data.lsf`, `check_corpus_eval_dataset.py` | Evaluation: the lung data tokenized once in the corpus layout (farm22, `create_tokenized_dataset.py` with the pinned TERRA), with the record of the silver files it was made from (`corpus_eval_provenance.json`), and checked against the corpus record, the trained corpus runs and the label files as they are now (`corpus_eval_check.json` when all pass), with a gene coverage report. |
 | `submit_corpus_evaluation_array.sh`, `evaluate_corpus_ablation_array.lsf` | Evaluation: one 1-GPU element per trained, not yet evaluated row whose evaluation data are ready (tokenized; for corpus rows also checked), on tiger's `inference` queue (`evaluate_ablation_run.py --eval_dataset_path`, drop mode). |
 | `summarize_corpus_evaluation.py` | Evaluation: per-run and per-variant tables (each resolution, resolution mean, best resolution; difference to base) and one figure per category; lists every row left out. |
 | `datasets/corpus_eval_xhl_gse250346_1p_minicorpus.env` | Evaluation, later: the lung data tokenized with the 22 mini-corpus tokenizations (`submit_tokenization.sh`) for rows 68-139. |
@@ -655,16 +655,25 @@ Leiden resolution grid, batch integration between the 9 sections, collapse stati
   `tokenize_corpus_eval_data.lsf`): the config is the corpus config but for name, description and
   `include_special_tokens`; every vocabulary gene has a finite `tie_break_mean`; the record equals the corpus record
   but for the TERRA version, file paths and `include_special_tokens` (factor file and token dictionary by sha256);
-  `reconcile_tokenizer_params` passes for every trained corpus run; the rows are exactly the cells of the label files.
-  It reports the lung genes outside the vocabulary and those never detected in the corpus training cells (their token
-  embeddings are untrained in every run). Only if all checks pass does it write `corpus_eval_check.json` into the
-  dataset, without which the corpus rows wait for their evaluation data.
+  `reconcile_tokenizer_params` passes for every trained corpus run; the rows are exactly the cells of the label files;
+  the silver files the dataset was made from are the label files as they are now. TERRA's record holds only settings
+  (the same for any input files tokenized with them), so the job hashes the silver files before tokenizing them and
+  writes `corpus_eval_provenance.json` (their md5s by file name, the config, token dictionary, factor file and code
+  version) last, if they are unchanged; a dataset without it is incomplete. The check reports the lung genes outside
+  the vocabulary and those never detected in the training split of the corpus (their token embeddings are untrained
+  in every run; a lower bound for the 0.1 % campaign, whose runs trained only on the subset and its top-ranked genes).
+  Only if all checks pass does it write `corpus_eval_check.json` into the dataset (with the md5s of the label files and
+  their size and modification time), without which, or if the label files changed since, the corpus rows wait for
+  their evaluation data.
 - **Guard of the evaluation** (`evaluate_ablation_run.py --eval_dataset_path`, docstring): before anything is
   evaluated, TERRA's `reconcile_tokenizer_params` on the run's data config pointed at the dataset, with its packaged
   factors (and the record's token dictionary), and, where both exist, the comparison of the dataset's
-  ablation_provenance.json with the run's training data's; refused if neither applies. A re-tokenization makes the
-  evaluation stale (evaluation_complete records the md5 of the dataset's record or provenance). Without the option,
-  the script works as before.
+  ablation_provenance.json with the run's training data's; refused if neither applies. The dataset must also record
+  the silver files it was tokenized from (`corpus_eval_provenance.json` or ablation_provenance.json), and they must be
+  the label files as they are now (md5): data made from older silver files are refused. evaluation_complete records
+  the md5 of that input record and of every label file, so evaluations made before the data were tokenized again from
+  other silver files, or before a label file changed, are stale (`RECHECK=1` evaluates them again; the summary leaves
+  them out as evaluated on other data). Without the option, the script works as before.
 - **Metatoken: removed (drop) only.** The lung files carry batch slots of the corpus training dataset 1020
   (spv_1020_batch0-8), whose embeddings were trained on unrelated sections: keep mode is refused on held-out data
   (unless the data have their own special token columns and `--allow_keep_metatoken` is given). Removing the metatoken

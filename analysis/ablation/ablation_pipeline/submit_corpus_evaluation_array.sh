@@ -4,12 +4,13 @@
 # is not evaluated yet (no evaluation_complete in <EVAL_ARTIFACT_FOLDER_PATH>/<variant>/<run id>), is not pending or
 # running in an evaluation array of the same campaign and data (elements <tag>_eval_<EVAL_NAME>[<row>] in bjobs), and
 # whose evaluation data are ready (corpus_ablation_utils.eval_dataset_path and eval_dataset_problem: for corpus rows
-# the corpus-layout dataset, tokenized and checked by tokenize_corpus_eval_data.lsf; for mini-corpus rows the row's
-# mini-corpus tokenization of the held-out data, complete once it has TERRA's record), at most MAX_CONCURRENT at a time,
-# one GPU each on QUEUE with group LSF_GROUP (EVAL_ENV_FILE). Refuses if the campaign's configs were generated from
-# another plan, base config or corpus config, or for another pinned code version, as submit_corpus_ablation_array.sh
-# does. Each element checks the evaluation first (evaluate_ablation_run.py --check_only) and stops at once if it is up
-# to date.
+# the corpus-layout dataset, tokenized and checked by tokenize_corpus_eval_data.lsf for the current label files,
+# unchanged since; for mini-corpus rows the row's mini-corpus tokenization of the held-out data, complete once it has
+# TERRA's record), at most MAX_CONCURRENT at a time, one GPU each on QUEUE with group LSF_GROUP (EVAL_ENV_FILE).
+# Refuses if the campaign's configs were generated from another plan, base config or corpus config, or for another
+# pinned code version, as submit_corpus_ablation_array.sh does. Each element checks the evaluation data against the run
+# and the label files (evaluate_ablation_run.py: the silver files the data record must be the label files as they are
+# now) and the evaluation first (--check_only), and stops at once if it is up to date.
 #
 # Usage: bash submit_corpus_evaluation_array.sh EVAL_ENV_FILE [ROWS]
 #   EVAL_ENV_FILE: e.g. datasets/corpus_eval_xhl_gse250346_1p.env (it sources the campaign's env file).
@@ -19,9 +20,11 @@
 # Options (environment, or the env file; the environment takes precedence): MAX_CONCURRENT, RUN_LIMIT (bsub -W),
 #   RESERVATION (bsub -U), GPU_MODEL (gmodel of the GPU request), EVAL_FP32 (1: embed in fp32), QUEUE, LSF_GROUP,
 #   EVAL_CORES, EVAL_MEMORY, EVAL_GPU_MEMORY; RECHECK=1 also submits evaluated rows (each element re-evaluates its run
-#   only if the evaluation is stale, e.g. after a change of the evaluation code or data); FORCE_EVAL=1 also submits
-#   evaluated rows and evaluates them again whatever evaluation_complete records; DRY_RUN=1 lists the rows with their
-#   state and prints the bsub command only.
+#   only if the evaluation is stale: changed evaluation code, TERRA version, checkpoint, embedding precision (e.g.
+#   EVAL_FP32=1), label files or their contents, or evaluation data tokenized again from other silver files);
+#   FORCE_EVAL=1 also submits evaluated rows and evaluates them again whatever evaluation_complete records; DRY_RUN=1
+#   lists the rows with their state and prints the bsub command only. EVAL_FP32=1 alone applies only to rows not
+#   evaluated yet.
 
 set -euo pipefail
 
@@ -130,7 +133,7 @@ if [ "${RECHECK:-0}" = "1" ] || [ "${FORCE_EVAL:-0}" = "1" ]; then
 fi
 INDICES=$(INCLUDE_EVALUATED="${INCLUDE_EVALUATED}" "${ENV_PATH}/bin/python" - "${MANIFEST_FILE_PATH}" "${ROWS}" \
     "${QUEUED_ROWS}" "${PLAN_FILE_PATH}" "${DATA_DIRECTORY_PATH}" "${EVAL_NAME}" "${EVAL_CORPUS_DATASET_PATH}" \
-    "${EVAL_ARTIFACT_FOLDER_PATH}" <<'PY'
+    "${EVAL_ARTIFACT_FOLDER_PATH}" "${LABEL_FILE_PATHS}" <<'PY'
 import csv
 import os
 import sys
@@ -139,7 +142,7 @@ from pathlib import Path
 from corpus_ablation_utils import eval_dataset_paths, eval_dataset_problem
 
 (manifest_file_path, rows_spec, queued_spec, plan_file_path, data_directory_path, eval_name, corpus_eval_dataset_path,
- eval_artifact_folder_path) = sys.argv[1:]
+ eval_artifact_folder_path, label_file_paths) = sys.argv[1:]
 include_evaluated = os.environ.get("INCLUDE_EVALUATED") == "1"
 rows = list(csv.DictReader(open(manifest_file_path), delimiter="\t"))
 categories = sorted({row["category"] for row in rows})
@@ -173,7 +176,7 @@ for row in rows:
         state = "queued or running"
     elif evaluated and not include_evaluated:
         state = "evaluated"
-    elif (problem := eval_dataset_problem(dataset_paths[index], row["source"])) is not None:
+    elif (problem := eval_dataset_problem(dataset_paths[index], row["source"], label_file_paths.split())) is not None:
         state = "waiting for eval data"
         waiting[str(dataset_paths[index])] = problem
     else:

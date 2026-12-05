@@ -92,20 +92,21 @@ python3 -c "import terra; assert terra.__file__.startswith('${CODE_PATH}/'), ter
 export NUMBA_CPU_NAME=generic
 
 # The evaluation data of this row (the one rule of corpus_ablation_utils.eval_dataset_path), which must be ready
-# (eval_dataset_problem: tokenized, and for corpus rows checked by check_corpus_eval_dataset.py since); the job stops
-# here otherwise
+# (eval_dataset_problem: tokenized, and for corpus rows checked by check_corpus_eval_dataset.py since, for the label
+# files of LABEL_FILE_PATHS unchanged since); the job stops here otherwise
 EVAL_DATASET_PATH=$(python3 - "${MANIFEST_FILE_PATH}" "${INDEX}" "${PLAN_FILE_PATH}" "${DATA_DIRECTORY_PATH}" \
-    "${EVAL_NAME}" "${EVAL_CORPUS_DATASET_PATH}" <<'PY'
+    "${EVAL_NAME}" "${EVAL_CORPUS_DATASET_PATH}" "${LABEL_FILE_PATHS}" <<'PY'
 import csv
 import sys
 
 from corpus_ablation_utils import eval_dataset_paths, eval_dataset_problem
 
-manifest_file_path, index, plan_file_path, data_directory_path, eval_name, corpus_eval_dataset_path = sys.argv[1:]
+(manifest_file_path, index, plan_file_path, data_directory_path, eval_name, corpus_eval_dataset_path,
+ label_file_paths) = sys.argv[1:]
 rows = [row for row in csv.DictReader(open(manifest_file_path), delimiter="\t") if row["index"] == index]
 dataset_path = eval_dataset_paths(rows, plan_file_path, data_directory_path, eval_name, corpus_eval_dataset_path)[
     int(index)]
-problem = eval_dataset_problem(dataset_path, rows[0]["source"])
+problem = eval_dataset_problem(dataset_path, rows[0]["source"], label_file_paths.split())
 if problem is not None:
     sys.exit(f"ERROR: the evaluation data {dataset_path} are not ready: {problem}. Tokenize (and for corpus rows check) "
              f"them first (FARM_corpus_eval.md).")

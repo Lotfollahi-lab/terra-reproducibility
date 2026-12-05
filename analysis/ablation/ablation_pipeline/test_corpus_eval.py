@@ -8,19 +8,26 @@ Offline tests of the evaluation of the corpus ablation campaign on labelled held
    create_tokenized_dataset.py, the two tokenizer configs with test paths) and the repository's evaluation env file next
    to a test campaign env file: a compact "corpus" part tokenized with a corpus tokenizer config, the campaign's configs
    (generate_corpus_ablation_runs.sh, a tiny base model), three corpus runs with random weights packaged by
-   package_run.py, tokenize_corpus_eval_data.lsf (config check, create_tokenized_dataset.py, dataset check and its
-   corpus_eval_check.json), refusals of check_corpus_eval_dataset.py, the evaluation job
-   evaluate_corpus_ablation_array.lsf (site scripts stubbed) for the three runs in drop mode, its rerun, its refusals
-   (untrained row, unchecked data), the refusal of keep mode, and the summary;
-3. the guard of evaluate_ablation_run.py --eval_dataset_path: a matching dataset is accepted, mismatching ones (settings,
-   factors, token dictionary, layout, provenance) and an unchecked one are refused, keep mode is refused, and without
-   the option the marker inputs are those of before;
+   package_run.py, tokenize_corpus_eval_data.lsf (config check, md5 of the silver files, create_tokenized_dataset.py,
+   the record of the input files corpus_eval_provenance.json, dataset check and its corpus_eval_check.json), refusals
+   of check_corpus_eval_dataset.py (incl. an interrupted tokenization and silver files changed during it), the
+   evaluation job evaluate_corpus_ablation_array.lsf (site scripts stubbed) for the three runs in drop mode, its rerun,
+   its refusals (untrained row, unchecked data), the refusal of keep mode, and the summary;
+3. the guard of evaluate_ablation_run.py --eval_dataset_path: a matching dataset is accepted, mismatching ones
+   (settings, factors, token dictionary, layout, provenance, input silver files) and unchecked ones (no record, no
+   record of the input files) are refused, keep mode is refused, the label file contents are a compared marker input,
+   and without the option the marker inputs are those of before;
 4. submit_corpus_evaluation_array.sh as a dry run with stub bjobs/md5sum: row states (corpus rows wait until their
-   data passed the check), selection by number, category or variant, the queued rows of its own arrays only, RECHECK,
-   options, refusals;
-5. summarize_corpus_evaluation.py on synthetic evaluation outputs (values, statistics, statuses, figures).
+   data are complete and passed the check for the current label files), selection by number, category or variant, the
+   queued rows of its own arrays only, RECHECK, options, refusals;
+5. summarize_corpus_evaluation.py on synthetic evaluation outputs (values, statistics, statuses incl. evaluations on
+   other data or labels, figures with and without the base, the corpus base label);
+6. a change of the held-out data after the evaluation (end to end, after 2 and 3): a silver file rewritten in place
+   with the same cells (other labels) is refused by the job, the guard and the dataset check, and the summary leaves
+   the runs out; after the dataset is removed and tokenized again (cells dropped from another file), the evaluations
+   are stale and the job evaluates again.
 
-Usage (about 3-5 minutes):
+Usage (about 5-8 minutes):
 ```bash
 PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src python test_corpus_eval.py \
     --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml
@@ -51,11 +58,12 @@ import yaml
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE))
-from ablation_utils import get_runs, get_tokenized_dataset_path, load_plan  # noqa: E402
-from corpus_ablation_utils import (CORPUS_EVAL_CHECK_FILE_NAME, CORPUS_GCRD_CONSTANTS,  # noqa: E402
-                                   corpus_layout_dataset_path, data_source, eval_dataset_path, eval_dataset_paths,
-                                   eval_dataset_problem, minicorpus_plan, minicorpus_tokenizations,
-                                   tokenizer_config_dataset_path, write_minicorpus_plan)
+from ablation_utils import (file_md5s_by_name, format_file_md5s, get_runs, get_tokenized_dataset_path,  # noqa: E402
+                            load_plan)
+from corpus_ablation_utils import (CORPUS_EVAL_CHECK_FILE_NAME, CORPUS_EVAL_PROVENANCE_FILE_NAME,  # noqa: E402
+                                   CORPUS_GCRD_CONSTANTS, corpus_layout_dataset_path, data_source, eval_dataset_path,
+                                   eval_dataset_paths, eval_dataset_problem, label_files_identity, minicorpus_plan,
+                                   minicorpus_tokenizations, tokenizer_config_dataset_path, write_minicorpus_plan)
 
 N_PASS = 0
 EVAL_NAME = "xhl_gse250346_1p"
@@ -72,7 +80,7 @@ LUNG_GENES = list(range(80))
 LUNG_EXTRA_GENES = [f"ENSG9{i:010d}" for i in range(5)]
 CORPUS_GENES = list(range(75))
 NEW_FILES = ["check_corpus_eval_dataset.py", "summarize_corpus_evaluation.py", "test_corpus_eval.py",
-             "corpus_ablation_utils.py", "evaluate_ablation_run.py"]
+             "corpus_ablation_utils.py", "evaluate_ablation_run.py", "ablation_utils.py"]
 
 
 def check(condition, message):
@@ -309,14 +317,54 @@ def make_export(root: Path, campaign: dict) -> Path:
 
 # ---- 1. units
 
+def python_heredocs(text: str) -> list:
+    """The Python of the <<'PY' ... PY here-documents of a shell script."""
+    blocks, block = [], None
+    for line in text.splitlines():
+        if block is None:
+            if line.rstrip().endswith("<<'PY'"):
+                block = []
+        elif line == "PY":
+            blocks.append("\n".join(block))
+            block = None
+        else:
+            block.append(line)
+    return blocks
+
+
 def test_units(corpus_config: Path):
     for name in NEW_FILES:
         ast.parse((HERE / name).read_text(), feature_version=(3, 10))
     check(True, "Python 3.10 syntax of the new and changed scripts")
+    heredocs = [block for name in ["submit_corpus_evaluation_array.sh", "evaluate_corpus_ablation_array.lsf"]
+                for block in python_heredocs((HERE / name).read_text())]
+    for block in heredocs:
+        ast.parse(block, feature_version=(3, 10))
+    check(len(heredocs) == 2, "Python 3.10 syntax of the Python here-documents of the submit script and the job")
     for name in ["submit_corpus_evaluation_array.sh", "evaluate_corpus_ablation_array.lsf",
                  "tokenize_corpus_eval_data.lsf", f"datasets/{EVAL_ENV}", f"datasets/{MINI_EVAL_ENV}"]:
         subprocess.run(["bash", "-n", str(HERE / name)], check=True)
     check(True, "bash syntax of the job, submit and env files")
+
+    # The md5s of files by name (the silver files of a provenance, the label files of evaluation_complete)
+    folder = Path(tempfile.mkdtemp(prefix="test_corpus_eval_md5_"))
+    (folder / "a").mkdir()
+    files = [folder / "s1.h5ad", folder / "s0.h5ad", folder / "a" / "s0.h5ad"]
+    for i, file_path in enumerate(files):
+        file_path.write_bytes(b"x" * (i + 1))
+    cache = {}
+    md5s = file_md5s_by_name(files[:2], cache)
+    try:
+        file_md5s_by_name(files, cache)
+        duplicates_refused = False
+    except ValueError:
+        duplicates_refused = True
+    files[0].write_bytes(b"changed in place")
+    rehashed = file_md5s_by_name(files[:2], cache)
+    check(list(md5s) == ["s1.h5ad", "s0.h5ad"] and duplicates_refused and rehashed["s1.h5ad"] == file_md5(files[0])
+          and rehashed["s1.h5ad"] != md5s["s1.h5ad"] and rehashed["s0.h5ad"] == md5s["s0.h5ad"]
+          and format_file_md5s(md5s) == f"s1.h5ad={md5s['s1.h5ad']} s0.h5ad={md5s['s0.h5ad']}",
+          "md5s by file name in the given order (names must be unique); a file rewritten in place is hashed again")
 
     # The tokenizer config of the held-out data: a corpus config with another name (and no special token columns)
     config, reference = yaml.safe_load(open(REPO_ROOT / LUNG_CONFIG)), yaml.safe_load(open(REPO_ROOT / REFERENCE_CONFIG))
@@ -509,30 +557,49 @@ def test_end_to_end(root: Path, corpus_config: Path, terra_src: Path) -> dict:
     eval_path = Path(campaign["EVAL_CORPUS_DATASET_PATH"])
     check(result.returncode == 0 and out.count("PASS: ") == 2 and "PASS config:" in out
           and "PASS (a) tokenizer record" in out and "PASS (b) reconcile_tokenizer_params: the configs of 3 packaged" in out
-          and "PASS (c) cells: 600 rows" in out and (eval_path / "terra_tokenizer_params.json").exists(),
+          and "PASS (c) cells: 600 rows" in out and "PASS (e) input files" in out
+          and "Saved the md5 of the 3 label files" in out and "Recorded the input files" in out
+          and (eval_path / "terra_tokenizer_params.json").exists(),
           f"tokenize_corpus_eval_data.lsf tokenizes and checks the held-out data ({out.strip().splitlines()[-1]})")
     check("85 genes in the 3 label files; 80 in the token dictionary (tokenized), 5 not" in out
-          and "5 of the tokenized genes were never detected in the corpus training cells" in out,
-          "gene coverage report: 5 genes outside the vocabulary, 5 untrained")
+          and "5 of the tokenized genes were never detected in the training split of the corpus" in out
+          and "a lower bound for the 0.1 % campaign" in out,
+          "gene coverage report: 5 genes outside the vocabulary, 5 untrained (a lower bound)")
     record = json.loads((eval_path / "terra_tokenizer_params.json").read_text())
     columns = json.loads((eval_path / "dataset_info.json").read_text())["features"]
     check(record["include_special_tokens"] is False and record["storage_format"] == "compact"
           and (record["n_neighs"], record["model_input_size"]) == (16, 8704) and "segment_lengths" in columns
           and not any(column.endswith("_value") for column in columns),
           "the evaluation data: compact 16 x 512 rows without special token columns")
+    label_files = campaign["LABEL_FILE_PATHS"].split()
+    provenance_file = eval_path / CORPUS_EVAL_PROVENANCE_FILE_NAME
+    provenance = json.loads(provenance_file.read_text()) if provenance_file.exists() else {}
+    check(provenance.get("silver_file_md5s") == file_md5s_by_name(label_files)
+          and list(provenance["silver_file_md5s"]) == [Path(path).name for path in label_files]
+          and provenance.get("code_version") == "terra 3a620d7ae1f70525aafa596aab367f7648d053c0"
+          and provenance.get("tokenizer_config_md5") == file_md5(export / LUNG_CONFIG)
+          and provenance.get("norm_factor_md5") == file_md5(campaign["factors"])
+          and provenance.get("token_dictionary_md5") == file_md5(campaign["token_dictionary_path"])
+          and not list((Path(campaign["EVAL_ARTIFACT_FOLDER_PATH"]) / "tokenization").glob("label_file_md5s_*")),
+          f"{CORPUS_EVAL_PROVENANCE_FILE_NAME} records the silver files (md5 by name), the config, factors, token "
+          f"dictionary and code version")
     check_file = eval_path / CORPUS_EVAL_CHECK_FILE_NAME
     check_record = json.loads(check_file.read_text()) if check_file.exists() else {}
     check(check_record.get("record_md5") == file_md5(eval_path / "terra_tokenizer_params.json")
+          and check_record.get("provenance_md5") == file_md5(provenance_file)
+          and check_record.get("silver_file_md5s") == provenance["silver_file_md5s"]
+          and check_record.get("label_files") == label_files_identity(label_files)
           and check_record.get("n_rows") == 600 and len(check_record.get("runs_checked", [])) == 3
-          and eval_dataset_problem(eval_path, "corpus") is None,
-          f"the passed check is recorded in {CORPUS_EVAL_CHECK_FILE_NAME} (md5 of the record, rows, runs)")
+          and eval_dataset_problem(eval_path, "corpus") is None
+          and eval_dataset_problem(eval_path, "corpus", label_files) is None,
+          f"the passed check is recorded in {CORPUS_EVAL_CHECK_FILE_NAME} (md5 of the record and input record, label "
+          f"files, rows, runs)")
 
     # Refusals of the check
     check_args = [sys.executable, "check_corpus_eval_dataset.py", "--corpus_dataset_path", str(corpus_path),
                   "--token_dictionary_file_path", str(campaign["token_dictionary_path"]),
                   "--norm_factor_file_path", str(campaign["factors"]), "--artifact_folder_path",
                   str(campaign["artifact"])]
-    label_files = campaign["LABEL_FILE_PATHS"].split()
     tampered = root / "tampered.dataset"
     shutil.copytree(eval_path, tampered)
     (tampered / "terra_tokenizer_params.json").write_text(json.dumps({**record, "pad_empty_neighbors": False}))
@@ -551,8 +618,53 @@ def test_end_to_end(root: Path, corpus_config: Path, terra_src: Path) -> dict:
     result = subprocess.run(["bash", "tokenize_corpus_eval_data.lsf"], capture_output=True, text=True, cwd=pipeline,
                             env=job_env)
     check(result.returncode == 0 and "Already tokenized" in result.stdout and result.stdout.count("PASS: ") == 2
-          and eval_dataset_problem(eval_path, "corpus") is None,
+          and "Recorded the input files" not in result.stdout
+          and eval_dataset_problem(eval_path, "corpus", label_files) is None,
           "a rerun only checks the existing dataset, which is ready again")
+    result = subprocess.run(["bash", "tokenize_corpus_eval_data.lsf"], capture_output=True, text=True, cwd=pipeline,
+                            env={**job_env, "CONFIG_ONLY": "1"})
+    check(result.returncode == 0 and "CONFIG_ONLY=1" in result.stdout and result.stdout.count("PASS: ") == 1
+          and "REPORT gene coverage" in result.stdout and "Already tokenized" not in result.stdout
+          and "PASS (a)" not in result.stdout and check_file.exists(),
+          "CONFIG_ONLY=1: only the config check and the reports (the check file is kept)")
+    # An interrupted tokenization (no record of the input files) is refused by the job and not ready
+    moved_provenance = root / CORPUS_EVAL_PROVENANCE_FILE_NAME
+    shutil.move(provenance_file, moved_provenance)
+    result = subprocess.run(["bash", "tokenize_corpus_eval_data.lsf"], capture_output=True, text=True, cwd=pipeline,
+                            env=job_env)
+    problem = eval_dataset_problem(eval_path, "corpus", label_files)
+    shutil.move(moved_provenance, provenance_file)
+    check(result.returncode != 0 and "exists without corpus_eval_provenance.json" in result.stderr
+          and "Already tokenized" not in result.stdout and problem is not None
+          and f"no {CORPUS_EVAL_PROVENANCE_FILE_NAME}" in problem and check_file.exists(),
+          "a dataset without its record of the input files (interrupted tokenization) is refused and not ready")
+    # The record of the input files is written only for a complete dataset whose silver files did not change
+    md5_file = root / "saved_md5s.json"
+    result = subprocess.run(check_args + ["--eval_dataset_path", str(eval_path), "--label_file_paths", *label_files,
+                                          "--save_input_md5s", str(md5_file)], capture_output=True, text=True,
+                            cwd=pipeline, env=env)
+    saved = json.loads(md5_file.read_text()) if md5_file.exists() else {}
+    check(result.returncode == 0 and saved == file_md5s_by_name(label_files),
+          "--save_input_md5s writes the md5 of the label files")
+    md5_file.write_text(json.dumps({**saved, Path(label_files[0]).name: "0" * 32}))
+    partial = root / "partial.dataset"
+    shutil.copytree(eval_path, partial, ignore=shutil.ignore_patterns(CORPUS_EVAL_PROVENANCE_FILE_NAME,
+                                                                      CORPUS_EVAL_CHECK_FILE_NAME))
+    write_args = ["--label_file_paths", *label_files, "--tokenizer_config_file_path", str(export / LUNG_CONFIG),
+                  "--reference_config_file_path", str(export / REFERENCE_CONFIG), "--write_provenance", str(md5_file)]
+    result = subprocess.run(check_args + ["--eval_dataset_path", str(partial), *write_args], capture_output=True,
+                            text=True, cwd=pipeline, env=job_env | {"PYTHONPATH": str(campaign["code_path"] / "src")})
+    check(result.returncode == 1 and "changed during the tokenization" in result.stdout
+          and not (partial / CORPUS_EVAL_PROVENANCE_FILE_NAME).exists(),
+          "--write_provenance refuses silver files that changed during the tokenization")
+    (partial / "terra_tokenizer_params.json").unlink()
+    md5_file.write_text(json.dumps(saved))
+    result = subprocess.run(check_args + ["--eval_dataset_path", str(partial), *write_args], capture_output=True,
+                            text=True, cwd=pipeline, env=job_env | {"PYTHONPATH": str(campaign["code_path"] / "src")})
+    check(result.returncode == 1 and "the tokenization did not finish" in result.stdout
+          and not (partial / CORPUS_EVAL_PROVENANCE_FILE_NAME).exists(),
+          "--write_provenance refuses a dataset without TERRA's record")
+    shutil.rmtree(partial)
     lung_config = export / LUNG_CONFIG
     original_config = lung_config.read_text()
     lung_config.write_text(original_config.replace("pad_empty_neighbors: true", "pad_empty_neighbors: false"))
@@ -601,13 +713,14 @@ def test_end_to_end(root: Path, corpus_config: Path, terra_src: Path) -> dict:
     eval_folders = [Path(campaign["EVAL_ARTIFACT_FOLDER_PATH"]) / row["variant"] / row["run_id"] for row in rows]
     markers = [read_marker(folder / "evaluation_complete") for folder in eval_folders]
     check(all(marker["eval_data_path"] == str(eval_path) and marker["modes"] == "drop"
-              and marker["eval_data_checks"] == "terra_tokenizer_record"
-              and marker["eval_data_provenance_md5"] == file_md5(eval_path / "terra_tokenizer_params.json")
+              and marker["eval_data_checks"] == "terra_tokenizer_record input_files"
+              and marker["eval_data_provenance_md5"] == file_md5(provenance_file)
+              and marker["label_file_md5s"] == format_file_md5s(file_md5s_by_name(label_files))
               and marker["batch_integration_metrics"] == "drop" and marker["eval_data_cells"] == "600"
               and marker["terra_code_version"] == "terra 3a620d7ae1f70525aafa596aab367f7648d053c0"
               for marker in markers),
-          "the evaluation job evaluates the three runs on the held-out data (drop mode, record checked, its md5 "
-          "recorded)")
+          "the evaluation job evaluates the three runs on the held-out data (drop mode, record and input files "
+          "checked, the md5 of the input record and of the label files recorded)")
     prefix = f"{EVAL_NAME}_neighborhood_emb"
     metrics = pd.read_csv(eval_folders[0] / f"{prefix}_niche_identification_metrics_res_sweep.csv")
     integration = pd.read_csv(eval_folders[0] / f"{prefix}_batch_integration_metrics.csv")
@@ -656,42 +769,57 @@ def test_end_to_end(root: Path, corpus_config: Path, terra_src: Path) -> dict:
           and "FORCE_EVAL=0" in result.stdout, "RECHECK=1 submits them for a check of their evaluation")
 
     # Summary of the partial campaign
-    values = source_env(campaign["eval_env"], ["ARTIFACT_FOLDER_PATH", "EVAL_ARTIFACT_FOLDER_PATH", "EVAL_NAME",
-                                               "LABEL_KEYS", "PLAN_FILE_PATH", "DATA_DIRECTORY_PATH",
-                                               "EVAL_CORPUS_DATASET_PATH", "METATOKEN_MODES"])
-    result = subprocess.run([sys.executable, "summarize_corpus_evaluation.py", "--artifact_folder_path",
-                             values["ARTIFACT_FOLDER_PATH"], "--eval_artifact_folder_path",
-                             values["EVAL_ARTIFACT_FOLDER_PATH"], "--eval_name", values["EVAL_NAME"], "--label_keys",
-                             *values["LABEL_KEYS"].split(), "--plan_file_path", values["PLAN_FILE_PATH"],
-                             "--data_directory_path", values["DATA_DIRECTORY_PATH"], "--eval_corpus_dataset_path",
-                             values["EVAL_CORPUS_DATASET_PATH"], "--metatoken_modes",
-                             *values["METATOKEN_MODES"].split()], capture_output=True, text=True, cwd=pipeline,
-                            env=env)
-    results = Path(values["EVAL_ARTIFACT_FOLDER_PATH"]) / "results"
+    result = run_summary(campaign, pipeline, env)
+    results = Path(campaign["EVAL_ARTIFACT_FOLDER_PATH"]) / "results"
     runs = pd.read_csv(results / "runs.csv") if (results / "runs.csv").exists() else pd.DataFrame()
     check(result.returncode == 0 and "evaluated: 3, not trained: 136" in result.stdout and len(runs) == 3 * 11
           and (results / "figures" / "ablation_sequence_length_drop.png").exists()
           and (results / "figures" / "ablation_metatoken_drop.png").exists(),
           f"the summary of the partial campaign: 3 runs x 11 rows, figures ({result.stdout.strip().splitlines()[-1]})")
     return {"campaign": campaign, "export": export, "rows": rows, "eval_path": eval_path, "env": eval_job_env,
-            "record": record}
+            "record": record, "pipeline": pipeline, "job_env": job_env, "base_env": env, "label_files": label_files,
+            "corpus_path": corpus_path}
+
+
+def run_summary(campaign: dict, pipeline: Path, env: dict):
+    """summarize_corpus_evaluation.py with the values of the campaign's evaluation env file (FARM_corpus_eval.md,
+    section 5)."""
+    values = source_env(campaign["eval_env"], ["ARTIFACT_FOLDER_PATH", "EVAL_ARTIFACT_FOLDER_PATH", "EVAL_NAME",
+                                               "LABEL_KEYS", "PLAN_FILE_PATH", "DATA_DIRECTORY_PATH",
+                                               "EVAL_CORPUS_DATASET_PATH", "METATOKEN_MODES", "LABEL_FILE_PATHS",
+                                               "UNASSIGNED_LABEL"])
+    return subprocess.run([sys.executable, "summarize_corpus_evaluation.py", "--artifact_folder_path",
+                           values["ARTIFACT_FOLDER_PATH"], "--eval_artifact_folder_path",
+                           values["EVAL_ARTIFACT_FOLDER_PATH"], "--eval_name", values["EVAL_NAME"], "--label_keys",
+                           *values["LABEL_KEYS"].split(), "--label_file_paths", *values["LABEL_FILE_PATHS"].split(),
+                           "--unassigned_label", values["UNASSIGNED_LABEL"], "--plan_file_path",
+                           values["PLAN_FILE_PATH"], "--data_directory_path", values["DATA_DIRECTORY_PATH"],
+                           "--eval_corpus_dataset_path", values["EVAL_CORPUS_DATASET_PATH"], "--metatoken_modes",
+                           *values["METATOKEN_MODES"].split()], capture_output=True, text=True, cwd=pipeline, env=env)
 
 
 # ---- 3. the guard of evaluate_ablation_run.py
 
 def test_guard(root: Path, e2e: dict):
+    import corpus_ablation_utils
     import evaluate_ablation_run as evaluation
 
     campaign, row = e2e["campaign"], e2e["rows"][0]
     model_folder = Path(row["run_folder_path"])
     model_config = yaml.safe_load(open(model_folder / "model_config.yaml"))
     eval_path = e2e["eval_path"]
+    label_files = e2e["label_files"]
+    label_md5s = file_md5s_by_name(label_files)
+    check(evaluation.CORPUS_EVAL_PROVENANCE_FILE_NAME == corpus_ablation_utils.CORPUS_EVAL_PROVENANCE_FILE_NAME
+          and evaluation.EVAL_DATA_PROVENANCE_FILE_NAMES == corpus_ablation_utils.EVAL_DATA_PROVENANCE_FILE_NAMES
+          and evaluation.TOKENIZER_RECORD_FILE_NAME == corpus_ablation_utils.TOKENIZER_RECORD_FILE_NAME,
+          "evaluate_ablation_run.py and corpus_ablation_utils.py name the same record files in the same order")
 
     def arguments(dataset_path, allow_keep=False):
         return argparse.Namespace(eval_dataset_path=str(dataset_path), model_folder_path=str(model_folder),
                                   allow_keep_metatoken=allow_keep, eval_gene_set="all_genes",
                                   metatoken_modes=["drop", "keep"], label_keys=["region_type"],
-                                  label_file_paths=["a.h5ad"], fp32_embeddings=False)
+                                  label_file_paths=label_files, fp32_embeddings=False)
 
     def refused(dataset_path, modes, text, model=model_config, allow_keep=False):
         try:
@@ -703,15 +831,18 @@ def test_guard(root: Path, e2e: dict):
 
     with contextlib.redirect_stdout(io.StringIO()):
         checks = evaluation.check_override_dataset(arguments(eval_path), model_config, ["drop"])
-    check(checks == ["terra_tokenizer_record"], "the guard accepts the matching corpus-layout dataset")
+    check(checks == ["terra_tokenizer_record", "input_files"],
+          "the guard accepts the matching corpus-layout dataset made from the label files")
 
-    def variant_dataset(name, record_changes=None, provenance=None, columns=None):
+    def variant_dataset(name, record_changes=None, provenance=None, columns=None, inputs=None):
         dataset_path = root / "guard" / name
         dataset_path.mkdir(parents=True)
         if record_changes is not None:
             (dataset_path / "terra_tokenizer_params.json").write_text(json.dumps({**e2e["record"], **record_changes}))
         if provenance is not None:
             (dataset_path / "ablation_provenance.json").write_text(json.dumps(provenance))
+        if inputs is not None:  # the record of the input files of the corpus-layout data
+            (dataset_path / CORPUS_EVAL_PROVENANCE_FILE_NAME).write_text(json.dumps({"silver_file_md5s": inputs}))
         info = json.loads((eval_path / "dataset_info.json").read_text())
         info["features"].update({column: {"dtype": "int32", "_type": "Value"} for column in columns or []})
         (dataset_path / "dataset_info.json").write_text(json.dumps(info))
@@ -723,40 +854,75 @@ def test_guard(root: Path, e2e: dict):
             ("factors", {"norm_factor_sha256": "0" * 64}, "norm_factor_file_path"),
             ("dictionary", {"token_dictionary_sha256": "0" * 64}, "another token dictionary"),
             ("layout", {"n_neighs": 10, "model_input_size": 704}, "layout")]:
-        check(refused(variant_dataset(name, changes), ["drop"], text),
+        check(refused(variant_dataset(name, changes, inputs=label_md5s), ["drop"], text),
               f"the guard refuses a dataset with other {name} ({text})")
     check(refused(variant_dataset("unchecked"), ["drop"], "Refusing to evaluate"),
           "the guard refuses a dataset it cannot check (no record, no provenance)")
+    check(refused(variant_dataset("corpus_part", {}), ["drop"], "records no input silver files"),
+          "the guard refuses data with the corpus record but no record of their input files (e.g. a corpus part of "
+          "dataset 1020, whose cell ids the lung files share)")
+    stale = variant_dataset("stale", {}, inputs={**label_md5s, Path(label_files[0]).name: "0" * 32})
+    check(refused(stale, ["drop"], "were tokenized from other silver files"),
+          "the guard refuses data tokenized from other contents of a label file")
+    fewer = variant_dataset("fewer", {}, inputs=dict(list(label_md5s.items())[:-1]))
+    check(refused(fewer, ["drop"], f"only in the label files ['{Path(label_files[-1]).name}']"),
+          "the guard refuses data tokenized from fewer silver files than the label files")
     check(refused(eval_path, ["drop", "keep"], "Refusing to keep the metatoken"),
           "keep mode is refused without special token columns")
-    with_columns = variant_dataset("columns", {}, columns=["batch_value"])
+    with_columns = variant_dataset("columns", {}, columns=["batch_value"], inputs=label_md5s)
     check(refused(with_columns, ["drop", "keep"], "--allow_keep_metatoken (not given)"),
           "keep mode is refused without --allow_keep_metatoken, also with the columns")
     with contextlib.redirect_stdout(io.StringIO()):
         checks = evaluation.check_override_dataset(arguments(with_columns, allow_keep=True), model_config,
                                                    ["drop", "keep"])
-    check(checks == ["terra_tokenizer_record"], "keep mode with the dataset's own columns and --allow_keep_metatoken")
+    check(checks == ["terra_tokenizer_record", "input_files"],
+          "keep mode with the dataset's own columns and --allow_keep_metatoken")
 
-    # (ii) ablation_provenance.json of the evaluation data and the run's training data (mini-corpus rows)
+    # (ii) ablation_provenance.json of the evaluation data and the run's training data (mini-corpus rows); its silver
+    # files must be the label files (iii)
     provenance = {"code_version": "terra 3a620d7", "tokenization": {"model_input_size": 704},
                   "token_dictionary_md5": "a", "norm_factor_md5": "b", "gcrd_constants": list(CORPUS_GCRD_CONSTANTS),
                   "silver_file_md5s": {"x.h5ad": "c"}}
     train_dataset = variant_dataset("train_minicorpus", provenance=provenance)
     mini_config = copy.deepcopy(model_config)
     mini_config["data"]["tokenized_data_folder_path"] = str(train_dataset)
-    same = variant_dataset("eval_minicorpus", provenance={**provenance, "silver_file_md5s": {"lung.h5ad": "d"}})
+    same = variant_dataset("eval_minicorpus", provenance={**provenance, "silver_file_md5s": label_md5s})
     with contextlib.redirect_stdout(io.StringIO()):
         checks = evaluation.check_override_dataset(arguments(same), mini_config, ["drop"])
-    check(checks == ["ablation_provenance"], "provenance check (ii): same tokenization, other silver files accepted")
-    other = variant_dataset("eval_gcrd", provenance={**provenance, "gcrd_constants": None})
+    check(checks == ["ablation_provenance", "input_files"],
+          "provenance check (ii): same tokenization, made from the label files (other silver files than the training "
+          "data's) accepted")
+    other = variant_dataset("eval_gcrd", provenance={**provenance, "gcrd_constants": None,
+                                                     "silver_file_md5s": label_md5s})
     check(refused(other, ["drop"], "gcrd_constants", model=mini_config), "provenance check (ii) refuses other gcrd constants")
+    other_silver = variant_dataset("eval_other_silver",
+                                   provenance={**provenance, "silver_file_md5s": {"lung.h5ad": "d"}})
+    check(refused(other_silver, ["drop"],
+                  "ablation_provenance.json: changed since none, only in the dataset ['lung.h5ad']", model=mini_config),
+          "a mini-corpus tokenization of other silver files than the label files is refused")
 
-    # The marker inputs: with the option the given path and the record's md5, without it as before
+    # The marker inputs: with the option the given path, the md5 of the record of the input files and of the label
+    # files (compared); without it as before
     checkpoint_args = argparse.Namespace(**{**vars(arguments(eval_path)), "metatoken_modes": ["drop"]})
     marker = evaluation.get_marker_inputs(checkpoint_args, {"region_type": "Unassigned"}, model_config)
     check(marker["eval_data_path"] == str(eval_path)
-          and marker["eval_data_provenance_md5"] == file_md5(eval_path / "terra_tokenizer_params.json"),
-          "with --eval_dataset_path: the given path and the md5 of its TERRA record")
+          and marker["eval_data_provenance_md5"] == file_md5(eval_path / CORPUS_EVAL_PROVENANCE_FILE_NAME)
+          and marker["label_file_md5s"] == format_file_md5s(label_md5s),
+          "with --eval_dataset_path: the given path, the md5 of its record of the input files and of the label files")
+    marker_folder = root / "guard" / "marker"
+    marker_folder.mkdir()
+    marker_args = argparse.Namespace(**{**vars(checkpoint_args), "dataset_name": EVAL_NAME,
+                                        "emb_key": "neighborhood_emb"})
+    (marker_folder / "evaluation_complete").write_text(
+        "".join(f"{key}: {value}\n" for key, value in marker.items() if key != "label_file_md5s"))
+    reasons = evaluation.evaluation_differences(marker_args, marker_folder, marker)
+    check(any(reason.startswith("label_file_md5s: recorded '<missing>'") for reason in reasons),
+          "a marker without the label file md5s is stale for --eval_dataset_path data")
+    (marker_folder / "evaluation_complete").write_text(
+        "".join(f"{key}: {value}\n" for key, value in {**marker, "label_file_md5s": "x.h5ad=0"}.items()))
+    reasons = evaluation.evaluation_differences(marker_args, marker_folder, marker)
+    check(any(reason.startswith("label_file_md5s: recorded 'x.h5ad=0'") for reason in reasons),
+          "other label file contents make the evaluation stale")
     without = argparse.Namespace(**{**vars(checkpoint_args), "eval_dataset_path": None})
     own_config = copy.deepcopy(model_config)
     own_config["data"]["tokenized_data_folder_path"] = str(eval_path)
@@ -764,12 +930,107 @@ def test_guard(root: Path, e2e: dict):
     check(marker["eval_data_path"] == str(eval_path) and marker["eval_data_provenance_md5"] == "none"
           and set(marker) == set(evaluation.MARKER_INPUT_KEYS) | {"eval_code_files", "checkpoint"},
           "without it: the training data and 'none' without ablation_provenance.json, as before")
+    (marker_folder / "evaluation_complete").write_text(
+        "".join(f"{key}: {value}\n" for key, value in marker.items()))
+    reasons = evaluation.evaluation_differences(argparse.Namespace(**{**vars(marker_args), "eval_dataset_path": None}),
+                                                marker_folder, marker)
+    check(not any("label_file_md5s" in reason for reason in reasons),
+          "without it, the label file md5s are not compared (markers of the dataset campaigns keep their keys)")
     result = subprocess.run([sys.executable, "evaluate_ablation_run.py", "--model_folder_path", str(model_folder),
                              "--output_folder_path", str(root / "x"), "--dataset_name", "x", "--label_file_paths",
                              "a", "--label_keys", "k", "--unassigned_label", "u", "--eval_gene_set", "all_genes",
                              "--allow_keep_metatoken"], capture_output=True, text=True, cwd=HERE)
     check(result.returncode == 2 and "only applies with --eval_dataset_path" in result.stderr,
           "--allow_keep_metatoken without --eval_dataset_path is an error")
+
+
+# ---- 6. a change of the held-out data after the evaluation
+
+def test_data_change(root: Path, e2e: dict):
+    import anndata as ad
+
+    campaign, rows, eval_path = e2e["campaign"], e2e["rows"], e2e["eval_path"]
+    pipeline, job_env, env, label_files = e2e["pipeline"], e2e["job_env"], e2e["base_env"], e2e["label_files"]
+    eval_job_env = e2e["env"]
+    check_file = eval_path / CORPUS_EVAL_CHECK_FILE_NAME
+    base_row = rows[0]
+    eval_folder = Path(campaign["EVAL_ARTIFACT_FOLDER_PATH"]) / base_row["variant"] / base_row["run_id"]
+    old_marker = read_marker(eval_folder / "evaluation_complete")
+    evaluation_args = [sys.executable, "evaluate_ablation_run.py", "--model_folder_path", base_row["run_folder_path"],
+                       "--output_folder_path", str(eval_folder), "--dataset_name", EVAL_NAME, "--label_file_paths",
+                       *label_files, "--label_keys", "region_type", "--unassigned_label", "Unassigned",
+                       "--eval_gene_set", "all_genes", "--eval_dataset_path", str(eval_path), "--metatoken_modes",
+                       "drop", "--num_workers", "0", "--check_only"]
+
+    def job(row):
+        return subprocess.run(["bash", "evaluate_corpus_ablation_array.lsf"], capture_output=True, text=True,
+                              cwd=pipeline, env={**eval_job_env, "LSB_JOBINDEX": row["index"]})
+
+    # A silver (label) file rewritten in place with the same cells and other labels (e.g. prepare_lung_data.py rerun
+    # for a label fix): the cell ids and TERRA's record of the tokenized data are unchanged
+    adata = ad.read_h5ad(label_files[0])
+    cell_ids = list(adata.obs["cell_id"])
+    adata.obs["region_type"] = adata.obs["region_type"].astype(str).replace({"Fibrosis": "Airway"})
+    adata.write_h5ad(label_files[0])
+    check(list(ad.read_h5ad(label_files[0], backed="r").obs["cell_id"]) == cell_ids,
+          "a label file rewritten in place with the same cell ids and other labels")
+    problem = eval_dataset_problem(eval_path, "corpus", label_files)
+    check(problem is not None and "written for other label files" in problem,
+          "the corpus-layout data are no longer ready for the current label files")
+    result = subprocess.run(["bash", "submit_corpus_evaluation_array.sh", str(campaign["eval_env"])],
+                            capture_output=True, text=True, cwd=pipeline, env={**env, "DRY_RUN": "1", "RECHECK": "1"})
+    check(result.returncode == 0 and "Nothing to submit" in result.stdout
+          and "waiting for eval data: 3" in result.stderr and "written for other label files" in result.stderr,
+          "RECHECK=1 does not submit the evaluated rows on the old data (they wait for their evaluation data)")
+    result = subprocess.run(evaluation_args, capture_output=True, text=True, cwd=pipeline, env=eval_job_env)
+    check(result.returncode not in (0, 3) and "were tokenized from other silver files" in result.stderr
+          and "Evaluation up to date" not in result.stdout,
+          "the guard of evaluate_ablation_run.py refuses the old data (--check_only fails instead of 'up to date')")
+    result = job(base_row)
+    check(result.returncode != 0 and "not ready" in result.stderr and "Already evaluated" not in result.stdout,
+          "the evaluation job refuses the old data instead of reporting 'Already evaluated'")
+    result = run_summary(campaign, pipeline, env)
+    check(result.returncode == 0 and "evaluated: 0," in result.stdout and "evaluated on other data: 3" in result.stdout
+          and f"the label files changed since the evaluation (md5 differs: {Path(label_files[0]).name})"
+          in result.stdout,
+          "the summary leaves the three runs out (evaluated on other label file contents)")
+    result = subprocess.run(["bash", "tokenize_corpus_eval_data.lsf"], capture_output=True, text=True, cwd=pipeline,
+                            env=job_env)
+    check(result.returncode != 0 and "Already tokenized" in result.stdout and "FAIL (e) input files" in result.stdout
+          and "tokenized from other silver files" in result.stdout and not check_file.exists(),
+          "a rerun of the tokenization job fails the dataset check (other silver files) and removes the check file")
+
+    # As FARM_corpus_eval.md: remove the dataset (it has no check file now), drop cells from another silver file, and
+    # tokenize again
+    shutil.rmtree(eval_path)
+    adata = ad.read_h5ad(label_files[1])
+    adata[20:].copy().write_h5ad(label_files[1])
+    result = subprocess.run(["bash", "tokenize_corpus_eval_data.lsf"], capture_output=True, text=True, cwd=pipeline,
+                            env=job_env)
+    out = result.stdout + result.stderr
+    check(result.returncode == 0 and "Recorded the input files" in out and "PASS (c) cells: 580 rows" in out
+          and "PASS (e) input files" in out and eval_dataset_problem(eval_path, "corpus", label_files) is None,
+          "tokenized again from the current silver files (580 cells) and checked")
+    result = subprocess.run(evaluation_args, capture_output=True, text=True, cwd=pipeline, env=eval_job_env)
+    check(result.returncode == 3 and "eval_data_provenance_md5: recorded" in result.stdout
+          and "label_file_md5s: recorded" in result.stdout,
+          "the evaluation made on the old data is stale (record of the input files and label file md5s)")
+    result = run_summary(campaign, pipeline, env)
+    check(result.returncode == 0 and "evaluated on other data: 3" in result.stdout
+          and "was tokenized again since the evaluation" in result.stdout,
+          "the summary lists the runs as evaluated on other data until they are evaluated again")
+    result = job(base_row)
+    marker = read_marker(eval_folder / "evaluation_complete")
+    check(result.returncode == 0 and "Evaluating all modes because" in result.stdout
+          and marker.get("eval_data_cells") == "580" and old_marker["eval_data_cells"] == "600"
+          and marker.get("eval_data_provenance_md5") == file_md5(eval_path / CORPUS_EVAL_PROVENANCE_FILE_NAME)
+          and marker.get("label_file_md5s") == format_file_md5s(file_md5s_by_name(label_files))
+          and marker.get("label_file_md5s") != old_marker["label_file_md5s"],
+          "the job evaluates the run again on the new data (as RECHECK=1 submits it)")
+    result = run_summary(campaign, pipeline, env)
+    check(result.returncode == 0 and "evaluated: 1, not trained: 136" in result.stdout
+          and "evaluated on other data: 2" in result.stdout,
+          "the summary includes the run evaluated again and still leaves out the two others")
 
 
 # ---- 4. the submit script
@@ -812,15 +1073,53 @@ def test_submit(root: Path, corpus_config: Path):
     (eval_path / "terra_tokenizer_params.json").write_text("{}")
     status, out = submit()
     check(status == 0 and "Nothing to submit" in out and "waiting for eval data: 5" in out
-          and f"{eval_path}: not checked: no {CORPUS_EVAL_CHECK_FILE_NAME}" in out,
-          "corpus-layout data with TERRA's record but without a passed check: the corpus rows wait")
-    (eval_path / CORPUS_EVAL_CHECK_FILE_NAME).write_text(json.dumps({"record_md5": "0" * 32}))
+          and f"{eval_path}: no {CORPUS_EVAL_PROVENANCE_FILE_NAME}" in out,
+          "corpus-layout data with TERRA's record but without the record of their input files are incomplete")
+    label_files = source_env(campaign["eval_env"], ["LABEL_FILE_PATHS"])["LABEL_FILE_PATHS"].split()
+    (eval_path / CORPUS_EVAL_PROVENANCE_FILE_NAME).write_text(json.dumps(
+        {"silver_file_md5s": file_md5s_by_name(label_files)}))
     status, out = submit()
     check(status == 0 and "Nothing to submit" in out and "waiting for eval data: 5" in out
-          and "was written for another terra_tokenizer_params.json" in out,
-          "a check of an earlier tokenization does not count")
-    (eval_path / CORPUS_EVAL_CHECK_FILE_NAME).write_text(json.dumps(
-        {"record_md5": file_md5(eval_path / "terra_tokenizer_params.json")}))
+          and f"{eval_path}: not checked: no {CORPUS_EVAL_CHECK_FILE_NAME}" in out,
+          "corpus-layout data with both records but without a passed check: the corpus rows wait")
+
+    def write_check(**changes):
+        values = {"record_md5": file_md5(eval_path / "terra_tokenizer_params.json"),
+                  "provenance_md5": file_md5(eval_path / CORPUS_EVAL_PROVENANCE_FILE_NAME),
+                  "label_files": label_files_identity(label_files), **changes}
+        (eval_path / CORPUS_EVAL_CHECK_FILE_NAME).write_text(json.dumps({key: value for key, value in values.items()
+                                                                         if value is not None}))
+
+    for changes, text in [({"record_md5": "0" * 32}, "a check of an earlier tokenization (TERRA record)"),
+                          ({"provenance_md5": "0" * 32}, "a check of an earlier tokenization (record of the inputs)")]:
+        write_check(**changes)
+        status, out = submit()
+        check(status == 0 and "Nothing to submit" in out and "waiting for eval data: 5" in out
+              and "was written for another terra_tokenizer_params.json or corpus_eval_provenance.json" in out,
+              f"{text} does not count")
+    write_check(label_files=None)
+    status, out = submit()
+    check(status == 0 and "waiting for eval data: 5" in out and "written for other label files than LABEL_FILE_PATHS"
+          in out, "a check file that does not record the label files does not count")
+    write_check()
+    status, out = submit()
+    check(status == 0 and "waiting for eval data: 1" in out and "to evaluate: 4" in out,
+          "a passed check of the current label files: the corpus rows are ready")
+    original = Path(label_files[0]).read_bytes()
+    Path(label_files[0]).write_bytes(original + b"rewritten")
+    status, out = submit()
+    check(status == 0 and "Nothing to submit" in out and "waiting for eval data: 5" in out
+          and "written for other label files than LABEL_FILE_PATHS" in out and "rerun tokenize_corpus_eval_data.lsf"
+          in out, "a label file rewritten since the check: the corpus rows wait (rerun the tokenization job)")
+    added = Path(label_files[0]).with_name(f"{EVAL_NAME}_S9.h5ad")
+    Path(label_files[0]).write_bytes(original)
+    write_check()
+    added.write_bytes(b"")
+    status, out = submit()
+    added.unlink()
+    check(status == 0 and "waiting for eval data: 5" in out and "written for other label files" in out,
+          "a label file added since the check: the corpus rows wait")
+    write_check()
     corpus_indices = sorted(int(row["index"]) for row in trained[:-1])
     ranges = format_ranges
 
@@ -959,15 +1258,26 @@ def test_summary(root: Path, corpus_config: Path):
     expected_path = campaign["EVAL_CORPUS_DATASET_PATH"]
     Path(expected_path).mkdir(parents=True)
     (Path(expected_path) / "terra_tokenizer_params.json").write_text('{"model_input_size": 8704}')
-    record_md5 = file_md5(Path(expected_path) / "terra_tokenizer_params.json")
+    label_files = []
+    for k in range(2):  # label files (only their contents are hashed)
+        label_file = campaign["data"] / "silver" / EVAL_NAME / f"{EVAL_NAME}_S{k}.h5ad"
+        label_file.parent.mkdir(parents=True, exist_ok=True)
+        label_file.write_bytes(f"labels {k}".encode())
+        label_files.append(str(label_file))
+    label_md5s = format_file_md5s(file_md5s_by_name(label_files))
+    # The md5 that evaluation_complete records is that of the record of the input files, not of TERRA's record
+    (Path(expected_path) / CORPUS_EVAL_PROVENANCE_FILE_NAME).write_text(json.dumps(
+        {"silver_file_md5s": file_md5s_by_name(label_files)}))
+    (Path(expected_path) / CORPUS_EVAL_CHECK_FILE_NAME).write_text(json.dumps({"n_rows": 600}))
+    data_md5 = file_md5(Path(expected_path) / CORPUS_EVAL_PROVENANCE_FILE_NAME)
     rng = np.random.default_rng(3)
     nmi = {}
 
-    def evaluated(variant, replicate, eval_data_path=expected_path, skip=(), data_md5=record_md5):
+    def evaluated(variant, replicate, eval_data_path=expected_path, skip=(), root_folder=eval_root, **marker_changes):
         row = row_of(campaign, variant, replicate)
-        Path(row["run_folder_path"]).mkdir(parents=True)
+        Path(row["run_folder_path"]).mkdir(parents=True, exist_ok=True)
         (Path(row["run_folder_path"]) / "training_complete").write_text("trained\n")
-        folder = eval_root / variant / row["run_id"]
+        folder = root_folder / variant / row["run_id"]
         folder.mkdir(parents=True)
         prefix = f"{EVAL_NAME}_neighborhood_emb"
         values = rng.uniform(0.2, 0.6, 9)
@@ -983,42 +1293,70 @@ def test_summary(root: Path, corpus_config: Path):
             pd.DataFrame([{"emb_key": "neighborhood_emb", "participation_ratio": 10.0, "complete_collapse": False,
                            "dimensional_collapse": variant == "08_mask", "between_cell_variance_fraction": 0.01}]).to_csv(
                 folder / f"{prefix}_avg_cosine_similarity.csv", index=False)
-        (folder / "evaluation_complete").write_text(f"modes: drop\neval_data_path: {eval_data_path}\ngpu: NVIDIA L40S\n"
-                                                    f"eval_data_provenance_md5: {data_md5}\n"
-                                                    f"embedding_precision: bf16\nbatch_integration_metrics: drop\n")
+        marker = {"modes": "drop", "eval_data_path": eval_data_path, "gpu": "NVIDIA L40S",
+                  "eval_data_provenance_md5": data_md5, "embedding_precision": "bf16",
+                  "batch_integration_metrics": "drop", "eval_data_cells": "600",
+                  "label_file_paths": " ".join(label_files), "unassigned_labels": "region_type=Unassigned",
+                  "label_file_md5s": label_md5s, **marker_changes}
+        (folder / "evaluation_complete").write_text("".join(f"{key}: {value}\n" for key, value in marker.items()
+                                                            if value is not None))
         return row
 
     base_rows = [evaluated("base", 1), evaluated("base", 2)]
     mask_row = evaluated("08_mask", 1)
     other = evaluated("03_mask", 1, eval_data_path="/elsewhere/old.dataset")
-    retokenized = evaluated("07_mask", 1, data_md5="0" * 32)
+    retokenized = evaluated("07_mask", 1, eval_data_provenance_md5="0" * 32)
     incomplete = evaluated("04_mask", 1, skip=("statistics",))
+    relabelled = evaluated("combined_value_bins_20", 1, label_file_md5s=label_md5s.replace("=", "=f", 1))
+    unknown_labels = evaluated("combined_value_bins_50", 1, label_file_md5s=None)
+    other_unassigned = evaluated("combined_value_bins_100", 1, unassigned_labels="region_type=Unknown")
+    fewer_cells = evaluated("09_mask", 1, eval_data_cells="580")
     pending = row_of(campaign, "05_mask")
     Path(pending["run_folder_path"]).mkdir(parents=True)
     (Path(pending["run_folder_path"]) / "training_complete").write_text("trained\n")
     values = source_env(campaign["eval_env"], ["ARTIFACT_FOLDER_PATH", "DATA_DIRECTORY_PATH", "PLAN_FILE_PATH"])
-    result = subprocess.run([sys.executable, "summarize_corpus_evaluation.py", "--artifact_folder_path",
-                             values["ARTIFACT_FOLDER_PATH"], "--eval_artifact_folder_path", str(eval_root),
-                             "--eval_name", EVAL_NAME, "--label_keys", "region_type", "--plan_file_path",
-                             values["PLAN_FILE_PATH"], "--data_directory_path", values["DATA_DIRECTORY_PATH"],
-                             "--eval_corpus_dataset_path", expected_path], capture_output=True, text=True, cwd=HERE,
-                            env={**os.environ, "PYTHONWARNINGS": "ignore"})
-    out = result.stdout + result.stderr
-    if result.returncode != 0:
+
+    def summarize(root_folder):
+        result = subprocess.run([sys.executable, "summarize_corpus_evaluation.py", "--artifact_folder_path",
+                                 values["ARTIFACT_FOLDER_PATH"], "--eval_artifact_folder_path", str(root_folder),
+                                 "--eval_name", EVAL_NAME, "--label_keys", "region_type", "--label_file_paths",
+                                 *label_files, "--unassigned_label", "Unassigned", "--plan_file_path",
+                                 values["PLAN_FILE_PATH"], "--data_directory_path", values["DATA_DIRECTORY_PATH"],
+                                 "--eval_corpus_dataset_path", expected_path], capture_output=True, text=True,
+                                cwd=HERE, env={**os.environ, "PYTHONWARNINGS": "ignore"})
+        return result.returncode, result.stdout + result.stderr
+
+    status, out = summarize(eval_root)
+    if status != 0:
         raise RuntimeError(out[-3000:])
     results = eval_root / "results"
     runs = pd.read_csv(results / "runs.csv")
     variants = pd.read_csv(results / "variants.csv")
-    status = pd.read_csv(results / "run_status.csv")
-    check("evaluated: 3, not trained: 132, not evaluated: 1, evaluated on other data: 2, incomplete outputs: 1" in out
+    status_df = pd.read_csv(results / "run_status.csv")
+    check("evaluated: 3, not trained: 128, not evaluated: 1, evaluated on other data: 6, incomplete outputs: 1" in out
           and f"{int(other['index']):>4} {other['run_id']}: evaluation_complete records /elsewhere/old.dataset" in out
           and f"{int(retokenized['index']):>4} {retokenized['run_id']}: {expected_path} was tokenized again" in out
           and f"{int(incomplete['index']):>4} {incomplete['run_id']}: drop:" in out
           and f"{int(pending['index']):>4} {pending['run_id']}" in out
           and out.count(" base_rep3_") == 1,
           "the statuses are counted and every row left out is listed")
+    check(f"{int(relabelled['index']):>4} {relabelled['run_id']}: the label files changed since the evaluation (md5 "
+          f"differs: {Path(label_files[0]).name})" in out
+          and f"{int(unknown_labels['index']):>4} {unknown_labels['run_id']}: evaluation_complete records no "
+          f"label_file_md5s" in out
+          and f"{int(other_unassigned['index']):>4} {other_unassigned['run_id']}: other unassigned labels" in out
+          and f"{int(fewer_cells['index']):>4} {fewer_cells['run_id']}: evaluation_complete records 580 cells, the "
+          f"checked" in out,
+          "evaluations with other label file contents, unknown contents, other unassigned labels or another number of "
+          "cells than the checked data count as evaluated on other data")
     check(len(runs) == 3 * 11 and set(runs["run_id"]) == {row["run_id"] for row in base_rows + [mask_row]}
-          and len(status) == 139, "runs.csv: the 3 evaluated runs x (9 resolutions, mean, best)")
+          and len(status_df) == 139, "runs.csv: the 3 evaluated runs x (9 resolutions, mean, best)")
+    base_label = "Cell Graph (Combined) | MLP | Rank | 64 | 0.6 | Shifted Log (corpus)"
+    check(set(runs.loc[runs["variant"] == "base", "label"]) == {base_label}
+          and set(status_df.loc[status_df["variant"] == "base", "label"]) == {base_label}
+          and set(variants.loc[variants["variant"] == "base", "label"]) == {base_label}
+          and set(runs.loc[runs["variant"] == "08_mask", "label"]) == {"0.8"},
+          "the corpus base is labelled with its shifted-log values in the tables")
     base_means = [nmi[("base", 1)].mean(), nmi[("base", 2)].mean()]
     mean_row = variants[(variants["variant"] == "base") & (variants["resolution"] == "mean")
                         & (variants["metric"] == "NMI")].iloc[0]
@@ -1037,8 +1375,20 @@ def test_summary(root: Path, corpus_config: Path):
     check(np.isclose(resolution_row["mean"], nmi[("08_mask", 1)][4]) and flag_row["mean"] == 1.0
           and (results / "figures" / "ablation_masking_ratio_drop.png").exists()
           and (results / "figures" / "ablation_masking_ratio_drop.pdf").exists()
-          and (results / "variants_overview.csv").exists(),
+          and (results / "variants_overview.csv").exists() and "no base run is evaluated" not in out,
           "per resolution, collapse flags as shares, the masking-ratio figure")
+
+    # A partial campaign without an included base run (e.g. its elements still running or failed): figures without
+    # the base, a warning, no error
+    no_base_root = root / "summary_no_base"
+    for variant in ["03_mask", "08_mask"]:
+        evaluated(variant, 1, root_folder=no_base_root)
+    status, out = summarize(no_base_root)
+    figure = no_base_root / "results" / "figures" / "ablation_masking_ratio_drop.png"
+    overview = pd.read_csv(no_base_root / "results" / "variants_overview.csv") if status == 0 else pd.DataFrame()
+    check(status == 0 and "WARNING: no base run is evaluated in drop mode" in out and figure.exists()
+          and "evaluated: 2," in out and overview["NMI_resmean_diff_to_base"].isna().all(),
+          "the summary of a campaign whose base runs are not evaluated: figures without the base, no differences")
 
 
 def main():
@@ -1046,7 +1396,7 @@ def main():
     parser.add_argument("--corpus_config", required=True)
     parser.add_argument("--scratch", default=None)
     parser.add_argument("--skip_end_to_end", action="store_true",
-                        help="Skip sections 2 and 3 (no TERRA, torch or wandb needed).")
+                        help="Skip sections 2, 3 and 6 (no TERRA, torch or wandb needed).")
     cli = parser.parse_args()
     root = Path(cli.scratch or tempfile.mkdtemp(prefix="test_corpus_eval_")).resolve()
     shutil.rmtree(root, ignore_errors=True)
@@ -1059,6 +1409,7 @@ def main():
         terra_src = Path(terra.__file__).resolve().parents[1]
         e2e = test_end_to_end(root, corpus_config, terra_src)
         test_guard(root, e2e)
+        test_data_change(root, e2e)
     test_submit(root, corpus_config)
     test_summary(root, corpus_config)
     print(f"\nAll {N_PASS} checks passed.")

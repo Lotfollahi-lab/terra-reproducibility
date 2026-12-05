@@ -1,13 +1,19 @@
 #!/bin/bash
 # Held-out evaluation data of the corpus ablation campaign in the corpus layout (16 x 512 compact rows, corpus training
 # factors, ties by tie_break_mean, no special token columns), the evaluation data of all corpus rows (1-67): checks the
-# tokenizer config, the factors and the label files (check_corpus_eval_dataset.py --config_only), tokenizes the silver
-# files of the held-out data with analysis/tokenization/create_tokenized_dataset.py and the config
-# EVAL_TOKENIZER_CONFIG_FILE (as the corpus parts were tokenized, with the campaign's pinned TERRA), then checks the
+# tokenizer config, the factors and the label files (check_corpus_eval_dataset.py --config_only), saves the md5 of the
+# label files (the silver files the tokenizer reads), tokenizes them with
+# analysis/tokenization/create_tokenized_dataset.py and the config EVAL_TOKENIZER_CONFIG_FILE (as the corpus parts were
+# tokenized, with the campaign's pinned TERRA), records what the dataset was made from in corpus_eval_provenance.json
+# as its last file (if the label files still have the saved md5s; TERRA's record holds only settings), then checks the
 # dataset (check_corpus_eval_dataset.py: record = corpus record, reconcile_tokenizer_params against the trained corpus
-# runs, cells = cells of the label files, gene coverage), which writes corpus_eval_check.json into it if every check
-# passes: only then does the submit script evaluate corpus rows on it. An existing complete dataset (with TERRA's
-# record) is only checked; an incomplete one (no record, e.g. after TERM_MEMLIMIT) stops the job: remove it first.
+# runs, cells = cells of the label files, input files = the label files as they are now, gene coverage), which writes
+# corpus_eval_check.json into it if every check passes: only then does the submit script evaluate corpus rows on it. An existing complete dataset (with
+# corpus_eval_provenance.json) is only checked; its check fails if it was tokenized from other silver files (e.g. before
+# prepare_lung_data.py was rerun): remove it and resubmit. An incomplete one (no corpus_eval_provenance.json, e.g. after
+# TERM_MEMLIMIT) stops the job: remove it first (FARM_corpus_eval.md, section 1). CONFIG_ONLY=1 (bsub -env) runs only
+# the config check and the coverage reports (e.g. the mini-corpus factor report later) and leaves the dataset and its
+# check file as they are.
 # Takes the evaluation env file through bsub -env; submit from this directory of an export that also holds
 # analysis/tokenization/create_tokenized_dataset.py and the two tokenizer configs (FARM_corpus_eval.md):
 #   mkdir -p ../../../logs/ablation/corpus_eval
@@ -87,18 +93,28 @@ if [ -f "${MINICORPUS_PLAN_FILE_PATH}" ] && [ -f "${MINICORPUS_NORM_FACTOR_FILE_
                  --minicorpus_norm_factor_file_path "${MINICORPUS_NORM_FACTOR_FILE_PATH}")
 fi
 python3 -u check_corpus_eval_dataset.py "${CHECK_ARGS[@]}" --config_only
+if [ "${CONFIG_ONLY:-0}" = "1" ]; then
+    echo "CONFIG_ONLY=1: only the config check and the reports; ${EVAL_CORPUS_DATASET_PATH} is left as it is."
+    exit 0
+fi
 
-# Tokenize unless done (TERRA writes the record last); create_tokenized_dataset.py writes its profile and the offline
-# wandb run into its working directory, and checks the written dataset against the config
-if [ -f "${EVAL_CORPUS_DATASET_PATH}/terra_tokenizer_params.json" ]; then
+# Tokenize unless done: complete once corpus_eval_provenance.json (what the dataset was made from) is written, after
+# TERRA's record. The md5 of the label files are saved before create_tokenized_dataset.py starts and must be unchanged
+# after it; create_tokenized_dataset.py writes its profile and the offline wandb run into its working directory, and
+# checks the written dataset against the config
+if [ -f "${EVAL_CORPUS_DATASET_PATH}/corpus_eval_provenance.json" ]; then
     echo "Already tokenized: ${EVAL_CORPUS_DATASET_PATH}"
 elif [ -e "${EVAL_CORPUS_DATASET_PATH}" ]; then
-    echo "ERROR: ${EVAL_CORPUS_DATASET_PATH} exists without terra_tokenizer_params.json (an interrupted tokenization);" \
-         "remove it (FARM_corpus_eval.md, section 1) and resubmit." >&2
+    echo "ERROR: ${EVAL_CORPUS_DATASET_PATH} exists without corpus_eval_provenance.json (an interrupted" \
+         "tokenization); remove it (FARM_corpus_eval.md, section 1) and resubmit." >&2
     exit 1
 else
     WORK_FOLDER_PATH="${EVAL_ARTIFACT_FOLDER_PATH}/tokenization"
+    INPUT_MD5_FILE_PATH="${WORK_FOLDER_PATH}/label_file_md5s_${LSB_JOBID:-$$}.json"
     mkdir -p "${WORK_FOLDER_PATH}"
+    python3 -u check_corpus_eval_dataset.py "${CHECK_ARGS[@]}" --save_input_md5s "${INPUT_MD5_FILE_PATH}"
     (cd "${WORK_FOLDER_PATH}" && python3 -u "${TOKENIZE_SCRIPT_PATH}" --config_file "${CONFIG_FILE_PATH}")
+    python3 -u check_corpus_eval_dataset.py "${CHECK_ARGS[@]}" --write_provenance "${INPUT_MD5_FILE_PATH}"
+    rm -f "${INPUT_MD5_FILE_PATH}"
 fi
 python3 -u check_corpus_eval_dataset.py "${CHECK_ARGS[@]}"
