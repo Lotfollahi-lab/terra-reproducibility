@@ -158,7 +158,7 @@ Read the log (farm22):
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && L=$(ls -t /nfs/team361/sb75/review_exports/minicorpus/logs/ablation/minicorpus/xhs1022_eval_silver_*.out | head -n 1) && echo "$L" && grep -a -E "sections of dataset|Reference test set|Norm factors|Factor copy|-> copy|cleaned copy|WARNING|Wrote|is complete|Error|ERROR|Successfully completed|Exited with|Max Memory|Run time" "$L" "${L%.out}.err" | cut -c1-400
 ```
 **Expected:**
-- `36 sections of dataset 1022 found in silver/xhs1022-*55b_1p.`;
+- `36 sections of dataset 1022 found in silver/xhs1022-[0-9]*-55b_1p.`;
 - `Reference test set .../ep299_xhs1022-55b_1p_test_set.json: the 36 sections' 565,132 cells agree.`;
 - `Norm factors: ... probed genes, columns [...]: all finite and positive.`;
 - `Factor copy: the one of the mini-corpus build record .../silver/hst_corpus_110m_train_sub0p1pct_knn10/minicorpus_provenance.json; probed genes with filled factors or never detected in the training cells: 0.`;
