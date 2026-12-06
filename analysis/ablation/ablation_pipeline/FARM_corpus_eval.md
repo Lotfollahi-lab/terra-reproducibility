@@ -6,7 +6,7 @@ stage as runs finish. Steps: export the branch, tokenize the lung data once in t
 farm22 job), then submit the evaluation of the trained rows on tiger, then summarize. Design and caveats: README.md
 (Corpus campaign, Evaluation on held-out lung data).
 
-- **Branch:** terra-reproducibility `review/corpus-eval` (on `review/minicorpus` b58dc0bc). Jobs run from its export
+- **Branch:** terra-reproducibility `review/corpus-eval` (on `review/minicorpus` 0123314b). Jobs run from its export
   `/nfs/team361/sb75/review_exports/corpus_eval`; the shared checkout is only fetched, never pulled.
 - **Needs first:** the lung silver files (`prepare_lung_data.lsf`, datasets/lung.env; done), the campaign's pinned code
   (`/nfs/team361/sb75/terra_corpus_ablation`, feat 3a620d7) and its manifest (`generate_corpus_ablation_runs.sh`).
@@ -35,7 +35,7 @@ dataset against the corpus record, the trained corpus runs and the label files a
 (`corpus_eval_check.json`). The line submits only if bjobs on farm22 lists no unfinished job of that name (in any
 state) and refuses if bjobs fails:
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/corpus_eval/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/corpus_eval && if bjobs -o stat -noheader -J tokenize_corpus_eval_data 2>&1 | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a tokenize_corpus_eval_data job is unfinished (or bjobs failed): wait"; else bsub -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_xhl_gse250346_1p.env" < tokenize_corpus_eval_data.lsf; fi
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/corpus_eval/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/corpus_eval && if { bjobs -o stat -noheader -J tokenize_corpus_eval_data 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a tokenize_corpus_eval_data job is unfinished (or bjobs failed): wait"; else bsub -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_xhl_gse250346_1p.env" < tokenize_corpus_eval_data.lsf; fi
 ```
 **Expected:** `Job <ID> is submitted to queue <normal>.`
 
@@ -53,23 +53,27 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && L=$(ls -t /nfs
 - `PASS (a) tokenizer record: equal to the corpus record ...`, `PASS (b) reconcile_tokenizer_params: the configs of 8 packaged corpus runs fit the dataset (...: 11 x 64; ...)` (one entry per trained corpus row), `PASS (c) cells: 360709 rows, exactly the cells of the 9 label files`, `PASS (e) input files: corpus_eval_provenance.json records the 9 label files as they are now (md5)`, `Wrote .../corpus_eval_check.json.` and `PASS: .../xhl_gse250346_1p_32_None_None_None_None_None_shifted_log_knn_16_8704.dataset checked.`;
 - `Successfully completed.`
 
-Any `FAIL`: report the lines; the dataset then has no `corpus_eval_check.json` and is not evaluated. A rerun of the line
-above only checks an existing complete dataset: the check file of an earlier pass stays while it runs (evaluations
-that start meanwhile still find it), is replaced if every check passes and removed if one fails. A re-check killed
+Any `FAIL`: report the lines. A first run that fails writes no `corpus_eval_check.json`, so the dataset is not
+evaluated. A rerun of the line above only checks an existing complete dataset: the check file of an earlier pass stays
+while it runs (evaluations that start meanwhile still find it), is replaced if every check passes and removed if a
+check of the full check fails. A `FAIL` of the job's first step (the configuration and factor checks, run with
+`--config_only`) ends the job before the full check and leaves the earlier check file; corpus rows still wait if the
+label files changed (their md5s decide). A re-check killed
 before it ends (`TERM_MEMLIMIT`, `TERM_RUNLIMIT`, `bkill`) can leave the old file; that is harmless for evaluations (it
 is bound to the records and label files it checked, and every element checks the data against its run), but the
-removal line below refuses a dataset with a check file, so a re-check must run to completion (a `FAIL` removes the
-file) before the dataset can be removed. Remove the dataset with the line below (farm22 head node; it refuses while
+removal line below refuses a dataset with a check file, so a re-check must run to completion (a `FAIL` of the full
+check removes the file; after a `FAIL` of the first step, fix its cause and rerun, or delete
+`<dataset>/corpus_eval_check.json` by hand) before the dataset can be removed. Remove the dataset with the line below (farm22 head node; it refuses while
 bjobs lists an unfinished tokenize_corpus_eval_data job or fails, and refuses a dataset that passed its check) and rerun
 the line above in two cases: the job stopped with `exists without corpus_eval_provenance.json` (an interrupted
 tokenization, e.g. `TERM_MEMLIMIT`), or `FAIL (e) input files` says the dataset was tokenized from other silver files
 (prepare_lung_data.py was rerun since):
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && D=/lustre/scratch126/cellgen/lotfollahi/DATASETS/gold/cell-graph-tokenizer/xhl_gse250346_1p/xhl_gse250346_1p_32_None_None_None_None_None_shifted_log_knn_16_8704.dataset && if bjobs -o stat -noheader -J tokenize_corpus_eval_data 2>&1 | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a tokenize_corpus_eval_data job is unfinished (or bjobs failed): wait"; elif [ -f $D/corpus_eval_check.json ]; then echo "$D passed its check (corpus_eval_check.json): not removed"; else rm -rf $D && echo "removed $D"; fi
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && D=/lustre/scratch126/cellgen/lotfollahi/DATASETS/gold/cell-graph-tokenizer/xhl_gse250346_1p/xhl_gse250346_1p_32_None_None_None_None_None_shifted_log_knn_16_8704.dataset && if { bjobs -o stat -noheader -J tokenize_corpus_eval_data 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a tokenize_corpus_eval_data job is unfinished (or bjobs failed): wait"; elif [ -f $D/corpus_eval_check.json ]; then echo "$D passed its check (corpus_eval_check.json): not removed"; else rm -rf $D && echo "removed $D"; fi
 ```
 After `TERM_MEMLIMIT`, resubmit with more memory (farm22 head node):
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/corpus_eval/analysis/ablation/ablation_pipeline && if bjobs -o stat -noheader -J tokenize_corpus_eval_data 2>&1 | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a tokenize_corpus_eval_data job is unfinished (or bjobs failed): wait"; else bsub -M 256GB -R "select[mem>256GB] rusage[mem=256GB] span[hosts=1]" -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_xhl_gse250346_1p.env" < tokenize_corpus_eval_data.lsf; fi
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/corpus_eval/analysis/ablation/ablation_pipeline && if { bjobs -o stat -noheader -J tokenize_corpus_eval_data 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a tokenize_corpus_eval_data job is unfinished (or bjobs failed): wait"; else bsub -M 256GB -R "select[mem>256GB] rusage[mem=256GB] span[hosts=1]" -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_xhl_gse250346_1p.env" < tokenize_corpus_eval_data.lsf; fi
 ```
 
 ## 2. Tests (optional, farm22, about 20 min)
@@ -193,7 +197,7 @@ line submits only if bjobs on farm22 lists no unfinished lung_tokenize or corpus
 and refuses if bjobs fails. To resubmit failed elements, rerun the line once the array has ended; finished datasets are
 skipped:
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/corpus_eval/analysis/ablation/ablation_pipeline && if bjobs -o stat -noheader -J "lung_tokenize*" 2>&1 | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$" || bjobs -o stat -noheader -J "corpus0p1evalmini_tokenize*" 2>&1 | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a lung_tokenize or corpus0p1evalmini_tokenize job is unfinished (or bjobs failed): wait"; else bash submit_tokenization.sh datasets/corpus_eval_xhl_gse250346_1p_minicorpus.env standard; fi
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/corpus_eval/analysis/ablation/ablation_pipeline && if { bjobs -o stat -noheader -J "lung_tokenize*" 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$" || { bjobs -o stat -noheader -J "corpus0p1evalmini_tokenize*" 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a lung_tokenize or corpus0p1evalmini_tokenize job is unfinished (or bjobs failed): wait"; else bash submit_tokenization.sh datasets/corpus_eval_xhl_gse250346_1p_minicorpus.env standard; fi
 ```
 **Expected:** `Tokenizations (standard): 1,2,...,22; gene sets: all_genes` and one array
 `corpus0p1evalmini_tokenize_standard[1,2,...,22]%6` (logs in `.../eval_xhl_gse250346_1p/minicorpus_tokenization/logs`). The
@@ -210,6 +214,6 @@ files are not the label files as they are now (evaluate_ablation_run.input_file_
 evaluation-data rule, so the lung campaign's datasets and the corpus-layout dataset are never touched), and refuses
 while bjobs lists an unfinished corpus0p1evalmini_tokenize job or fails; then rerun the line above:
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/corpus_eval/analysis/ablation/ablation_pipeline && if bjobs -o stat -noheader -J "corpus0p1evalmini_tokenize*" 2>&1 | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a corpus0p1evalmini_tokenize job is unfinished (or bjobs failed): wait"; else bash -c 'source "$1" && "$ENV_PATH/bin/python" -c "import csv, shutil, sys; from corpus_ablation_utils import eval_dataset_paths; from evaluate_ablation_run import input_file_problem; labels = sys.argv[6:] or sys.exit(\"ERROR: LABEL_FILE_PATHS is empty: nothing removed\"); rows = [row for row in csv.DictReader(open(sys.argv[1]), delimiter=\"\t\") if row[\"source\"] == \"minicorpus\"]; paths = sorted(set(eval_dataset_paths(rows, *sys.argv[2:6]).values())); stale = [path for path in paths if path.is_dir() and input_file_problem(path, labels) is not None]; [(print(\"removing\", path, \"(made from other silver files)\"), shutil.rmtree(path)) for path in stale]; print(len(paths), \"mini-corpus datasets of the lung data,\", len(stale), \"removed\")" "$ARTIFACT_FOLDER_PATH/manifest.tsv" "$PLAN_FILE_PATH" "$DATA_DIRECTORY_PATH" "$EVAL_NAME" "$EVAL_CORPUS_DATASET_PATH" $LABEL_FILE_PATHS' _ datasets/corpus_eval_xhl_gse250346_1p.env; fi
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/corpus_eval/analysis/ablation/ablation_pipeline && if { bjobs -o stat -noheader -J "corpus0p1evalmini_tokenize*" 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a corpus0p1evalmini_tokenize job is unfinished (or bjobs failed): wait"; else bash -c 'source "$1" && "$ENV_PATH/bin/python" -c "import csv, shutil, sys; from corpus_ablation_utils import eval_dataset_paths; from evaluate_ablation_run import input_file_problem; labels = sys.argv[6:] or sys.exit(\"ERROR: LABEL_FILE_PATHS is empty: nothing removed\"); rows = [row for row in csv.DictReader(open(sys.argv[1]), delimiter=\"\t\") if row[\"source\"] == \"minicorpus\"]; paths = sorted(set(eval_dataset_paths(rows, *sys.argv[2:6]).values())); stale = [path for path in paths if path.is_dir() and input_file_problem(path, labels) is not None]; [(print(\"removing\", path, \"(made from other silver files)\"), shutil.rmtree(path)) for path in stale]; print(len(paths), \"mini-corpus datasets of the lung data,\", len(stale), \"removed\")" "$ARTIFACT_FOLDER_PATH/manifest.tsv" "$PLAN_FILE_PATH" "$DATA_DIRECTORY_PATH" "$EVAL_NAME" "$EVAL_CORPUS_DATASET_PATH" $LABEL_FILE_PATHS' _ datasets/corpus_eval_xhl_gse250346_1p.env; fi
 ```
 **Expected:** a `removing ...` line per removed dataset, then `22 mini-corpus datasets of the lung data, N removed`.

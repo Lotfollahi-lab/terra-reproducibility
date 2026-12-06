@@ -91,7 +91,7 @@ NEW_FILES = ["check_corpus_eval_dataset.py", "summarize_corpus_evaluation.py", "
 FARM_PREFIX = "cd /nfs/team361/sb75/terra-reproducibility && git fetch origin"
 FARM_PIPELINE_CD = "cd /nfs/team361/sb75/review_exports/corpus_eval/analysis/ablation/ablation_pipeline && "
 # The bjobs guard of the runbook: any job that bjobs lists as unfinished, or any bjobs error, means wait
-FAIL_CLOSED_GUARD = '2>&1 | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"'
+FAIL_CLOSED_GUARD = '2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"'
 UNFINISHED_STATES = ["PEND", "PROV", "WAIT", "RUN", "PSUSP", "USUSP", "SSUSP", "UNKWN", "ZOMBI"]
 
 
@@ -359,15 +359,16 @@ def farm_commands() -> list:
     return blocks
 
 
-def run_guard(condition: str, bin_folder: Path, folder: Path, output: str | None) -> str:
+def run_guard(condition: str, bin_folder: Path, folder: Path, output: str | None, pipefail: bool = False) -> str:
     """'WAIT' or 'GO': the bjobs condition of a runbook guard with the stub bjobs printing `output` (None: bjobs fails
-    with 'LSF is down')."""
+    with 'LSF is down'), in a shell with or without pipefail."""
     output_file = folder / "bjobs_output.txt"
     output_file.write_text(f"{output}\n" if output else "")
     env = {**os.environ, "PATH": f"{bin_folder}:{os.environ['PATH']}", "BJOBS_OUTPUT": str(output_file)}
     if output is None:
         env["BJOBS_ERROR"] = "LSF is down. Please wait ..."
-    return subprocess.run(["bash", "-c", f"if {condition}; then echo WAIT; else echo GO; fi"], capture_output=True,
+    return subprocess.run(["bash", *(["-o", "pipefail"] if pipefail else []), "-c",
+                           f"if {condition}; then echo WAIT; else echo GO; fi"], capture_output=True,
                           text=True, env=env).stdout.strip()
 
 
@@ -422,21 +423,23 @@ def test_units(corpus_config: Path):
           "valid bash (Python 3.10 in its -c code)")
     # Its bjobs guards: any job bjobs lists as unfinished (in any state) or a bjobs error means wait, as in the submit
     # scripts; only no job (or finished ones) lets the line go on
-    guards = [command for command in commands if "if bjobs" in command]
+    guards = [command for command in commands if "if { bjobs" in command]
     folder = Path(tempfile.mkdtemp(prefix="test_corpus_eval_guards_"))
     bin_folder = stub_bin(folder)
     cases = {**dict.fromkeys(UNFINISHED_STATES + [None], "WAIT"),
              **dict.fromkeys(["DONE", "EXIT", "Job <tokenize_corpus_eval_data> is not found", "No unfinished job found",
                               ""], "GO")}
-    outcomes = {(index, output): run_guard(command[command.index("if bjobs") + 3:command.index("; then echo")],
-                                           bin_folder, folder, output) == expected
-                for index, command in enumerate(guards) for output, expected in cases.items()}
-    check(len(guards) == 5 and all(command.count("bjobs -o stat -noheader -J ") == command.count(FAIL_CLOSED_GUARD)
+    outcomes = {(index, output, pipefail): run_guard(command[command.index("if { bjobs") + 3:
+                                                             command.index("; then echo")],
+                                                     bin_folder, folder, output, pipefail) == expected
+                for index, command in enumerate(guards) for output, expected in cases.items()
+                for pipefail in (False, True)}
+    check(len(guards) == 5 and all(command.count("{ bjobs -o stat -noheader -J ") == command.count(FAIL_CLOSED_GUARD)
                                    == command.count("bjobs -") for command in guards)
           and not any("2>/dev/null" in command or "PEND|RUN" in command for command in commands)
           and all(outcomes.values()),
           f"the 5 bjobs guards of the runbook wait for any unfinished state ({', '.join(UNFINISHED_STATES)}) and when "
-          f"bjobs fails, and go on without a job (not found, none unfinished, DONE, EXIT)")
+          f"bjobs fails, and go on without a job (not found, none unfinished, DONE, EXIT), with and without pipefail")
     removal = next(command for command in commands if "rm -rf $D" in command)
     dataset = folder / "lung.dataset"
     removal = removal.split(f"{FARM_PREFIX} && ", 1)[1].replace(removal.split("D=", 1)[1].split(" ", 1)[0],

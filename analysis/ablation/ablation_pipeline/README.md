@@ -666,8 +666,9 @@ Leiden resolution grid, batch integration between the 9 sections, collapse stati
   their size and modification time, taken before the md5s), without which, or if the label files changed since, the
   corpus rows wait for their evaluation data. The size and modification time are a fast path: where they differ, the
   md5s decide, so a copy, `touch` or byte-identical rewrite of the label files does not hold the rows back. A re-check
-  keeps the earlier check file while it runs, replaces it if it passes and removes it if a check fails (a re-check
-  killed before it ends can leave the earlier file, which is still bound to what it checked). The mini-corpus rows
+  keeps the earlier check file while it runs, replaces it if it passes and removes it if a check of the full check
+  fails (a `FAIL` of the job's first step, the configuration check with `--config_only`, and a re-check killed before
+  it ends leave the earlier file, which is still bound to what it checked). The mini-corpus rows
   wait likewise until the silver files that their dataset's ablation_provenance.json records are the label files as
   they are now (md5), so that data made from older silver files are not submitted to fail in their jobs.
 - **Guard of the evaluation** (`evaluate_ablation_run.py --eval_dataset_path`, docstring): before anything is
