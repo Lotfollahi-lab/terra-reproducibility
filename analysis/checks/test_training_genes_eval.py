@@ -290,8 +290,9 @@ def test_script_option():
     text = SCRIPT.read_text()
     assert ('eval_genes = resolve_eval_training_genes(args.training_genes, '
             'folder_path,') in text
-    # Every dataset name gets the suffix of a non-default choice
-    assert text.count(" + dataset_name_suffix\n") == 6
+    # Every dataset name gets the suffix of a non-default choice: the six
+    # benchmark datasets and the ablation evaluation set xhs1022
+    assert text.count(" + dataset_name_suffix\n") == 7
 
 
 def test_job_files_pass_the_choice():

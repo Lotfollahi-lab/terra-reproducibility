@@ -393,6 +393,10 @@ def test_eval_datasets_table_is_the_script_one():
         if not (isinstance(block, ast.If)
                 and ast.unparse(block.test).startswith('args.include_')):
             continue
+        # The ablation evaluation set (xhs1022) is no benchmark dataset of
+        # save_eval_splits.py
+        if ast.unparse(block.test) == 'args.include_xhs1022':
+            continue
         name = batches = None
         for stmt in block.body:
             if not isinstance(stmt, ast.Assign):

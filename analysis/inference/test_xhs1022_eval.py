@@ -619,13 +619,20 @@ def test_eval_helpers(root: Path):
     identity = eval_utils.checkpoint_identity(run / 'terra-ep299.pth.tar')
     stat = os.stat(run / 'terra-latest.pth.tar')
     check(identity == {'path': os.path.realpath(run / 'terra-latest.pth.tar'), 'bytes': 5,
-                       'mtime': datetime.fromtimestamp(stat.st_mtime).isoformat(timespec='seconds')}
+                       'mtime': datetime.fromtimestamp(stat.st_mtime).isoformat(timespec='seconds'),
+                       'mtime_epoch': int(stat.st_mtime)}
           and eval_utils.checkpoint_identity(run / 'missing.pth.tar') is None,
-          'checkpoint_identity: the file a link resolves to, its size and mtime; None without it')
+          'checkpoint_identity: the file a link resolves to, its size and mtime (local and epoch); None without it')
     same = eval_utils.same_checkpoint
+    legacy = {key: value for key, value in identity.items() if key != 'mtime_epoch'}
     check(same(identity, dict(identity, path='/elsewhere')) and not same(identity, dict(identity, bytes=6))
-          and not same(identity, dict(identity, mtime='2000-01-01T00:00:00')) and not same(identity, None)
-          and not same(identity, {}), 'same_checkpoint compares size and mtime, not the path')
+          and not same(identity, dict(identity, mtime_epoch=identity['mtime_epoch'] + 3600))
+          and not same(identity, None) and not same(identity, {}),
+          'same_checkpoint compares size and mtime, not the path')
+    check(same(identity, dict(identity, mtime='2000-01-01T00:00:00')) and same(legacy, identity)
+          and not same(legacy, dict(identity, mtime='2000-01-01T00:00:00')),
+          'same_checkpoint: seconds since the epoch decide when both records have them (another time zone gives '
+          'another local time); records without them compare the local time')
 
     # The inputs of a cached inference result
     inputs = eval_utils.cache_inputs('/D/e.dataset', identity)
@@ -643,7 +650,8 @@ def test_eval_helpers(root: Path):
     loaded = ad.read_h5ad(root / 'cache.h5ad')
     check(problem(loaded.uns, '/D/e.dataset', identity) is None
           and problem(loaded.uns, '/D/t.dataset', identity) is not None
-          and problem(loaded.uns, '/D/e.dataset', dict(identity, mtime='2000-01-01T00:00:00')) is not None,
+          and problem(loaded.uns, '/D/e.dataset', dict(identity, mtime='2000-01-01T00:00:00',
+                                                         mtime_epoch=946684800)) is not None,
           'the recorded inputs survive the h5ad cache')
 
 

@@ -1386,7 +1386,9 @@ def checkpoint_identity(path) -> dict | None:
     stat = os.stat(real_path)
     return {'path': real_path, 'bytes': int(stat.st_size),
             'mtime': datetime.fromtimestamp(stat.st_mtime).isoformat(
-                timespec='seconds')}
+                timespec='seconds'),
+            # Seconds since the epoch: the same on hosts in other time zones
+            'mtime_epoch': int(stat.st_mtime)}
 
 
 def _checkpoint_key(record) -> tuple:
@@ -1398,10 +1400,20 @@ def _checkpoint_key(record) -> tuple:
 
 
 def same_checkpoint(first, second) -> bool:
-    """Whether two `checkpoint_identity` records name the same file contents
-    (bytes and mtime; the path can differ, e.g. another mount)."""
-    return (isinstance(first, dict) and isinstance(second, dict)
-            and _checkpoint_key(first) == _checkpoint_key(second))
+    """Whether two `checkpoint_identity` records name the same file contents:
+    the same size and modification time (the path can differ, e.g. another
+    mount). The time is compared as seconds since the epoch when both records
+    hold them (independent of the hosts' time zones), else as the local time
+    of the records written before they did."""
+    if not (isinstance(first, dict) and isinstance(second, dict)):
+        return False
+    if first.get('mtime_epoch') is not None and second.get('mtime_epoch') is not None:
+        try:
+            return (_checkpoint_key(first)[0] == _checkpoint_key(second)[0]
+                    and int(first['mtime_epoch']) == int(second['mtime_epoch']))
+        except (TypeError, ValueError):
+            return False
+    return _checkpoint_key(first) == _checkpoint_key(second)
 
 
 # Entries of a cached inference result's uns (adata_<epoch>_<dataset>.h5ad)

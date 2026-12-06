@@ -329,6 +329,10 @@ def test_dataset_table_is_the_script_one():
         if not (isinstance(block, ast.If)
                 and ast.unparse(block.test).startswith('args.include_')):
             continue
+        # The ablation evaluation set (xhs1022) clusters with score_niches,
+        # not compute_latent_clusters
+        if ast.unparse(block.test) == 'args.include_xhs1022':
+            continue
         names, call = {}, None
         for stmt in block.body:
             if isinstance(stmt, ast.Assign) and isinstance(
