@@ -15,8 +15,8 @@
 # DATASET_FLAGS replaces the six datasets, e.g. DATASET_FLAGS=--include_xhs1022 (one dataset: the
 # array is [1] per epoch), and EXTRA_FLAGS adds options to every element (e.g. --cache_adata); see
 # 'Define your datasets' below.
-# COHORT_NAME, LOAD_TIMESTAMP, WRITE_TAG, EPOCHS, TOKENIZED_DATA and RAW_DATA can be set at
-# submission (bsub passes the environment on); shrink the array to n_epochs x 6, e.g.
+# ARTIFACTS_FOLDER, COHORT_NAME, LOAD_TIMESTAMP, WRITE_TAG, EPOCHS, TOKENIZED_DATA and RAW_DATA can be
+# set at submission (bsub passes the environment on); shrink the array to n_epochs x 6, e.g.
 #   LOAD_TIMESTAMP=03112026_165611_219 EPOCHS="0_3" bsub -J "test_model_checkpoint_epochs[1-6]" < test_model_checkpoint_epochs.lsf
 # Mid-epoch checkpoints use epoch "<epoch>_<iter>" (terra-ep0_3.pth.tar -> EPOCHS="0_3").
 # The logs directory must exist before submission:
@@ -66,7 +66,8 @@ source /nfs/team361/sb75/.venvs/terra/bin/activate
 # Prints reach the log as they happen (and are kept when the job is killed)
 export PYTHONUNBUFFERED=1
 
-# Define the run to evaluate
+# Define the run to evaluate: the run folder is ${ARTIFACTS_FOLDER}/${COHORT_NAME}/${LOAD_TIMESTAMP}
+ARTIFACTS_FOLDER=${ARTIFACTS_FOLDER:-/nfs/team361/sb75/terra-reproducibility/artifacts}
 COHORT_NAME=${COHORT_NAME:-hst_corpus_110m}
 LOAD_TIMESTAMP=${LOAD_TIMESTAMP:-31102026_000942_250}
 WRITE_TAG=${WRITE_TAG:-terra}                                                          # Checkpoints are named {WRITE_TAG}-ep{epoch}.pth.tar
@@ -78,7 +79,8 @@ TOKENIZED_DATA=${TOKENIZED_DATA:-}
 # Empty = the cells' metadata (labels, coordinates) from the run's data.raw_data_folder_path. With
 # TOKENIZED_DATA of another dataset, its silver folder, e.g. for a mini-corpus run of a corpus ablation
 # campaign scored on xhs1022 (submit_xhs1022_ablation_eval.py sets both); --include_xhs1022
-# then also checks that TOKENIZED_DATA is tokenized as the run's training data.
+# then also checks that TOKENIZED_DATA is tokenized as the run's training data, and refuses,
+# before inference, a metadata folder in which TERRA would find no .h5ad of xhs1022.
 RAW_DATA=${RAW_DATA:-}
 
 # Precomputed evaluation inputs and the clustering (see the header)
@@ -186,6 +188,7 @@ fi
 
 # Run your Python script
 python test_model_checkpoint.py \
+    --artifacts_folder_path "$ARTIFACTS_FOLDER" \
     --cohort_name "$COHORT_NAME" \
     --load_timestamp "$LOAD_TIMESTAMP" \
     --read_checkpoint "${WRITE_TAG}-ep${epoch}.pth.tar" \

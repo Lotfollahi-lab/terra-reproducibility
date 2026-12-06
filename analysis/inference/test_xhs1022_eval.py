@@ -1,10 +1,12 @@
 """
-Offline tests of the ablation evaluation set xhs1022 (test_model_checkpoint.py --include_xhs1022,
-eval_utils.score_niches / leiden_k_grid / check_eval_tokenization, summarize_xhs1022_ablation.py,
-submit_xhs1022_ablation_eval.py with stand-ins for bsub and bjobs, DATASET_FLAGS / EXTRA_FLAGS / RAW_DATA of
-test_model_checkpoint_epochs.lsf). Needs numpy, pandas, anndata, scikit-learn, scanpy and pyyaml (no torch or GPU);
-the real-Leiden check runs only if scanpy's leiden backend is installed, and the check against TERRA's
-reconcile_tokenizer_params only if `import terra.tokenizers.params` works (e.g. PYTHONPATH=<TERRA export>/src).
+Offline tests of the ablation evaluation set xhs1022: test_model_checkpoint.py --include_xhs1022 (its main() with
+stand-ins for TERRA and the model), eval_utils.score_niches / leiden_k_grid / check_eval_tokenization and the checks
+of the evaluated data (other tokenized data, metadata folder, checkpoint, cached inputs), summarize_xhs1022_ablation.py,
+submit_xhs1022_ablation_eval.py with stand-ins for bsub and bjobs, and DATASET_FLAGS / EXTRA_FLAGS / RAW_DATA /
+ARTIFACTS_FOLDER of test_model_checkpoint_epochs.lsf. Needs numpy, pandas, anndata, scikit-learn, scanpy, matplotlib
+and pyyaml (no torch or GPU); the real-Leiden check runs only if scanpy's leiden backend is installed, and the checks
+against TERRA's reconcile_tokenizer_params and collect_adata_from_folder only if TERRA imports (e.g.
+PYTHONPATH=<TERRA export>/src).
 
 Usage: python test_xhs1022_eval.py [--scratch DIR]   (a new temporary folder is made inside DIR; nothing is deleted)
 """
@@ -15,10 +17,14 @@ import copy
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import time
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import anndata as ad
 import numpy as np
@@ -190,6 +196,21 @@ def test_leiden_k_grid():
           f"real scanpy Leiden scan: {record['n_matched']} of 2 k matched in {record['n_calls']} calls")
 
 
+SUBMIT_SCRIPT = 'submit_xhs1022_ablation_eval.py'
+MINI = 'hst_corpus_110m_train_sub0p1pct_knn10'
+EVAL = 'xhs1022_heldout36'
+SECTIONS = [f'1022_batch{batch}' for batch in list(range(0, 20)) + list(range(22, 38))]
+
+
+def error_text(function) -> str:
+    """The message of the exception `function` raises ('' without one)."""
+    try:
+        function()
+    except Exception as error:  # noqa: BLE001 (the tests compare messages)
+        return str(error)
+    return ''
+
+
 def write_manifest(root: Path, rows):
     columns = ['index', 'run_id', 'run_name', 'variant', 'category', 'label', 'replicate', 'seed', 'code_version',
                'config_file_path', 'run_folder_path', 'eval_folder_path', 'source']
@@ -207,8 +228,10 @@ def write_manifest(root: Path, rows):
 
 
 def write_scores(run_folder: Path, values, clustering='kmeans', legacy=False, trained=True, k_grid=None,
-                 data=None, n_cells=100):
-    """values: scope -> (NMI, ARI); k_grid: scope -> (NMI mean, ARI mean); data: the record's data paths."""
+                 data=None, n_cells=100, checkpoint=None, matched=(3, 5), mtime=None) -> Path:
+    """values: scope -> (NMI, ARI); k_grid: scope -> (NMI mean, ARI mean) over the grid 3, 5, of which the k `matched`
+    are matched; data: the record's data paths; checkpoint: the record's checkpoint (eval_utils.checkpoint_identity);
+    mtime: the file's modification time."""
     run_folder.mkdir(parents=True, exist_ok=True)
     if trained:
         (run_folder / 'training_complete').write_text('trained\n')
@@ -218,20 +241,38 @@ def write_scores(run_folder: Path, values, clustering='kmeans', legacy=False, tr
                  'NMI': nmi, 'ARI': ari}
         if k_grid:
             grid_nmi, grid_ari = k_grid[scope]
-            score['leiden_k_grid'] = {'k_grid': [3, 5], 'n_matched': 2, 'NMI_mean': grid_nmi, 'ARI_mean': grid_ari,
-                                      'per_k': [{'k': 3, 'resolution': 0.02, 'NMI': grid_nmi - 0.01,
-                                                 'ARI': grid_ari - 0.01},
-                                                {'k': 5, 'resolution': 0.05, 'NMI': grid_nmi + 0.01,
-                                                 'ARI': grid_ari + 0.01}]}
+            per_k = [{'k': k, 'resolution': 0.01 * k if k in matched else None,
+                      'NMI': grid_nmi + offset if k in matched else None,
+                      'ARI': grid_ari + offset if k in matched else None} for k, offset in ((3, -0.01), (5, 0.01))]
+            score['leiden_k_grid'] = {'k_grid': [3, 5], 'n_matched': len(matched), 'NMI_mean': grid_nmi,
+                                      'ARI_mean': grid_ari, 'per_k': per_k}
         scores.append(score)
     name = (f'ep299_xhs1022-55b_1p_niche_scores.json' if legacy
             else f'ep299_xhs1022-55b_1p_niche_scores_{clustering}.json')
-    (run_folder / name).write_text(json.dumps({'dataset': 'xhs1022-55b_1p', 'clustering': clustering,
-                                               'metatokens': {'special_tokens': ['batch'],
-                                                              'special_token_pad_ratio': 0.0,
-                                                              'padded_at_inference': True},
-                                               **({'data': data} if data else {}),
-                                               'scores': scores}))
+    path = run_folder / name
+    path.write_text(json.dumps({'dataset': 'xhs1022-55b_1p', 'clustering': clustering,
+                                **({'checkpoint': checkpoint} if checkpoint else {}),
+                                'metatokens': {'special_tokens': ['batch'], 'special_token_pad_ratio': 0.0,
+                                               'padded_at_inference': True},
+                                **({'data': data} if data else {}),
+                                'scores': scores}))
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+    return path
+
+
+def write_params(run_folder: Path, tokenized, epochs=300, **data):
+    import yaml
+    run_folder.mkdir(parents=True, exist_ok=True)
+    (run_folder / 'params.yaml').write_text(yaml.safe_dump({'data': {'tokenized_data_folder_path': str(tokenized),
+                                                                     **data},
+                                                            'state': {'write_tag': 'terra'},
+                                                            'optimization': {'epochs': epochs}}))
+
+
+def run_summary(artifact: Path, *extra):
+    return subprocess.run([sys.executable, str(HERE / 'summarize_xhs1022_ablation.py'), '--artifact_folder_path',
+                           str(artifact), *extra], capture_output=True, text=True)
 
 
 def test_summarize(root: Path):
@@ -245,8 +286,18 @@ def test_summarize(root: Path):
                                      ('no_metatk', 'metatoken', 'None', 1, 'corpus'),   # 6 not trained
                                      ('04_mask', 'masking_ratio', '0.4', 1, 'corpus'),  # 7 scored, not trained
                                      ('mean', 'normalization_full', 'Mean', 1, 'minicorpus'),   # 8 trained
-                                     ('mean', 'normalization_full', 'Mean', 2, 'minicorpus')])  # 9 scored
+                                     ('mean', 'normalization_full', 'Mean', 2, 'minicorpus'),   # 9 scored
+                                     ('seurat', 'normalization_full', 'Seurat', 1, 'minicorpus'),  # 10 per-file stats
+                                     ('05_mask', 'masking_ratio', '0.5', 1, 'corpus'),  # 11 older checkpoint
+                                     ('05_mask', 'masking_ratio', '0.5', 2, 'corpus'),  # 12 last checkpoint
+                                     ('mean', 'normalization_full', 'Mean', 3, 'minicorpus')])  # 13 other data
     folder = {int(row['index']): Path(row['run_folder_path']) for row in rows}
+    gold = '/D/gold/cell-graph-tokenizer'
+
+    def mini_paths(tokenization):
+        return f'{gold}/{MINI}/{MINI}_{tokenization}.dataset', f'{gold}/{EVAL}/{EVAL}_{tokenization}.dataset'
+
+    three = {'all': (0.30, 0.10), 'psoriasis': (0.31, 0.11), 'eczema': (0.29, 0.09)}
     write_scores(folder[1], {'all': (0.50, 0.30), 'psoriasis': (0.55, 0.35), 'eczema': (0.45, 0.25)}, legacy=True)
     write_scores(folder[4], {'all': (0.54, 0.34), 'psoriasis': (0.57, 0.37), 'eczema': (0.47, 0.27)},
                  k_grid={'all': (0.40, 0.20), 'psoriasis': (0.41, 0.21), 'eczema': (0.42, 0.22)})
@@ -257,35 +308,65 @@ def test_summarize(root: Path):
     write_scores(folder[7], {'all': (0.7, 0.5)}, trained=False)
     folder[8].mkdir(parents=True)
     (folder[8] / 'training_complete').write_text('trained\n')
-    write_scores(folder[9], {'all': (0.30, 0.10), 'psoriasis': (0.31, 0.11), 'eczema': (0.29, 0.09)},
-                 data={'tokenized_data_folder_path': '/D/gold/t/xhs1022_heldout36/xhs1022_heldout36_x.dataset',
-                       'trained_tokenized_data_folder_path': '/D/gold/t/mini/mini_x.dataset',
-                       'raw_data_folder_path': '/D/silver/xhs1022_heldout36'})
-    result = subprocess.run([sys.executable, str(HERE / 'summarize_xhs1022_ablation.py'), '--artifact_folder_path',
-                             str(artifact)], capture_output=True, text=True)
+    trained_x, eval_x = mini_paths('x')
+    mini_data = {'tokenized_data_folder_path': eval_x, 'trained_tokenized_data_folder_path': trained_x,
+                 'raw_data_folder_path': f'/D/silver/{EVAL}'}
+    write_params(folder[9], trained_x, rank_gene_norm_method='mean')
+    write_scores(folder[9], three, data=mini_data)
+    trained_seurat, eval_seurat = mini_paths('seurat')
+    write_params(folder[10], trained_seurat, rank_gene_norm_method='seurat_v3', count_gene_norm_method='seurat_v3')
+    write_scores(folder[10], three, data={'tokenized_data_folder_path': eval_seurat})
+    # 11: the checkpoint changed after the scores; 12: the scores of the last checkpoint (a corpus run with a
+    # Pearson-residual key: per-file statistics are flagged for mini-corpus runs only)
+    for index in (11, 12):
+        write_params(folder[index], f'{gold}/hst_corpus_110m/hst_corpus_110m_x.dataset',
+                     count_count_norm_method='analytic_pearson_residuals')
+        (folder[index] / 'terra-latest.pth.tar').write_bytes(b'last checkpoint')
+    current = eval_utils.checkpoint_identity(folder[12] / 'terra-latest.pth.tar')
+    write_scores(folder[11], three, checkpoint=dict(eval_utils.checkpoint_identity(folder[11] / 'terra-latest.pth.tar'),
+                                                    bytes=3))
+    grid12 = {'all': (0.43, 0.23), 'psoriasis': (0.44, 0.24), 'eczema': (0.45, 0.25)}
+    scores12 = {'all': (0.58, 0.38), 'psoriasis': (0.59, 0.39), 'eczema': (0.57, 0.37)}
+    write_scores(folder[12], scores12, k_grid=grid12, checkpoint=current)
+    write_params(folder[13], trained_x)
+    write_scores(folder[13], three, data={'tokenized_data_folder_path': f'{gold}/{EVAL}/{EVAL}_other.dataset'})
+    result = run_summary(artifact)
     check(result.returncode == 0, f'the summary runs ({result.stderr.strip()[-300:]})')
     output = artifact / 'eval_xhs1022'
     runs = pd.read_csv(output / 'runs.tsv', sep='\t')
     variants = pd.read_csv(output / 'variants.tsv', sep='\t')
     status = pd.read_csv(output / 'status.tsv', sep='\t')
-    check(len(runs) == 15 and set(runs['run_id'].str.split('_rep').str[0]) == {'base', '03_mask', 'mean'},
-          'five finished k-means runs x three scopes (one mini-corpus run); the legacy file is read, leiden scores '
-          'and unfinished runs are not')
+    check(len(runs) == 21 and set(runs['variant']) == {'base', '03_mask', 'mean', 'seurat', '05_mask'},
+          'seven current k-means runs x three scopes (the legacy file is read; leiden scores, unfinished runs and '
+          'scores of an older checkpoint or other data are not)')
     mini = runs[runs['variant'] == 'mean']
-    check(set(mini['tokenized_data_folder_path']) == {'/D/gold/t/xhs1022_heldout36/xhs1022_heldout36_x.dataset'}
+    check(set(mini['tokenized_data_folder_path']) == {eval_x}
           and runs[runs['variant'] == 'base']['tokenized_data_folder_path'].isna().all(),
           "runs.tsv names the tokenized dataset a run's cells were read from (empty in older records)")
-    check({'NMI_k3', 'ARI_k5', 'NMI_kgrid', 'ARI_kgrid', 'kgrid_n_matched'} <= set(runs.columns)
-          and runs['NMI_kgrid'].notna().sum() == 6, 'k-grid means and per-k scores in runs.tsv (where recorded)')
+    check({'NMI_k3', 'ARI_k5', 'NMI_kgrid', 'ARI_kgrid', 'kgrid_n_matched', 'k_grid', 'kgrid_matched'}
+          <= set(runs.columns) and runs['NMI_kgrid'].notna().sum() == 9
+          and set(runs[runs['NMI_kgrid'].notna()]['kgrid_matched']) == {'3,5'},
+          'k-grid means, the grid, the matched k and per-k scores in runs.tsv (where recorded)')
+    flagged = runs.groupby('index')['per_file_statistics'].first().to_dict()
+    check(flagged == {1: False, 2: False, 4: False, 5: False, 9: False, 10: True, 12: False},
+          'per_file_statistics: mini-corpus runs normalized with Seurat v3 / Pearson residuals only (not a corpus '
+          'run with such a key)')
     state = dict(zip(status['index'], status['state']))
-    check(state == {1: 'evaluated', 2: 'evaluated', 3: 'trained, not evaluated', 4: 'evaluated', 5: 'evaluated',
-                    6: 'not trained', 7: 'evaluated before training finished', 8: 'trained, not evaluated',
-                    9: 'evaluated'},
+    check(state == {1: 'evaluated (no k-grid, legacy file name)', 2: 'evaluated', 3: 'trained, not evaluated',
+                    4: 'evaluated', 5: 'evaluated', 6: 'not trained', 7: 'evaluated before training finished',
+                    8: 'trained, not evaluated', 9: 'evaluated', 10: 'evaluated',
+                    11: 'evaluated on an older checkpoint or other data', 12: 'evaluated',
+                    13: 'evaluated on an older checkpoint or other data'},
           'the state of every manifest row (mini-corpus rows as corpus rows)')
+    detail = dict(zip(status['index'], status['detail'].fillna('')))
+    check(f"scored with a checkpoint of 3 bytes from {current['mtime']}" in detail[11]
+          and f'scored on the tokenized data {gold}/{EVAL}/{EVAL}_other.dataset, not on {eval_x}' in detail[13],
+          "status.tsv: why a run's scores are not current (another checkpoint, another evaluation dataset)")
     base_all = variants[(variants['variant'] == 'base') & (variants['scope'] == 'all')].iloc[0]
     check(base_all['n'] == 2 and abs(base_all['NMI_mean'] - 0.52) < 1e-9
           and abs(base_all['NMI_sd'] - np.std([0.50, 0.54], ddof=1)) < 1e-9 and base_all['NMI_paired_diff'] == 0
-          and base_all['NMI_kgrid_n'] == 1, 'base: n, mean, sd and a zero paired difference; k grid of one run')
+          and base_all['NMI_kgrid_n'] == 1 and base_all['kgrid_n_matched_min'] == 2,
+          'base: n, mean, sd and a zero paired difference; k grid of one run, its matched k')
     mask_all = variants[(variants['variant'] == '03_mask') & (variants['scope'] == 'all')].iloc[0]
     check(mask_all['NMI_n_pairs'] == 2 and abs(mask_all['NMI_paired_diff'] - 0.11) < 1e-9
           and abs(mask_all['NMI_paired_sd'] - np.std([0.10, 0.12], ddof=1)) < 1e-9
@@ -294,28 +375,51 @@ def test_summarize(root: Path):
     check(mask_all['NMI_kgrid_n_pairs'] == 0 and np.isnan(mask_all['NMI_kgrid_paired_diff'])
           and abs(mask_all['NMI_kgrid_diff_to_base'] - (0.45 - 0.40)) < 1e-9,
           'k grid: no pair when the replicates differ; unpaired difference of the means')
-    check(list(variants[variants['scope'] == 'all']['variant']) == ['base', '03_mask', 'mean'],
+    check(list(variants[variants['scope'] == 'all']['variant']) == ['base', '03_mask', 'mean', 'seurat', '05_mask'],
           'variants in the manifest order, base first, scope all first')
+    mask05 = variants[(variants['variant'] == '05_mask') & (variants['scope'] == 'all')].iloc[0]
+    check(mask05['n'] == 1 and abs(mask05['NMI_mean'] - 0.58) < 1e-9 and variants['kgrid_n_matched_min'].isna().any(),
+          'a run scored with an older checkpoint is left out of the tables; variants without a k grid have no '
+          'kgrid_n_matched_min')
     check('trained, not evaluated: row 3 08_mask_rep1' in result.stdout
           and 'evaluated before training finished (scores of an unfinished checkpoint): row 7' in result.stdout
           and 'Leiden k-grid, mean over k' in result.stdout and 'k-means, k = number' in result.stdout,
           'pending rows, unfinished scores and both metric blocks are printed')
     check('trained, not evaluated: row 8 mean_rep1' in result.stdout and 'not evaluable' not in result.stdout,
           'trained mini-corpus rows are listed as pending (they are scored on xhs1022 tokenized as they were)')
-    check('WARNING' not in result.stdout, 'no warning when every run was scored on the same cells')
-    write_scores(folder[9], {'all': (0.30, 0.10), 'psoriasis': (0.31, 0.11), 'eczema': (0.29, 0.09)}, n_cells=98)
-    result = subprocess.run([sys.executable, str(HERE / 'summarize_xhs1022_ablation.py'), '--artifact_folder_path',
-                             str(artifact)], capture_output=True, text=True)
+    check('evaluated (no k-grid, legacy file name; in the k-means tables only): row 1 base_rep1' in result.stdout
+          and 'evaluated on an older checkpoint or other data (left out of the tables): row 11 05_mask_rep1'
+          in result.stdout and 'row 13 mean_rep3' in result.stdout,
+          'legacy scores and scores of an older checkpoint or other data are printed')
+    tables, _, rest = result.stdout.partition('Rows per category:')
+    check('per-file statistics: training = mini-corpus file, evaluation = full section; compare with care: seurat'
+          in tables, 'a note under the tables names the variants normalized with per-file statistics')
+    check('WARNING' not in result.stdout, 'no warning when every run was scored on the same cells and k')
+    # A k-grid mean over fewer k than the others
+    write_scores(folder[12], scores12, k_grid=grid12, checkpoint=current, matched=(3,))
+    result = run_summary(artifact)
+    variants = pd.read_csv(output / 'variants.tsv', sep='\t')
+    mask05 = variants[(variants['variant'] == '05_mask') & (variants['scope'] == 'all')].iloc[0]
+    check(result.returncode == 0 and 'WARNING scope all: the Leiden k-grid means of the runs are over different k '
+          '(k grid 3,5, 1 matched (3): 1 runs; k grid 3,5, 2 matched (3,5): 2 runs)' in result.stdout
+          and mask05['kgrid_n_matched_min'] == 1,
+          'runs whose k-grid means average other k are reported; variants.tsv gives the fewest matched k')
+    write_scores(folder[12], scores12, k_grid=grid12, checkpoint=current)
+    write_scores(folder[9], three, data=mini_data, n_cells=98)
+    result = run_summary(artifact)
     check(result.returncode == 0 and 'WARNING scope all: the runs were scored on different numbers of cells '
-          '(98 cells: 1 runs (minicorpus); 100 cells: 4 runs (corpus))' in result.stdout,
+          '(98 cells: 1 runs (minicorpus); 100 cells: 6 runs (corpus, minicorpus))' in result.stdout,
           'a run scored on other cells than the others is reported')
-    result = subprocess.run([sys.executable, str(HERE / 'summarize_xhs1022_ablation.py'), '--artifact_folder_path',
-                             str(artifact), '--categories', 'metatoken'], capture_output=True, text=True)
+    result = run_summary(artifact, '--eval_dataset_name', 'other_name')
+    status = pd.read_csv(output / 'status.tsv', sep='\t')
+    check(result.returncode == 0 and dict(zip(status['index'], status['state']))[9]
+          == 'evaluated on an older checkpoint or other data',
+          '--eval_dataset_name: mini-corpus scores of another evaluation dataset are not current')
+    result = run_summary(artifact, '--categories', 'metatoken')
     check(result.returncode == 0 and '03_mask' not in result.stdout.split('Rows per category:')[0]
           and 'not trained: row 6 no_metatk_rep1' in result.stdout,
           '--categories filters the tables and lists the rows not trained of those categories')
-    result = subprocess.run([sys.executable, str(HERE / 'summarize_xhs1022_ablation.py'), '--artifact_folder_path',
-                             str(artifact), '--clustering', 'leiden'], capture_output=True, text=True)
+    result = run_summary(artifact, '--clustering', 'leiden')
     check(result.returncode == 0 and pd.read_csv(output / 'runs.tsv', sep='\t')['run_id'].tolist()
           == ['08_mask_rep1_abcdef03'], '--clustering leiden reads only the leiden scores')
 
@@ -363,6 +467,9 @@ def tokenization_case(root: Path):
 def test_check_eval_tokenization(root: Path):
     root = root / 'eval_tokenization'
     config, record, dataset = tokenization_case(root)
+    trained = root / 'gold' / 'cell-graph-tokenizer' / MINI / f'{MINI}_x.dataset'
+    trained.mkdir(parents=True)
+    trained_record_file = trained / eval_utils.TOKENIZER_PARAMS_FILE
     logger = _Logger()
     seen = {}
 
@@ -373,22 +480,51 @@ def test_check_eval_tokenization(root: Path):
     def read_stub(path):
         return eval_utils._read_json(Path(path) / eval_utils.TOKENIZER_PARAMS_FILE)
 
+    def checked(data_config, trained_path=None, reconcile=reconcile_stub):
+        return eval_utils.check_eval_tokenization(data_config, logger, trained_path, read_record=read_stub,
+                                                  reconcile=reconcile)
+
     original = copy.deepcopy(config)
-    returned = eval_utils.check_eval_tokenization(config, logger, read_record=read_stub, reconcile=reconcile_stub)
+    returned = checked(config)
     check(returned == record and seen['config'] is not config and seen['config']['added_by_reconcile']
           and config == original and any('tokenized as the run' in message for message in logger.messages),
           "check_eval_tokenization: TERRA's check gets a copy of the run's data config; the config is unchanged")
+    check(any("training data 'None' have no tokenizer record" in message for message in logger.messages),
+          "without the training data's record only the run's data config is compared (with a warning)")
     without = dict(config, tokenized_data_folder_path=str(root / 'no_record.dataset'))
-    check(raises(lambda: eval_utils.check_eval_tokenization(without, logger, read_record=read_stub,
-                                                            reconcile=reconcile_stub),
-                 ValueError, 'has no tokenizer record'), 'a dataset without a tokenizer record is refused')
+    text = error_text(lambda: checked(without, str(trained)))
+    check('has no tokenizer record' in text and str(root / 'no_record.dataset') in text and str(trained) in text,
+          'a dataset without a tokenizer record is refused (both datasets named)')
 
     def mismatch_stub(data_config):
         raise ValueError('rank_tie_break_norm_factor: config None, dataset tie_break_mean')
 
-    check(raises(lambda: eval_utils.check_eval_tokenization(config, logger, read_record=read_stub,
-                                                            reconcile=mismatch_stub),
-                 ValueError, 'rank_tie_break_norm_factor'), "TERRA's mismatch error reaches the caller")
+    text = error_text(lambda: checked(config, str(trained), reconcile=mismatch_stub))
+    check('rank_tie_break_norm_factor: config None' in text and str(dataset) in text and str(trained) in text,
+          "TERRA's mismatch error reaches the caller, with both datasets named")
+    # The training dataset's record: equal apart from file paths and the TERRA version
+    trained_record = dict(record, terra_version='y', norm_factor_file_path='/elsewhere/norm_factors.csv')
+    trained_record_file.write_text(json.dumps(trained_record))
+    logger.messages.clear()
+    checked(config, str(trained))
+    check(any("and the training data's record" in message for message in logger.messages),
+          "records that differ only in file paths and terra_version are accepted")
+    for key, value in [('token_dictionary_sha256', 'other'), ('model_input_size', 1408),
+                       ('tokenizer', 'CellNeighborhoodTokenizer'), ('n_neighs', 5)]:
+        trained_record_file.write_text(json.dumps(dict(trained_record, **{key: value})))
+        text = error_text(lambda: checked(config, str(trained)))
+        check(f"differ in ['{key}']" in text and str(dataset) in text and str(trained) in text,
+              f"a training dataset whose record has another {key} is refused (both datasets named)")
+    trained_record_file.write_text(json.dumps(dict(trained_record, storage_format='compact')))
+    text = error_text(lambda: checked(config, str(trained)))
+    check("differ in ['storage_format']" in text and "evaluation '<absent>', training 'compact'" in text,
+          'a key that only one record has is a difference')
+    differences = eval_utils.tokenizer_record_differences
+    check(differences({'a': 1, 'x_file_path': 'p', 'terra_version': '1'},
+                      {'a': 1, 'x_file_path': 'q', 'terra_version': '2'}) == {}
+          and differences({'a': 1}, {'a': 2, 'b': None}) == {'a': (1, 2), 'b': ('<absent>', None)},
+          'tokenizer_record_differences: every key but file paths and terra_version')
+    trained_record_file.write_text(json.dumps(trained_record))
     try:
         from terra.tokenizers import params as terra_params  # noqa: F401
     except Exception as error:  # TERRA (or one of its imports) is not installed here
@@ -397,36 +533,141 @@ def test_check_eval_tokenization(root: Path):
     returned = eval_utils.check_eval_tokenization(config, logger)
     check(returned['rank_tie_break_norm_factor'] == 'tie_break_mean' and config == original,
           "TERRA's reconcile_tokenizer_params accepts a dataset tokenized as the run's data (config unchanged)")
+    returned = eval_utils.check_eval_tokenization(config, logger, str(trained))
+    check(returned == record and config == original,
+          "TERRA: the training dataset's record agrees (another factor path with the same contents)")
     for key, value, text in [('rank_tie_break_norm_factor', None, 'rank_tie_break_norm_factor'),
                              ('rank_gene_norm_method', 'None', 'rank_gene_norm_method'),
                              ('n_segments', 12, 'n_segments')]:
-        check(raises(lambda: eval_utils.check_eval_tokenization(dict(config, **{key: value}), logger),
+        check(raises(lambda: eval_utils.check_eval_tokenization(dict(config, **{key: value}), logger, str(trained)),
                      ValueError, text), f"TERRA refuses another {key} than the dataset's")
     other_factors = root / 'other_norm_factors.csv'
     other_factors.write_text('gene_id,mean,tie_break_mean\nENSG1,1.5,2.0\n')
     check(raises(lambda: eval_utils.check_eval_tokenization(dict(config, norm_factor_file_path=str(other_factors)),
                                                             logger), ValueError, 'norm_factor_file_path'),
           "TERRA refuses a dataset tokenized with other norm factors than the run's")
+    trained_record_file.write_text(json.dumps(dict(trained_record, token_dictionary_sha256='other')))
+    check(raises(lambda: eval_utils.check_eval_tokenization(config, logger, str(trained)), ValueError,
+                 "differ in ['token_dictionary_sha256']"),
+          'TERRA: a dataset tokenized with another token dictionary than the training data is refused')
 
 
-SUBMIT_SCRIPT = 'submit_xhs1022_ablation_eval.py'
-MINI = 'hst_corpus_110m_train_sub0p1pct_knn10'
-EVAL = 'xhs1022_heldout36'
-SECTIONS = [f'1022_batch{batch}' for batch in list(range(0, 20)) + list(range(22, 38))]
+def write_h5ad(path: Path, section: str, n: int = 3):
+    obs = pd.DataFrame({'cell_id': [f'{section}_{i}' for i in range(n)]}, index=[f'{section}_{i}' for i in range(n)])
+    ad.AnnData(X=np.zeros((n, 2), dtype=np.float32), obs=obs).write_h5ad(path)
+
+
+def test_eval_helpers(root: Path):
+    root = root / 'eval_helpers'
+    other = eval_utils.evaluates_other_tokenized_data
+    check(not other('', '/D/t', '/D/t') and not other(None, '/D/x', '/D/t'),
+          'without --overwrite_tokenized_data_folder_path: the training data (also after an --aws_run rewrite)')
+    check(other('/D/e', '/D/e', '/D/t') and other('/D/e/', '/D/e', '/D/t') and other('/D/e', '/D/e', None),
+          'an override in use that is not the training path is other data (trailing / ignored; unknown training)')
+    check(not other('/D/t/', '/D/t/', '/D/t') and not other('/D/e', '/D/t', '/D/t'),
+          'an override equal to the training path, or not applied (--no-aws_run), is the training data')
+
+    # The metadata folder, walked as TERRA's collect_adata_from_folder walks it
+    silver = root / 'silver'
+    links = silver / EVAL
+    links.mkdir(parents=True)
+    files = root / 'files'
+    files.mkdir()
+    for section in ('1022_batch0', '1022_batch22'):
+        write_h5ad(files / f'{section}.h5ad', section)
+        os.symlink(files / f'{section}.h5ad', links / f'{section}.h5ad')
+    mini = silver / MINI
+    mini.mkdir()
+    write_h5ad(mini / '1022_batch20.h5ad', '1022_batch20')
+    corpus = silver / 'hst_corpus_110m'
+    corpus.mkdir()
+    for name, section in (('xhs1022-1-55b_1p', '1022_batch1'), ('xhs49-55b', '49_batch0')):
+        (root / 'datasets' / name).mkdir(parents=True)
+        write_h5ad(root / 'datasets' / name / 'part_1.h5ad', section)
+        os.symlink(root / 'datasets' / name, corpus / name)
+    found = eval_utils.raw_data_h5ad
+    check(found(links, ['1022']) == str(links / '1022_batch0.h5ad'), 'the links folder of the evaluation set is read')
+    check(found(f'{links}/', ['1022']) is None,
+          "a trailing '/' hides the folder's own files, as from TERRA (test_model_checkpoint.py strips it)")
+    check(found(mini, ['1022']) is None, "a mini-corpus run's own metadata folder holds no file of xhs1022 for TERRA")
+    check(found(corpus, ['1022']) == str(corpus / 'xhs1022-1-55b_1p' / 'part_1.h5ad')
+          and found(corpus, ['59']) is None, 'linked dataset folders are followed and chosen by their name')
+    check(found(root / 'missing', ['1022']) is None and found('', ['1022']) is None, 'no folder: no file')
+    text = error_text(lambda: eval_utils.check_raw_data_folder(mini, ['1022']))
+    check(f"'{mini}'" in text and 'holds no .h5ad file' in text, 'check_raw_data_folder names the folder it refuses')
+    try:
+        from terra.utils.embedding import collect_adata_from_folder
+    except Exception as error:  # TERRA (or one of its imports) is not installed here
+        print(f"SKIP the check against TERRA's collect_adata_from_folder ({type(error).__name__}: {error})")
+    else:
+        agree = []
+        for folder, ids in [(links, ['1022']), (f'{links}/', ['1022']), (mini, ['1022']), (corpus, ['1022']),
+                            (corpus, ['59']), (corpus, ['49'])]:
+            try:
+                n_cells = collect_adata_from_folder(str(folder), dataset_ids=ids, obs_cols=[]).n_obs
+            except ValueError:  # 'No objects to concatenate'
+                n_cells = 0
+            agree.append((n_cells > 0) == (found(folder, ids) is not None))
+        check(all(agree), f"raw_data_h5ad finds a file exactly where TERRA's collect_adata_from_folder reads cells "
+                          f'({agree})')
+
+    # The checkpoint a link resolves to
+    run = root / 'run'
+    run.mkdir()
+    (run / 'terra-latest.pth.tar').write_bytes(b'12345')
+    os.symlink('terra-latest.pth.tar', run / 'terra-ep299.pth.tar')
+    identity = eval_utils.checkpoint_identity(run / 'terra-ep299.pth.tar')
+    stat = os.stat(run / 'terra-latest.pth.tar')
+    check(identity == {'path': os.path.realpath(run / 'terra-latest.pth.tar'), 'bytes': 5,
+                       'mtime': datetime.fromtimestamp(stat.st_mtime).isoformat(timespec='seconds')}
+          and eval_utils.checkpoint_identity(run / 'missing.pth.tar') is None,
+          'checkpoint_identity: the file a link resolves to, its size and mtime; None without it')
+    same = eval_utils.same_checkpoint
+    check(same(identity, dict(identity, path='/elsewhere')) and not same(identity, dict(identity, bytes=6))
+          and not same(identity, dict(identity, mtime='2000-01-01T00:00:00')) and not same(identity, None)
+          and not same(identity, {}), 'same_checkpoint compares size and mtime, not the path')
+
+    # The inputs of a cached inference result
+    inputs = eval_utils.cache_inputs('/D/e.dataset', identity)
+    problem = eval_utils.cached_inputs_problem
+    check(problem({}, '/D/e.dataset', identity) is None,
+          'a cached result without recorded inputs is reused (as before)')
+    check(problem(inputs, '/D/e.dataset/', identity) is None and problem(inputs, '/D/e.dataset', None) is None,
+          'the same tokenized dataset and checkpoint (or no checkpoint to compare): reused')
+    check("'/D/t.dataset'" in (problem(inputs, '/D/t.dataset', identity) or '')
+          and 'checkpoint of 5 bytes' in (problem(inputs, '/D/e.dataset', dict(identity, bytes=7)) or ''),
+          'another tokenized dataset or checkpoint: recomputed (with the reason)')
+    cached = ad.AnnData(X=np.zeros((2, 1), dtype=np.float32))
+    cached.uns.update(inputs)
+    cached.write_h5ad(root / 'cache.h5ad')
+    loaded = ad.read_h5ad(root / 'cache.h5ad')
+    check(problem(loaded.uns, '/D/e.dataset', identity) is None
+          and problem(loaded.uns, '/D/t.dataset', identity) is not None
+          and problem(loaded.uns, '/D/e.dataset', dict(identity, mtime='2000-01-01T00:00:00')) is not None,
+          'the recorded inputs survive the h5ad cache')
+
+
+# Variables of test_model_checkpoint_epochs.lsf the stand-in bsub records
+JOB_VARIABLES = ('COHORT_NAME', 'LOAD_TIMESTAMP', 'WRITE_TAG', 'EPOCHS', 'DATASET_FLAGS', 'EVAL_FILES', 'CLUSTERING',
+                 'TERRA_SRC', 'TOKENIZED_DATA', 'RAW_DATA', 'ARTIFACTS_FOLDER', 'TERRA_REF', 'TRAINING_GENES',
+                 'EVAL_FILES_FOLDER', 'KMEANS_THREADS', 'LEIDEN_MAX_ITERATIONS', 'EXTRA_FLAGS')
 
 
 def fake_lsf(root: Path) -> dict:
-    """Stand-ins for bsub (records its arguments, folder, job settings and script; queues the job for bjobs) and
-    bjobs (prints the queued jobs; FAKE_BJOBS_FAIL makes it fail)."""
+    """Stand-ins for bsub (numbers the jobs from 123; records its arguments, folder, job number, job settings
+    (<unset> for a variable not in its environment) and script; queues the job for bjobs) and bjobs (prints the queued
+    jobs; FAKE_BJOBS_FAIL makes it fail)."""
     bin_folder = root / 'bin'
     bin_folder.mkdir(parents=True)
     (bin_folder / 'bsub').write_text(
         '#!/bin/bash\n'
-        '{ echo "ARGS=$*"; echo "PWD=$(pwd)"; '
-        'for v in COHORT_NAME LOAD_TIMESTAMP WRITE_TAG EPOCHS DATASET_FLAGS EVAL_FILES CLUSTERING TERRA_SRC '
-        'TOKENIZED_DATA RAW_DATA; do echo "$v=${!v}"; done; echo "STDIN=$(head -1)"; echo "--"; } >> "$FAKE_LSF_LOG"\n'
+        'n=$(( $(cat "$FAKE_LSF_COUNTER" 2>/dev/null || echo 122) + 1 )); echo "$n" > "$FAKE_LSF_COUNTER"\n'
+        '{ echo "ARGS=$*"; echo "PWD=$(pwd)"; echo "JOB=$n"; '
+        'for v in ' + ' '.join(JOB_VARIABLES) + '; do '
+        'if [ -n "${!v+x}" ]; then echo "$v=${!v}"; else echo "$v=<unset>"; fi; done; '
+        'echo "STDIN=$(head -1)"; echo "--"; } >> "$FAKE_LSF_LOG"\n'
         'echo "$2 PEND" >> "$FAKE_BJOBS"\n'
-        'echo "Job <123> is submitted to queue <inference>."\n')
+        'echo "Job <$n> is submitted to queue <inference>."\n')
     (bin_folder / 'bjobs').write_text(
         '#!/bin/bash\n'
         'if [ -n "$FAKE_BJOBS_FAIL" ]; then echo "LSF is down" >&2; exit 1; fi\n'
@@ -434,7 +675,7 @@ def fake_lsf(root: Path) -> dict:
     for name in ('bsub', 'bjobs'):
         (bin_folder / name).chmod(0o755)
     return {**os.environ, 'PATH': f"{bin_folder}:{os.environ['PATH']}", 'FAKE_LSF_LOG': str(root / 'lsf.log'),
-            'FAKE_BJOBS': str(root / 'bjobs.txt')}
+            'FAKE_BJOBS': str(root / 'bjobs.txt'), 'FAKE_LSF_COUNTER': str(root / 'job_counter')}
 
 
 def submitted_jobs(root: Path) -> list[dict]:
@@ -448,17 +689,11 @@ def submitted_jobs(root: Path) -> list[dict]:
     return jobs
 
 
-def write_run(folder: Path, tokenized: Path, trained=True, epochs=300, scored=False):
-    folder.mkdir(parents=True, exist_ok=True)
-    import yaml
-    (folder / 'params.yaml').write_text(yaml.safe_dump({'data': {'tokenized_data_folder_path': str(tokenized)},
-                                                        'state': {'write_tag': 'terra'},
-                                                        'optimization': {'epochs': epochs}}))
+def write_run(folder: Path, tokenized: Path, trained=True, epochs=300):
+    write_params(folder, tokenized, epochs=epochs)
     if trained:
         (folder / 'training_complete').write_text('trained\n')
         (folder / 'terra-latest.pth.tar').write_bytes(b'checkpoint')
-    if scored:
-        (folder / 'ep299_xhs1022-55b_1p_niche_scores_kmeans.json').write_text('{}')
 
 
 def write_dataset(path: Path, provenance: dict, record=True):
@@ -468,12 +703,14 @@ def write_dataset(path: Path, provenance: dict, record=True):
         (path / 'terra_tokenizer_params.json').write_text('{}')
 
 
-def test_submit(root: Path):
-    root = root / 'submit'
+def build_campaign(root: Path, specs) -> SimpleNamespace:
+    """A campaign for the driver: stand-ins for bsub and bjobs; the corpus; the mini-corpus tokenizations mean (its
+    evaluation dataset is complete), seurat (not tokenized for xhs1022 yet) and pf (tokenized with other norm factors);
+    the silver links of the 36 sections (100 cells each in their record); the manifest of `specs` (variant, category,
+    label, replicate, source); a TERRA export."""
     env = fake_lsf(root)
     data = root / 'DATASETS'
     gold = data / 'gold' / 'cell-graph-tokenizer'
-    corpus = gold / 'hst_corpus_110m' / 'hst_corpus_110m_32_None_x_16_8704.dataset'
     provenance = {'code_version': 'terra 3a620d7', 'token_dictionary_md5': 'td', 'norm_factor_md5': 'nf',
                   'gcrd_constants': [151.1754621380761, 0.04705053555567159]}
     tokenized, eval_paths = {}, {}
@@ -490,90 +727,265 @@ def test_submit(root: Path):
                                      'silver_file_md5s': {f'{section}.h5ad': 'y' for section in SECTIONS}})
     silver = data / 'silver' / EVAL
     silver.mkdir(parents=True)
-    (silver / 'xhs1022_eval_silver.json').write_text(json.dumps({'sections': {section: {} for section in SECTIONS}}))
+    (silver / 'xhs1022_eval_silver.json').write_text(json.dumps({'sections': {section: {'n_cells': 100}
+                                                                              for section in SECTIONS}}))
     artifacts = root / 'artifacts'
     artifact = artifacts / 'campaign'
     artifact.mkdir(parents=True)
-    rows = write_manifest(artifact, [('base', 'base', 'Base', 1, 'corpus'),                 # 1 to submit
-                                     ('base', 'base', 'Base', 2, 'corpus'),                 # 2 scored
-                                     ('03_mask', 'masking_ratio', '0.3', 1, 'corpus'),      # 3 queued
-                                     ('03_mask', 'masking_ratio', '0.3', 2, 'corpus'),      # 4 not trained
-                                     ('mean', 'normalization_full', 'Mean', 1, 'minicorpus'),   # 5 to submit
-                                     ('seurat', 'normalization_full', 'Seurat', 1, 'minicorpus'),  # 6 no eval data
-                                     ('pf', 'normalization_full', 'PF', 1, 'minicorpus')])  # 7 other factors
-    folder = {int(row['index']): Path(row['run_folder_path']) for row in rows}
-    run_id = {int(row['index']): row['run_id'] for row in rows}
-    for index, tokenized_path, kwargs in [(1, corpus, {}), (2, corpus, {'scored': True}), (3, corpus, {}),
-                                          (4, corpus, {'trained': False}), (5, tokenized['mean'], {}),
-                                          (6, tokenized['seurat'], {}), (7, tokenized['pf'], {})]:
-        write_run(folder[index], tokenized_path, **kwargs)
-    (root / 'bjobs.txt').write_text(f'xhs1022_{run_id[3]}[1] RUN\nxhs1022_other[1] DONE\n')
+    rows = write_manifest(artifact, specs)
     terra_src = root / 'terra_src'
     (terra_src / 'terra').mkdir(parents=True)
     (terra_src / 'terra' / '__init__.py').write_text('')
+    (root / 'bjobs.txt').write_text('')
+    return SimpleNamespace(root=root, env=env, corpus=gold / 'hst_corpus_110m' / 'hst_corpus_110m_32_None_x.dataset',
+                           tokenized=tokenized, eval_paths=eval_paths, silver=silver, artifacts=artifacts,
+                           artifact=artifact, rows=rows, terra_src=terra_src,
+                           folder={int(row['index']): Path(row['run_folder_path']) for row in rows},
+                           run_id={int(row['index']): row['run_id'] for row in rows})
 
-    def run(*extra, environment=None):
-        return subprocess.run([sys.executable, str(HERE / SUBMIT_SCRIPT), '--artifact_folder_path', str(artifact),
-                               '--artifacts_root', str(artifacts), '--terra_src', str(terra_src), *extra],
-                              capture_output=True, text=True, env=environment or env)
 
-    def states(output):
-        found = {}
-        for line in output.splitlines():
-            parts = line.split()
-            if parts and parts[0].isdigit() and len(parts) >= 5:
-                found[int(parts[0])] = ' '.join(parts[4:]).split(':')[0]
-        return found
+def run_driver(campaign, *extra, environment=None, cwd=None, terra_src=None, artifacts_root=None):
+    """The driver on the campaign (terra_src '' leaves --terra_src out)."""
+    command = [sys.executable, str(HERE / SUBMIT_SCRIPT), '--artifact_folder_path', str(campaign.artifact),
+               '--artifacts_root', str(campaign.artifacts if artifacts_root is None else artifacts_root)]
+    terra_src = str(campaign.terra_src) if terra_src is None else terra_src
+    if terra_src:
+        command += ['--terra_src', terra_src]
+    return subprocess.run(command + list(extra), capture_output=True, text=True, env=environment or campaign.env,
+                          cwd=cwd)
 
-    result = run('--dry_run')
-    check(result.returncode == 0 and states(result.stdout) == {
+
+def row_texts(output: str) -> dict:
+    """Row number -> the state text of the row's line in the driver's output."""
+    found = {}
+    for line in output.splitlines():
+        parts = line.split()
+        if parts and parts[0].isdigit() and len(parts) >= 5:
+            found[int(parts[0])] = ' '.join(parts[4:])
+    return found
+
+
+def row_states(output: str) -> dict:
+    return {index: text.split(':')[0] for index, text in row_texts(output).items()}
+
+
+def log_file(run_id: str, job: str, suffix: str = 'err') -> str:
+    return os.path.normpath(HERE / f'../../logs/inference/test_model_checkpoint/xhs1022_{run_id}_{job}.{suffix}')
+
+
+def test_submit(root: Path):
+    c = build_campaign(root / 'submit', [
+        ('base', 'base', 'Base', 1, 'corpus'),                        # 1 to submit
+        ('base', 'base', 'Base', 2, 'corpus'),                        # 2 scored (a record without checkpoint)
+        ('03_mask', 'masking_ratio', '0.3', 1, 'corpus'),             # 3 queued (RUN)
+        ('03_mask', 'masking_ratio', '0.3', 2, 'corpus'),             # 4 not trained
+        ('mean', 'normalization_full', 'Mean', 1, 'minicorpus'),      # 5 to submit
+        ('seurat', 'normalization_full', 'Seurat', 1, 'minicorpus'),  # 6 no evaluation data
+        ('pf', 'normalization_full', 'PF', 1, 'minicorpus'),          # 7 other norm factors
+        ('05_mask', 'masking_ratio', '0.5', 1, 'corpus'),             # 8 UNKWN
+        ('05_mask', 'masking_ratio', '0.5', 2, 'corpus'),             # 9 PROV
+        ('06_mask', 'masking_ratio', '0.6', 1, 'corpus'),             # 10 ZOMBI
+        ('06_mask', 'masking_ratio', '0.6', 2, 'corpus'),             # 11 scored with an older checkpoint
+        ('07_mask', 'masking_ratio', '0.7', 1, 'corpus'),             # 12 scored with the last checkpoint
+        ('07_mask', 'masking_ratio', '0.7', 2, 'corpus'),             # 13 the legacy file name only
+        ('mean', 'normalization_full', 'Mean', 2, 'minicorpus'),      # 14 scored on other data
+        ('mean', 'normalization_full', 'Mean', 3, 'minicorpus')])     # 15 scored on its evaluation data
+    source_data = {5: c.tokenized['mean'], 6: c.tokenized['seurat'], 7: c.tokenized['pf'], 14: c.tokenized['mean'],
+                   15: c.tokenized['mean']}
+    for index in c.folder:
+        write_run(c.folder[index], source_data.get(index, c.corpus), trained=index != 4)
+    past = time.time() - 3600
+    last = {index: eval_utils.checkpoint_identity(c.folder[index] / 'terra-latest.pth.tar') for index in (11, 12, 15)}
+    write_scores(c.folder[2], {'all': (0.5, 0.3)}, mtime=past)
+    write_scores(c.folder[11], {'all': (0.5, 0.3)}, checkpoint=dict(last[11], bytes=3), mtime=past)
+    write_scores(c.folder[12], {'all': (0.5, 0.3)}, checkpoint=last[12], mtime=past)
+    write_scores(c.folder[13], {'all': (0.5, 0.3)}, legacy=True, mtime=past)
+    write_scores(c.folder[14], {'all': (0.5, 0.3)}, data={'tokenized_data_folder_path': str(c.eval_paths['pf'])},
+                 mtime=past)
+    write_scores(c.folder[15], {'all': (0.5, 0.3)}, checkpoint=last[15],
+                 data={'tokenized_data_folder_path': str(c.eval_paths['mean'])}, mtime=past)
+    still_queued = (f'xhs1022_{c.run_id[3]}[1] RUN\nxhs1022_other[1] DONE\nxhs1022_{c.run_id[8]}[1] UNKWN\n'
+                    f'xhs1022_{c.run_id[9]}[1] PROV\nxhs1022_{c.run_id[10]}[1] ZOMBI\n')
+    (c.root / 'bjobs.txt').write_text(still_queued)
+    result = run_driver(c, '--dry_run')
+    states = row_states(result.stdout)
+    check(result.returncode == 0 and states == {
         1: 'to submit', 2: 'evaluated', 3: 'queued or running', 4: 'not trained', 5: 'to submit',
-        6: 'waiting for evaluation data', 7: 'waiting for evaluation data'},
+        6: 'waiting for evaluation data', 7: 'waiting for evaluation data', 8: 'queued or running',
+        9: 'queued or running', 10: 'queued or running', 11: 'stale scores', 12: 'evaluated',
+        13: 'evaluated without k-grid (legacy file name)', 14: 'stale scores', 15: 'evaluated'},
         f'submit --dry_run: the state of every row ({result.stderr.strip()[-300:]})')
-    check(f'no {eval_paths["seurat"]}' in result.stdout and "norm_factor_md5" in result.stdout
+    check(all(states[index] == 'queued or running' for index in (8, 9, 10)),
+          'jobs in UNKWN, PROV or ZOMBI count as queued (as submit_corpus_ablation_array.sh)')
+    texts = row_texts(result.stdout)
+    check(f"scored with a checkpoint of 3 bytes from {last[11]['mtime']}" in texts[11]
+          and f"scored on the tokenized data {c.eval_paths['pf']}, not on {c.eval_paths['mean']}" in texts[14]
+          and texts[13].endswith('legacy file name): to submit'),
+          'stale scores name the older checkpoint or the other tokenized data; legacy scores are to submit')
+    check(f"no {c.eval_paths['seurat']}" in result.stdout and 'norm_factor_md5' in result.stdout
           and 'not tokenized as the training data' in result.stdout,
           'mini-corpus rows wait for their evaluation dataset, and one tokenized otherwise is not used')
-    check(not submitted_jobs(root) and not (folder[1] / 'terra-ep299.pth.tar').exists(),
-          '--dry_run submits and links nothing')
-    result = run('--max_submit', '1')
-    jobs = submitted_jobs(root)
-    check(result.returncode == 0 and len(jobs) == 1 and jobs[0]['LOAD_TIMESTAMP'] == run_id[1]
-          and 'not submitted: --max_submit 1' in result.stdout, '--max_submit caps the jobs of one call')
-    check(jobs[0]['ARGS'] == f'-J xhs1022_{run_id[1]}[1]' and jobs[0]['PWD'] == str(HERE)
-          and jobs[0]['STDIN'] == '#!/bin/bash' and jobs[0]['COHORT_NAME'] == 'campaign/runs'
-          and jobs[0]['EPOCHS'] == '299' and jobs[0]['WRITE_TAG'] == 'terra'
-          and jobs[0]['DATASET_FLAGS'] == '--include_xhs1022' and jobs[0]['EVAL_FILES'] == 'auto'
-          and jobs[0]['CLUSTERING'] == 'kmeans' and jobs[0]['TERRA_SRC'] == str(terra_src)
-          and jobs[0]['TOKENIZED_DATA'] == '' and jobs[0]['RAW_DATA'] == '',
-          'a corpus row: job name, folder, job script and settings (its own tokenized data and metadata)')
-    link = folder[1] / 'terra-ep299.pth.tar'
-    check(link.is_symlink() and os.readlink(link) == 'terra-latest.pth.tar', 'the epoch link to the last checkpoint')
-    result = run()
-    jobs = submitted_jobs(root)
-    check(result.returncode == 0 and len(jobs) == 2 and jobs[1]['LOAD_TIMESTAMP'] == run_id[5]
-          and jobs[1]['TOKENIZED_DATA'] == str(eval_paths['mean']) and jobs[1]['RAW_DATA'] == str(silver)
-          and states(result.stdout)[1] == 'queued or running',
-          'a mini-corpus row reads xhs1022 tokenized with its tokenization and the silver links; the queued job '
-          'of row 1 is not submitted again')
-    result = run('--select', 'masking_ratio,5', '--dry_run')
-    check(result.returncode == 0 and set(states(result.stdout)) == {3, 4, 5}, '--select by category and row number')
-    result = run('--select', 'no_such_variant', '--dry_run')
-    check(result.returncode != 0 and 'no_such_variant' in result.stderr, '--select refuses unknown names')
-    result = run('--dry_run', environment={**env, 'FAKE_BJOBS_FAIL': '1'})
-    check(result.returncode != 0 and 'bjobs failed' in result.stderr and 'LSF is down' in result.stderr,
-          'a failing bjobs stops the submission')
-    write_run(folder[4], corpus, epochs=200)
-    result = run('--select', '4', '--dry_run')
-    check(result.returncode != 0 and 'trained for 200 epochs' in result.stderr,
-          'a run whose last checkpoint is not --epoch is refused')
-    (root / 'bjobs.txt').write_text('')  # row 1's job ended without scores: it is to submit again
-    result = run('--select', '1', '--artifacts_root', str(root / 'elsewhere'), '--dry_run')
+    check(not submitted_jobs(c.root) and not (c.folder[1] / 'terra-ep299.pth.tar').exists()
+          and not list(c.root.glob('artifacts/campaign/runs/*/xhs1022_*_submitted.json')),
+          '--dry_run submits, links and records nothing')
+    result = run_driver(c, '--select', '1', '--artifacts_root', str(c.root / 'elsewhere'), '--dry_run')
     check(result.returncode != 0 and 'is not below --artifacts_root' in result.stderr,
           'a run folder outside the artifacts root is refused')
-    result = subprocess.run([sys.executable, str(HERE / SUBMIT_SCRIPT), '--artifact_folder_path', str(artifact),
-                             '--artifacts_root', str(artifacts), '--select', '6'], capture_output=True, text=True,
-                            env=env)
+    result = run_driver(c, '--max_submit', '1')
+    jobs = submitted_jobs(c.root)
+    check(result.returncode == 0 and len(jobs) == 1 and jobs[0]['LOAD_TIMESTAMP'] == c.run_id[1]
+          and 'not submitted: --max_submit 1' in result.stdout, '--max_submit caps the jobs of one call')
+    logs = f'../../logs/inference/test_model_checkpoint/xhs1022_{c.run_id[1]}_%J'
+    check(jobs[0]['ARGS'] == f'-J xhs1022_{c.run_id[1]}[1] -o {logs}.out -e {logs}.err'
+          and jobs[0]['PWD'] == str(HERE) and jobs[0]['STDIN'] == '#!/bin/bash'
+          and jobs[0]['COHORT_NAME'] == 'campaign/runs' and jobs[0]['EPOCHS'] == '299'
+          and jobs[0]['WRITE_TAG'] == 'terra' and jobs[0]['DATASET_FLAGS'] == '--include_xhs1022'
+          and jobs[0]['EVAL_FILES'] == 'auto' and jobs[0]['CLUSTERING'] == 'kmeans'
+          and jobs[0]['TERRA_SRC'] == str(c.terra_src) and jobs[0]['TOKENIZED_DATA'] == ''
+          and jobs[0]['RAW_DATA'] == '' and jobs[0]['ARTIFACTS_FOLDER'] == str(c.artifacts),
+          'a corpus row: job name, logs named with the run id, folder, job script and settings (its own tokenized '
+          'data and metadata; the artifacts root)')
+    link = c.folder[1] / 'terra-ep299.pth.tar'
+    check(link.is_symlink() and os.readlink(link) == 'terra-latest.pth.tar', 'the epoch link to the last checkpoint')
+    record = json.loads((c.folder[1] / 'xhs1022_ep299_kmeans_submitted.json').read_text())
+    check(record['job_id'] == jobs[0]['JOB'] == '123' and record['job_name'] == f'xhs1022_{c.run_id[1]}'
+          and record['stdout_log'] == log_file(c.run_id[1], '123', 'out')
+          and record['stderr_log'] == log_file(c.run_id[1], '123')
+          and set(record['env']) == set(JOB_VARIABLES)
+          and all(record['env'][key] == jobs[0][key] for key in JOB_VARIABLES)
+          and record['epoch'] == 299 and record['clustering'] == 'kmeans'
+          and abs(record['submitted_epoch_seconds'] - time.time()) < 300,
+          'the submission record: job id, logs, time and the settings the job got')
+    result = run_driver(c)
+    jobs = submitted_jobs(c.root)
+    by_run = {job['LOAD_TIMESTAMP']: job for job in jobs[1:]}
+    check(result.returncode == 0 and len(jobs) == 5 and set(by_run) == {c.run_id[index] for index in (5, 11, 13, 14)}
+          and row_states(result.stdout)[1] == 'queued or running' and 'submitted: 4' in result.stdout,
+          'stale, legacy and mini-corpus rows are submitted; the queued job of row 1 is not submitted again')
+    check(by_run[c.run_id[5]]['TOKENIZED_DATA'] == str(c.eval_paths['mean'])
+          and by_run[c.run_id[5]]['RAW_DATA'] == str(c.silver)
+          and by_run[c.run_id[14]]['TOKENIZED_DATA'] == str(c.eval_paths['mean']),
+          'a mini-corpus row reads xhs1022 tokenized with its tokenization and the silver links')
+    job_of = {index: by_run[c.run_id[index]]['JOB'] for index in (5, 11, 13, 14)}
+    # The jobs end (bjobs lists only the jobs of rows 3, 8, 9 and 10). Row 1 wrote its scores; row 11's job wrote
+    # scores, but its checkpoint changed after that; rows 5, 13 and 14 wrote none (13 and 14 keep their older files):
+    # failed
+    (c.root / 'bjobs.txt').write_text(still_queued)
+    later = time.time() + 60
+    write_scores(c.folder[1], {'all': (0.5, 0.3)},
+                 checkpoint=eval_utils.checkpoint_identity(c.folder[1] / 'terra-latest.pth.tar'), mtime=later)
+    write_scores(c.folder[11], {'all': (0.5, 0.3)}, checkpoint=dict(last[11], bytes=4), mtime=later)
+    result = run_driver(c, '--dry_run')
+    states, texts = row_states(result.stdout), row_texts(result.stdout)
+    check(result.returncode == 0 and states[1] == 'evaluated' and states[11] == 'stale scores'
+          and all(texts[index].startswith(f'failed (job {job_of[index]}, log ') for index in (5, 13, 14)),
+          'a submitted row whose job ended without scores has failed; scores written after the submission count '
+          '(current, or stale on a newer checkpoint)')
+    check(f'failed (job {job_of[5]}, log {log_file(c.run_id[5], job_of[5])}): submitted again only with '
+          '--resubmit_failed' == texts[5], 'a failed row names its job and log')
+    result = run_driver(c)
+    jobs = submitted_jobs(c.root)
+    check(result.returncode == 0 and len(jobs) == 6 and jobs[-1]['LOAD_TIMESTAMP'] == c.run_id[11]
+          and 'failed: 3' in result.stdout,
+          'failed rows are not submitted again without --resubmit_failed (the stale row is)')
+    (c.root / 'bjobs.txt').write_text(still_queued)
+    result = run_driver(c, '--resubmit_failed', '--select', '5,13,14')
+    jobs = submitted_jobs(c.root)
+    check(result.returncode == 0 and {job['LOAD_TIMESTAMP'] for job in jobs[6:]}
+          == {c.run_id[index] for index in (5, 13, 14)} and len(jobs) == 9
+          and json.loads((c.folder[5] / 'xhs1022_ep299_kmeans_submitted.json').read_text())['job_id']
+          == jobs[6]['JOB'], '--resubmit_failed submits the failed rows again (and records the new jobs)')
+    result = run_driver(c, '--select', 'masking_ratio,5', '--dry_run')
+    check(result.returncode == 0 and set(row_states(result.stdout)) == {3, 4, 5, 8, 9, 10, 11, 12, 13},
+          '--select by category and row number')
+    result = run_driver(c, '--select', 'no_such_variant', '--dry_run')
+    check(result.returncode != 0 and 'no_such_variant' in result.stderr, '--select refuses unknown names')
+    result = run_driver(c, '--dry_run', environment={**c.env, 'FAKE_BJOBS_FAIL': '1'})
+    check(result.returncode != 0 and 'bjobs failed' in result.stderr and 'LSF is down' in result.stderr,
+          'a failing bjobs stops the submission')
+    write_run(c.folder[4], c.corpus, epochs=200)
+    result = run_driver(c, '--select', '4', '--dry_run')
+    check(result.returncode != 0 and 'trained for 200 epochs' in result.stderr,
+          'a run whose last checkpoint is not --epoch is refused')
+    result = run_driver(c, '--select', '6', terra_src='')
     check(result.returncode != 0 and '--terra_src' in result.stderr, 'submitting needs --terra_src')
+
+
+def test_submit_environment(root: Path):
+    c = build_campaign(root / 'submit_environment', [('base', 'base', 'Base', 1, 'corpus'),
+                                                     ('mean', 'normalization_full', 'Mean', 1, 'minicorpus'),
+                                                     ('base', 'base', 'Base', 2, 'corpus')])
+    for index, tokenized in ((1, c.corpus), (2, c.tokenized['mean']), (3, c.corpus)):
+        write_run(c.folder[index], tokenized)
+    pinned = {'TERRA_REF': '', 'TRAINING_GENES': 'auto', 'EVAL_FILES_FOLDER': '', 'KMEANS_THREADS': '2',
+              'LEIDEN_MAX_ITERATIONS': '50', 'EXTRA_FLAGS': ''}
+    shell = {**c.env, 'TERRA_REF': 'f' * 40, 'TRAINING_GENES': 'none', 'EVAL_FILES_FOLDER': '/elsewhere',
+             'KMEANS_THREADS': '8', 'LEIDEN_MAX_ITERATIONS': '3', 'EXTRA_FLAGS': '--cache_adata',
+             'ARTIFACTS_FOLDER': '/elsewhere', 'TOKENIZED_DATA': '/elsewhere', 'RAW_DATA': '/elsewhere',
+             'CLUSTERING': 'leiden', 'EPOCHS': '7', 'TERRA_SRC': '/elsewhere'}
+    result = run_driver(c, '--dry_run', environment=shell)
+    settings = next((line for line in result.stdout.splitlines() if line.startswith('Job settings of every row: ')),
+                    '')
+    ok = (result.returncode == 0 and f'TERRA_SRC={c.terra_src} ARTIFACTS_FOLDER={c.artifacts}' in settings
+          and "TERRA_REF='' TRAINING_GENES=auto EVAL_FILES_FOLDER='' KMEANS_THREADS=2 LEIDEN_MAX_ITERATIONS=50 "
+              "EXTRA_FLAGS=''" in settings and 'EPOCHS=299' in settings and 'CLUSTERING=kmeans' in settings)
+    check(ok, '--dry_run prints the settings every job gets' + ('' if ok else f' ({settings or result.stderr})'))
+    result = run_driver(c, '--select', '1', environment=shell)
+    job = submitted_jobs(c.root)[-1]
+    expected = {**pinned, 'ARTIFACTS_FOLDER': str(c.artifacts), 'TOKENIZED_DATA': '', 'RAW_DATA': '',
+                'CLUSTERING': 'kmeans', 'EPOCHS': '299', 'TERRA_SRC': str(c.terra_src)}
+    check(result.returncode == 0 and {key: job[key] for key in expected} == expected,
+          'no job setting comes from the submitting shell (TERRA_REF, TRAINING_GENES, EVAL_FILES_FOLDER, '
+          'KMEANS_THREADS, LEIDEN_MAX_ITERATIONS, EXTRA_FLAGS, ...)')
+    result = run_driver(c, '--select', '2', '--extra_flags=--cache_adata', cwd=c.root, terra_src='terra_src',
+                        artifacts_root='artifacts')
+    job = submitted_jobs(c.root)[-1]
+    check(result.returncode == 0 and job['LOAD_TIMESTAMP'] == c.run_id[2] and job['TERRA_SRC'] == str(c.terra_src)
+          and job['ARTIFACTS_FOLDER'] == str(c.artifacts) and job['COHORT_NAME'] == 'campaign/runs'
+          and job['EXTRA_FLAGS'] == '--cache_adata',
+          'relative --terra_src and --artifacts_root are made absolute (the jobs run in analysis/inference); '
+          '--extra_flags reaches EXTRA_FLAGS')
+    result = run_driver(c, '--select', '3', cwd=c.terra_src, terra_src='')
+    check(result.returncode != 0 and '--terra_src is empty' in result.stderr and len(submitted_jobs(c.root)) == 2,
+          'an empty --terra_src is refused, also from a folder that holds a terra package')
+    result = run_driver(c, '--select', '3', '--dry_run', terra_src='')
+    check(result.returncode == 0 and "TERRA_SRC=''" in result.stdout and '(--terra_src is empty' in result.stdout,
+          '--dry_run shows an empty --terra_src')
+
+
+def test_submit_cell_counts(root: Path):
+    c = build_campaign(root / 'submit_cell_counts', [('base', 'base', 'Base', 1, 'corpus'),
+                                                     ('base', 'base', 'Base', 2, 'corpus'),
+                                                     ('mean', 'normalization_full', 'Mean', 1, 'minicorpus')])
+    for index, tokenized in ((1, c.corpus), (2, c.corpus), (3, c.tokenized['mean'])):
+        write_run(c.folder[index], tokenized)
+    result = run_driver(c, '--dry_run')
+    check(result.returncode == 0 and row_states(result.stdout)[3] == 'to submit'
+          and '(no corpus row has a test set record ep299_xhs1022-55b_1p_test_set.json yet' in result.stdout,
+          'without a test set record of a corpus row the cells are not compared, and the dry run says so')
+
+    def write_test_set(folder, counts, tokenized=c.corpus):
+        (folder / 'ep299_xhs1022-55b_1p_test_set.json').write_text(json.dumps(
+            {'batch_counts': counts, 'tokenized_data_folder_path': str(tokenized)}))
+
+    counts = {section: 100 for section in SECTIONS}
+    write_test_set(c.folder[1], dict(counts, **{'1022_batch3': 1}), tokenized='/elsewhere/other.dataset')
+    write_test_set(c.folder[2], counts)
+    result = run_driver(c, '--dry_run')
+    check(result.returncode == 0 and row_states(result.stdout)[3] == 'to submit'
+          and f"(cells of the evaluation sections compared with the corpus rows of "
+              f"{c.folder[2] / 'ep299_xhs1022-55b_1p_test_set.json'})" in result.stdout,
+          "the reference is the first corpus test set read from the run's training data; the same cells: to submit")
+    write_test_set(c.folder[2], dict(counts, **{'1022_batch3': 99}))
+    result = run_driver(c, '--dry_run')
+    text = row_texts(result.stdout)[3]
+    check(row_states(result.stdout)[3] == 'waiting for evaluation data' and '1 linked sections hold other cells' in text
+          and '1022_batch3 100 (corpus 99)' in text,
+          'other cells in a linked section than the corpus rows of the section: the row waits, naming the section')
+    del counts['1022_batch37']
+    write_test_set(c.folder[2], counts)
+    result = run_driver(c, '--dry_run')
+    check('1022_batch37 100 (corpus 0)' in row_texts(result.stdout)[3], 'a section the corpus test set lacks differs')
 
 
 def test_scripts(root: Path):
@@ -585,17 +997,33 @@ def test_scripts(root: Path):
     tree = ast.parse(source)
     imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module == 'eval_utils'
                 for alias in node.names}
-    check({'XHS1022_BATCH_IDS', 'XHS1022_DATASET_NAME', 'XHS1022_GROUPS', 'XHS1022_NICHE_KEY',
-           'score_niches', 'check_eval_tokenization'} <= imported, 'the script imports the xhs1022 names from eval_utils')
-    raw = source.index("params['data']['raw_data_folder_path'] = args.overwrite_raw_data_folder_path")
-    check(source.index('if args.aws_run:') < raw < source.index("check_layout(params['data'], logger)"),
-          'the metadata folder is replaced whether or not --aws_run is given, before the layout check')
+    check({'XHS1022_BATCH_IDS', 'XHS1022_DATASET_NAME', 'XHS1022_GROUPS', 'XHS1022_NICHE_KEY', 'score_niches',
+           'check_eval_tokenization', 'check_raw_data_folder', 'evaluates_other_tokenized_data',
+           'checkpoint_identity', 'cache_inputs', 'cached_inputs_problem'} <= imported,
+          'the script imports the xhs1022 names from eval_utils')
+    raw = source.index("params['data']['raw_data_folder_path'] = args.overwrite_raw_data_folder_path.rstrip('/')")
+    other = source.index('evaluates_other_data = evaluates_other_tokenized_data(\n'
+                         '        args.overwrite_tokenized_data_folder_path,')
+    check(source.index('if args.aws_run:') < other < raw < source.index("check_layout(params['data'], logger)"),
+          'other tokenized data are recognized after the --aws_run overrides; the metadata folder is replaced '
+          "(without a trailing '/') whether or not --aws_run is given, before the layout check")
+    function = source[source.index('    def run_inference('):source.index('    def compute_embedding_similarity(')]
+    check('reuse_cache=True):' in function
+          and function.index('if not reuse_cache:') < function.index('cached_inputs_problem(')
+          < function.index('adata = infer(') < function.index('adata.uns.update(cache_inputs(')
+          < function.index('adata.write(adata_file_path)'),
+          'run_inference: a cached result is reused (by default) when its recorded inputs are this evaluation\'s; '
+          'they are recorded before the result is cached')
     block = source[source.index('if args.include_xhs1022:'):]
-    check(block.index('check_eval_tokenization(params') < block.index('adata = run_inference(')
-          and "!= str(trained_tokenized_data_folder_path).rstrip('/')" in block
-          and 'trained_tokenized_data_folder_path=trained_tokenized_data_folder_path' in block,
-          'xhs1022 from another tokenized dataset than the training data is checked before inference; the scores '
-          'record names both')
+    check(block.index('if evaluates_other_data:') < block.index('check_eval_tokenization(params')
+          < block.index('check_raw_data_folder(') < block.index('adata = run_inference(')
+          and "check_eval_tokenization(params['data'], logger,\n                                    "
+              'trained_tokenized_data_folder_path)' in block
+          and 'reuse_cache=not evaluates_other_data)' in block
+          and 'trained_tokenized_data_folder_path=trained_tokenized_data_folder_path' in block
+          and "checkpoint=checkpoint_identity(f'{folder_path}/{args.read_checkpoint}')" in block,
+          'xhs1022 from other tokenized data is checked against the training data, and the metadata folder, before '
+          'inference, without a cached result; the scores record names both datasets and the checkpoint')
     flat = source.replace('"', "'")
     check("'--include_xhs1022'" in flat and "'--cache_adata'" in flat and "'--leiden_k_grid'" in flat
           and "'--overwrite_raw_data_folder_path'" in flat
@@ -625,17 +1053,250 @@ def test_scripts(root: Path):
                             env={'PATH': '/usr/bin:/bin', 'DATASET_FLAGS': '--include_xhs1022 --cache_adata'})
     check(result.returncode == 2 and 'EXTRA_FLAGS' in result.stderr,
           'DATASET_FLAGS refuses words that are not --include_ flags')
-    check('${EXTRA[@]+"${EXTRA[@]}"}' in lsf.read_text(), 'EXTRA_FLAGS reach the command of every element')
     text = lsf.read_text()
+    check('${EXTRA[@]+"${EXTRA[@]}"}' in text, 'EXTRA_FLAGS reach the command of every element')
     check('RAW_DATA=${RAW_DATA:-}' in text and '--overwrite_raw_data_folder_path "$RAW_DATA"' in text,
           'RAW_DATA reaches the command (empty: the run\'s metadata folder)')
+    check('ARTIFACTS_FOLDER=${ARTIFACTS_FOLDER:-/nfs/team361/sb75/terra-reproducibility/artifacts}' in text
+          and '--artifacts_folder_path "$ARTIFACTS_FOLDER"' in text,
+          "ARTIFACTS_FOLDER reaches the command (default: test_model_checkpoint.py's)")
+
+
+# The token dictionary test_model_checkpoint.main() reads (a stand-in replaces it in the stubbed run)
+TOKEN_DICT_PATH = '/nfs/team361/sb75/DATASETS/tokenizer/token_dictionary_homo_sapiens.pkl'
+# test_model_checkpoint.py's options for an --include_xhs1022 evaluation in the stubbed run
+MAIN_DEFAULTS = {'load_timestamp': '', 'read_checkpoint': 'terra-ep299.pth.tar', 'aws_run': True,
+                 'cohort_name': 'campaign/runs', 'artifacts_folder_path': '', 'datasets_path': '/D',
+                 'include_xhs49': False, 'include_xhs1000': False, 'include_xhk1007': False,
+                 'include_xhb1002': False, 'include_chl59': False, 'include_chr78': False, 'include_xhs1022': True,
+                 'leiden_k_grid': '', 'cache_adata': False, 'batch_size': 128, 'eval_files': 'off',
+                 'eval_files_folder_path': '', 'clustering': 'kmeans', 'kmeans_n_init': 1, 'kmeans_random_state': 0,
+                 'kmeans_threads': 1, 'leiden_max_iterations': 50, 'training_genes': 'auto',
+                 'overwrite_raw_data_folder_path': '', 'overwrite_tokenized_data_folder_path': ''}
+
+
+def stubbed_main(spec_file: str):
+    """
+    Runs test_model_checkpoint.main() for each case of a spec (a fresh process: python test_xhs1022_eval.py
+    --stubbed_main <spec>), with stand-ins for TERRA (reconcile_tokenizer_params, infer(), ...), the test set and
+    the modules the xhs1022 block does not use (torch, squidpy, ...), and writes what the stand-ins saw, the error,
+    the scores record and the inputs of a cached result per case to the spec's output file.
+    """
+    import types
+
+    spec = json.loads(Path(spec_file).read_text())
+    current = {}
+
+    def module(name, **attributes):
+        stub = types.ModuleType(name)
+        stub.__dict__.update(attributes)
+        sys.modules[name] = stub
+        return stub
+
+    def read_record(path):
+        file = Path(path) / eval_utils.TOKENIZER_PARAMS_FILE
+        return json.loads(file.read_text()) if file.is_file() else None
+
+    def reconcile(data_config):
+        current['calls'].append(['reconcile', data_config.get('tokenized_data_folder_path')])
+
+    def infer(params, test_dataset, **kwargs):
+        current['calls'].append(['infer', params['data']['tokenized_data_folder_path'],
+                                 params['data'].get('raw_data_folder_path')])
+        rng = np.random.default_rng(0)
+        cells = [(batch, i) for batch in (0, 1, 22, 23) for i in range(30)]
+        labels = np.array([i % 3 for _, i in cells])
+        obs = pd.DataFrame({'niche_type': [f'niche{label}' for label in labels]},
+                           index=[f'1022_batch{batch}_{i}' for batch, i in cells])
+        adata = ad.AnnData(X=np.zeros((len(cells), 1), dtype=np.float32), obs=obs)
+        adata.obsm['neighborhood_emb_layer_3'] = (np.eye(3)[labels] * 10
+                                                  + rng.normal(size=(len(cells), 3)) * 0.1).astype(np.float32)
+        return adata
+
+    def prepare(prepare_dataset, params, mode, folder, logger, label, record=None):
+        current['calls'].append(['prepare', params['data']['tokenized_data_folder_path']])
+        record.update(n_cells=120, path='cell_ids', seconds_selection=0.0,
+                      tokenized_data_folder_path=params['data']['tokenized_data_folder_path'])
+        return [0] * 120
+
+    import importlib.util
+    if importlib.util.find_spec('torch') is None:
+        # Libraries that find 'torch' among the modules look up its Tensor class (scipy's array API check)
+        module('torch', Tensor=type('Tensor', (), {}), __version__='0')
+    for name in ('scib_metrics', 'squidpy', 'seaborn', 'analysis_utils'):
+        module(name)
+    module('datasets', concatenate_datasets=None, load_from_disk=None)
+    module('terra', __path__=[], __file__=str(Path(spec_file).parent / 'terra' / '__init__.py'))
+    for name in ('terra.utils', 'terra.tokenizers'):
+        module(name, __path__=[])
+    module('terra.inference', infer=infer, get_average_gene_embed=None, get_gene_embed=None)
+    module('terra.datasets', prepare_dataset=None)
+    module('terra.tokenizers.params', read_tokenizer_params=read_record, reconcile_tokenizer_params=reconcile)
+    module('terra.utils.config',
+           create_params_from_YAML_wandb_config=lambda path, logger: copy.deepcopy(current['case']['params']))
+    module('terra.utils.distributed', init_distributed=None)
+    module('terra.utils.embedding', collect_adata_from_folder=None)
+    module('terra.utils.evaluation', clustering_metrics=None, classification_metrics=None)
+    import test_model_checkpoint as tmc
+
+    tmc.prepare_eval_dataset = prepare
+    builtin_open = open
+    tmc.open = lambda path, *args, **kwargs: builtin_open(spec['token_dict'] if str(path) == TOKEN_DICT_PATH
+                                                          else path, *args, **kwargs)
+    seen = {}
+    for name, case in spec['cases']:
+        current.update(case=case, calls=[])
+        args = argparse.Namespace(**{**MAIN_DEFAULTS, **case['args']})
+        run_folder = Path(args.artifacts_folder_path) / args.cohort_name / args.load_timestamp
+        if case.get('write_checkpoint'):
+            (run_folder / 'terra-latest.pth.tar').write_text(case['write_checkpoint'])
+        scores_file = run_folder / 'ep299_xhs1022-55b_1p_niche_scores_kmeans.json'
+        if scores_file.exists():
+            scores_file.unlink()
+        try:
+            tmc.main(args)
+            error = None
+        except Exception as exception:  # noqa: BLE001 (reported to the test)
+            error = f'{type(exception).__name__}: {exception}'
+        cache_file = run_folder / 'adata_ep299_xhs1022-55b_1p.h5ad'
+        cache = None
+        if cache_file.exists():
+            uns = ad.read_h5ad(cache_file).uns
+            cache = {key: (dict(uns[key]) if hasattr(uns[key], 'keys') else str(uns[key]))
+                     for key in (eval_utils.CACHE_DATA_UNS_KEY, eval_utils.CACHE_CHECKPOINT_UNS_KEY) if key in uns}
+            cache = json.loads(json.dumps(cache, default=lambda value: value.item()))
+        seen[name] = {'calls': current['calls'], 'error': error, 'cache': cache,
+                      'record': json.loads(scores_file.read_text()) if scores_file.exists() else None}
+    Path(spec['output']).write_text(json.dumps(seen))
+
+
+def test_stubbed_main(root: Path):
+    import pickle
+
+    root = root / 'stubbed_main'
+    source = (HERE / 'test_model_checkpoint.py').read_text()
+    options = set(re.findall(r"add_argument\(\s*['\"]--([a-z0-9_]+)['\"]", source))
+    check(options == set(MAIN_DEFAULTS), f'the stubbed run gives every option of test_model_checkpoint.py '
+                                         f'({sorted(options ^ set(MAIN_DEFAULTS))})')
+    data = root / 'DATASETS'
+    gold = data / 'gold' / 'cell-graph-tokenizer'
+    mini_dataset = gold / MINI / f'{MINI}_x.dataset'
+    eval_dataset = gold / EVAL / f'{EVAL}_x.dataset'
+    eval_other = gold / EVAL / f'{EVAL}_other.dataset'
+    corpus_dataset = gold / 'hst_corpus_110m' / 'hst_corpus_110m_x.dataset'
+    record = {'tokenizer': 'CellGraphTokenizer', 'terra_version': 'x', 'model_input_size': 704, 'n_neighs': 10,
+              'rank_gene_norm_method': 'mean', 'norm_factor_file_path': '/D/a.csv', 'norm_factor_sha256': 'nf',
+              'token_dictionary_sha256': 'td'}
+    for path, content in ((mini_dataset, dict(record, terra_version='y', norm_factor_file_path='/D/b.csv')),
+                          (eval_dataset, record), (eval_other, dict(record, token_dictionary_sha256='other')),
+                          (corpus_dataset, None)):
+        path.mkdir(parents=True)
+        if content is not None:
+            (path / eval_utils.TOKENIZER_PARAMS_FILE).write_text(json.dumps(content))
+    mini_silver, eval_silver = data / 'silver' / MINI, data / 'silver' / EVAL
+    corpus_silver = data / 'silver' / 'hst_corpus_110m'
+    for folder in (mini_silver, eval_silver, corpus_silver / 'xhs1022-55b_1p'):
+        folder.mkdir(parents=True)
+    (mini_silver / '1022_batch20.h5ad').write_text('')
+    (eval_silver / '1022_batch0.h5ad').write_text('')
+    (corpus_silver / 'xhs1022-55b_1p' / 'part_1.h5ad').write_text('')
+    artifacts = root / 'artifacts'
+    runs = artifacts / 'campaign' / 'runs'
+    for run in ('mean_rep1', 'base_rep1'):
+        (runs / run).mkdir(parents=True)
+        (runs / run / 'terra-latest.pth.tar').write_text('checkpoint')
+        os.symlink('terra-latest.pth.tar', runs / run / 'terra-ep299.pth.tar')
+    token_dict = root / 'token_dictionary.pkl'
+    with open(token_dict, 'wb') as file:
+        pickle.dump({'<pad>': 0, '<mask>': 1, 'cls_1': 2, 'spv_1022_batch0': 3, 'ENSG1': 4}, file)
+    layout = {'tokenizer_type': 'cell_graph', 'n_neighs': 10, 'model_input_size': 704, 'seq_len_cell': 64,
+              'n_segments': 11, 'seq_len_neighborhood': 640, 'token_dict_folder_path': '/D/token_dictionary.pkl'}
+    common = {'meta': {'enc_depth': 3, 'special_tokens': None}, 'mask': {'special_token_pad_ratio': 0.0},
+              'state': {'write_tag': 'terra'}, 'optimization': {'epochs': 300}}
+    mini_params = {**common, 'data': {**layout, 'tokenized_data_folder_path': str(mini_dataset),
+                                      'raw_data_folder_path': str(mini_silver)}}
+    corpus_params = {**common, 'data': {**layout, 'tokenized_data_folder_path': str(corpus_dataset),
+                                        'raw_data_folder_path': str(corpus_silver)}}
+    mini_args = {'artifacts_folder_path': str(artifacts), 'load_timestamp': 'mean_rep1',
+                 'overwrite_tokenized_data_folder_path': str(eval_dataset),
+                 'overwrite_raw_data_folder_path': f'{eval_silver}/'}
+    corpus_args = {'artifacts_folder_path': str(artifacts), 'load_timestamp': 'base_rep1'}
+    cases = [['mini', {'params': mini_params, 'args': mini_args}],
+             ['mini_without_raw_data', {'params': mini_params,
+                                        'args': dict(mini_args, overwrite_raw_data_folder_path='')}],
+             ['mini_other_dictionary', {'params': mini_params,
+                                        'args': dict(mini_args, overwrite_tokenized_data_folder_path=str(eval_other))}],
+             ['mini_without_aws_run', {'params': mini_params, 'args': dict(mini_args, aws_run=False)}],
+             ['corpus', {'params': corpus_params, 'args': corpus_args}],
+             ['corpus_cache', {'params': corpus_params, 'args': dict(corpus_args, cache_adata=True)}],
+             ['corpus_cache_reused', {'params': corpus_params, 'args': dict(corpus_args, cache_adata=True)}],
+             ['corpus_cache_new_checkpoint', {'params': corpus_params, 'args': dict(corpus_args, cache_adata=True),
+                                              'write_checkpoint': 'a newer checkpoint'}],
+             ['mini_cache', {'params': mini_params, 'args': dict(mini_args, cache_adata=True)}],
+             ['mini_cache_not_reused', {'params': mini_params, 'args': dict(mini_args, cache_adata=True)}]]
+    spec_file = root / 'spec.json'
+    spec_file.write_text(json.dumps({'cases': cases, 'token_dict': str(token_dict),
+                                     'output': str(root / 'seen.json')}))
+    result = subprocess.run([sys.executable, str(HERE / 'test_xhs1022_eval.py'), '--stubbed_main', str(spec_file)],
+                            cwd=HERE, capture_output=True, text=True,
+                            env={**os.environ, 'MPLBACKEND': 'Agg', 'PYTHONDONTWRITEBYTECODE': '1'})
+    ok = result.returncode == 0 and (root / 'seen.json').is_file()
+    check(ok, 'the stubbed main() runs' + ('' if ok else f' ({result.stderr.strip()[-1500:]})'))
+    seen = json.loads((root / 'seen.json').read_text())
+    mini, eval_path, silver = str(mini_dataset), str(eval_dataset), str(eval_silver)
+    case = seen['mini']
+    ok = case['error'] is None and case['calls'] == [['reconcile', eval_path], ['prepare', eval_path],
+                                                     ['infer', eval_path, silver]]
+    check(ok, "main(), mini-corpus run: TOKENIZED_DATA is checked against the training data before inference and "
+              "read; RAW_DATA reaches infer() without its trailing '/'"
+              + ('' if ok else f" ({case['error'] or case['calls']})"))
+    scores = case['record'] or {}
+    check(scores.get('data') == {'tokenized_data_folder_path': eval_path, 'trained_tokenized_data_folder_path': mini,
+                                 'raw_data_folder_path': silver}
+          and scores.get('checkpoint') == eval_utils.checkpoint_identity(runs / 'mean_rep1' / 'terra-ep299.pth.tar')
+          and [score['scope'] for score in scores.get('scores', [])] == ['all', 'psoriasis', 'eczema'],
+          'the scores record names the evaluated and the training data, the metadata folder and the checkpoint')
+    case = seen['mini_without_raw_data']
+    check(case['calls'] == [['reconcile', eval_path]] and 'holds no .h5ad file' in (case['error'] or '')
+          and f"'{mini_silver}'" in case['error'] and case['record'] is None,
+          'without RAW_DATA the run\'s own metadata folder is refused before inference')
+    case = seen['mini_other_dictionary']
+    check(case['calls'] == [['reconcile', str(eval_other)]]
+          and "differ in ['token_dictionary_sha256']" in (case['error'] or '')
+          and str(eval_other) in case['error'] and mini in case['error'],
+          "an evaluation dataset whose record differs from the training data's is refused before inference")
+    case = seen['mini_without_aws_run']
+    check(case['error'] is None and case['calls'] == [['prepare', mini], ['infer', mini, silver]],
+          'an override that is not applied (--no-aws_run) is not checked: the training data are read')
+    case = seen['corpus']
+    check(case['error'] is None and case['calls'] == [['prepare', str(corpus_dataset)],
+                                                      ['infer', str(corpus_dataset), str(corpus_silver)]]
+          and (case['record'] or {}).get('data', {}).get('tokenized_data_folder_path') == str(corpus_dataset),
+          'a corpus run reads its training data, unchecked, and its own metadata folder')
+    check(seen['corpus_cache']['calls'][-1][0] == 'infer' and seen['corpus_cache']['cache']
+          == {'tokenized_data_folder_path': str(corpus_dataset),
+              'checkpoint': (seen['corpus_cache']['record'] or {}).get('checkpoint')},
+          'a cached result records its tokenized dataset and checkpoint')
+    check(seen['corpus_cache_reused']['error'] is None and seen['corpus_cache_reused']['calls'] == []
+          and seen['corpus_cache_reused']['record'] is not None,
+          'a cached result of the same inputs is reused (no inference)')
+    check(seen['corpus_cache_new_checkpoint']['calls'][-1][0] == 'infer'
+          and seen['corpus_cache_new_checkpoint']['cache']['checkpoint']['bytes'] == len('a newer checkpoint'),
+          'a cached result of another checkpoint is recomputed')
+    check(seen['mini_cache']['calls'][-1][0] == 'infer' and seen['mini_cache_not_reused']['calls']
+          == [['reconcile', eval_path], ['prepare', eval_path], ['infer', eval_path, silver]],
+          'a cached result is not reused when the evaluated tokenized data are not the training data')
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--scratch', default=None,
                         help='Folder in which a new temporary folder is made (default: the system temporary folder).')
+    parser.add_argument('--stubbed_main', default=None, help=argparse.SUPPRESS)
     cli = parser.parse_args()
+    if cli.stubbed_main:
+        stubbed_main(cli.stubbed_main)
+        return
     if cli.scratch:
         Path(cli.scratch).mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix='test_xhs1022_eval_', dir=cli.scratch)).resolve()
@@ -644,8 +1305,12 @@ def main():
     test_leiden_k_grid()
     test_summarize(root)
     test_check_eval_tokenization(root)
+    test_eval_helpers(root)
     test_submit(root)
+    test_submit_environment(root)
+    test_submit_cell_counts(root)
     test_scripts(root)
+    test_stubbed_main(root)
     print(f'\nAll {N_PASS} checks passed.')
 
 

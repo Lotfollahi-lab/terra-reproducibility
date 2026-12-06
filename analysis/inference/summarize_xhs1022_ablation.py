@@ -7,18 +7,25 @@ record has this method) for every row of the campaign's manifest.tsv, and writes
 - runs.tsv: one line per evaluated run and scope (all, psoriasis, eczema): index, run_id, category, variant, label,
   replicate, source, scope, n_cells, n_labels, cluster_key, NMI, ARI (k-means with as many clusters as niche labels),
   NMI_kgrid, ARI_kgrid (the benchmarks' Leiden protocol: the mean over the k grid 3, 5, 10, 15, 20 of the scores at the
-  lowest resolution giving exactly k clusters; kgrid_n_matched k), NMI_k<k>, ARI_k<k> per k, the clustering and the
-  run's metatoken setting and the tokenized dataset the cells were read from (the corpus for corpus rows; for
-  mini-corpus rows the sections tokenized with the run's tokenization, submit_xhs1022_ablation_eval.py)
-  (infer() pads metatokens, which is out of the training distribution for runs trained with special_token_pad_ratio
-  0, e.g. the base);
+  lowest resolution giving exactly k clusters; kgrid_n_matched k, k_grid the grid, kgrid_matched the matched k),
+  NMI_k<k>, ARI_k<k> per k, the clustering and the run's metatoken setting (infer() pads metatokens, which is out of
+  the training distribution for runs trained with special_token_pad_ratio 0, e.g. the base), the tokenized dataset the
+  cells were read from (the corpus for corpus rows; for mini-corpus rows the sections tokenized with the run's
+  tokenization, submit_xhs1022_ablation_eval.py) and per_file_statistics: a mini-corpus run whose normalization takes
+  per-file statistics (a *_norm_method of its params.yaml is seurat_v3 or analytic_pearson_residuals), which came from
+  its mini-corpus file in training but from the full section in the evaluation (printed as a note);
 - variants.tsv: per variant and scope, the number of runs, and for each metric (NMI, ARI, NMI_kgrid, ARI_kgrid) the
   number of runs with a value, the mean and sd (n - 1), the differences
   of the means to the base's (unpaired) and the differences paired by replicate (the campaign gives replicate r of
-  every variant the seed 1000 r): mean and sd of variant minus base over the replicates both have, n_pairs;
-- status.tsv: every manifest row with its state: evaluated; evaluated before training finished (no
-  training_complete: the scores of an unfinished checkpoint, listed but left out of the tables); trained, not
-  evaluated; not trained.
+  every variant the seed 1000 r): mean and sd of variant minus base over the replicates both have, n_pairs; and
+  kgrid_n_matched_min, the fewest matched k of a run's k-grid mean (a warning is printed when the runs of a scope
+  average other k);
+- status.tsv: every manifest row with its state and detail: evaluated; evaluated (no k-grid, legacy file name) (in the
+  k-means tables); evaluated on an older checkpoint or other data (the record's checkpoint bytes and mtime are not
+  those of the file <write_tag>-latest.pth.tar resolves to, or a mini-corpus row was scored on another tokenized
+  dataset than submit_xhs1022_ablation_eval.py computes: left out of the tables, the driver submits it again);
+  evaluated before training finished (no training_complete: the scores of an unfinished checkpoint, listed but left
+  out of the tables); trained, not evaluated; not trained.
 It prints the variant tables, the state counts per category, the rows that are trained but not evaluated, and, for
 the selected categories, the rows not trained and the variants without an evaluated run.
 
@@ -34,9 +41,13 @@ import argparse
 import csv
 import json
 import math
+import sys
 from pathlib import Path
 
 import pandas as pd
+
+from submit_xhs1022_ablation_eval import (DEFAULT_EVAL_DATASET_NAME, DEFAULT_MINICORPUS_NAME, eval_data_of,
+                                          read_params, read_scores, stale_reasons, write_tag_of)
 
 DATASET_NAME = 'xhs1022-55b_1p'
 SCOPES = ('all', 'psoriasis', 'eczema')
@@ -45,7 +56,17 @@ RUN_COLUMNS = ['index', 'run_id', 'category', 'variant', 'label', 'replicate', '
 METRICS = ('NMI', 'ARI', 'NMI_kgrid', 'ARI_kgrid')
 METRIC_BLOCKS = (('k-means, k = number of niche labels', 'NMI', 'ARI'),
                  ('Leiden k-grid, mean over k = 3, 5, 10, 15, 20', 'NMI_kgrid', 'ARI_kgrid'))
-STATES = ('evaluated', 'evaluated before training finished', 'trained, not evaluated', 'not trained')
+EVALUATED = 'evaluated'
+LEGACY = 'evaluated (no k-grid, legacy file name)'
+STALE = 'evaluated on an older checkpoint or other data'
+UNFINISHED = 'evaluated before training finished'
+PENDING = 'trained, not evaluated'
+NOT_TRAINED = 'not trained'
+STATES = (EVALUATED, LEGACY, STALE, UNFINISHED, PENDING, NOT_TRAINED)
+# Normalizations that take statistics of the whole file (the section) being tokenized
+PER_FILE_STATISTICS_METHODS = ('seurat_v3', 'analytic_pearson_residuals')
+PER_FILE_STATISTICS_NOTE = ('per-file statistics: training = mini-corpus file, evaluation = full section; compare with '
+                            'care')
 
 
 def read_manifest(manifest_file_path: Path) -> list[dict]:
@@ -57,66 +78,77 @@ def read_manifest(manifest_file_path: Path) -> list[dict]:
     return rows
 
 
-def scores_record(run_folder_path: Path, epoch_tag: str, dataset_name: str, clustering: str) -> dict | None:
-    """The run's scores record of this clustering method: the file named with the method, else the older file
-    without it if its record has this method."""
-    for name in (f'{epoch_tag}_{dataset_name}_niche_scores_{clustering}.json',
-                 f'{epoch_tag}_{dataset_name}_niche_scores.json'):
-        path = run_folder_path / name
-        if path.is_file():
-            record = json.loads(path.read_text())
-            if record.get('dataset') != dataset_name:
-                raise ValueError(f"{path} holds the scores of {record.get('dataset')!r}, not {dataset_name!r}.")
-            if record.get('clustering') == clustering:
-                return record
-    return None
+def uses_per_file_statistics(params: dict) -> bool:
+    """Whether a run's data config normalizes with statistics of the whole tokenized file (any *_norm_method is one of
+    PER_FILE_STATISTICS_METHODS)."""
+    return any(str(key).endswith('_norm_method') and value in PER_FILE_STATISTICS_METHODS
+               for key, value in (params.get('data') or {}).items())
 
 
-def collect(rows: list[dict], epoch_tag: str, dataset_name: str,
-            clustering: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+def score_lines(base: dict, record: dict, per_file_statistics: bool) -> list[dict]:
+    """The runs.tsv lines of a scores record: one per scope."""
+    metatokens = record.get('metatokens') or {}
+    lines = []
+    for score in record['scores']:
+        grid = score.get('leiden_k_grid') or {}
+        per_k = {f'{metric}_k{entry["k"]}': entry[metric] for entry in grid.get('per_k', [])
+                 for metric in ('NMI', 'ARI')}
+        matched = [str(entry['k']) for entry in grid.get('per_k', []) if entry.get('resolution') is not None]
+        lines.append({**base, **{key: score[key] for key in
+                                 ('scope', 'n_cells', 'n_labels', 'cluster_key', 'NMI', 'ARI')},
+                      'NMI_kgrid': grid.get('NMI_mean'), 'ARI_kgrid': grid.get('ARI_mean'),
+                      'kgrid_n_matched': grid.get('n_matched'),
+                      'k_grid': ','.join(str(k) for k in grid.get('k_grid') or []),
+                      'kgrid_matched': ','.join(matched), **per_k,
+                      'clustering': record.get('clustering', ''),
+                      'special_tokens': json.dumps(metatokens.get('special_tokens')),
+                      'special_token_pad_ratio': metatokens.get('special_token_pad_ratio'),
+                      'tokenized_data_folder_path': (record.get('data') or {}).get('tokenized_data_folder_path', ''),
+                      'per_file_statistics': per_file_statistics})
+    return lines
+
+
+def collect(rows: list[dict], epoch_tag: str, dataset_name: str, clustering: str,
+            minicorpus_name: str = DEFAULT_MINICORPUS_NAME,
+            eval_dataset_name: str = DEFAULT_EVAL_DATASET_NAME) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Per-run scores of the evaluated rows, and the state of every row."""
     scores, status = [], []
     for row in rows:
         run_folder_path = Path(row['run_folder_path'])
         base = {column: row.get(column, '') for column in RUN_COLUMNS}
         trained = (run_folder_path / 'training_complete').is_file()
-        record = scores_record(run_folder_path, epoch_tag, dataset_name, clustering)
-        if record is not None and not trained:
+        record, _, legacy = read_scores(run_folder_path, epoch_tag, clustering, dataset_name)
+        detail = ''
+        if record is None:
+            state = PENDING if trained else NOT_TRAINED
+        elif not trained:
             # Scores of an unfinished checkpoint: listed, not used
-            state = 'evaluated before training finished'
-        elif record is not None:
-            metatokens = record.get('metatokens') or {}
-            for score in record['scores']:
-                grid = score.get('leiden_k_grid') or {}
-                per_k = {f'{metric}_k{entry["k"]}': entry[metric] for entry in grid.get('per_k', [])
-                         for metric in ('NMI', 'ARI')}
-                scores.append({**base, **{key: score[key] for key in
-                                          ('scope', 'n_cells', 'n_labels', 'cluster_key', 'NMI', 'ARI')},
-                               'NMI_kgrid': grid.get('NMI_mean'), 'ARI_kgrid': grid.get('ARI_mean'),
-                               'kgrid_n_matched': grid.get('n_matched'), **per_k,
-                               'clustering': record.get('clustering', ''),
-                               'special_tokens': json.dumps(metatokens.get('special_tokens')),
-                               'special_token_pad_ratio': metatokens.get('special_token_pad_ratio'),
-                               'tokenized_data_folder_path': (record.get('data') or {}).get(
-                                   'tokenized_data_folder_path', '')})
-            state = 'evaluated'
-        elif trained:
-            state = 'trained, not evaluated'
+            state = UNFINISHED
         else:
-            state = 'not trained'
-        status.append({**base, 'state': state})
+            params = read_params(run_folder_path) if (run_folder_path / 'params.yaml').is_file() else {}
+            data = eval_data_of(row, params, minicorpus_name, eval_dataset_name)
+            stale = stale_reasons(record, run_folder_path, write_tag_of(params), data['tokenized'] if data else None)
+            if stale:
+                # Scores of another checkpoint or evaluation dataset: listed, not used
+                state, detail = STALE, '; '.join(stale)
+            else:
+                state = LEGACY if legacy else EVALUATED
+                scores += score_lines(base, record, data is not None and uses_per_file_statistics(params))
+        status.append({**base, 'state': state, 'detail': detail})
     columns = RUN_COLUMNS + ['scope', 'n_cells', 'n_labels', 'cluster_key', 'NMI', 'ARI', 'NMI_kgrid', 'ARI_kgrid',
-                             'kgrid_n_matched']
-    per_k_columns = sorted({key for score in scores for key in score if '_k' in key and key[-1].isdigit()},
+                             'kgrid_n_matched', 'k_grid', 'kgrid_matched']
+    per_k_columns = sorted({key for score in scores for key in score
+                            if key.startswith(('NMI_k', 'ARI_k')) and key[-1].isdigit()},
                            key=lambda key: (int(key.rsplit('_k', 1)[1]), key))
     columns += per_k_columns + ['clustering', 'special_tokens', 'special_token_pad_ratio',
-                                'tokenized_data_folder_path']
-    return pd.DataFrame(scores, columns=columns), pd.DataFrame(status, columns=RUN_COLUMNS + ['state'])
+                                'tokenized_data_folder_path', 'per_file_statistics']
+    return (pd.DataFrame(scores, columns=columns),
+            pd.DataFrame(status, columns=RUN_COLUMNS + ['state', 'detail']))
 
 
 def summarize(scores: pd.DataFrame, rows: list[dict]) -> pd.DataFrame:
     """Per variant and scope: runs, mean and sd of NMI and ARI, differences to the base (unpaired, and paired by
-    replicate)."""
+    replicate), the fewest matched k of the k-grid means."""
     order = {}
     for row in rows:  # the manifest's order of the variants (the plan's), base first
         order.setdefault(row['variant'], (row['variant'] != BASE_VARIANT, int(row['index'])))
@@ -141,11 +173,15 @@ def summarize(scores: pd.DataFrame, rows: list[dict]) -> pd.DataFrame:
             record[f'{metric}_n_pairs'] = int(len(differences))
             record[f'{metric}_paired_diff'] = float(differences.mean()) if len(differences) else math.nan
             record[f'{metric}_paired_sd'] = float(differences.std(ddof=1)) if len(differences) > 1 else math.nan
+        matched = pd.to_numeric(group['kgrid_n_matched'], errors='coerce').dropna()
+        record['kgrid_n_matched_min'] = int(matched.min()) if len(matched) else None
         records.append(record)
     columns = ['category', 'variant', 'label', 'scope', 'n'] + [
         f'{metric}_{part}' for metric in METRICS
-        for part in ('n', 'mean', 'sd', 'diff_to_base', 'n_pairs', 'paired_diff', 'paired_sd')]
+        for part in ('n', 'mean', 'sd', 'diff_to_base', 'n_pairs', 'paired_diff', 'paired_sd')] + [
+        'kgrid_n_matched_min']
     table = pd.DataFrame(records, columns=columns)
+    table['kgrid_n_matched_min'] = table['kgrid_n_matched_min'].astype('Int64')
     table['_order'] = table['variant'].map(lambda variant: order.get(variant, (True, 10 ** 9)))
     table['_scope'] = table['scope'].map(lambda scope: SCOPES.index(scope) if scope in SCOPES else len(SCOPES))
     return table.sort_values(['_scope', '_order']).drop(columns=['_order', '_scope']).reset_index(drop=True)
@@ -172,7 +208,27 @@ def cell_count_warnings(scores: pd.DataFrame) -> list[str]:
     return warnings
 
 
-def print_report(table: pd.DataFrame, status: pd.DataFrame, rows: list[dict], categories: set | None):
+def kgrid_warnings(scores: pd.DataFrame) -> list[str]:
+    """Scopes whose runs' Leiden k-grid means average different k: another k grid (k_grid) or other matched k
+    (kgrid_matched, kgrid_n_matched)."""
+    warnings = []
+    if scores.empty:
+        return warnings
+    with_grid = scores[scores['k_grid'].fillna('').astype(str) != '']
+    for scope, part in with_grid.groupby('scope', sort=False):
+        combinations = part.fillna({'kgrid_matched': ''}).groupby(['k_grid', 'kgrid_matched'], sort=True)
+        if len(combinations) > 1:
+            detail = '; '.join(f"k grid {k_grid}, {len(matched.split(',')) if matched else 0} matched "
+                               f"({matched or 'none'}): {len(group)} runs"
+                               for (k_grid, matched), group in combinations)
+            warnings.append(f'WARNING scope {scope}: the Leiden k-grid means of the runs are over different k '
+                            f'({detail}). Their NMI_kgrid / ARI_kgrid average other sets of k; compare the per-k '
+                            'columns of runs.tsv (NMI_k<k>, ARI_k<k>).')
+    return warnings
+
+
+def print_report(table: pd.DataFrame, status: pd.DataFrame, rows: list[dict], categories: set | None,
+                 per_file_variants: list | None = None):
     selected = (lambda category: True) if not categories else (lambda category: category in categories
                                                                 or category == BASE_VARIANT)
     shown = table[table['category'].map(selected)] if not table.empty else table
@@ -192,19 +248,29 @@ def print_report(table: pd.DataFrame, status: pd.DataFrame, rows: list[dict], ca
                       f"{record[f'{nmi}_paired_diff']:>+7.3f} {'(' + str(record[f'{nmi}_n_pairs']) + ')':<4}  "
                       f"{format_value(record[f'{ari}_mean'], record[f'{ari}_sd']):<16} "
                       f"{record[f'{ari}_paired_diff']:>+7.3f} {'(' + str(record[f'{ari}_n_pairs']) + ')':<4}")
+    flagged = [variant for variant, category in (per_file_variants or []) if selected(category)]
+    if flagged and not shown.empty:
+        print(f"\n{PER_FILE_STATISTICS_NOTE}: {', '.join(flagged)}")
     print('\nRows per category:')
     for category, part in status.groupby('category', sort=False):
         counts = part['state'].value_counts().to_dict()
         print(f'  {category:<34} ' + ', '.join(f'{state}: {counts[state]}' for state in STATES if state in counts))
-    for record in status[status['state'] == 'trained, not evaluated'].to_dict('records'):
+    for record in status[status['state'] == PENDING].to_dict('records'):
         if selected(record['category']):
             print(f"  trained, not evaluated: row {record['index']} {record['run_id']} ({record['category']}, "
                   f"replicate {record['replicate']})")
-    for record in status[status['state'] == 'evaluated before training finished'].to_dict('records'):
+    for record in status[status['state'] == LEGACY].to_dict('records'):
+        if selected(record['category']):
+            print(f"  evaluated (no k-grid, legacy file name; in the k-means tables only): row {record['index']} "
+                  f"{record['run_id']}")
+    for record in status[status['state'] == STALE].to_dict('records'):
+        print(f"  evaluated on an older checkpoint or other data (left out of the tables): row {record['index']} "
+              f"{record['run_id']}: {record['detail']}")
+    for record in status[status['state'] == UNFINISHED].to_dict('records'):
         print(f"  evaluated before training finished (scores of an unfinished checkpoint): row {record['index']} "
               f"{record['run_id']}")
     if categories:
-        for record in status[status['state'] == 'not trained'].to_dict('records'):
+        for record in status[status['state'] == NOT_TRAINED].to_dict('records'):
             if selected(record['category']):
                 print(f"  not trained: row {record['index']} {record['run_id']} ({record['category']}, "
                       f"replicate {record['replicate']})")
@@ -218,7 +284,8 @@ def main(args):
     artifact_folder_path = Path(args.artifact_folder_path)
     output_folder_path = Path(args.output_folder_path or artifact_folder_path / 'eval_xhs1022')
     rows = read_manifest(Path(args.manifest_file_path or artifact_folder_path / 'manifest.tsv'))
-    scores, status = collect(rows, args.epoch_tag, args.dataset_name, args.clustering)
+    scores, status = collect(rows, args.epoch_tag, args.dataset_name, args.clustering, args.minicorpus_name,
+                             args.eval_dataset_name)
     table = summarize(scores, rows) if not scores.empty else pd.DataFrame()
     output_folder_path.mkdir(parents=True, exist_ok=True)
     scores.to_csv(output_folder_path / 'runs.tsv', sep='\t', index=False)
@@ -227,8 +294,10 @@ def main(args):
     categories = {category.strip() for category in args.categories.split(',') if category.strip()} or None
     if table.empty:
         print(f'No run is evaluated on xhs1022 with {args.clustering} yet.')
-    print_report(table, status, rows, categories)
-    for warning in cell_count_warnings(scores):
+    flagged = scores[scores['per_file_statistics'] == True]  # noqa: E712 (a column of booleans)
+    per_file_variants = list(dict.fromkeys(zip(flagged['variant'], flagged['category'])))
+    print_report(table, status, rows, categories, per_file_variants)
+    for warning in cell_count_warnings(scores) + kgrid_warnings(scores):
         print(warning)
     print(f'\nWrote runs.tsv, variants.tsv and status.tsv to {output_folder_path}.')
 
@@ -248,6 +317,15 @@ if __name__ == '__main__':
                         help='Clustering method of the scores (test_model_checkpoint.py --clustering).')
     parser.add_argument('--dataset_name', type=str, default=DATASET_NAME,
                         help='Dataset name of the scores (with the training-genes suffix, if any).')
+    parser.add_argument('--minicorpus_name', type=str, default=DEFAULT_MINICORPUS_NAME,
+                        help="Dataset name of the mini-corpus (as submit_xhs1022_ablation_eval.py's).")
+    parser.add_argument('--eval_dataset_name', type=str, default=DEFAULT_EVAL_DATASET_NAME,
+                        help="Dataset name of xhs1022 tokenized with the mini-corpus tokenizations (as "
+                             "submit_xhs1022_ablation_eval.py's).")
     parser.add_argument('--categories', type=str, default='',
                         help='Print only these categories (and the base), e.g. base,masking_ratio.')
-    main(parser.parse_args())
+    cli = parser.parse_args()
+    try:
+        main(cli)
+    except (ValueError, FileNotFoundError) as error:
+        sys.exit(f'ERROR: {error}')

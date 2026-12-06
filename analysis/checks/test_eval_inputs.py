@@ -756,6 +756,14 @@ def test_selection_check_refuses_other_cells(corpora, written, tmp_path):
 
 # ------------------------- the script's run_inference with training genes
 
+def _cache_names():
+    """main()'s names with which run_inference records and compares the
+    inputs of a cached result (the checkpoint, the tokenized dataset)."""
+    return dict(checkpoint_identity=eval_utils.checkpoint_identity,
+                cache_inputs=eval_utils.cache_inputs,
+                cached_inputs_problem=eval_utils.cached_inputs_problem)
+
+
 def _run_inference_with(corpora, folder, mode, eval_genes, fmt='compact'):
     """
     test_model_checkpoint.py's run_inference for xhb1002 in the run folder
@@ -775,7 +783,8 @@ def _run_inference_with(corpora, folder, mode, eval_genes, fmt='compact'):
         args=Namespace(eval_files=mode, eval_files_folder_path=''),
         folder_path=str(folder), write_json=eval_utils.write_json,
         prepare_eval_dataset=eval_utils.prepare_eval_dataset,
-        prepare_dataset=prepare_dataset, infer=infer, eval_genes=eval_genes)
+        prepare_dataset=prepare_dataset, infer=infer, eval_genes=eval_genes,
+        **_cache_names())
     return _script_function('run_inference', namespace)(
         CHECKED, params, CKPT, obs_cols=['niche'], write_to_disk=True)
 
@@ -1496,7 +1505,7 @@ def _check_runs(corpora, root, fmt):
                 clustering_record_name=eval_utils.clustering_record_name,
                 write_json=eval_utils.write_json,
                 prepare_eval_dataset=eval_utils.prepare_eval_dataset,
-                prepare_dataset=prepare_dataset, infer=infer,
+                prepare_dataset=prepare_dataset, infer=infer, **_cache_names(),
                 # main()'s training genes of the run (--training_genes auto:
                 # the tiny model has no list)
                 eval_genes=eval_utils.resolve_eval_training_genes(

@@ -1082,10 +1082,12 @@ print('STUB ' + json.dumps({'argv': sys.argv[1:], 'terra': where,
                             'pythonpath': os.environ.get('PYTHONPATH')}))
 '''
 # The options the job passes (the .lsf's defaults) for EPOCHS=2, index 1
-ARGV = ['--cohort_name', 'hst_corpus_110m', '--load_timestamp', 'run1',
+ARGV = ['--artifacts_folder_path', '/nfs/team361/sb75/terra-reproducibility/artifacts',
+        '--cohort_name', 'hst_corpus_110m', '--load_timestamp', 'run1',
         '--read_checkpoint', 'terra-ep2.pth.tar', '--datasets_path',
         '/nfs/team361/sb75/DATASETS', '--overwrite_tokenized_data_folder_path',
-        '', '--eval_files', 'auto', '--eval_files_folder_path', '',
+        '', '--overwrite_raw_data_folder_path', '',
+        '--eval_files', 'auto', '--eval_files_folder_path', '',
         '--clustering', 'kmeans', '--kmeans_threads', '2',
         '--leiden_max_iterations', '50', '--training_genes', 'auto',
         '--include_xhs49']

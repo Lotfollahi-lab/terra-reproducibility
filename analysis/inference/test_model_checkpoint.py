@@ -40,8 +40,11 @@ from terra.utils.evaluation import clustering_metrics, classification_metrics
 from analysis_utils import *
 from eval_utils import (XHS1022_BATCH_IDS, XHS1022_DATASET_NAME,
                         XHS1022_GROUPS, XHS1022_NICHE_KEY,
-                        check_eval_tokenization,
+                        cache_inputs, cached_inputs_problem,
+                        check_eval_tokenization, check_raw_data_folder,
+                        checkpoint_identity,
                         cluster_embedding, clustering_record_name,
+                        evaluates_other_tokenized_data,
                         prepare_eval_dataset, resolve_eval_training_genes,
                         score_niches, write_json)
 
@@ -246,11 +249,22 @@ def main(args):
             'only meaningful if both use the same tokenization and number of '
             'neighbours. Pass an empty --overwrite_tokenized_data_folder_path to '
             'evaluate on the training dataset unless intended.')
+    # Another tokenized dataset than the run's training data: the override is
+    # given, in use and not the training path (an --aws_run rewrite of the
+    # training path is the training data in another place). --include_xhs1022
+    # checks such a dataset against the training data and does not reuse a
+    # cached inference result for it.
+    evaluates_other_data = evaluates_other_tokenized_data(
+        args.overwrite_tokenized_data_folder_path,
+        used_tokenized_data_folder_path,
+        trained_tokenized_data_folder_path)
     # The cells' metadata (labels, coordinates) of another evaluation dataset,
-    # e.g. the xhs1022 silver links of a mini-corpus run (--include_xhs1022)
+    # e.g. the xhs1022 silver links of a mini-corpus run (--include_xhs1022);
+    # without a trailing '/', which TERRA's collect_adata_from_folder would
+    # skip the folder's own files for
     if args.overwrite_raw_data_folder_path:
-        params['data']['raw_data_folder_path'] = args.overwrite_raw_data_folder_path
-        logger.info(f'Metadata of the evaluated cells from: {args.overwrite_raw_data_folder_path}')
+        params['data']['raw_data_folder_path'] = args.overwrite_raw_data_folder_path.rstrip('/')
+        logger.info(f"Metadata of the evaluated cells from: {params['data']['raw_data_folder_path']}")
     # A layout that does not fit the rows is misread without an error
     check_layout(params['data'], logger)
 
@@ -293,7 +307,8 @@ def main(args):
                       read_checkpoint,
                       obs_cols,
                       rerun_inference=False,
-                      write_to_disk=True):
+                      write_to_disk=True,
+                      reuse_cache=True):
         adata_file_path = f'{folder_path}/adata_{read_checkpoint.split("-")[1].split(".")[0]}_{dataset_name}.h5ad'
         # The run folder's evaluations of other epochs under this dataset
         # name must have used the same training-gene restriction (e.g. not
@@ -301,11 +316,31 @@ def main(args):
         eval_genes.check_run_outputs(folder_path, dataset_name,
                                      read_checkpoint.split("-")[1].split(".")[0])
         # Load inference results if they exist (computed with the same
-        # training-gene restriction)
+        # training-gene restriction), unless they were computed from another
+        # tokenized dataset or checkpoint than this evaluation's (the inputs
+        # recorded in their uns; results cached before they were recorded
+        # are reused, as before), or reuse_cache is False (--include_xhs1022
+        # of other tokenized data than the run's training data)
+        checkpoint = checkpoint_identity(f'{folder_path}/{read_checkpoint}')
+        adata = None
         if os.path.exists(adata_file_path) and not rerun_inference:
-            adata = sc.read_h5ad(adata_file_path)
-            eval_genes.check_cache(adata, adata_file_path)
-        else:
+            if not reuse_cache:
+                logger.info(f'{adata_file_path} is not reused: this '
+                            'evaluation reads other tokenized data than the '
+                            "run's training data.")
+            else:
+                cached = sc.read_h5ad(adata_file_path)
+                problem = cached_inputs_problem(
+                    cached.uns, params['data']['tokenized_data_folder_path'],
+                    checkpoint)
+                if problem is None:
+                    eval_genes.check_cache(cached, adata_file_path)
+                    adata = cached
+                else:
+                    logger.warning(f'{adata_file_path} is recomputed: it was '
+                                   f'{problem}.')
+                del cached
+        if adata is None:
             # Load data: the rows of the test batches, from the dataset's
             # precomputed evaluation split and lengths list when they exist
             # for this corpus and layout (--eval_files), else from the cell
@@ -344,6 +379,9 @@ def main(args):
                           # The genes it is given (the run's training-gene
                           # list by default; nothing for an older TERRA)
                           **eval_genes.infer_kwargs())
+            # The inputs of the result, for a later reuse of its cache
+            adata.uns.update(cache_inputs(
+                params['data']['tokenized_data_folder_path'], checkpoint))
             # Record of the test set: the path taken, the selected cells, the
             # training genes and the time of the selection and of infer()
             # (which includes the cell dataset's lengths)
@@ -871,11 +909,18 @@ def main(args):
 
         # Another dataset than the run's training data (a mini-corpus run: the
         # sections tokenized with its tokenization, TOKENIZED_DATA): it must
-        # be tokenized exactly as the training data, else stop
-        if (trained_tokenized_data_folder_path is not None
-                and str(params['data']['tokenized_data_folder_path']).rstrip('/')
-                != str(trained_tokenized_data_folder_path).rstrip('/')):
-            check_eval_tokenization(params['data'], logger)
+        # be tokenized exactly as the training data, else stop (an --aws_run
+        # rewrite of the training path is not another dataset)
+        if evaluates_other_data:
+            check_eval_tokenization(params['data'], logger,
+                                    trained_tokenized_data_folder_path)
+        # The cells' labels are read from the metadata folder after
+        # inference: stop now if TERRA would find no file of xhs1022 there
+        # (e.g. a mini-corpus run without RAW_DATA)
+        check_raw_data_folder(
+            params['data'].get('raw_data_folder_path'),
+            sorted({batch_id.split('_')[0] for batch_id in params['data']['test_batch_ids']}),
+            logger)
 
         # Run model inference. Only the scores follow: no UMAPs, cosine
         # similarities or plots for 565,132 cells, and the adata (about
@@ -884,7 +929,9 @@ def main(args):
                               params,
                               args.read_checkpoint,
                               obs_cols=[niche_key],
-                              write_to_disk=args.cache_adata)
+                              write_to_disk=args.cache_adata,
+                              # Not a cached result for other tokenized data
+                              reuse_cache=not evaluates_other_data)
 
         # The clustering of the benchmark datasets (--clustering) of the
         # neighborhood embedding against the niches, and the benchmarks'
@@ -932,14 +979,13 @@ def main(args):
         # per clustering method; with the checkpoint file the link resolved to
         # and the metatoken setting (infer() pads metatokens: out of the
         # training distribution for runs trained with special_token_pad_ratio 0)
-        checkpoint_path = os.path.realpath(f'{folder_path}/{args.read_checkpoint}')
+        # (path, bytes, mtime: eval_utils.checkpoint_identity, which
+        # submit_xhs1022_ablation_eval.py and summarize_xhs1022_ablation.py
+        # compare with the run's last checkpoint)
         write_json(f'{folder_path}/{epoch_tag}_{dataset_name}_niche_scores_{args.clustering}.json',
                    dict(dataset=dataset_name,
                         read_checkpoint=args.read_checkpoint,
-                        checkpoint=dict(path=checkpoint_path,
-                                        bytes=os.path.getsize(checkpoint_path),
-                                        mtime=datetime.fromtimestamp(
-                                            os.path.getmtime(checkpoint_path)).isoformat(timespec='seconds')),
+                        checkpoint=checkpoint_identity(f'{folder_path}/{args.read_checkpoint}'),
                         label=niche_key,
                         emb_key='neighborhood',
                         layer=layer,
@@ -1018,8 +1064,11 @@ if __name__ == '__main__':
                              'with niche labels (psoriasis 0-19, eczema 22-37; eval_utils.XHS1022_GROUPS). '
                              'Scores (NMI, ARI of --clustering against niche_type) for all cells and per '
                              'disease; no UMAPs, similarities or plots. The rows are read from the run\'s '
-                             'training data, so only runs trained on the corpus can be scored (not the '
-                             'mini-corpus rows of a corpus ablation campaign: their job stops with an error).')
+                             'training data (runs trained on the corpus), or from another tokenized dataset '
+                             'given with --overwrite_tokenized_data_folder_path and its metadata folder with '
+                             '--overwrite_raw_data_folder_path (the mini-corpus rows of a corpus ablation '
+                             'campaign: submit_xhs1022_ablation_eval.py), which is checked against the training '
+                             'data before inference (eval_utils.check_eval_tokenization).')
     parser.add_argument('--leiden_k_grid',
                         type=str,
                         default='3,5,10,15,20',

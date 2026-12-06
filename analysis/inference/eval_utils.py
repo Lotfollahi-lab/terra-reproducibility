@@ -1198,8 +1198,58 @@ XHS1022_BATCH_IDS = [f'1022_batch{batch}'
                      for batches in XHS1022_GROUPS.values() for batch in batches]
 
 
-def check_eval_tokenization(data_config, logger, read_record=None,
-                            reconcile=None) -> dict:
+def _same_path(first, second) -> bool:
+    return os.path.normpath(str(first)) == os.path.normpath(str(second))
+
+
+def evaluates_other_tokenized_data(override, used, trained) -> bool:
+    """
+    Whether an evaluation reads another tokenized dataset than the run's
+    training data: --overwrite_tokenized_data_folder_path (`override`) is
+    given, is the dataset in use (`used`, data.tokenized_data_folder_path
+    after the overrides; test_model_checkpoint.py applies it only with
+    --aws_run) and is not the training dataset `trained` (params.yaml; None:
+    unknown). An --aws_run rewrite of the training path (empty override) is
+    the training data in another place, not another dataset.
+    """
+    if not override:
+        return False
+    if used is None or not _same_path(used, override):
+        return False
+    return trained is None or not _same_path(trained, override)
+
+
+# Keys of TERRA tokenizer records that the comparison of an evaluation
+# dataset's record with the training dataset's leaves out: the TERRA version
+# string and file paths (keys ending in _file_path: the same file can sit at
+# another path; the records compare the files by sha256)
+RECORD_KEYS_NOT_COMPARED = ('terra_version',)
+RECORD_KEY_SUFFIX_NOT_COMPARED = '_file_path'
+_ABSENT = object()
+
+
+def tokenizer_record_differences(recorded, trained) -> dict:
+    """
+    The keys whose values differ between two TERRA tokenizer records (a key
+    only one of them has differs), leaving out RECORD_KEYS_NOT_COMPARED and
+    keys ending in RECORD_KEY_SUFFIX_NOT_COMPARED: key -> (value in
+    `recorded`, value in `trained`; '<absent>' for a missing key).
+    """
+    differences = {}
+    for key in sorted(set(recorded) | set(trained)):
+        if (key in RECORD_KEYS_NOT_COMPARED
+                or key.endswith(RECORD_KEY_SUFFIX_NOT_COMPARED)):
+            continue
+        first, second = recorded.get(key, _ABSENT), trained.get(key, _ABSENT)
+        if first != second:
+            differences[key] = tuple('<absent>' if value is _ABSENT else value
+                                     for value in (first, second))
+    return differences
+
+
+def check_eval_tokenization(data_config, logger,
+                            trained_tokenized_data_folder_path=None,
+                            read_record=None, reconcile=None) -> dict:
     """
     Refuse to score a run on a tokenized dataset other than its training data
     unless that dataset was tokenized exactly as the training data, e.g. a
@@ -1210,8 +1260,14 @@ def check_eval_tokenization(data_config, logger, read_record=None,
     tokenizer type, normalization methods, the optional settings the config
     states (tie-break, gcrd constants, ...), the norm-factor and pf-target
     files by sha256, the gene panel registry and the layout the model reads.
+    When the training dataset `trained_tokenized_data_folder_path` has a
+    tokenizer record too, the two records must also agree key by key
+    (`tokenizer_record_differences`: everything but file paths and the TERRA
+    version), e.g. in the token dictionary (sha256), the tokenizer,
+    model_input_size and n_neighs, which reconcile_tokenizer_params does not
+    compare for every tokenizer. Every error names both datasets.
     `data_config` (with the evaluation dataset as tokenized_data_folder_path)
-    is not changed. Returns the dataset's record.
+    is not changed. Returns the evaluation dataset's record.
     """
     import copy
 
@@ -1221,20 +1277,171 @@ def check_eval_tokenization(data_config, logger, read_record=None,
         read_record = read_record or read_tokenizer_params
         reconcile = reconcile or reconcile_tokenizer_params
     dataset_path = data_config.get('tokenized_data_folder_path')
+    trained_path = trained_tokenized_data_folder_path
     recorded = read_record(dataset_path) if dataset_path else None
     if recorded is None:
         raise ValueError(
             f"The evaluation dataset '{dataset_path}' has no tokenizer record "
             f'({TOKENIZER_PARAMS_FILE}), so it cannot be checked against the '
-            "run's tokenization. Score the run on its training data, or on a "
-            'dataset tokenized with its tokenization by a TERRA that writes '
-            'the record.')
-    # Raises a ValueError that names every setting that differs
-    reconcile(copy.deepcopy(data_config))
+            f"run's training data '{trained_path}'. Score the run on its "
+            'training data, or on a dataset tokenized with its tokenization '
+            'by a TERRA that writes the record.')
+    try:
+        # Raises a ValueError that names every setting that differs
+        reconcile(copy.deepcopy(data_config))
+    except ValueError as error:
+        raise ValueError(
+            f"The evaluation dataset '{dataset_path}' is not tokenized as the "
+            f"run's training data '{trained_path}' (TERRA's "
+            f"reconcile_tokenizer_params with the run's data config): {error}"
+        ) from error
+    trained = read_record(trained_path) if trained_path else None
+    if trained is None:
+        logger.warning(
+            f"The run's training data '{trained_path}' have no tokenizer "
+            f"record: the evaluation dataset '{dataset_path}' is checked "
+            "against the run's data config only.")
+    else:
+        differences = tokenizer_record_differences(recorded, trained)
+        if differences:
+            raise ValueError(
+                f"The evaluation dataset '{dataset_path}' is not tokenized as "
+                f"the run's training data '{trained_path}': their tokenizer "
+                f'records ({TOKENIZER_PARAMS_FILE}) differ in '
+                f'{sorted(differences)} ('
+                + '; '.join(f'{key}: evaluation {first!r}, training '
+                            f'{second!r}'
+                            for key, (first, second) in differences.items())
+                + ').')
     logger.info(f"The evaluation dataset '{dataset_path}' is tokenized as the "
-                "run's training data (its tokenizer record matches the run's "
-                'data config).')
+                f"run's training data '{trained_path}' (its tokenizer record "
+                "matches the run's data config"
+                + (" and the training data's record)." if trained is not None
+                   else ').'))
     return recorded
+
+
+def raw_data_h5ad(folder, dataset_ids) -> str | None:
+    """
+    The first .h5ad file that TERRA's collect_adata_from_folder
+    (terra.utils.embedding), which infer() calls after inference for the
+    cells' metadata, reads from `folder` for `dataset_ids`: it walks the
+    folder following links and reads the .h5ad files of the folders whose
+    last path part, up to its first '-', contains one of the ids (all
+    folders without ids). None if it reads none (it would then fail with
+    'No objects to concatenate'), e.g. for a folder given with a trailing
+    '/' that holds the files itself, or for the run's own metadata folder
+    of a mini-corpus run.
+    """
+    if not folder:
+        return None
+    for subdir, _, files in os.walk(str(folder), followlinks=True):
+        if dataset_ids and not any(
+                dataset_id in subdir.split('/')[-1].split('-')[0]
+                for dataset_id in dataset_ids):
+            continue
+        for file in sorted(files):
+            if file.endswith('.h5ad'):
+                return os.path.join(subdir, file)
+    return None
+
+
+def check_raw_data_folder(folder, dataset_ids, logger=None) -> str:
+    """
+    Refuse a metadata folder (data.raw_data_folder_path) from which
+    `raw_data_h5ad` finds no file, before inference instead of after it.
+    Returns the first file found.
+    """
+    found = raw_data_h5ad(folder, dataset_ids)
+    if found is None:
+        raise ValueError(
+            f"The metadata folder '{folder}' (data.raw_data_folder_path, or "
+            '--overwrite_raw_data_folder_path / RAW_DATA) holds no .h5ad file '
+            f'that TERRA reads for the dataset ids {sorted(dataset_ids)}: '
+            "collect_adata_from_folder reads the cells' labels after inference "
+            'from the .h5ad files of folders whose last path part, up to its '
+            "first '-', contains a dataset id (links followed), and would "
+            'find none. For a mini-corpus run of a corpus ablation campaign, '
+            'RAW_DATA is the silver folder of its evaluation dataset '
+            '(submit_xhs1022_ablation_eval.py sets it).')
+    if logger is not None:
+        logger.info(f"Metadata of the evaluated cells: '{folder}' (e.g. "
+                    f'{found}).')
+    return found
+
+
+def checkpoint_identity(path) -> dict | None:
+    """
+    The checkpoint file `path` resolves to (links followed): its real path,
+    size in bytes and modification time (local time, ISO 8601 in seconds),
+    as the xhs1022 scores record keeps it (record['checkpoint']) and
+    submit_xhs1022_ablation_eval.py / summarize_xhs1022_ablation.py compare
+    it with the run's last checkpoint. None if the file does not exist.
+    """
+    from datetime import datetime
+
+    real_path = os.path.realpath(str(path))
+    if not os.path.isfile(real_path):
+        return None
+    stat = os.stat(real_path)
+    return {'path': real_path, 'bytes': int(stat.st_size),
+            'mtime': datetime.fromtimestamp(stat.st_mtime).isoformat(
+                timespec='seconds')}
+
+
+def _checkpoint_key(record) -> tuple:
+    try:
+        size = int(record.get('bytes'))
+    except (TypeError, ValueError):
+        size = None
+    return size, str(record.get('mtime'))
+
+
+def same_checkpoint(first, second) -> bool:
+    """Whether two `checkpoint_identity` records name the same file contents
+    (bytes and mtime; the path can differ, e.g. another mount)."""
+    return (isinstance(first, dict) and isinstance(second, dict)
+            and _checkpoint_key(first) == _checkpoint_key(second))
+
+
+# Entries of a cached inference result's uns (adata_<epoch>_<dataset>.h5ad)
+# that name what it was computed from
+CACHE_DATA_UNS_KEY = 'tokenized_data_folder_path'
+CACHE_CHECKPOINT_UNS_KEY = 'checkpoint'
+
+
+def cache_inputs(tokenized_data_folder_path, checkpoint) -> dict:
+    """The uns entries of an inference result that name its inputs: the
+    tokenized dataset and the checkpoint (`checkpoint_identity`)."""
+    inputs = {CACHE_DATA_UNS_KEY: str(tokenized_data_folder_path)}
+    if checkpoint is not None:
+        inputs[CACHE_CHECKPOINT_UNS_KEY] = dict(checkpoint)
+    return inputs
+
+
+def cached_inputs_problem(uns, tokenized_data_folder_path,
+                          checkpoint) -> str | None:
+    """
+    Why a cached inference result cannot be reused for an evaluation of
+    `tokenized_data_folder_path` with `checkpoint` (`checkpoint_identity`):
+    its uns (`cache_inputs`) names another tokenized dataset or another
+    checkpoint (bytes, mtime). None when it names the same, or names none (a
+    result cached before they were recorded is reused, as before).
+    """
+    cached_path = uns.get(CACHE_DATA_UNS_KEY)
+    if cached_path is not None and not _same_path(cached_path,
+                                                  tokenized_data_folder_path):
+        return (f"computed from the tokenized data '{cached_path}', not "
+                f"'{tokenized_data_folder_path}'")
+    cached_checkpoint = uns.get(CACHE_CHECKPOINT_UNS_KEY)
+    if (cached_checkpoint is not None and checkpoint is not None
+            and not same_checkpoint(cached_checkpoint, checkpoint)):
+        size, mtime = (_checkpoint_key(cached_checkpoint)
+                       if isinstance(cached_checkpoint, dict)
+                       else (None, None))
+        return (f'computed with a checkpoint of {size} bytes from {mtime}, '
+                f"not {checkpoint['bytes']} bytes from {checkpoint['mtime']}")
+    return None
 
 # The Leiden protocol of the benchmarks: for each k of the grid, the lowest
 # resolution 0.01, 0.02, ... that gives exactly k clusters; scores per k and
