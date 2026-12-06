@@ -53,11 +53,17 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && L=$(ls -t /nfs
 
 **Expected:**
 - `96,032 index cells in 416 sections.`, `Mapped the sections to silver files of 158 corpus datasets.`;
+- `Section 47_batch0 is stored in 2 silver files: .../xho47-S1-1b_1p/...: N passing cells, n index cells; .../xho47-S2-1b_1p/...: ...`
+  (and the same for any other section stored in several files): the corpus tokenized each of these files on its own,
+  so each file with index cells becomes its own mini-corpus file `<section>__part<k>of<n>.h5ad`. The build stops if
+  their cell ids repeat across the files or their passing cells do not add up to the section's corpus rows;
 - `Norm factors: ... probed genes, columns ['gene_corrected_read_depth_mean', 'gene_corrected_read_depth_nonzero_mean', 'mean', 'nonzero_mean', 'tie_break_mean']: all finite and positive.`;
-- per section `[k/416] <section>: N cells (n index cells of M); neighbour mismatches 0 (set) / 0 (order)`;
+- per section file `[k/<files>] <section>: N cells (n index cells of M); neighbour mismatches 0 (set) / 0 (order)`
+  (`<section> (part k of n)` for a section stored in several files);
 - `96,032 index cells, ~0.9-1.06M mini-corpus cells; 0 index cells whose neighbours differ ... (allowed: 96)`; a
   few mismatches are distance ties at the 10th neighbour (allowed up to 0.1 %);
-- `Wrote 416 section files, minicorpus_index_cells.tsv and minicorpus_provenance.json to .../silver/hst_corpus_110m_train_sub0p1pct_knn10, and the norm factors to .../tokenizer/hst_corpus_110m_train_sub0p1pct_knn10_norm_factors.csv (+ .done)`.
+- `Wrote 417 section files (416 sections), minicorpus_index_cells.tsv and minicorpus_provenance.json to .../silver/hst_corpus_110m_train_sub0p1pct_knn10, and the norm factors to .../tokenizer/hst_corpus_110m_train_sub0p1pct_knn10_norm_factors.csv (+ .done)`
+  (one file more per further file with index cells of a section stored in several files).
 
 **If it stops on factors** (`N probed genes lack a finite positive factor ... never detected in the training cells`):
 those genes are probed but never detected in any training cell (NaN factors). Fill them in the copy, then regenerate

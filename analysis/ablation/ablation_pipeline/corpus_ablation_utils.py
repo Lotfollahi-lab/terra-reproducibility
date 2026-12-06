@@ -32,9 +32,9 @@ CORPUS_DATA_KEYS = ["dataset_name", "tokenizer_type", "model_input_size", "n_nei
 CORPUS_TIE_BREAK_NORM_FACTOR = "tie_break_mean"
 INDEX_SPLIT_SUFFIX = "_precomputed_split_index_cells.pkl"
 SOURCES = ("corpus", "minicorpus")
-# The mini-corpus (build_minicorpus.py): one silver file per section with its index cells (obs column
-# MINICORPUS_INDEX_COLUMN) and their nearest neighbours, the table of the index cells and the build record (written
-# last), all in <data directory>/silver/<mini-corpus name>/
+# The mini-corpus (build_minicorpus.py): one silver file per section (per source file of a section stored in several
+# silver files) with its index cells (obs column MINICORPUS_INDEX_COLUMN) and their nearest neighbours, the table of
+# the index cells and the build record (written last), all in <data directory>/silver/<mini-corpus name>/
 MINICORPUS_INDEX_COLUMN = "minicorpus_index"
 MINICORPUS_INDEX_FILE_NAME = "minicorpus_index_cells.tsv"
 MINICORPUS_PROVENANCE_FILE_NAME = "minicorpus_provenance.json"

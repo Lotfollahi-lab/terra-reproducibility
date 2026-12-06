@@ -7,7 +7,9 @@ code (first on PYTHONPATH) and its environment:
    pad_empty_neighbors, eliminate_stored_zeros, compact rows) and a section-stratified subset split with its
    composition table, in TERRA's split format;
 3. build_minicorpus.py (CLI, 2 processes): section files, index table, build record, factor copy, mini-corpus plan;
-   reruns and refusals;
+   reruns and refusals; a section stored in two silver files (dataset 300 in dsC-S1_1p and dsC-S2_1p, both batch0, as
+   xho47 in the corpus) gives one mini-corpus file per source file, and split_section_by_file refuses repeated cell
+   ids, a wrong cell total and index cells outside the files;
 4. tokenize_dataset.py (CLI) on the mini-corpus for 6 of its 22 tokenizations (sparse and dense ranking paths, factor
    and gcrd normalizations with the corpus gcrd constants, Seurat v3, Pearson residuals, cell-neighborhood);
 5. write_minicorpus_index_splits.py and check_minicorpus.py (the shifted_log rows equal the corpus rows read at
@@ -46,7 +48,7 @@ import yaml
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from ablation_utils import get_runs, get_tokenized_dataset_path, load_plan  # noqa: E402
-from build_minicorpus import composition_file_path_of, needed_factor_columns  # noqa: E402
+from build_minicorpus import composition_file_path_of, needed_factor_columns, split_section_by_file  # noqa: E402
 from check_minicorpus import compare  # noqa: E402
 from corpus_ablation_utils import (CORPUS_GCRD_CONSTANTS, MINICORPUS_INDEX_COLUMN, MINICORPUS_INDEX_FILE_NAME,  # noqa: E402
                                    MINICORPUS_PROVENANCE_FILE_NAME, index_split_path, minicorpus_dataset_path,
@@ -61,7 +63,12 @@ SPLIT_NAME = f"{CORPUS_NAME}_precomputed_split_train_sub0p1pct.pkl"
 SECTIONS = [("dsA_1p", 100, "batch0", 420, range(0, 100), False),
             ("dsA_1p", 100, "batch1", 260, range(0, 100), False),
             ("dsB_1p", 200, "batch0", 310, list(range(30, 129)) + [139], False),
-            ("dsB_1p", 200, "batch1", 120, list(range(30, 129)) + [139], True)]
+            ("dsB_1p", 200, "batch1", 120, list(range(30, 129)) + [139], True),
+            # One section in two silver files (both uns batch0, cell ids unique across them), as xho47 S1/S2
+            ("dsC-S1_1p", 300, "batch0", 150, range(0, 100), False),
+            ("dsC-S2_1p", 300, "batch0", 130, range(0, 100), False)]
+CELL_ID_OFFSETS = {"dsC-S2_1p": 1000}
+SPLIT_FOLDERS = ["dsC-S1_1p", "dsC-S2_1p"]
 TESTED_TOKENIZATIONS = ["shifted_log", "mean", "gene_corrected_read_depth_mean", "seurat",
                         "pearson_residuals_no_norm_rank", "cell_neigh"]
 
@@ -93,7 +100,7 @@ def make_silver(root: Path) -> dict:
     token_dict = {"<pad>": 0, "<mask>": 1, "<cls>": 2, "spt_batch": 3, "spt_gene_panel": 4, "spt_assay": 5,
                   "spt_species": 6, "spt_tissue": 7, **{gene: 8 + i for i, gene in enumerate(genes)}}
     for key in ["spv_xenium", "spv_homo_sapiens", "spv_lung", "spv_gene_panel100"] + [
-            f"spv_{d}_batch{k}" for d in (100, 200) for k in range(4)]:
+            f"spv_{d}_batch{k}" for d in (100, 200, 300) for k in range(4)]:
         token_dict[key] = len(token_dict)
     token_dictionary_path = data / "tokenizer" / "token_dictionary_homo_sapiens.pkl"
     token_dictionary_path.write_bytes(pickle.dumps(token_dict))
@@ -114,10 +121,11 @@ def make_silver(root: Path) -> dict:
                            (np.concatenate([np.repeat(np.arange(n_cells), np.diff(x.indptr)), np.arange(5)]),
                             np.concatenate([x.indices, [len(panel) - 1] * 5]))), shape=x.shape)
         x.sum_duplicates()
-        obs = pd.DataFrame({"cell_id": [f"{dataset_id}_{batch}_{i}" for i in range(n_cells)],
+        offset = CELL_ID_OFFSETS.get(folder, 0)
+        obs = pd.DataFrame({"cell_id": [f"{dataset_id}_{batch}_{offset + i}" for i in range(n_cells)],
                             "cell_type": pd.Categorical(rng.choice(["a", "b", "c"], n_cells))},
                            index=[f"c{i}" for i in range(n_cells)])
-        if folder == "dsA_1p":
+        if folder in ("dsA_1p", "dsC-S2_1p"):
             obs["filter_pass"] = (rng.random(n_cells) > 0.05).astype(int)
         adata = ad.AnnData(X=x, obs=obs, var=pd.DataFrame({"ensembl_id": [genes[g] for g in panel]},
                                                           index=[f"gene{g}" for g in panel]),
@@ -155,7 +163,7 @@ def make_silver(root: Path) -> dict:
     norm_factor_path.parent.mkdir(parents=True)
     factors.to_csv(norm_factor_path, index=False)
     names = root / "hst_corpus_110m_dataset_names.txt"
-    names.write_text("dsA_1p\ndsB_1p\n")
+    names.write_text("dsA_1p\ndsB_1p\ndsC-S1_1p\ndsC-S2_1p\n")
     return {"data": data, "token_dictionary": token_dictionary_path, "norm_factors": norm_factor_path, "names": names}
 
 
@@ -169,7 +177,7 @@ def make_corpus(paths: dict) -> dict:
     data = paths["data"]
     gold = data / "gold" / "cell-graph-tokenizer"
     parts = []
-    for folder in ["dsA_1p", "dsB_1p"]:
+    for folder in ["dsA_1p", "dsB_1p", *SPLIT_FOLDERS]:
         tokenizer = CellGraphTokenizer(
             nproc=1, processing_mode="sequential", model_input_size=17 * 96, include_zero_expr_genes=False,
             n_neighs=16, radius=None, delaunay=False, rank_cell_norm_method=None, rank_gene_norm_method=None,
@@ -191,9 +199,9 @@ def make_corpus(paths: dict) -> dict:
     sections = _batch_ids_from_cell_ids(np.asarray(corpus["cell_id"], dtype=str))
     rng = np.random.default_rng(1)
     rows, table = [], []
-    for section in ["100_batch0", "100_batch1", "200_batch0"]:  # 200_batch1 is held out
+    for section in ["100_batch0", "100_batch1", "200_batch0", "300_batch0"]:  # 200_batch1 is held out
         section_rows = np.flatnonzero(sections == section)
-        n = max(1, round(0.03 * len(section_rows)))
+        n = max(1, round((0.06 if section == "300_batch0" else 0.03) * len(section_rows)))
         rows += sorted(rng.choice(section_rows, n, replace=False).tolist())
         table.append((section, len(section_rows), n))
     rows = sorted(rows)
@@ -264,6 +272,44 @@ def test_units():
           "the mini-corpus env file has the campaign's data, code, factors and plan, and the corpus gcrd constants")
 
 
+def test_split_units(root: Path):
+    import anndata as ad
+    import scipy.sparse as sp
+
+    folder = root / "split_units"
+    folder.mkdir()
+
+    def write(name, cell_ids, filter_pass=None):
+        obs = pd.DataFrame({"cell_id": cell_ids}, index=[f"c{i}" for i in range(len(cell_ids))])
+        if filter_pass is not None:
+            obs["filter_pass"] = filter_pass
+        path = folder / f"{name}.h5ad"
+        ad.AnnData(X=sp.csr_matrix(np.ones((len(cell_ids), 2))), obs=obs).write_h5ad(path)
+        return path
+
+    a = write("a", ["7_batch0_0", "7_batch0_1", "7_batch0_2"], [1, 1, 0])
+    b = write("b", ["7_batch0_3", "7_batch0_4"])
+    c = write("c", ["7_batch0_9"])
+    parts = split_section_by_file("7_batch0", [a, b, c], ["7_batch0_4", "7_batch0_0"], 5)
+    check([(part["part"], part["n_parts"], part["n_parent"], part["index_cell_ids"]) for part in parts]
+          == [(1, 3, 2, ["7_batch0_0"]), (2, 3, 2, ["7_batch0_4"])],
+          "split_section_by_file: index cells by file (passing cells only), files without index cells left out")
+    collide = write("collide", ["7_batch0_1", "7_batch0_5"])
+    for files, cell_ids, n_parent, text, message in [
+            ([a, collide], ["7_batch0_0"], None, "occur more than once",
+             "split_section_by_file: cell ids repeated across the files are refused"),
+            ([a, b], ["7_batch0_0"], 5, "but the corpus holds 5 rows",
+             "split_section_by_file: passing cells that do not add up to the section's corpus rows are refused"),
+            ([a, b], ["7_batch0_2"], 4, "are not passing cells",
+             "split_section_by_file: an index cell that is no passing cell of the files is refused")]:
+        try:
+            split_section_by_file("7_batch0", files, cell_ids, n_parent)
+        except ValueError as error:
+            check(text in str(error), message)
+        else:
+            raise AssertionError(message)
+
+
 def test_build(root: Path, paths: dict):
     import anndata as ad
 
@@ -271,13 +317,18 @@ def test_build(root: Path, paths: dict):
     check(status == 0 and "Dry run complete" in out and not (paths["data"] / "silver" / MINICORPUS_NAME).exists(),
           f"dry run checks without writing ({out.strip().splitlines()[-1]})")
     status, out = run(build_command(paths, root))
-    check(status == 0 and "Wrote 3 section files" in out, f"build ({out.strip().splitlines()[-1][:120]})")
+    check(status == 0 and "Wrote 5 section files (4 sections)" in out
+          and "Section 300_batch0 is stored in 2 silver files" in out, f"build ({out.strip().splitlines()[-1][:120]})")
     folder = paths["data"] / "silver" / MINICORPUS_NAME
     provenance = json.loads((folder / MINICORPUS_PROVENANCE_FILE_NAME).read_text())
     index = pd.read_csv(folder / MINICORPUS_INDEX_FILE_NAME, sep="\t", dtype={"cell_id": str})
-    check(provenance["n_index_cells"] == paths["n_index"] == len(index) and provenance["n_sections"] == 3
-          and sorted(provenance["silver_file_md5s"]) == ["100_batch0.h5ad", "100_batch1.h5ad", "200_batch0.h5ad"]
-          and provenance["n_neighbor_mismatches"] == 0, "build record: index cells, sections, md5s, no mismatches")
+    check(provenance["n_index_cells"] == paths["n_index"] == len(index) and provenance["n_sections"] == 4
+          and provenance["n_section_files"] == 5
+          and sorted(provenance["silver_file_md5s"]) == ["100_batch0.h5ad", "100_batch1.h5ad", "200_batch0.h5ad",
+                                                         "300_batch0__part1of2.h5ad", "300_batch0__part2of2.h5ad"]
+          and sorted(provenance["multi_file_sections"]) == ["300_batch0"]
+          and provenance["n_neighbor_mismatches"] == 0,
+          "build record: index cells, sections, section files, md5s, the split section, no mismatches")
     check(Path(f"{paths['norm_copy']}.done").exists()
           and provenance["norm_factors"]["copy_sha256"] == provenance["norm_factors"]["source_sha256"],
           "factor copy byte-identical, .done written")
@@ -302,6 +353,29 @@ def test_build(root: Path, paths: dict):
     index_rows = passing.obs_names.get_indexer(mini.obs_names[mini.obs[MINICORPUS_INDEX_COLUMN]])
     expected = set(index_rows) | set(neighbors[index_rows].ravel())
     check(set(rows) == expected, "section file: exactly the index cells and their 10 nearest neighbours")
+    split_index = index[index["section"] == "300_batch0"]
+    numbers = split_index["cell_id"].str.rsplit("_", n=1).str[1].astype(int)
+    check((numbers < 1000).any() and (numbers >= 1000).any()
+          and set(split_index.loc[numbers < 1000, "file"]) == {"300_batch0__part1of2.h5ad"}
+          and set(split_index.loc[numbers >= 1000, "file"]) == {"300_batch0__part2of2.h5ad"},
+          "split section: index cells in both files, each mapped to the mini-corpus file of its source file")
+    for part, source_folder in enumerate(SPLIT_FOLDERS, start=1):
+        source = ad.read_h5ad(paths["data"] / "silver" / source_folder / f"{source_folder}_batch0.h5ad")
+        source = source[source.obs["filter_pass"] == 1] if "filter_pass" in source.obs else source
+        part_file = f"300_batch0__part{part}of2.h5ad"
+        mini_part = ad.read_h5ad(folder / part_file)
+        part_coords = source.obsm["spatial"].astype(np.float64)
+        part_distances = cdist(part_coords, part_coords)
+        np.fill_diagonal(part_distances, np.inf)
+        part_neighbors = np.argsort(part_distances, axis=1)[:, :10]
+        part_index_rows = source.obs_names.get_indexer(mini_part.obs_names[mini_part.obs[MINICORPUS_INDEX_COLUMN]])
+        check(set(mini_part.obs.loc[mini_part.obs[MINICORPUS_INDEX_COLUMN], "cell_id"])
+              == set(split_index.loc[split_index["file"] == part_file, "cell_id"])
+              and set(source.obs_names.get_indexer(mini_part.obs_names))
+              == set(part_index_rows) | set(part_neighbors[part_index_rows].ravel())
+              and mini_part.uns["minicorpus"]["part"] == part and mini_part.uns["minicorpus"]["n_parts"] == 2
+              and mini_part.uns["minicorpus"]["source_file"].endswith(f"{source_folder}/{source_folder}_batch0.h5ad"),
+              f"split section, part {part}: its index cells and their 10 nearest neighbours within its own file")
     status, out = run(build_command(paths, root))
     check(status == 0 and "nothing to do" in out, "a complete build is not redone")
     Path(f"{paths['norm_copy']}.done").unlink()
@@ -450,6 +524,7 @@ def main():
     shutil.rmtree(root, ignore_errors=True)
     root.mkdir(parents=True)
     test_units()
+    test_split_units(root)
     paths = make_silver(root)
     paths.update(make_corpus(paths))
     paths.update({"norm_copy": paths["data"] / "tokenizer" / f"{MINICORPUS_NAME}_norm_factors.csv",

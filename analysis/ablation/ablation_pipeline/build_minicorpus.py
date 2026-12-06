@@ -8,8 +8,8 @@ tokenizing all 96M training cells, so the mini-corpus keeps, per section, only t
 `--n_neighs` nearest neighbours, which is all that the tokenization of an index cell reads (its own counts, its
 neighbours' counts and their coordinates).
 
-Per section (one silver file of the corpus; every corpus dataset holds one section per file, named by
-`uns['dataset_id']` and `uns['batch']` as the tokenizer names its batch special value), as the corpus tokenizer saw it:
+Per section (a silver file of the corpus, named by `uns['dataset_id']` and `uns['batch']` as the tokenizer names its
+batch special value), as the corpus tokenizer saw it:
 - the cells that pass TERRA's filter (`filter_pass == 1` if the column exists; the corpus rows of the section),
 - their k-nearest-neighbour graph from TERRA's `construct_neighbor_graph` with the tokenizer's arguments (`n_neighs`,
   no radius, no Delaunay, no self loops) on `obsm['spatial']`,
@@ -18,8 +18,14 @@ Per section (one silver file of the corpus; every corpus dataset holds one secti
   index cells), var, uns and obsm of the source file; X is the source's raw counts at these rows, in canonical CSR
   without stored zeros (the corpus was tokenized with `eliminate_stored_zeros`; layers, obsp, varm, varp and raw are
   not copied).
+A section stored in several silver files (e.g. one section of dataset 47 in the folders xho47-S1-1b_1p and
+xho47-S2-1b_1p, both with uns batch 'batch0') was tokenized file by file: the corpus tokenizer built each file's
+neighbour graph on its own. Each of its files with index cells therefore becomes its own mini-corpus file,
+`<section>__part<k>of<n>.h5ad` (k-th of the section's n files in path order), built as above from that file. The
+index cells are assigned to the files by cell id, which must be unique over the section's passing cells (the corpus
+refuses duplicate cell ids), and the files' passing cells must add up to the section's parent rows.
 Checks (the job stops on any): the subset split passes TERRA's identity check against the corpus; every section of the
-subset maps to exactly one silver file; its passing cells equal the section's parent rows of the subset's composition
+subset has a silver file; the passing cells of its files equal the section's parent rows of the subset's composition
 table (N_parent) and its index cells the subset's quota (n); every index cell is found once among them; no mini-corpus
 cell lacks a detected gene of the token dictionary (its segment would be dropped as a neighbour: the corpus kept such
 segments with `pad_empty_neighbors`); and each index cell's neighbours recomputed on the mini-corpus file equal those on
@@ -236,7 +242,8 @@ def build_section(task: dict) -> dict:
     obsm_mini = {key: subset_rows(value, source_rows) for key, value in obsm.items()}
     uns = dict(uns)
     uns["minicorpus"] = {"section": section, "source_file": str(source_file_path), "n_neighs": int(task["n_neighs"]),
-                         "n_section_cells": int(len(passing)), "n_index_cells": int(len(index_positions))}
+                         "n_section_cells": int(len(passing)), "n_index_cells": int(len(index_positions)),
+                         "part": int(task.get("part") or 1), "n_parts": int(task.get("n_parts", 1))}
 
     # The neighbours on the mini-corpus file, as the tokenizer will compute them
     mini_coords = np.asarray(subset_rows(obsm["spatial"], source_rows))
@@ -258,14 +265,15 @@ def build_section(task: dict) -> dict:
         if len(mismatch_examples) < 3:
             mismatch_examples.append(str(index_cell_ids[task_row]))
 
-    result = {"section": section, "source_file": str(source_file_path), "n_cells_file": int(obs.shape[0]),
+    result = {"section": section, "part": task.get("part"), "n_parts": task.get("n_parts", 1),
+              "source_file": str(source_file_path), "n_cells_file": int(obs.shape[0]),
               "n_section_cells": int(len(passing)), "n_index_cells": int(len(index_positions)),
               "n_minicorpus_cells": int(len(source_rows)), "n_genes": int(len(gene_ids)),
               "n_index_cells_with_fewer_neighbors": int(n_short), "n_neighbor_set_mismatches": int(n_set_mismatch),
               "n_neighbor_order_mismatches": int(n_order_mismatch), "neighbor_mismatch_examples": mismatch_examples,
               "n_stored_zeros_removed": n_stored_zeros, "not_copied": not_copied, "file": None, "md5": None}
     if not task["dry_run"]:
-        output_file_path = Path(task["output_folder_path"]) / f"{section}.h5ad"
+        output_file_path = Path(task["output_folder_path"]) / task["output_file_name"]
         temporary_file_path = output_file_path.with_name(f".{output_file_path.name}.tmp")
         mini = ad.AnnData(X=x, obs=obs_mini, var=var, uns=uns, obsm=obsm_mini)
         mini.write_h5ad(temporary_file_path)
@@ -336,8 +344,9 @@ def read_composition(composition_file_path: Path) -> pd.DataFrame:
 
 
 def map_sections_to_files(silver_directory_path: Path, dataset_names: list[str], sections: set) -> dict:
-    """The silver file of every wanted section, from the uns of every h5ad file of the corpus datasets' silver folders
-    (the files the corpus tokenizer read)."""
+    """The silver files of every wanted section (in path order), from the uns of every h5ad file of the corpus
+    datasets' silver folders (the files the corpus tokenizer read); usually one, several for a section stored in
+    several files (`split_section_by_file`)."""
     files = {}
     missing_folders = [name for name in dataset_names if not (silver_directory_path / name).is_dir()]
     if missing_folders:
@@ -347,12 +356,58 @@ def map_sections_to_files(silver_directory_path: Path, dataset_names: list[str],
         for file_path in sorted((silver_directory_path / name).glob("**/*.h5ad")):
             files.setdefault(section_id_of_file(file_path), []).append(file_path)
     unmatched = sorted(section for section in sections if section not in files)
-    duplicated = {section: [str(path) for path in files[section]]
-                  for section in sections if len(files.get(section, [])) > 1}
-    if unmatched or duplicated:
-        raise ValueError(f"Sections without a silver file: {unmatched[:5]} ({len(unmatched)}); sections in several "
-                         f"files: {dict(list(duplicated.items())[:3])} ({len(duplicated)}).")
-    return {section: files[section][0] for section in sections}
+    if unmatched:
+        raise ValueError(f"Sections without a silver file: {unmatched[:5]} ({len(unmatched)}).")
+    return {section: sorted(files[section]) for section in sections}
+
+
+def split_section_by_file(section: str, file_paths: list, index_cell_ids, n_parent: int | None) -> list[dict]:
+    """
+    The parts of a section stored in several silver files: per file (in the given order) with index cells, its
+    1-based number among the section's files, the file, its passing cells (TERRA's filter) and the index cells among
+    them. The index cells are assigned by cell id, which must be unique over the passing cells of all the files (the
+    corpus holds no duplicate cell ids); every index cell must be in one file, and the files' passing cells must add up
+    to `n_parent` (the section's corpus rows; not checked if None).
+    """
+    import h5py
+    read_elem, _ = anndata_io()
+    passing_ids = []
+    for file_path in file_paths:
+        with h5py.File(file_path, "r") as file:
+            obs = read_elem(file["obs"])
+        if "cell_id" not in obs.columns:
+            raise ValueError(f"{file_path}: no obs['cell_id'].")
+        passing = obs[obs["filter_pass"].values == 1] if "filter_pass" in obs.columns else obs
+        passing_ids.append(passing["cell_id"].astype(str).to_numpy())
+    names = [str(path) for path in file_paths]
+    all_ids = np.concatenate(passing_ids)
+    unique_ids, counts = np.unique(all_ids, return_counts=True)
+    if (counts > 1).any():
+        raise ValueError(f"Section {section} is stored in {len(names)} silver files ({names}), and "
+                         f"{int((counts > 1).sum()):,} passing cell ids occur more than once among them (e.g. "
+                         f"{unique_ids[counts > 1][:3].tolist()}), so the index cells cannot be assigned to their "
+                         "files by cell id. Report this before going on.")
+    sizes = [len(ids) for ids in passing_ids]
+    if n_parent is not None and sum(sizes) != n_parent:
+        raise ValueError(f"Section {section}: its {len(names)} silver files ({names}) hold {sizes} passing cells, "
+                         f"{sum(sizes)} in all, but the corpus holds {n_parent} rows of the section (composition "
+                         "table).")
+    index_cell_ids = np.asarray(index_cell_ids, dtype=str)
+    part_of_cell = np.full(len(index_cell_ids), -1)
+    for part, ids in enumerate(passing_ids):
+        part_of_cell[pd.Index(ids).get_indexer(index_cell_ids) >= 0] = part
+    if (part_of_cell < 0).any():
+        raise ValueError(f"Section {section}: {int((part_of_cell < 0).sum())} index cells (e.g. "
+                         f"{index_cell_ids[part_of_cell < 0][:3].tolist()}) are not passing cells of its files "
+                         f"{names}.")
+    return [{"part": part + 1, "n_parts": len(names), "silver_file_path": names[part], "n_parent": sizes[part],
+             "index_cell_ids": index_cell_ids[part_of_cell == part].tolist()}
+            for part in range(len(names)) if (part_of_cell == part).any()]
+
+
+def section_file_name(section: str, part: int | None, n_parts: int) -> str:
+    """Mini-corpus file of a section, or of the k-th of the n silver files of a section stored in several files."""
+    return f"{section}.h5ad" if part is None else f"{section}__part{part}of{n_parts}.h5ad"
 
 
 def needed_factor_columns(tokenizations: dict) -> list[str]:
@@ -471,6 +526,25 @@ def main(args):
     section_files = map_sections_to_files(silver_directory_path, dataset_names, set(sections))
     print(f"Mapped the sections to silver files of {len(dataset_names)} corpus datasets.", flush=True)
 
+    # One part per section, or per file with index cells of a section stored in several files
+    n_parent = composition["N_parent"].to_dict() if composition is not None else {}
+    parts = []
+    for section in sections:
+        index_cell_ids = index_cells.loc[index_cells["section"] == section, "cell_id"].tolist()
+        section_parent = int(n_parent[section]) if section in n_parent else None
+        if len(section_files[section]) == 1:
+            parts.append({"section": section, "part": None, "n_parts": 1,
+                          "silver_file_path": str(section_files[section][0]), "n_parent": section_parent,
+                          "index_cell_ids": index_cell_ids})
+            continue
+        section_parts = split_section_by_file(section, section_files[section], index_cell_ids, section_parent)
+        print(f"Section {section} is stored in {len(section_files[section])} silver files: "
+              + "; ".join(f"{part['silver_file_path']}: {part['n_parent']:,} passing cells, "
+                          f"{len(part['index_cell_ids'])} index cells" for part in section_parts)
+              + (f" (files without index cells: {len(section_files[section]) - len(section_parts)})"
+                 if len(section_parts) < len(section_files[section]) else ""), flush=True)
+        parts += [{"section": section, **part} for part in section_parts]
+
     # Norm factors: every probed gene of these files needs a value in each column the tokenizations read
     import pickle
     with open(args.token_dictionary_file_path, "rb") as file:
@@ -478,8 +552,8 @@ def main(args):
     vocabulary = {key for key in token_dict if "ENS" in str(key)}  # the tokenizer's protein-coding and miRNA genes
     columns = needed_factor_columns(mini_tokenizations)
     norm_factor_df = pd.read_csv(args.norm_factor_file_path)
-    section_genes = {section: var_gene_ids(section_files[section]) for section in sections}
-    probed = set().union(*map(set, section_genes.values()))
+    file_genes = {part["silver_file_path"]: var_gene_ids(part["silver_file_path"]) for part in parts}
+    probed = set().union(*map(set, file_genes.values()))
     without_row, invalid = check_factors(norm_factor_df, probed, columns)
     if without_row:
         raise ValueError(f"{len(without_row)} probed genes have no row in {args.norm_factor_file_path} (e.g. "
@@ -503,15 +577,13 @@ def main(args):
     print(f"Norm factors: {len(probed):,} probed genes, columns {columns}: "
           f"{'all finite and positive' if not invalid_genes else f'{len(invalid_genes)} filled'}.", flush=True)
 
-    # The sections, largest first
-    n_parent = composition["N_parent"].to_dict() if composition is not None else {}
-    tasks = [{"section": section, "silver_file_path": str(section_files[section]),
-              "index_cell_ids": index_cells.loc[index_cells["section"] == section, "cell_id"].tolist(),
-              "n_parent": int(n_parent[section]) if section in n_parent else None, "n_neighs": args.n_neighs,
-              "vocabulary_gene_ids": sorted(set(section_genes[section]) & vocabulary),
-              "filled_gene_ids": sorted(set(section_genes[section]) & set(filled_gene_ids)),
+    # The sections (or their parts), largest first
+    tasks = [{**part, "output_file_name": section_file_name(part["section"], part["part"], part["n_parts"]),
+              "n_neighs": args.n_neighs,
+              "vocabulary_gene_ids": sorted(set(file_genes[part["silver_file_path"]]) & vocabulary),
+              "filled_gene_ids": sorted(set(file_genes[part["silver_file_path"]]) & set(filled_gene_ids)),
               "output_folder_path": str(silver_folder_path), "dry_run": args.dry_run}
-             for section in sections]
+             for part in parts]
     tasks.sort(key=lambda task: -(task["n_parent"] or 0))
     if args.dry_run:
         tasks = tasks[-args.dry_run_sections:]
@@ -531,11 +603,12 @@ def main(args):
         for future in concurrent.futures.as_completed(futures):
             result = future.result()
             results.append(result)
-            print(f"[{len(results)}/{len(tasks)}] {result['section']}: {result['n_minicorpus_cells']:,} cells "
+            label = result["section"] + (f" (part {result['part']} of {result['n_parts']})" if result["part"] else "")
+            print(f"[{len(results)}/{len(tasks)}] {label}: {result['n_minicorpus_cells']:,} cells "
                   f"({result['n_index_cells']:,} index cells of {result['n_section_cells']:,}); neighbour mismatches "
                   f"{result['n_neighbor_set_mismatches']} (set) / {result['n_neighbor_order_mismatches']} (order); "
                   f"{result['seconds']} s", flush=True)
-    results.sort(key=lambda result: result["section"])
+    results.sort(key=lambda result: (result["section"], result["part"] or 0))
 
     n_mismatch = sum(result["n_neighbor_set_mismatches"] + result["n_neighbor_order_mismatches"] for result in results)
     n_index = sum(result["n_index_cells"] for result in results)
@@ -554,8 +627,10 @@ def main(args):
         return
 
     # Index table, factor copy, build record, then the factor copy's .done
-    files = {result["section"]: result["file"] for result in results}
-    index_table = index_cells.sort_values("corpus_row").assign(file=lambda table: table["section"].map(files))
+    file_of_cell = {cell_id: task["output_file_name"] for task in tasks for cell_id in task["index_cell_ids"]}
+    index_table = index_cells.sort_values("corpus_row").assign(file=lambda table: table["cell_id"].map(file_of_cell))
+    if index_table["file"].isna().any() or set(index_table["file"]) != {result["file"] for result in results}:
+        raise ValueError("The index table does not map every index cell to a written mini-corpus file.")
     index_table_path = silver_folder_path / MINICORPUS_INDEX_FILE_NAME
     index_table.to_csv(index_table_path, sep="\t", index=False)
     temporary_copy_path = norm_factor_copy_path.with_name(f".{norm_factor_copy_path.name}.tmp")
@@ -594,7 +669,10 @@ def main(args):
                          "columns_checked": columns, "filled_value": FILLED_FACTOR_VALUE if filled_gene_ids else None,
                          "filled": {column: genes for column, genes in invalid.items()} if filled_gene_ids else {}},
         "n_index_cells": int(n_index),
-        "n_sections": len(results),
+        "n_sections": len({result["section"] for result in results}),
+        "n_section_files": len(results),
+        "multi_file_sections": {section: [str(path) for path in files] for section, files in section_files.items()
+                                if len(files) > 1},
         "n_minicorpus_cells": int(sum(result["n_minicorpus_cells"] for result in results)),
         "n_neighbor_mismatches": int(n_mismatch),
         "index_cells_file": index_table_path.name,
@@ -607,7 +685,8 @@ def main(args):
         json.dump(provenance, file, indent=1)
     os.replace(temporary_provenance_path, provenance_file_path)
     done_file_path.write_text(f"{provenance_file_path}\n{sha256(provenance_file_path)}\n")
-    print(f"Wrote {len(results)} section files, {index_table_path.name} and {provenance_file_path.name} to "
+    print(f"Wrote {len(results)} section files ({provenance['n_sections']} sections), {index_table_path.name} and "
+          f"{provenance_file_path.name} to "
           f"{silver_folder_path}, and the norm factors to {norm_factor_copy_path} (+ .done) in "
           f"{time.time() - started:.0f} s.")
 
