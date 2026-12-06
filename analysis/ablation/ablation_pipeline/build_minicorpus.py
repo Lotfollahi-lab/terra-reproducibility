@@ -168,7 +168,8 @@ def read_x_rows(x_element, rows: np.ndarray):
     if isinstance(x_element, h5py.Group):
         try:
             x = sparse_dataset(x_element)[rows]
-        except (TypeError, ValueError, IndexError, NotImplementedError):
+        # (AttributeError: backed row selection of anndata 0.12.2 with scipy 1.17)
+        except (AttributeError, TypeError, ValueError, IndexError, NotImplementedError):
             x = read_elem(x_element)[rows]
     else:
         x = x_element[rows]
