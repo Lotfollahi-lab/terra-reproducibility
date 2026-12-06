@@ -375,8 +375,11 @@ def main(args):
 
     # Links or cleaned copies, then the record (last)
     output_folder_path.mkdir(parents=True, exist_ok=True)
-    for path in (list(output_folder_path.glob('*.h5ad')) + list(output_folder_path.glob('.*.h5ad.tmp'))
-                 + [record_file_path]):
+    # The record first: without it the folder counts as incomplete (the env file lists no silver files), so a run that
+    # stops while the old section files are removed cannot leave a record next to a partial set
+    if record_file_path.is_symlink() or record_file_path.exists():
+        record_file_path.unlink()
+    for path in list(output_folder_path.glob('*.h5ad')) + list(output_folder_path.glob('.*.h5ad.tmp')):
         if path.is_symlink() or path.exists():
             path.unlink()
     for section, file_path in sections.items():
@@ -445,7 +448,7 @@ if __name__ == '__main__':
     parser.add_argument('--name', type=str, default=DEFAULT_NAME, help='Dataset name of the evaluation set.')
     parser.add_argument('--batches', type=str, default='0-19,22-37',
                         help='Batches of dataset 1022 (default: the 36 held-out sections with niche labels).')
-    parser.add_argument('--folder_glob', type=str, default='xhs1022-*55b_1p',
+    parser.add_argument('--folder_glob', type=str, default='xhs1022-[0-9]*-55b_1p',
                         help='Silver folders of the dataset (below <data directory>/silver).')
     parser.add_argument('--label_key', type=str, default='niche_type', help='Niche label column.')
     parser.add_argument('--chunk_entries', type=int, default=CHUNK_ENTRIES,

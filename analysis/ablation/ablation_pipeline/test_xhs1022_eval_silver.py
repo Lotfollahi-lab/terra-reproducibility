@@ -153,7 +153,9 @@ def setup(root: Path):
             ('xhs1022-2-55b_1p', 'part_5b', 5, 11, {}),
             ('xhs1022-2-55b_1p', 'part_20', 20, 12, {}),
             ('xhs1022-2-55b_1p', 'part_22', 22, 25, {}),
-            ('xhs1022-3-55b_1p', 'part_38', 38, 10, {'labelled': False})]:
+            ('xhs1022-3-55b_1p', 'part_38', 38, 10, {'labelled': False}),
+            # The unsplit dataset folder (bronze-to-silver output) next to the corpus parts: not read by default
+            ('xhs1022-55b_1p', 'adata_batch0', 0, 20, {})]:
         write_section(silver / folder / f'{name}.h5ad', batch, n_cells, **options)
     with open(HERE / 'ablation_plan.yaml') as file:
         plan = minicorpus_plan(yaml.safe_load(file))
@@ -195,6 +197,9 @@ def test_prepare(root: Path) -> dict:
 
     result = run(paths, '--batches', '0,1,22')
     check(result.returncode == 0, f'three sections are linked ({result.stderr.strip()[-300:]})')
+    check(json.loads(record_path.read_text())['sections']['1022_batch0']['file'].endswith(
+              'xhs1022-1-55b_1p/part_0.h5ad'),
+          'the default --folder_glob reads the corpus part folders, not the unsplit folder xhs1022-55b_1p')
     links = sorted(path.name for path in folder.glob('*.h5ad'))
     check(links == ['1022_batch0.h5ad', '1022_batch1.h5ad', '1022_batch22.h5ad']
           and all((folder / name).is_symlink() for name in links), 'one link per section, named by section')

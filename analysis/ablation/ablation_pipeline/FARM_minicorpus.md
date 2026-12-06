@@ -182,9 +182,10 @@ It may run while step 4's array runs (each array runs 6 jobs at a time). After t
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && D=/nfs/team361/sb75/terra-reproducibility/artifacts/corpus0p1_ablation/eval_xhs1022/tokenization/logs && echo "datasets: $(ls -d /lustre/scratch126/cellgen/lotfollahi/DATASETS/gold/*/xhs1022_heldout36/xhs1022_heldout36_*.dataset | grep -c -v _incomplete)" && echo "failed elements: $(grep -l 'Exited with' $D/tokenize_*.out | wc -l)" && echo "stored-zero warnings: $(cat $D/tokenize_*.out $D/tokenize_*.err | grep -c 'explicit zeros')"
 ```
-**Expected:** `datasets: 22`, `failed elements: 0` and `stored-zero warnings: 0`. TERRA warns
-`adata.X stores N explicit zeros` for a file with stored zeros; the cleaned copies have none. Resubmit failed
-elements by rerunning the submit line; their old logs stay in the folder.
+**Expected:** `datasets: 22` (decisive) and `stored-zero warnings: 0`. TERRA warns `adata.X stores N explicit zeros`
+for a file with stored zeros; the cleaned copies have none. `failed elements` counts every log of an element that
+exited, also of attempts resubmitted since (their logs stay in the folder): `0` on a first pass; after a resubmission
+it stays above 0 even when all 22 datasets exist. Resubmit failed elements by rerunning the submit line.
 
 ## 9. Scoring on xhs1022 (tiger head node, after steps 6 and 8)
 
