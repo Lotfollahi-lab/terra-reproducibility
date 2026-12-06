@@ -41,11 +41,16 @@ After tokenization:
 - (e) the dataset has its record of the input files, and the silver files it records are the label files as they are
   now (same file names and md5s); otherwise it was tokenized from other silver files (e.g. before prepare_lung_data.py
   was rerun) and must be removed and tokenized again.
-The full check first removes `corpus_eval_check.json` from the dataset folder and writes it again only if every check
-passed (corpus_ablation_utils.CORPUS_EVAL_CHECK_FILE_NAME), with the md5 of the TERRA record and of the input record it
-checked, the md5 of the label files and their size and modification time (`label_files_identity`): the submit script
-and the evaluation job evaluate corpus rows only on data that passed since they were tokenized, for the current label
-files unchanged since (corpus_ablation_utils.eval_dataset_problem).
+The full check writes `corpus_eval_check.json` into the dataset folder
+(corpus_ablation_utils.CORPUS_EVAL_CHECK_FILE_NAME) only if every check passed, with the md5 of the TERRA record and of
+the input record it checked, the md5 of the label files and their size and modification time (`label_files_identity`,
+taken before the md5s, so that it never vouches for contents newer than these): the submit script and the evaluation
+job evaluate corpus rows only on data that passed since they were tokenized, for the current label files unchanged
+since (corpus_ablation_utils.eval_dataset_problem: the same size and modification time, or else the same md5s). A check
+file of an earlier pass stays while the full check runs (evaluations that start meanwhile still find it; it is bound to
+the records and label files it checked), is replaced atomically if every check passes, and is removed if a check fails
+or the check stops with an error (Python exception or Ctrl-C); a check killed before it ends (e.g. SIGKILL at
+TERM_MEMLIMIT) leaves it as it was. `--config_only` never touches it.
 
 Usage:
 ```bash
@@ -373,9 +378,10 @@ def input_problems(eval_dataset_path: Path, label_md5s: dict) -> list:
 
 
 def write_check_file(eval_dataset_path: Path, corpus_record_file_path: Path, files: list, n_rows: int,
-                     run_folder_paths: list, label_md5s: dict):
-    """CORPUS_EVAL_CHECK_FILE_NAME in the dataset folder: what passed the checks (the md5 of the TERRA record and of the
-    input record it checked, the label files' md5s and their size and modification time)."""
+                     run_folder_paths: list, label_md5s: dict, label_identity: dict):
+    """CORPUS_EVAL_CHECK_FILE_NAME in the dataset folder, replaced atomically: what passed the checks (the md5 of the
+    TERRA record and of the input record it checked, the label files' md5s and their size and modification time as
+    taken before the md5s, `label_identity`)."""
     label_file_paths = [file["file"] for file in files]
     check = {"record_md5": hashlib.md5((eval_dataset_path / TOKENIZER_RECORD_FILE_NAME).read_bytes()).hexdigest(),
              "provenance_md5": hashlib.md5((eval_dataset_path / CORPUS_EVAL_PROVENANCE_FILE_NAME).read_bytes())
@@ -384,7 +390,7 @@ def write_check_file(eval_dataset_path: Path, corpus_record_file_path: Path, fil
              "corpus_record_md5": hashlib.md5(corpus_record_file_path.read_bytes()).hexdigest(),
              "label_file_paths": label_file_paths,
              "silver_file_md5s": label_md5s,
-             "label_files": label_files_identity(label_file_paths),
+             "label_files": label_identity,
              "n_rows": n_rows,
              "runs_checked": [str(path) for path in run_folder_paths],
              "checked_at": datetime.datetime.now().isoformat(timespec="seconds")}
@@ -395,21 +401,48 @@ def write_check_file(eval_dataset_path: Path, corpus_record_file_path: Path, fil
 
 def main(args):
     eval_dataset_path = Path(args.eval_dataset_path)
-    norm_factor_file_path = Path(args.norm_factor_file_path)
-    token_dictionary_file_path = Path(args.token_dictionary_file_path)
     if args.save_input_md5s:
         save_input_md5s(args.label_file_paths, Path(args.save_input_md5s))
         return
     if args.write_provenance:
         if not write_provenance(eval_dataset_path, Path(args.write_provenance), args.label_file_paths,
-                                Path(args.tokenizer_config_file_path), token_dictionary_file_path,
-                                norm_factor_file_path):
+                                Path(args.tokenizer_config_file_path), Path(args.token_dictionary_file_path),
+                                Path(args.norm_factor_file_path)):
             sys.exit(1)
         return
+    if args.config_only:
+        # Before tokenization: the dataset and its check file are left as they are
+        if run_checks(args) is None:
+            print("FAIL: the evaluation data do not pass the checks above.", flush=True)
+            sys.exit(1)
+        print("PASS: configuration and factors checked.", flush=True)
+        return
+    # The check file of an earlier pass stays while the checks run (evaluations that start meanwhile still find it; it
+    # is bound to the records and label files it checked); it is replaced atomically if every check passes, and removed
+    # if one fails or the check stops with an error (a killed check leaves it as it was)
+    check_file_path = eval_dataset_path / CORPUS_EVAL_CHECK_FILE_NAME
+    try:
+        passed = run_checks(args)
+        if passed is None:
+            check_file_path.unlink(missing_ok=True)
+            print("FAIL: the evaluation data do not pass the checks above.", flush=True)
+            sys.exit(1)
+        write_check_file(eval_dataset_path, **passed)
+    except BaseException:
+        check_file_path.unlink(missing_ok=True)
+        raise
+    print(f"PASS: {eval_dataset_path} checked.", flush=True)
+
+
+def run_checks(args) -> dict | None:
+    """
+    The checks of the module docstring in its order (with --config_only those before tokenization), with their PASS,
+    FAIL and REPORT lines. Returns None if one failed, else what write_check_file records ({} with --config_only).
+    """
+    eval_dataset_path = Path(args.eval_dataset_path)
+    norm_factor_file_path = Path(args.norm_factor_file_path)
+    token_dictionary_file_path = Path(args.token_dictionary_file_path)
     checks = Checks()
-    if not args.config_only and eval_dataset_path.is_dir():
-        # Removed first, so that only data that pass this check keep it
-        (eval_dataset_path / CORPUS_EVAL_CHECK_FILE_NAME).unlink(missing_ok=True)
     if args.tokenizer_config_file_path:
         checks.result("config", config_problems(Path(args.tokenizer_config_file_path),
                                                 Path(args.reference_config_file_path), eval_dataset_path,
@@ -428,51 +461,53 @@ def main(args):
     if args.minicorpus_plan_file_path:
         minicorpus_factor_report(genes, Path(args.minicorpus_plan_file_path),
                                  Path(args.minicorpus_norm_factor_file_path))
+    if args.config_only:
+        return None if checks.failed else {}
 
-    if not args.config_only:
-        record_file_path = eval_dataset_path / TOKENIZER_RECORD_FILE_NAME
-        corpus_record_file_path = Path(args.corpus_dataset_path) / TOKENIZER_RECORD_FILE_NAME
-        run_folder_paths = []
-        if not record_file_path.exists() or not corpus_record_file_path.exists():
-            checks.result("(a) tokenizer record", [f"{path} does not exist" for path in
-                                                   [record_file_path, corpus_record_file_path] if not path.exists()],
-                          "")
+    record_file_path = eval_dataset_path / TOKENIZER_RECORD_FILE_NAME
+    corpus_record_file_path = Path(args.corpus_dataset_path) / TOKENIZER_RECORD_FILE_NAME
+    run_folder_paths = []
+    if not record_file_path.exists() or not corpus_record_file_path.exists():
+        checks.result("(a) tokenizer record", [f"{path} does not exist" for path in
+                                               [record_file_path, corpus_record_file_path] if not path.exists()],
+                      "")
+    else:
+        eval_record = json.loads(record_file_path.read_text())
+        checks.result("(a) tokenizer record",
+                      record_problems(eval_record, json.loads(corpus_record_file_path.read_text()),
+                                      norm_factor_file_path, token_dictionary_file_path),
+                      f"equal to the corpus record {corpus_record_file_path} except "
+                      f"{', '.join(RECORD_DIFFERENCES)} and include_special_tokens false (norm factors and "
+                      f"token dictionary by sha256)")
+        if args.run_folder_path:
+            run_folder_paths = [Path(args.run_folder_path)]
         else:
-            eval_record = json.loads(record_file_path.read_text())
-            checks.result("(a) tokenizer record",
-                          record_problems(eval_record, json.loads(corpus_record_file_path.read_text()),
-                                          norm_factor_file_path, token_dictionary_file_path),
-                          f"equal to the corpus record {corpus_record_file_path} except "
-                          f"{', '.join(RECORD_DIFFERENCES)} and include_special_tokens false (norm factors and "
-                          f"token dictionary by sha256)")
-            if args.run_folder_path:
-                run_folder_paths = [Path(args.run_folder_path)]
-            else:
-                run_folder_paths = trained_corpus_runs(Path(args.artifact_folder_path))
-            if run_folder_paths:
-                problems, layouts = run_problems(run_folder_paths, eval_dataset_path)
-            else:
-                problems = [f"no corpus row of {args.artifact_folder_path}/manifest.tsv has finished training "
-                            f"(training_complete); rerun the check with --run_folder_path or later"]
-                layouts = []
-            checks.result("(b) reconcile_tokenizer_params", problems,
-                          f"the configs of {len(layouts)} packaged corpus runs fit the dataset ({'; '.join(layouts)})")
-        if (eval_dataset_path / "dataset_info.json").exists():
-            problems, n_rows = cell_problems(eval_dataset_path, files)
+            run_folder_paths = trained_corpus_runs(Path(args.artifact_folder_path))
+        if run_folder_paths:
+            problems, layouts = run_problems(run_folder_paths, eval_dataset_path)
         else:
-            problems, n_rows = [f"{eval_dataset_path} is not a saved dataset (no dataset_info.json)"], 0
-        checks.result("(c) cells", problems,
-                      f"{n_rows} rows, exactly the cells of the {len(files)} label files")
-        label_md5s = file_md5s_by_name(args.label_file_paths)
-        checks.result("(e) input files", input_problems(eval_dataset_path, label_md5s),
-                      f"{CORPUS_EVAL_PROVENANCE_FILE_NAME} records the {len(label_md5s)} label files as they are now "
-                      f"(md5)")
+            problems = [f"no corpus row of {args.artifact_folder_path}/manifest.tsv has finished training "
+                        f"(training_complete); rerun the check with --run_folder_path or later"]
+            layouts = []
+        checks.result("(b) reconcile_tokenizer_params", problems,
+                      f"the configs of {len(layouts)} packaged corpus runs fit the dataset ({'; '.join(layouts)})")
+    if (eval_dataset_path / "dataset_info.json").exists():
+        problems, n_rows = cell_problems(eval_dataset_path, files)
+    else:
+        problems, n_rows = [f"{eval_dataset_path} is not a saved dataset (no dataset_info.json)"], 0
+    checks.result("(c) cells", problems,
+                  f"{n_rows} rows, exactly the cells of the {len(files)} label files")
+    # Size and modification time first, then the md5s: the check file never vouches for contents newer than the md5s it
+    # records (a label file rewritten during the check differs from the recorded size or time, so the readiness test
+    # compares its md5 again)
+    label_identity = label_files_identity(args.label_file_paths)
+    label_md5s = file_md5s_by_name(args.label_file_paths)
+    checks.result("(e) input files", input_problems(eval_dataset_path, label_md5s),
+                  f"{CORPUS_EVAL_PROVENANCE_FILE_NAME} records the {len(label_md5s)} label files as they are now (md5)")
     if checks.failed:
-        print("FAIL: the evaluation data do not pass the checks above.", flush=True)
-        sys.exit(1)
-    if not args.config_only:
-        write_check_file(eval_dataset_path, corpus_record_file_path, files, n_rows, run_folder_paths, label_md5s)
-    print(f"PASS: {'configuration and factors' if args.config_only else eval_dataset_path} checked.", flush=True)
+        return None
+    return {"corpus_record_file_path": corpus_record_file_path, "files": files, "n_rows": n_rows,
+            "run_folder_paths": run_folder_paths, "label_md5s": label_md5s, "label_identity": label_identity}
 
 
 if __name__ == '__main__':

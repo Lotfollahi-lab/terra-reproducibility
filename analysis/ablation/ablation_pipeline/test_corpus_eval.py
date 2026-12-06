@@ -3,29 +3,35 @@ Offline tests of the evaluation of the corpus ablation campaign on labelled held
 (first on PYTHONPATH) and its environment (torch, datasets, scanpy, scib_metrics, wandb):
 1. units: the evaluation-data rule of corpus_ablation_utils (corpus rows -> the corpus-layout dataset, mini-corpus rows
    -> the names tokenize_dataset.py gives the mini-corpus plan's datasets, distinct from the lung ablation campaign's),
-   the tokenizer config of the held-out data against all 158 corpus configs, the env files and Python 3.10 syntax;
+   the tokenizer config of the held-out data against all 158 corpus configs, the env files and Python 3.10 syntax; the
+   commands of FARM_corpus_eval.md (one line with single spaces, bash syntax, its bjobs guards with a stub bjobs in
+   every state, the removal line of section 1);
 2. end to end on synthetic data, from an export laid out as on the farm (the ablation pipeline,
    create_tokenized_dataset.py, the two tokenizer configs with test paths) and the repository's evaluation env file next
    to a test campaign env file: a compact "corpus" part tokenized with a corpus tokenizer config, the campaign's configs
    (generate_corpus_ablation_runs.sh, a tiny base model), three corpus runs with random weights packaged by
    package_run.py, tokenize_corpus_eval_data.lsf (config check, md5 of the silver files, create_tokenized_dataset.py,
    the record of the input files corpus_eval_provenance.json, dataset check and its corpus_eval_check.json), refusals
-   of check_corpus_eval_dataset.py (incl. an interrupted tokenization and silver files changed during it), the
-   evaluation job evaluate_corpus_ablation_array.lsf (site scripts stubbed) for the three runs in drop mode, its rerun,
-   its refusals (untrained row, unchecked data), the refusal of keep mode, and the summary;
+   of check_corpus_eval_dataset.py (incl. an interrupted tokenization and silver files changed during it), the check
+   file during a re-check (kept while it runs, replaced on a pass, removed on an error; size and time taken before the
+   md5s), the evaluation job evaluate_corpus_ablation_array.lsf (site scripts stubbed) for the three runs in drop mode,
+   its rerun, its refusals (untrained row, unchecked data), the refusal of keep mode, and the summary;
 3. the guard of evaluate_ablation_run.py --eval_dataset_path: a matching dataset is accepted, mismatching ones
-   (settings, factors, token dictionary, layout, provenance, input silver files) and unchecked ones (no record, no
-   record of the input files) are refused, keep mode is refused, the label file contents are a compared marker input,
-   and without the option the marker inputs are those of before;
+   (settings, factors, token dictionary, layout, provenance, input silver files; the refusal names the runbook section
+   that makes the data again) and unchecked ones (no record, no record of the input files) are refused, keep mode is
+   refused, the label file contents are a compared marker input, and without the option the marker inputs are those of
+   before;
 4. submit_corpus_evaluation_array.sh as a dry run with stub bjobs/md5sum: row states (corpus rows wait until their
-   data are complete and passed the check for the current label files), selection by number, category or variant, the
-   queued rows of its own arrays only, RECHECK, options, refusals;
+   data are complete and passed the check for the current label files, compared by size and time, else by md5, hashed
+   once per process; mini-corpus rows wait until their dataset records the current label files), selection by number,
+   category or variant, the queued rows of its own arrays only, RECHECK, options, refusals; the removal line of
+   FARM_corpus_eval.md section 7;
 5. summarize_corpus_evaluation.py on synthetic evaluation outputs (values, statistics, statuses incl. evaluations on
    other data or labels, figures with and without the base, the corpus base label);
-6. a change of the held-out data after the evaluation (end to end, after 2 and 3): a silver file rewritten in place
-   with the same cells (other labels) is refused by the job, the guard and the dataset check, and the summary leaves
-   the runs out; after the dataset is removed and tokenized again (cells dropped from another file), the evaluations
-   are stale and the job evaluates again.
+6. a change of the held-out data after the evaluation (end to end, after 2 and 3): a silver file written again with
+   the same contents keeps the data ready; one rewritten in place with the same cells (other labels) is refused by the
+   job, the guard and the dataset check, and the summary leaves the runs out; after the dataset is removed and
+   tokenized again (cells dropped from another file), the evaluations are stale and the job evaluates again.
 
 Usage (about 5-8 minutes):
 ```bash
@@ -81,6 +87,12 @@ LUNG_EXTRA_GENES = [f"ENSG9{i:010d}" for i in range(5)]
 CORPUS_GENES = list(range(75))
 NEW_FILES = ["check_corpus_eval_dataset.py", "summarize_corpus_evaluation.py", "test_corpus_eval.py",
              "corpus_ablation_utils.py", "evaluate_ablation_run.py", "ablation_utils.py"]
+# Every command of FARM_corpus_eval.md starts with the fetch of the shared checkout; most then change into the export
+FARM_PREFIX = "cd /nfs/team361/sb75/terra-reproducibility && git fetch origin"
+FARM_PIPELINE_CD = "cd /nfs/team361/sb75/review_exports/corpus_eval/analysis/ablation/ablation_pipeline && "
+# The bjobs guard of the runbook: any job that bjobs lists as unfinished, or any bjobs error, means wait
+FAIL_CLOSED_GUARD = '2>&1 | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"'
+UNFINISHED_STATES = ["PEND", "PROV", "WAIT", "RUN", "PSUSP", "USUSP", "SSUSP", "UNKWN", "ZOMBI"]
 
 
 def check(condition, message):
@@ -332,6 +344,33 @@ def python_heredocs(text: str) -> list:
     return blocks
 
 
+def farm_commands() -> list:
+    """The lines of the ```bash blocks of FARM_corpus_eval.md, one list per block."""
+    blocks, block = [], None
+    for line in (HERE / "FARM_corpus_eval.md").read_text().splitlines():
+        if block is None:
+            if line.strip() == "```bash":
+                block = []
+        elif line.strip() == "```":
+            blocks.append(block)
+            block = None
+        else:
+            block.append(line)
+    return blocks
+
+
+def run_guard(condition: str, bin_folder: Path, folder: Path, output: str | None) -> str:
+    """'WAIT' or 'GO': the bjobs condition of a runbook guard with the stub bjobs printing `output` (None: bjobs fails
+    with 'LSF is down')."""
+    output_file = folder / "bjobs_output.txt"
+    output_file.write_text(f"{output}\n" if output else "")
+    env = {**os.environ, "PATH": f"{bin_folder}:{os.environ['PATH']}", "BJOBS_OUTPUT": str(output_file)}
+    if output is None:
+        env["BJOBS_ERROR"] = "LSF is down. Please wait ..."
+    return subprocess.run(["bash", "-c", f"if {condition}; then echo WAIT; else echo GO; fi"], capture_output=True,
+                          text=True, env=env).stdout.strip()
+
+
 def test_units(corpus_config: Path):
     for name in NEW_FILES:
         ast.parse((HERE / name).read_text(), feature_version=(3, 10))
@@ -365,6 +404,60 @@ def test_units(corpus_config: Path):
           and rehashed["s1.h5ad"] != md5s["s1.h5ad"] and rehashed["s0.h5ad"] == md5s["s0.h5ad"]
           and format_file_md5s(md5s) == f"s1.h5ad={md5s['s1.h5ad']} s0.h5ad={md5s['s0.h5ad']}",
           "md5s by file name in the given order (names must be unique); a file rewritten in place is hashed again")
+
+    # The runbook: every command is one line with single spaces (the terminal paste collapses runs of spaces) from the
+    # fetch of the shared checkout, valid bash, with the Python of its -c code valid for Python 3.10
+    blocks = farm_commands()
+    commands = [line for block in blocks for line in block]
+    for command in commands:
+        subprocess.run(["bash", "-n", "-c", command], check=True)
+    python_codes = [command.split('/bin/python" -c "', 1)[1].split('" "$', 1)[0].replace('\\"', '"')
+                    for command in commands if '/bin/python" -c "' in command]
+    for code in python_codes:
+        ast.parse(code, feature_version=(3, 10))
+    check(len(commands) == 15 and all(len(block) == 1 for block in blocks)
+          and all(command.startswith(FARM_PREFIX) and "  " not in command and "\t" not in command
+                  for command in commands) and len(python_codes) == 1,
+          "FARM_corpus_eval.md: 15 commands, each one line with single spaces from the fetch of the shared checkout, "
+          "valid bash (Python 3.10 in its -c code)")
+    # Its bjobs guards: any job bjobs lists as unfinished (in any state) or a bjobs error means wait, as in the submit
+    # scripts; only no job (or finished ones) lets the line go on
+    guards = [command for command in commands if "if bjobs" in command]
+    folder = Path(tempfile.mkdtemp(prefix="test_corpus_eval_guards_"))
+    bin_folder = stub_bin(folder)
+    cases = {**dict.fromkeys(UNFINISHED_STATES + [None], "WAIT"),
+             **dict.fromkeys(["DONE", "EXIT", "Job <tokenize_corpus_eval_data> is not found", "No unfinished job found",
+                              ""], "GO")}
+    outcomes = {(index, output): run_guard(command[command.index("if bjobs") + 3:command.index("; then echo")],
+                                           bin_folder, folder, output) == expected
+                for index, command in enumerate(guards) for output, expected in cases.items()}
+    check(len(guards) == 5 and all(command.count("bjobs -o stat -noheader -J ") == command.count(FAIL_CLOSED_GUARD)
+                                   == command.count("bjobs -") for command in guards)
+          and not any("2>/dev/null" in command or "PEND|RUN" in command for command in commands)
+          and all(outcomes.values()),
+          f"the 5 bjobs guards of the runbook wait for any unfinished state ({', '.join(UNFINISHED_STATES)}) and when "
+          f"bjobs fails, and go on without a job (not found, none unfinished, DONE, EXIT)")
+    removal = next(command for command in commands if "rm -rf $D" in command)
+    dataset = folder / "lung.dataset"
+    removal = removal.split(f"{FARM_PREFIX} && ", 1)[1].replace(removal.split("D=", 1)[1].split(" ", 1)[0],
+                                                                 str(dataset))
+    results = []
+    for output, check_file in [("RUN", True), ("Job <tokenize_corpus_eval_data> is not found", True),
+                               ("Job <tokenize_corpus_eval_data> is not found", False)]:
+        dataset.mkdir(exist_ok=True)
+        (dataset / CORPUS_EVAL_CHECK_FILE_NAME).unlink(missing_ok=True)
+        if check_file:
+            (dataset / CORPUS_EVAL_CHECK_FILE_NAME).write_text("{}")
+        (folder / "bjobs_output.txt").write_text(output + "\n")
+        result = subprocess.run(["bash", "-c", removal], capture_output=True, text=True,
+                                env={**os.environ, "PATH": f"{bin_folder}:{os.environ['PATH']}",
+                                     "BJOBS_OUTPUT": str(folder / "bjobs_output.txt")})
+        results.append((result.stdout.strip(), dataset.exists()))
+    check(results[0] == ("a tokenize_corpus_eval_data job is unfinished (or bjobs failed): wait", True)
+          and results[1] == (f"{dataset} passed its check (corpus_eval_check.json): not removed", True)
+          and results[2] == (f"removed {dataset}", False),
+          "the removal line of section 1 waits for an unfinished job, keeps a checked dataset and removes an unchecked "
+          "one")
 
     # The tokenizer config of the held-out data: a corpus config with another name (and no special token columns)
     config, reference = yaml.safe_load(open(REPO_ROOT / LUNG_CONFIG)), yaml.safe_load(open(REPO_ROOT / REFERENCE_CONFIG))
@@ -621,6 +714,67 @@ def test_end_to_end(root: Path, corpus_config: Path, terra_src: Path) -> dict:
           and "Recorded the input files" not in result.stdout
           and eval_dataset_problem(eval_path, "corpus", label_files) is None,
           "a rerun only checks the existing dataset, which is ready again")
+
+    # The check file during a re-check (check_corpus_eval_dataset.main in this process, a step replaced): the earlier
+    # one stays while the checks run, is replaced atomically on a pass and removed when the check stops with an error;
+    # the size and modification time it records are taken before the md5s
+    import check_corpus_eval_dataset as checker
+    import corpus_ablation_utils
+
+    checker_args = argparse.Namespace(
+        eval_dataset_path=str(eval_path), corpus_dataset_path=str(corpus_path), label_file_paths=label_files,
+        token_dictionary_file_path=str(campaign["token_dictionary_path"]), norm_factor_file_path=str(campaign["factors"]),
+        artifact_folder_path=str(campaign["artifact"]), run_folder_path=None, tokenizer_config_file_path=None,
+        reference_config_file_path=None, config_only=False, save_input_md5s=None, write_provenance=None,
+        minicorpus_plan_file_path=None, minicorpus_norm_factor_file_path=None)
+    original_input_problems, original_md5s_by_name = checker.input_problems, checker.file_md5s_by_name
+
+    def recheck(input_problems=original_input_problems, md5s_by_name=original_md5s_by_name):
+        checker.input_problems, checker.file_md5s_by_name = input_problems, md5s_by_name
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                checker.main(checker_args)
+        except BaseException as error:  # the check's own exit or the error raised by a replaced step
+            return error
+        finally:
+            checker.input_problems, checker.file_md5s_by_name = original_input_problems, original_md5s_by_name
+        return None
+
+    seen, inode = [], check_file.stat().st_ino
+    error = recheck(input_problems=lambda *values: seen.append(check_file.exists()) or original_input_problems(*values))
+    check(error is None and seen == [True] and check_file.exists() and check_file.stat().st_ino != inode
+          and not list(eval_path.glob(f".{CORPUS_EVAL_CHECK_FILE_NAME}*")),
+          "a re-check keeps the earlier check file while its checks run and replaces it atomically when they pass")
+
+    def interrupted(*values):
+        raise KeyboardInterrupt("bkill")
+
+    error = recheck(input_problems=interrupted)
+    check(isinstance(error, KeyboardInterrupt) and not check_file.exists()
+          and "not checked" in eval_dataset_problem(eval_path, "corpus", label_files),
+          "a re-check that stops with an error (here SIGINT, which bkill sends first) removes the check file")
+    status = os.stat(label_files[0])
+
+    def touched_before_hashing(file_paths, *values):
+        os.utime(label_files[0], ns=(status.st_atime_ns, status.st_mtime_ns + 10 ** 10))
+        return original_md5s_by_name(file_paths, *values)
+
+    error = recheck(md5s_by_name=touched_before_hashing)
+    recorded = json.loads(check_file.read_text())["label_files"] if check_file.exists() else {}
+    corpus_ablation_utils.NOTED_DATASET_PATHS.clear()
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        problem = eval_dataset_problem(eval_path, "corpus", label_files)
+    check(error is None and recorded.get(os.path.abspath(label_files[0])) == [status.st_size,
+                                                                            status.st_mtime_ns // 10 ** 9]
+          and recorded != label_files_identity(label_files) and problem is None
+          and "but not in their contents (md5): the data are ready" in stderr.getvalue(),
+          "the check file records the label files' size and modification time from before their md5s (a file written "
+          "during the check is compared by md5): ready, with a note, as the contents are unchanged")
+    os.utime(label_files[0], ns=(status.st_atime_ns, status.st_mtime_ns))
+    check(eval_dataset_problem(eval_path, "corpus", label_files) is None
+          and json.loads(check_file.read_text())["label_files"] == label_files_identity(label_files),
+          "with the modification time restored the recorded size and time match again")
     result = subprocess.run(["bash", "tokenize_corpus_eval_data.lsf"], capture_output=True, text=True, cwd=pipeline,
                             env={**job_env, "CONFIG_ONLY": "1"})
     check(result.returncode == 0 and "CONFIG_ONLY=1" in result.stdout and result.stdout.count("PASS: ") == 1
@@ -862,8 +1016,10 @@ def test_guard(root: Path, e2e: dict):
           "the guard refuses data with the corpus record but no record of their input files (e.g. a corpus part of "
           "dataset 1020, whose cell ids the lung files share)")
     stale = variant_dataset("stale", {}, inputs={**label_md5s, Path(label_files[0]).name: "0" * 32})
-    check(refused(stale, ["drop"], "were tokenized from other silver files"),
-          "the guard refuses data tokenized from other contents of a label file")
+    check(refused(stale, ["drop"], "were tokenized from other silver files")
+          and "(FARM_corpus_eval.md, section 1, for the corpus-layout data of the corpus campaign)"
+          in evaluation.input_file_problem(stale, label_files),
+          "the guard refuses data tokenized from other contents of a label file (to be made again: section 1)")
     fewer = variant_dataset("fewer", {}, inputs=dict(list(label_md5s.items())[:-1]))
     check(refused(fewer, ["drop"], f"only in the label files ['{Path(label_files[-1]).name}']"),
           "the guard refuses data tokenized from fewer silver files than the label files")
@@ -898,8 +1054,11 @@ def test_guard(root: Path, e2e: dict):
     other_silver = variant_dataset("eval_other_silver",
                                    provenance={**provenance, "silver_file_md5s": {"lung.h5ad": "d"}})
     check(refused(other_silver, ["drop"],
-                  "ablation_provenance.json: changed since none, only in the dataset ['lung.h5ad']", model=mini_config),
-          "a mini-corpus tokenization of other silver files than the label files is refused")
+                  "ablation_provenance.json: changed since none, only in the dataset ['lung.h5ad']", model=mini_config)
+          and "(FARM_corpus_eval.md, section 7, for the mini-corpus tokenizations of the corpus campaign)"
+          in evaluation.input_file_problem(other_silver, label_files),
+          "a mini-corpus tokenization of other silver files than the label files is refused (to be made again: "
+          "section 7)")
 
     # The marker inputs: with the option the given path, the md5 of the record of the input files and of the label
     # files (compared); without it as before
@@ -965,6 +1124,20 @@ def test_data_change(root: Path, e2e: dict):
     def job(row):
         return subprocess.run(["bash", "evaluate_corpus_ablation_array.lsf"], capture_output=True, text=True,
                               cwd=pipeline, env={**eval_job_env, "LSB_JOBINDEX": row["index"]})
+
+    # A silver (label) file written again with the same contents (as prepare_lung_data.py writes it: a temporary file,
+    # then a rename) and a later modification time: the data stay ready (by md5) and the evaluation up to date
+    file_status = os.stat(label_files[0])
+    temporary_file = Path(label_files[0]).with_name(".rewrite.tmp")
+    shutil.copyfile(label_files[0], temporary_file)
+    os.replace(temporary_file, label_files[0])
+    os.utime(label_files[0], ns=(file_status.st_atime_ns, file_status.st_mtime_ns + 10 ** 10))
+    result = job(base_row)
+    check(result.returncode == 0 and "Already evaluated" in result.stdout
+          and "but not in their contents (md5): the data are ready" in result.stderr
+          and label_files_identity(label_files) != json.loads(check_file.read_text())["label_files"],
+          "a label file written again with the same contents and a later time: the job finds the data ready (md5) "
+          "and the evaluation up to date")
 
     # A silver (label) file rewritten in place with the same cells and other labels (e.g. prepare_lung_data.py rerun
     # for a label fix): the cell ids and TERRA's record of the tokenized data are unchanged
@@ -1086,7 +1259,8 @@ def test_submit(root: Path, corpus_config: Path):
     def write_check(**changes):
         values = {"record_md5": file_md5(eval_path / "terra_tokenizer_params.json"),
                   "provenance_md5": file_md5(eval_path / CORPUS_EVAL_PROVENANCE_FILE_NAME),
-                  "label_files": label_files_identity(label_files), **changes}
+                  "label_files": label_files_identity(label_files), "silver_file_md5s": file_md5s_by_name(label_files),
+                  **changes}
         (eval_path / CORPUS_EVAL_CHECK_FILE_NAME).write_text(json.dumps({key: value for key, value in values.items()
                                                                          if value is not None}))
 
@@ -1106,20 +1280,79 @@ def test_submit(root: Path, corpus_config: Path):
     check(status == 0 and "waiting for eval data: 1" in out and "to evaluate: 4" in out,
           "a passed check of the current label files: the corpus rows are ready")
     original = Path(label_files[0]).read_bytes()
+    recorded_time = os.stat(label_files[0]).st_mtime_ns // 10 ** 9
     Path(label_files[0]).write_bytes(original + b"rewritten")
+    os.utime(label_files[0], ns=(os.stat(label_files[0]).st_atime_ns, (recorded_time + 5) * 10 ** 9))
     status, out = submit()
     check(status == 0 and "Nothing to submit" in out and "waiting for eval data: 5" in out
           and "written for other label files than LABEL_FILE_PATHS" in out and "rerun tokenize_corpus_eval_data.lsf"
-          in out, "a label file rewritten since the check: the corpus rows wait (rerun the tokenization job)")
+          in out and f"{label_files[0]}: recorded [0, {recorded_time}], now [9, {recorded_time + 5}]" in out
+          and f"contents (md5) changed: {Path(label_files[0]).name}" in out,
+          "a label file rewritten since the check: the corpus rows wait (rerun the tokenization job); the reason lists "
+          "the recorded and current size and time and the changed contents")
     added = Path(label_files[0]).with_name(f"{EVAL_NAME}_S9.h5ad")
     Path(label_files[0]).write_bytes(original)
     write_check()
     added.write_bytes(b"")
     status, out = submit()
     added.unlink()
-    check(status == 0 and "waiting for eval data: 5" in out and "written for other label files" in out,
-          "a label file added since the check: the corpus rows wait")
+    check(status == 0 and "waiting for eval data: 5" in out and "written for other label files" in out
+          and f"only current: {added}" in out, "a label file added since the check: the corpus rows wait")
     write_check()
+    # Size and modification time are a fast path: a label file touched or written again with the same contents is
+    # compared by md5 (the md5s the check recorded), once per process
+    file_status = os.stat(label_files[0])
+    os.utime(label_files[0], ns=(file_status.st_atime_ns, file_status.st_mtime_ns + 5 * 10 ** 9))
+    status, touched_out = submit()
+    Path(label_files[0]).write_bytes(original)
+    os.utime(label_files[0], ns=(file_status.st_atime_ns, file_status.st_mtime_ns + 9 * 10 ** 9))
+    status_rewritten, out = submit()
+    check(status == 0 and status_rewritten == 0 and all(
+        "to evaluate: 4" in text and "waiting for eval data: 1" in text and text.count("Note: the label files") == 1
+        and "but not in their contents (md5): the data are ready" in text for text in [touched_out, out]),
+          "a label file touched or written again with the same contents: the corpus rows are ready (md5), with one note")
+    write_check(silver_file_md5s=None, label_files={**label_files_identity(label_files),
+                                                    os.path.abspath(label_files[0]): [0, 0]})
+    status, out = submit()
+    check(status == 0 and "waiting for eval data: 5" in out and "no md5s recorded to compare the contents with" in out,
+          "a check file without md5s: a label file with another size or time keeps the corpus rows waiting")
+    write_check()
+    import ablation_utils
+    import corpus_ablation_utils
+
+    hashed, original_file_md5 = [], ablation_utils.file_md5
+    ablation_utils.file_md5 = lambda file_path: hashed.append(str(file_path)) or original_file_md5(file_path)
+    os.utime(label_files[0], ns=(file_status.st_atime_ns, file_status.st_mtime_ns + 20 * 10 ** 9))
+    corpus_ablation_utils.LABEL_FILE_MD5_CACHE.clear()
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            problems = [eval_dataset_problem(eval_path, "corpus", label_files) for _ in range(67)]
+    finally:
+        ablation_utils.file_md5 = original_file_md5
+    check(problems == [None] * 67 and sorted(hashed) == sorted(label_files),
+          "the label files are hashed once per process, however many corpus rows are asked about")
+    write_check()
+
+    # Mini-corpus rows: ready only once the silver files that their dataset records are the label files as they are now
+    label_md5s = file_md5s_by_name(label_files)
+    mini_path.mkdir(parents=True)
+    (mini_path / "terra_tokenizer_params.json").write_text("{}")
+    outputs = []
+    for provenance in [None, {"silver_file_md5s": {**label_md5s, Path(label_files[0]).name: "0" * 32}},
+                       {"silver_file_md5s": label_md5s}]:
+        if provenance is not None:
+            (mini_path / "ablation_provenance.json").write_text(json.dumps(provenance))
+        outputs.append(submit())
+    shutil.rmtree(mini_path)
+    check(all(status == 0 and "waiting for eval data: 1" in out and "to evaluate: 4" in out
+              for status, out in outputs[:2])
+          and f"{mini_path}: no silver_file_md5s in ablation_provenance.json" in outputs[0][1]
+          and f"{mini_path}: tokenized from other silver files than LABEL_FILE_PATHS (ablation_provenance.json: "
+              f"changed since ['{Path(label_files[0]).name}']" in outputs[1][1]
+          and "rerun section 7" in outputs[1][1]
+          and outputs[2][0] == 0 and "waiting for eval data: 0" in outputs[2][1] and "to evaluate: 5" in outputs[2][1],
+          "a mini-corpus row waits while its dataset records no silver files or other ones (remove it, rerun section "
+          "7), and is ready once they are the label files")
     corpus_indices = sorted(int(row["index"]) for row in trained[:-1])
     ranges = format_ranges
 
@@ -1248,6 +1481,45 @@ def test_submit(root: Path, corpus_config: Path):
           and (eval_mini_artifact / "logs").is_dir(),
           "the mini-corpus tokenization env file: submit_tokenization.sh submits the 22 tokenizations whose datasets "
           "are the evaluation data of the mini-corpus rows")
+
+    # The removal line of FARM_corpus_eval.md section 7 (farm22): of the 22 mini-corpus datasets of the lung data it
+    # removes exactly those made from other silver files than the label files (never the lung campaign's datasets or the
+    # corpus-layout dataset), and refuses while bjobs lists an unfinished mini-corpus tokenization job or fails, and
+    # without label files
+    removal = next(command for block in farm_commands() for command in block if "input_file_problem" in command)
+    mini_paths = sorted(set(expected))
+    tokenizations, _ = load_plan(campaign["PLAN_FILE_PATH"])
+    lung_campaign_path = get_tokenized_dataset_path(tokenizations["base"], campaign["data"], EVAL_NAME)
+    label_md5s = file_md5s_by_name(label_files)
+    stale_md5s = {**label_md5s, Path(label_files[0]).name: "0" * 32}
+    for path, md5s in [(mini_paths[0], stale_md5s), (mini_paths[1], label_md5s), (lung_campaign_path, stale_md5s)]:
+        path.mkdir(parents=True)
+        (path / "terra_tokenizer_params.json").write_text("{}")
+        (path / "ablation_provenance.json").write_text(json.dumps({"silver_file_md5s": md5s}))
+    no_labels_env = envs / "corpus_eval_no_labels.env"
+    no_labels_env.write_text(f'source "$(dirname "${{BASH_SOURCE[0]}}")/{EVAL_ENV}"\nLABEL_FILE_PATHS=""\n')
+
+    def remove_stale(env_file, bjobs_output="Job <corpus0p1evalmini_tokenize*> is not found", bjobs_error=None):
+        (root / "bjobs_mini.txt").write_text(bjobs_output + "\n")
+        command = removal.split(FARM_PIPELINE_CD, 1)[1].replace(f"datasets/{EVAL_ENV}", str(env_file))
+        result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, cwd=HERE,
+                                env={**os.environ, "PATH": f"{bin_folder}:{os.environ['PATH']}",
+                                     "BJOBS_OUTPUT": str(root / "bjobs_mini.txt"), "PYTHONWARNINGS": "ignore",
+                                     **({"BJOBS_ERROR": bjobs_error} if bjobs_error else {})})
+        return result.returncode, result.stdout + result.stderr
+
+    refusals = [remove_stale(campaign["eval_env"], "RUN"), remove_stale(campaign["eval_env"], bjobs_error="LSF is down."),
+                remove_stale(no_labels_env)]
+    kept = all(path.exists() for path in [mini_paths[0], mini_paths[1], lung_campaign_path])
+    status, out = remove_stale(campaign["eval_env"])
+    check(all("a corpus0p1evalmini_tokenize job is unfinished (or bjobs failed): wait" in text
+              for _, text in refusals[:2])
+          and refusals[2][0] != 0 and "LABEL_FILE_PATHS is empty: nothing removed" in refusals[2][1] and kept
+          and status == 0 and f"removing {mini_paths[0]} (made from other silver files)" in out
+          and "22 mini-corpus datasets of the lung data, 1 removed" in out and not mini_paths[0].exists()
+          and mini_paths[1].exists() and lung_campaign_path.exists() and eval_path.exists(),
+          "the removal line of section 7 removes only the mini-corpus datasets of the lung data made from other silver "
+          "files, and refuses while a tokenization job is unfinished, when bjobs fails or without label files")
 
 
 # ---- 5. the summary

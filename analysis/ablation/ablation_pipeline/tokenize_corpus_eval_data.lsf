@@ -8,12 +8,16 @@
 # as its last file (if the label files still have the saved md5s; TERRA's record holds only settings), then checks the
 # dataset (check_corpus_eval_dataset.py: record = corpus record, reconcile_tokenizer_params against the trained corpus
 # runs, cells = cells of the label files, input files = the label files as they are now, gene coverage), which writes
-# corpus_eval_check.json into it if every check passes: only then does the submit script evaluate corpus rows on it. An existing complete dataset (with
-# corpus_eval_provenance.json) is only checked; its check fails if it was tokenized from other silver files (e.g. before
-# prepare_lung_data.py was rerun): remove it and resubmit. An incomplete one (no corpus_eval_provenance.json, e.g. after
-# TERM_MEMLIMIT) stops the job: remove it first (FARM_corpus_eval.md, section 1). CONFIG_ONLY=1 (bsub -env) runs only
-# the config check and the coverage reports (e.g. the mini-corpus factor report later) and leaves the dataset and its
-# check file as they are.
+# corpus_eval_check.json into it if every check passes: only then does the submit script evaluate corpus rows on it.
+# The check file of an earlier pass stays while the check runs (evaluations that start meanwhile still find it), is
+# replaced if every check passes and removed if one fails; a job killed during the check (TERM_MEMLIMIT, TERM_RUNLIMIT,
+# bkill) can leave it as it was, which evaluations tolerate (it is bound to the records and label files it checked),
+# but the removal line of FARM_corpus_eval.md refuses a dataset with a check file: rerun until the check completes. An
+# existing complete dataset (with corpus_eval_provenance.json) is only checked; its check fails if it was tokenized from
+# other silver files (e.g. before prepare_lung_data.py was rerun): remove it and resubmit. An incomplete one (no
+# corpus_eval_provenance.json, e.g. after TERM_MEMLIMIT) stops the job: remove it first (FARM_corpus_eval.md, section
+# 1). CONFIG_ONLY=1 (bsub -env) runs only the config check and the coverage reports (e.g. the mini-corpus factor report
+# later) and leaves the dataset and its check file as they are.
 # Takes the evaluation env file through bsub -env; submit from this directory of an export that also holds
 # analysis/tokenization/create_tokenized_dataset.py and the two tokenizer configs (FARM_corpus_eval.md):
 #   mkdir -p ../../../logs/ablation/corpus_eval

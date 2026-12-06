@@ -773,7 +773,8 @@ def input_file_problem(dataset_path: "Path | str", label_file_paths: list) -> "s
     Check (iii) of `check_override_dataset`: why the dataset cannot be shown to be tokenized from the label files as
     they are now (None if it can). It must record its silver files (`silver_file_md5s`: file name -> md5) in
     corpus_eval_provenance.json (tokenize_corpus_eval_data.lsf) or ablation_provenance.json (tokenize_dataset.py), and
-    they must be the label files (same names, same md5s).
+    they must be the label files (same names, same md5s). The refusal names the step of FARM_corpus_eval.md that makes
+    the data again: section 1 for the corpus-layout data, section 7 for the mini-corpus tokenizations.
     """
     dataset_path = Path(dataset_path)
     recorded, record_name = None, None
@@ -793,12 +794,14 @@ def input_file_problem(dataset_path: "Path | str", label_file_paths: list) -> "s
     if recorded == current:
         return None
     changed = sorted(name for name in set(recorded) & set(current) if recorded[name] != current[name])
+    step = ("FARM_corpus_eval.md, section 1, for the corpus-layout data of the corpus campaign"
+            if record_name == CORPUS_EVAL_PROVENANCE_FILE_NAME else
+            "FARM_corpus_eval.md, section 7, for the mini-corpus tokenizations of the corpus campaign")
     return (f"The evaluation data {dataset_path} were tokenized from other silver files than the label files as they "
             f"are now ({record_name}: changed since {changed or 'none'}, only in the dataset "
             f"{sorted(set(recorded) - set(current)) or 'none'}, only in the label files "
             f"{sorted(set(current) - set(recorded)) or 'none'}), e.g. because the silver files were made again: remove "
-            f"the dataset and tokenize it again from the current files (FARM_corpus_eval.md, section 1, for the corpus "
-            f"campaign).")
+            f"the dataset and tokenize it again from the current files ({step}).")
 
 
 def main(args):

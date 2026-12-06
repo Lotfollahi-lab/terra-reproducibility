@@ -5,8 +5,10 @@
 # running in an evaluation array of the same campaign and data (elements <tag>_eval_<EVAL_NAME>[<row>] in bjobs), and
 # whose evaluation data are ready (corpus_ablation_utils.eval_dataset_path and eval_dataset_problem: for corpus rows
 # the corpus-layout dataset, tokenized and checked by tokenize_corpus_eval_data.lsf for the current label files,
-# unchanged since; for mini-corpus rows the row's mini-corpus tokenization of the held-out data, complete once it has
-# TERRA's record), at most MAX_CONCURRENT at a time, one GPU each on QUEUE with group LSF_GROUP (EVAL_ENV_FILE).
+# unchanged since (size and modification time, else md5); for mini-corpus rows the row's mini-corpus tokenization of
+# the held-out data, complete once it has TERRA's record, made from the label files as they are now (the md5s of its
+# ablation_provenance.json); the label files are hashed at most once per submission), at most MAX_CONCURRENT at a
+# time, one GPU each on QUEUE with group LSF_GROUP (EVAL_ENV_FILE).
 # Refuses if the campaign's configs were generated from another plan, base config or corpus config, or for another
 # pinned code version, as submit_corpus_ablation_array.sh does. Each element checks the evaluation data against the run
 # and the label files (evaluate_ablation_run.py: the silver files the data record must be the label files as they are

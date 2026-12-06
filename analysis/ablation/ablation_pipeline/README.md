@@ -663,8 +663,13 @@ Leiden resolution grid, batch integration between the 9 sections, collapse stati
   the vocabulary and those never detected in the training split of the corpus (their token embeddings are untrained
   in every run; a lower bound for the 0.1 % campaign, whose runs trained only on the subset and its top-ranked genes).
   Only if all checks pass does it write `corpus_eval_check.json` into the dataset (with the md5s of the label files and
-  their size and modification time), without which, or if the label files changed since, the corpus rows wait for
-  their evaluation data.
+  their size and modification time, taken before the md5s), without which, or if the label files changed since, the
+  corpus rows wait for their evaluation data. The size and modification time are a fast path: where they differ, the
+  md5s decide, so a copy, `touch` or byte-identical rewrite of the label files does not hold the rows back. A re-check
+  keeps the earlier check file while it runs, replaces it if it passes and removes it if a check fails (a re-check
+  killed before it ends can leave the earlier file, which is still bound to what it checked). The mini-corpus rows
+  wait likewise until the silver files that their dataset's ablation_provenance.json records are the label files as
+  they are now (md5), so that data made from older silver files are not submitted to fail in their jobs.
 - **Guard of the evaluation** (`evaluate_ablation_run.py --eval_dataset_path`, docstring): before anything is
   evaluated, TERRA's `reconcile_tokenizer_params` on the run's data config pointed at the dataset, with its packaged
   factors (and the record's token dictionary), and, where both exist, the comparison of the dataset's
@@ -673,7 +678,8 @@ Leiden resolution grid, batch integration between the 9 sections, collapse stati
   the label files as they are now (md5): data made from older silver files are refused. evaluation_complete records
   the md5 of that input record and of every label file, so evaluations made before the data were tokenized again from
   other silver files, or before a label file changed, are stale (`RECHECK=1` evaluates them again; the summary leaves
-  them out as evaluated on other data). Without the option, the script works as before.
+  them out as evaluated on other data). Without the option, the script evaluates as before (but its sha1 in
+  `evaluation_complete` changes: see the caveats below).
 - **Metatoken: removed (drop) only.** The lung files carry batch slots of the corpus training dataset 1020
   (spv_1020_batch0-8), whose embeddings were trained on unrelated sections: keep mode is refused on held-out data
   (unless the data have their own special token columns and `--allow_keep_metatoken` is given). Removing the metatoken
@@ -692,4 +698,11 @@ Leiden resolution grid, batch integration between the 9 sections, collapse stati
   mini-corpus arms (marked in the figures); the per-run best resolution of the summary is chosen with the labels
   (optimistic; the resolution mean is the main statistic). Editing `evaluate_ablation_run.py` changes its sha1 in
   `evaluation_complete`, so evaluations of the dataset campaigns made with the previous version count as stale when
-  they are checked again from this code.
+  they are checked again from this code. In particular, merging `review/corpus-eval` into the branch that the mouse,
+  OVCA and lung dataset campaigns are submitted from changes their `eval_code_sha1` (it edits `evaluate_ablation_run.py`
+  and the part of `ablation_utils.py` it uses) and makes their finished evaluations stale, although their metrics would
+  not change: re-evaluate them deliberately, with `SEPARATE_EVALUATION=1` or with explicit `INDICES` and
+  `submit_evaluation_array.sh` (1 GPU per run), not by a routine resubmit (`submit_ablation_array.sh` with
+  `SEPARATE_EVALUATION=0` would re-evaluate every evaluated row on a 4-GPU training element). The summary needs the
+  label files present: it hashes them and compares them with what each evaluation recorded, and fails closed (without
+  label files it stops; with some missing it leaves every run out as evaluated on other data).

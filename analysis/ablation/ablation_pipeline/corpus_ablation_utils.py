@@ -14,11 +14,13 @@ import copy
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 
 import yaml
 
-from ablation_utils import NORM_METHOD_KEYS, NUM_SHARDS, PROVENANCE_FILE_NAME, get_tokenized_dataset_path, load_plan
+from ablation_utils import (NORM_METHOD_KEYS, NUM_SHARDS, PROVENANCE_FILE_NAME, file_md5s_by_name,
+                            get_tokenized_dataset_path, load_plan)
 
 # Tokenizations of the plan that the tokenized corpus (16 neighbours x 512 ranked genes per row) holds, as the number of
 # genes per cell the model reads (seq_len_cell); every one reads the cell and its N_SEGMENTS - 1 nearest neighbours.
@@ -65,15 +67,21 @@ TOKENIZER_RECORD_FILE_NAME = "terra_tokenizer_params.json"
 # unchanged after it), of the tokenizer config, token dictionary and factor file, and the TERRA code version. A dataset
 # folder without it is incomplete
 CORPUS_EVAL_PROVENANCE_FILE_NAME = "corpus_eval_provenance.json"
-# Written into the held-out data in the corpus layout by check_corpus_eval_dataset.py once every check passed (removed
-# when a check starts), with the md5 of the TERRA record and of the input record it checked, the md5 of the label files
-# and their size and modification time (`label_files_identity`): corpus rows are evaluated only on checked data whose
-# label files are unchanged since (`eval_dataset_problem`)
+# Written into the held-out data in the corpus layout by check_corpus_eval_dataset.py once every check passed (replaced
+# when a later check passes, removed when one fails), with the md5 of the TERRA record and of the input record it
+# checked, the md5 of the label files and their size and modification time (`label_files_identity`): corpus rows are
+# evaluated only on checked data whose label files are unchanged since (`eval_dataset_problem`)
 CORPUS_EVAL_CHECK_FILE_NAME = "corpus_eval_check.json"
 # The file whose md5 evaluation_complete records as eval_data_provenance_md5 for --eval_dataset_path data, the first of
 # these that exists (as evaluate_ablation_run.EVAL_DATA_PROVENANCE_FILE_NAMES): the input record of the corpus-layout
 # data, ablation_provenance.json of tokenize_dataset.py (mini-corpus rows; both record the silver files), TERRA's record
 EVAL_DATA_PROVENANCE_FILE_NAMES = (CORPUS_EVAL_PROVENANCE_FILE_NAME, PROVENANCE_FILE_NAME, TOKENIZER_RECORD_FILE_NAME)
+# md5 of the label files within this process (`label_file_md5s`, keyed by absolute path, size and modification time):
+# the submit script asks `eval_dataset_problem` about every row, but hashes the label files once
+LABEL_FILE_MD5_CACHE = {}
+# Datasets for which `eval_dataset_problem` printed its note on label files that changed only in size or modification
+# time (once per process)
+NOTED_DATASET_PATHS = set()
 
 
 def data_source(tokenization_name: str) -> str:
@@ -235,14 +243,41 @@ def label_files_identity(label_file_paths: list) -> dict:
     {absolute path (symbolic links not resolved): [size in bytes, modification time in whole seconds]} of the label
     files: a cheap fingerprint, recorded in CORPUS_EVAL_CHECK_FILE_NAME and compared for every row by
     `eval_dataset_problem` (lists, so that it compares equal after a JSON round trip; whole seconds, so that it does not
-    depend on the timestamp resolution of the client). The contents are compared by md5 where it matters: the dataset
-    check (CORPUS_EVAL_PROVENANCE_FILE_NAME) and the guard of evaluate_ablation_run.py.
+    depend on the timestamp resolution of the client). It is a fast path: where it differs, `eval_dataset_problem`
+    compares the md5s recorded with it. The contents are also compared by md5 in the dataset check
+    (CORPUS_EVAL_PROVENANCE_FILE_NAME) and in the guard of evaluate_ablation_run.py.
     """
     identity = {}
     for file_path in sorted(map(str, label_file_paths)):
         status = os.stat(file_path)
         identity[os.path.abspath(file_path)] = [status.st_size, status.st_mtime_ns // 1_000_000_000]
     return identity
+
+
+def label_file_md5s(label_file_paths: list) -> dict:
+    """`file_md5s_by_name` of the label files with LABEL_FILE_MD5_CACHE: each file is hashed once per process (again
+    only if its size or modification time changes), however many rows `eval_dataset_problem` is asked about."""
+    return file_md5s_by_name(label_file_paths, LABEL_FILE_MD5_CACHE)
+
+
+def identity_differences(recorded: dict, current: dict) -> list:
+    """How a recorded `label_files_identity` differs from the current one: each path whose [size, modification time]
+    differs, then the paths only recorded and the paths only current."""
+    differences = [f"{path}: recorded {recorded[path]}, now {current[path]}"
+                   for path in sorted(set(recorded) & set(current)) if recorded[path] != current[path]]
+    only_recorded, only_current = sorted(set(recorded) - set(current)), sorted(set(current) - set(recorded))
+    if only_recorded:
+        differences.append(f"only recorded: {', '.join(only_recorded)}")
+    if only_current:
+        differences.append(f"only current: {', '.join(only_current)}")
+    return differences
+
+
+def md5_differences(recorded: dict, current: dict) -> str:
+    """The file names whose md5 differs between two `file_md5s_by_name` results, and those only in one of them."""
+    changed = sorted(name for name in set(recorded) & set(current) if recorded[name] != current[name])
+    return (f"changed since {changed or 'none'}, only in the dataset {sorted(set(recorded) - set(current)) or 'none'}, "
+            f"only in the label files {sorted(set(current) - set(recorded)) or 'none'}")
 
 
 def eval_data_provenance_file_path(dataset_path: Path | str) -> Path | None:
@@ -260,17 +295,42 @@ def eval_dataset_problem(dataset_path: Path | str,
                          label_file_paths: list | None = None) -> str | None:
     """
     Why the evaluation data of a row of `source` are not ready (None if they are): a tokenized dataset is complete once
-    it has TERRA's record (written last; tokenize_dataset.py also renames the folder only when it is complete); the
-    held-out data in the corpus layout (corpus rows) are complete once they also have CORPUS_EVAL_PROVENANCE_FILE_NAME,
-    and must have passed check_corpus_eval_dataset.py since they were tokenized (CORPUS_EVAL_CHECK_FILE_NAME with the
-    md5 of the current TERRA record and input record) and, with `label_file_paths` (LABEL_FILE_PATHS of the jobs), for
-    exactly these label files, unchanged since the check (`label_files_identity`).
+    it has TERRA's record (written last; tokenize_dataset.py also renames the folder only when it is complete).
+    - Corpus rows: the held-out data in the corpus layout are complete once they also have
+      CORPUS_EVAL_PROVENANCE_FILE_NAME, and must have passed check_corpus_eval_dataset.py since they were tokenized
+      (CORPUS_EVAL_CHECK_FILE_NAME with the md5 of the current TERRA record and input record) and, with
+      `label_file_paths` (LABEL_FILE_PATHS of the jobs), for exactly these label files, unchanged since the check: the
+      same size and modification time (`label_files_identity`), or else, for the same files, the md5s the check recorded
+      (`label_file_md5s`; a copy, `touch` or byte-identical rewrite does not hold the rows back; a note on stderr says
+      so once per process).
+    - Mini-corpus rows, with `label_file_paths`: the silver files that the dataset's ablation_provenance.json records
+      (tokenize_dataset.py) must be the label files as they are now (names and md5s), the check (iii) of
+      evaluate_ablation_run.py, so that a dataset made from older silver files waits instead of failing in its job.
+    The label files are hashed only if needed, once per process (LABEL_FILE_MD5_CACHE).
     """
     dataset_path = Path(dataset_path)
     record_file_path = dataset_path / TOKENIZER_RECORD_FILE_NAME
     if not record_file_path.is_file():
         return f"no {TOKENIZER_RECORD_FILE_NAME} (not tokenized yet, or incomplete)"
     if source != "corpus":
+        if label_file_paths is None:
+            return None
+        try:
+            recorded_md5s = json.loads((dataset_path / PROVENANCE_FILE_NAME).read_text()).get("silver_file_md5s")
+        except (OSError, ValueError, AttributeError):
+            recorded_md5s = None
+        if not isinstance(recorded_md5s, dict):
+            return (f"no silver_file_md5s in {PROVENANCE_FILE_NAME} (tokenize_dataset.py records the silver files it "
+                    f"read): not made by FARM_corpus_eval.md section 7; remove it with the removal line of section 7 "
+                    f"and rerun section 7")
+        try:
+            md5s = label_file_md5s(label_file_paths)
+        except (OSError, ValueError) as error:
+            return f"the label files cannot be hashed ({error})"
+        if md5s != recorded_md5s:
+            return (f"tokenized from other silver files than LABEL_FILE_PATHS ({PROVENANCE_FILE_NAME}: "
+                    f"{md5_differences(recorded_md5s, md5s)}), e.g. before prepare_lung_data.py was rerun: remove it "
+                    f"with the removal line of FARM_corpus_eval.md section 7 and rerun section 7")
         return None
     provenance_file_path = dataset_path / CORPUS_EVAL_PROVENANCE_FILE_NAME
     if not provenance_file_path.is_file():
@@ -295,11 +355,35 @@ def eval_dataset_problem(dataset_path: Path | str,
             identity = label_files_identity(label_file_paths)
         except OSError as error:
             return f"a label file cannot be read ({error})"
-        if check.get("label_files") != identity:
-            return (f"{CORPUS_EVAL_CHECK_FILE_NAME} was written for other label files than LABEL_FILE_PATHS (files "
-                    f"added, removed or rewritten since the check, e.g. by prepare_lung_data.py): rerun "
-                    f"tokenize_corpus_eval_data.lsf (FARM_corpus_eval.md, section 1); if its check finds that the "
-                    f"dataset was tokenized from other silver files, remove the dataset and tokenize again")
+        recorded = check.get("label_files") if isinstance(check.get("label_files"), dict) else {}
+        if recorded != identity:
+            # The size and modification time are a fast path: where they differ (e.g. the files were copied, touched or
+            # written again with the same contents by prepare_lung_data.py), the md5s recorded with them decide, for the
+            # same files
+            differences = identity_differences(recorded, identity)
+            recorded_md5s = check.get("silver_file_md5s")
+            if set(recorded) == set(identity) and isinstance(recorded_md5s, dict):
+                try:
+                    md5s = label_file_md5s(label_file_paths)
+                except (OSError, ValueError) as error:
+                    return f"the label files cannot be hashed ({error})"
+                if md5s == recorded_md5s:
+                    if str(dataset_path) not in NOTED_DATASET_PATHS:
+                        NOTED_DATASET_PATHS.add(str(dataset_path))
+                        print(f"Note: the label files differ in size or modification time from what "
+                              f"{CORPUS_EVAL_CHECK_FILE_NAME} of {dataset_path} records ({'; '.join(differences)}), "
+                              f"but not in their contents (md5): the data are ready.", file=sys.stderr, flush=True)
+                    return None
+                changed = sorted(name for name in set(md5s) | set(recorded_md5s)
+                                 if md5s.get(name) != recorded_md5s.get(name))
+                differences.append(f"contents (md5) changed: {', '.join(changed)}")
+            elif set(recorded) == set(identity):
+                differences.append("no md5s recorded to compare the contents with")
+            return (f"{CORPUS_EVAL_CHECK_FILE_NAME} was written for other label files than LABEL_FILE_PATHS "
+                    f"({'; '.join(differences)}; files added, removed or rewritten since the check, e.g. by "
+                    f"prepare_lung_data.py): rerun tokenize_corpus_eval_data.lsf (FARM_corpus_eval.md, section 1); if "
+                    f"its check finds that the dataset was tokenized from other silver files, remove the dataset and "
+                    f"tokenize again")
     return None
 
 

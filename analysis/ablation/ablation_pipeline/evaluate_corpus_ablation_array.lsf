@@ -92,8 +92,9 @@ python3 -c "import terra; assert terra.__file__.startswith('${CODE_PATH}/'), ter
 export NUMBA_CPU_NAME=generic
 
 # The evaluation data of this row (the one rule of corpus_ablation_utils.eval_dataset_path), which must be ready
-# (eval_dataset_problem: tokenized, and for corpus rows checked by check_corpus_eval_dataset.py since, for the label
-# files of LABEL_FILE_PATHS unchanged since); the job stops here otherwise
+# (eval_dataset_problem: tokenized; for corpus rows checked by check_corpus_eval_dataset.py since, for the label files
+# of LABEL_FILE_PATHS unchanged since; for mini-corpus rows made from these label files as they are now); the job
+# stops here otherwise
 EVAL_DATASET_PATH=$(python3 - "${MANIFEST_FILE_PATH}" "${INDEX}" "${PLAN_FILE_PATH}" "${DATA_DIRECTORY_PATH}" \
     "${EVAL_NAME}" "${EVAL_CORPUS_DATASET_PATH}" "${LABEL_FILE_PATHS}" <<'PY'
 import csv
