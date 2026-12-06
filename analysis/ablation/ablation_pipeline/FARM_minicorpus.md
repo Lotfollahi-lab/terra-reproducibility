@@ -32,7 +32,7 @@ xhs1022 evaluation set (step 8):
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/minicorpus && bsub -G team361 -q normal -n 2 -M 16G -R "select[mem>16G] rusage[mem=16G]" -W 1:00 -o ../../../logs/ablation/minicorpus/test_%J.out -e ../../../logs/ablation/minicorpus/test_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_minicorpus.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_corpus_ablation.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml && /nfs/team361/sb75/.venvs/terra/bin/python test_xhs1022_eval_silver.py"
 ```
 **Expected:** the `.out` ends with `All 45 checks passed.` (test_minicorpus.py), `All 49 checks passed.`
-(test_corpus_ablation.py) and `All 33 checks passed.` (test_xhs1022_eval_silver.py).
+(test_corpus_ablation.py) and `All 35 checks passed.` (test_xhs1022_eval_silver.py).
 
 ## 2. Dry run of the build (optional, farm22, about 10-20 min, writes nothing)
 
@@ -191,23 +191,36 @@ elements by rerunning the submit line; their old logs stay in the folder.
 `submit_xhs1022_ablation_eval.py` of the `review/xhs1022-eval` export (`analysis/inference`) submits one GPU job per
 trained, unscored row that is not queued (job name `xhs1022_<run id>`), corpus and mini-corpus rows alike. A
 mini-corpus row waits until its xhs1022 dataset of step 8 is complete and was tokenized as its training data (its
-docstring has the details). Export the branch (tiger head node, seconds):
+docstring has the details). Export the branch with `utils` (tiger head node, seconds): the jobs'
+`test_model_checkpoint.py` imports `analysis_utils` from `../../utils`, which the dry run below does not import:
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && E=/nfs/team361/sb75/review_exports/xhs1022_eval && mkdir -p $E && git archive origin/review/xhs1022-eval analysis/inference | tar -x -C $E && git rev-parse origin/review/xhs1022-eval > $E/REPRO_COMMIT && echo "exported $(cat $E/REPRO_COMMIT)"
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && E=/nfs/team361/sb75/review_exports/xhs1022_eval && mkdir -p $E && git archive origin/review/xhs1022-eval analysis/inference utils | tar -x -C $E && git rev-parse origin/review/xhs1022-eval > $E/REPRO_COMMIT && echo "exported $(cat $E/REPRO_COMMIT)"
 ```
+Check that the jobs' imports resolve in the export, with their venv and TERRA (tiger head node, about a minute; it
+loads the modules, torch among them, and submits nothing):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/xhs1022_eval/analysis/inference && PYTHONPATH=/nfs/team361/sb75/retok_checks/review_panel_subsampling/terra_f025864e/src /nfs/team361/sb75/.venvs/terra/bin/python test_model_checkpoint.py --help > /dev/null && echo "test_model_checkpoint.py imports: OK"
+```
+**Expected:** `test_model_checkpoint.py imports: OK` (warnings before it do not matter). Otherwise the error names the
+module that does not resolve: do not submit; report it.
+
 Dry run of rows 68-139 (tiger head node; prints the state of every row, submits nothing):
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/xhs1022_eval/analysis/inference && /nfs/team361/sb75/.venvs/terra/bin/python submit_xhs1022_ablation_eval.py --artifact_folder_path /nfs/team361/sb75/terra-reproducibility/artifacts/corpus0p1_ablation --terra_src /nfs/team361/sb75/retok_checks/review_panel_subsampling/terra_f025864e/src --select 68-139 --dry_run
 ```
-**Expected:** one line per row, then the counts. A row shows one of these states:
+**Expected:** one line per row, then the counts. A row shows one of these states (the script's docstring explains
+each):
 - `not trained`, `evaluated` or `queued or running`;
 - `waiting for evaluation data: ...`, while its dataset or the folder's record is missing. If it says the dataset
   differs from the run's training data, report it;
-- `to submit: <its xhs1022 dataset>`.
+- `to submit: <its xhs1022 dataset>`; a row with older scores shows `stale scores: to submit` (scores of another
+  checkpoint or dataset) or `evaluated without k-grid (legacy file name): to submit` instead;
+- `failed (job N, log <path>)`: the script submitted the row and its job ended without scores. Read that log and
+  report the error; once its cause is fixed, add `--resubmit_failed` to submit the row again.
 
 Then run the same line without `--dry_run`. Add `--max_submit 16` to cap the GPU jobs. Rerun it as more rows finish;
-scored and queued rows are skipped. Without `--select` it also submits the trained, unscored corpus rows. It skips
-those queued by the earlier one-liner loop, which uses the same job names.
+evaluated, queued and failed rows are skipped. Without `--select` it also submits the trained, unscored corpus rows. It
+skips those queued by the earlier one-liner loop, which uses the same job names.
 
 Collect the scores (tiger head node):
 ```bash

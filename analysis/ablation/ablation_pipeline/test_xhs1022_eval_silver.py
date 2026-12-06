@@ -4,7 +4,8 @@ files in three dataset folders (wanted, training and unlabelled batches; section
 with CSR and with CSC storage; a dense X; a kept cell without a gene of the token dictionary; a section in two silver
 files; a gene with counts in a few cells), the mini-corpus plan derived from ablation_plan.yaml, a factor file with
 every column it reads, the token dictionary, the mini-corpus build record and test set records of a scored corpus row.
-Needs numpy, scipy, pandas, anndata, h5py and pyyaml.
+Also checks the commands of FARM_minicorpus.md: one line each, and the exports hold what is run from them.
+Needs numpy, scipy, pandas, anndata, h5py, pyyaml and bash.
 
 Usage: python test_xhs1022_eval_silver.py [--scratch DIR]   (a new temporary folder is made inside DIR)
 """
@@ -45,6 +46,13 @@ EVAL_NAME = 'xhs1022_heldout36'
 # the filter drops, stores one more)
 STORED_ZEROS = {2: ((3, FILLED_COLUMN), (4, FILLED_COLUMN), (7, FILLED_COLUMN)),
                 3: ((2, FILLED_COLUMN), (5, FILLED_COLUMN))}
+# Commands of FARM_minicorpus.md: every one starts with RUNBOOK_PREFIX, and an export is 'E=<folder> && mkdir -p $E
+# && git archive <ref> <paths> | tar -x -C $E'. The scoring scripts run from the export of SCORING_REF.
+RUNBOOK_PREFIX = 'cd /nfs/team361/sb75/terra-reproducibility && git fetch origin'
+RUNBOOK_EXPORT = re.compile(r'E=(\S+) && mkdir -p \$E && git archive (\S+) ([^|]+?) \| tar -x -C \$E ')
+SCORING_REF = 'origin/review/xhs1022-eval'
+SCORING_SCRIPTS = re.compile(r'\b(submit_xhs1022_ablation_eval|summarize_xhs1022_ablation|test_model_checkpoint)\.py\b')
+IMPORT_CHECK = 'test_model_checkpoint.py --help'
 
 
 def check(condition, message):
@@ -394,6 +402,112 @@ def test_env(root: Path, paths: dict):
     check(True, 'Python 3.10 syntax of prepare_xhs1022_eval_silver.py and this test')
 
 
+def runbook_blocks(text: str) -> list:
+    """The lines of every ```bash block of a runbook."""
+    blocks, block = [], None
+    for line in text.splitlines():
+        if block is None:
+            if line.strip() == '```bash':
+                block = []
+        elif line.strip() == '```':
+            blocks.append(block)
+            block = None
+        else:
+            block.append(line)
+    return blocks
+
+
+def runbook_exports(lines: list) -> dict:
+    """Export folder -> (ref, archived paths) of the export commands among `lines`."""
+    return {match.group(1): (match.group(2), match.group(3).split())
+            for line in lines for match in RUNBOOK_EXPORT.finditer(line)}
+
+
+def runbook_problems(text: str) -> list:
+    """
+    What in the commands of a runbook's text breaks these rules: a command is one line with single spaces (a paste
+    into the user's terminal collapses runs of spaces), starts with RUNBOOK_PREFIX and passes bash -n; a folder a
+    command cds into inside an export folder was archived there; an export of analysis/inference also holds utils
+    (test_model_checkpoint.py and other scripts there import analysis_utils from ../../utils); the scoring scripts
+    run from the analysis/inference of the one export of SCORING_REF, and a command checks the jobs' imports there
+    before the first command that submits them.
+    """
+    problems, lines = [], []
+    for block in runbook_blocks(text):
+        if len(block) != 1:
+            problems.append(f'a command of {len(block)} lines: {block[0][:80] if block else ""}')
+            continue
+        line = block[0]
+        lines.append(line)
+        if not line.startswith(RUNBOOK_PREFIX + ' && '):
+            problems.append(f'does not start with "{RUNBOOK_PREFIX} && ": {line[:80]}')
+        if '  ' in line or '\t' in line:
+            problems.append(f'runs of spaces or tabs: {line[:80]}')
+        if subprocess.run(['bash', '-n', '-c', line], capture_output=True).returncode != 0:
+            problems.append(f'bash -n fails: {line[:80]}')
+    exports = runbook_exports(lines)
+    for line in lines:
+        for export, (ref, paths) in exports.items():
+            for sub in re.findall(rf'\bcd {re.escape(export)}/(\S+)', line):
+                if not any(sub == path or sub.startswith(path + '/') for path in paths):
+                    problems.append(f'cd into {export}/{sub}, which the export of {ref} does not hold')
+    for ref, paths in exports.values():
+        if 'analysis/inference' in paths and 'utils' not in paths:
+            problems.append(f'the export of {ref} holds analysis/inference without utils (test_model_checkpoint.py '
+                            'imports analysis_utils from ../../utils)')
+    scoring_exports = [export for export, (ref, _) in exports.items() if ref == SCORING_REF]
+    if len(scoring_exports) != 1:
+        return problems + [f'{len(scoring_exports)} exports of {SCORING_REF}']
+    folder = f'{scoring_exports[0]}/analysis/inference'
+    scoring = [index for index, line in enumerate(lines) if SCORING_SCRIPTS.search(line)]
+    problems += [f'not run from {folder}: {lines[index][:80]}' for index in scoring
+                 if f'&& cd {folder} && ' not in lines[index]]
+    checks = [index for index in scoring if IMPORT_CHECK in lines[index]]
+    submits = [index for index in scoring if 'submit_xhs1022_ablation_eval.py' in lines[index]]
+    if not checks:
+        problems.append(f"no command checks the jobs' imports ({IMPORT_CHECK}) in {folder}")
+    elif not submits or checks[0] > submits[0]:
+        problems.append("the jobs' imports are checked only after the first command that submits them")
+    return problems
+
+
+def test_runbook():
+    text = (HERE / 'FARM_minicorpus.md').read_text()
+    lines = [block[0] for block in runbook_blocks(text) if len(block) == 1]
+    exports = runbook_exports(lines)
+    problems = runbook_problems(text)
+    check(not problems and len(lines) >= 20
+          and sorted(ref for ref, _ in exports.values()) == ['origin/review/minicorpus', SCORING_REF],
+          f'FARM_minicorpus.md: its {len(lines)} commands are one line each with single spaces, start with '
+          f'"{RUNBOOK_PREFIX}" and pass bash -n; they cd only into exported folders; the {SCORING_REF} export holds '
+          "analysis/inference and utils, and the jobs' imports are checked before they are submitted"
+          + (f' (problems: {problems[:3]}; exports: {exports})' if problems or len(exports) != 2 else ''))
+    # The same checks find each fault in a copy of the runbook that has it
+    import_line = next(line for line in lines if IMPORT_CHECK in line)
+    dry_run_line = next(line for line in lines if 'submit_xhs1022_ablation_eval.py' in line)
+    swapped = text.replace(import_line, '@IMPORT@').replace(dry_run_line, import_line).replace('@IMPORT@', dry_run_line)
+    faults = {
+        'the scoring export of analysis/inference without utils':
+            (text.replace(f'git archive {SCORING_REF} analysis/inference utils |',
+                          f'git archive {SCORING_REF} analysis/inference |'), 'without utils'),
+        'no import check': (text.replace(f'```bash\n{import_line}\n```\n', ''), "no command checks the jobs' imports"),
+        'the import check after the dry run': (swapped, 'checked only after'),
+        'a cd into a folder the export does not hold':
+            (text.replace('/xhs1022_eval/analysis/inference && /nfs', '/xhs1022_eval/analysis/checks && /nfs', 1),
+             'does not hold'),
+        'a run of two spaces': (text.replace(' && git fetch origin && E=', ' && git fetch origin &&  E=', 1),
+                                'runs of spaces'),
+        'a command over two lines': (text.replace(' > /dev/null && echo', '\n> /dev/null && echo', 1),
+                                     'a command of 2 lines'),
+        'a command without the cd/fetch prefix': (text.replace(f'{RUNBOOK_PREFIX} && E=', 'E=', 1),
+                                                  'does not start with'),
+    }
+    missed = [name for name, (mutated, expected) in faults.items()
+              if mutated == text or not any(expected in problem for problem in runbook_problems(mutated))]
+    check(not missed, f"the runbook checks find each of: {'; '.join(faults)}"
+          + (f' (missed: {missed})' if missed else ''))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--scratch', default=None)
@@ -403,6 +517,7 @@ def main():
     root = Path(tempfile.mkdtemp(prefix='test_xhs1022_eval_silver_', dir=cli.scratch)).resolve()
     paths = test_prepare(root)
     test_env(root, paths)
+    test_runbook()
     print(f'\nAll {N_PASS} checks passed.')
 
 
