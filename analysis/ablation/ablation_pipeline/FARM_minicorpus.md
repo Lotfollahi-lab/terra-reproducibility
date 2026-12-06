@@ -4,7 +4,8 @@ The 72 runs whose tokenizations the corpus does not hold (21 normalization arms 
 22 tokenizations) train on a mini-corpus: per training section, the index cells of the 0.1 % subset and their 10
 nearest neighbours. Steps: build it (one farm22 job), tokenize it (`submit_tokenization.sh`, 22 jobs), write the
 index-cell splits and check the shifted_log rows against the corpus (one job), then submit rows 68-139 on tiger.
-Design, checks and approximations: README.md (Mini-corpus) and the docstring of `build_minicorpus.py`.
+Sections 8 and 9 score them on the ablation evaluation set xhs1022. Design, checks and approximations: README.md
+(Mini-corpus) and the docstrings of `build_minicorpus.py` and `prepare_xhs1022_eval_silver.py`.
 
 - **Branch:** terra-reproducibility `review/minicorpus` (on `review/corpus-ablation` 715ff04d). Jobs run from its
   export `E=/nfs/team361/sb75/review_exports/minicorpus`; the shared checkout is only fetched, never pulled.
@@ -25,12 +26,13 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && E=/nfs/team361
 
 ## 1. Tests (optional, farm22, about 5 min)
 
-The end-to-end test on synthetic data with the pinned TERRA and the farm venv (Python 3.10):
+The end-to-end test on synthetic data with the pinned TERRA and the farm venv (Python 3.10), and the tests of the
+xhs1022 evaluation set (step 8):
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/minicorpus && bsub -G team361 -q normal -n 2 -M 16G -R "select[mem>16G] rusage[mem=16G]" -W 1:00 -o ../../../logs/ablation/minicorpus/test_%J.out -e ../../../logs/ablation/minicorpus/test_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_minicorpus.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_corpus_ablation.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml"
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/minicorpus && bsub -G team361 -q normal -n 2 -M 16G -R "select[mem>16G] rusage[mem=16G]" -W 1:00 -o ../../../logs/ablation/minicorpus/test_%J.out -e ../../../logs/ablation/minicorpus/test_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_minicorpus.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_corpus_ablation.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml && /nfs/team361/sb75/.venvs/terra/bin/python test_xhs1022_eval_silver.py"
 ```
-**Expected:** the `.out` ends with `All 38 checks passed.` (test_minicorpus.py) and `All 32 checks passed.`
-(test_corpus_ablation.py).
+**Expected:** the `.out` ends with `All 45 checks passed.` (test_minicorpus.py), `All 49 checks passed.`
+(test_corpus_ablation.py) and `All 33 checks passed.` (test_xhs1022_eval_silver.py).
 
 ## 2. Dry run of the build (optional, farm22, about 10-20 min, writes nothing)
 
@@ -120,3 +122,97 @@ not disturbed:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && source datasets/corpus_sub0p1pct.env && cp "${ARTIFACT_FOLDER_PATH}/manifest.tsv" "${ARTIFACT_FOLDER_PATH}/manifest_before_fill.tsv" && bash generate_corpus_ablation_runs.sh datasets/corpus_sub0p1pct.env --minicorpus_norm_factor_file_path "${DATA_DIRECTORY_PATH}/tokenizer/${MINICORPUS_NAME}_norm_factors.csv" && diff <(head -n 68 "${ARTIFACT_FOLDER_PATH}/manifest_before_fill.tsv" | cut -f1-2) <(head -n 68 "${ARTIFACT_FOLDER_PATH}/manifest.tsv" | cut -f1-2) && echo "corpus rows unchanged"
 ```
+
+## 8. xhs1022 evaluation set for rows 68-139 (farm22, after step 3)
+
+Rows 68-139 are scored on the ablation evaluation set like the corpus rows (xhs1022-55b_1p, its 36 held-out sections
+with niche labels; terra-reproducibility `review/xhs1022-eval`). The corpus rows read those sections from the corpus;
+these rows read them tokenized with their own tokenization, with the plan, factor copy, gcrd constants, token
+dictionary and pinned code of the mini-corpus (`datasets/xhs1022_eval_minicorpus.env`). The settings are those of the
+training data, but Seurat v3 and Pearson residuals compute their statistics per file: in training from the mini-corpus
+files (about 1 % of a section), here from the full sections. Read these 6 tokenizations (18 runs) with that in mind.
+Needs step 3 (the plan, the factor copy with its `.done` and the build record). Disk: about 6 GB per tokenization
+(565,132 cells), about 130 GB in all (estimate).
+
+First the silver folder `<DATA>/silver/xhs1022_heldout36` (farm22, one small job, minutes). It holds one file per
+section: a link to the section's silver file, or a cleaned copy if the kept cells store explicit zeros in X. A copy
+holds the kept cells, with X in canonical CSR without stored zeros, as in the mini-corpus files. The tokenizer runs
+with TERRA's defaults, as for the training data, and would tokenize stored zeros as genes. `REF` is the test set of a
+scored corpus row: each section's kept cells must be as many as that row was scored on. The job stops before writing
+anything if:
+- the cell counts differ from `REF`;
+- a kept cell has no niche label;
+- a kept cell has no detected gene of the token dictionary (the corpus kept such cells only as padding);
+- a probed gene has no finite, positive factor in a column the tokenizations read;
+- the factor file is not the copy named in the mini-corpus build record.
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/minicorpus && source datasets/xhs1022_eval_minicorpus.env && REF=$(ls /nfs/team361/sb75/terra-reproducibility/artifacts/corpus0p1_ablation/runs/*/ep299_xhs1022-55b_1p_test_set.json | head -n 1) && test -n "$REF" && echo "reference: $REF" && bsub -G team361 -q normal -n 1 -M 16G -R "select[mem>16G] rusage[mem=16G]" -W 1:00 -o ../../../logs/ablation/minicorpus/xhs1022_eval_silver_%J.out -e ../../../logs/ablation/minicorpus/xhs1022_eval_silver_%J.err "PYTHONPATH=${CODE_PATH}/src ${ENV_PATH}/bin/python prepare_xhs1022_eval_silver.py --data_directory_path ${DATA_DIRECTORY_PATH} --plan_file_path ${PLAN_FILE_PATH} --norm_factor_file_path ${NORM_FACTOR_FILE_PATH} --token_dictionary_file_path ${TOKEN_DICTIONARY_FILE_PATH} --minicorpus_name ${MINICORPUS_NAME} --reference_test_set_file_path ${REF}"
+```
+If `ls` finds no scored corpus row yet (nothing is submitted), use this line without the reference. Then compare the
+total with `n_cells` in a scored row's test set later:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/minicorpus && source datasets/xhs1022_eval_minicorpus.env && bsub -G team361 -q normal -n 1 -M 16G -R "select[mem>16G] rusage[mem=16G]" -W 1:00 -o ../../../logs/ablation/minicorpus/xhs1022_eval_silver_%J.out -e ../../../logs/ablation/minicorpus/xhs1022_eval_silver_%J.err "PYTHONPATH=${CODE_PATH}/src ${ENV_PATH}/bin/python prepare_xhs1022_eval_silver.py --data_directory_path ${DATA_DIRECTORY_PATH} --plan_file_path ${PLAN_FILE_PATH} --norm_factor_file_path ${NORM_FACTOR_FILE_PATH} --token_dictionary_file_path ${TOKEN_DICTIONARY_FILE_PATH} --minicorpus_name ${MINICORPUS_NAME}"
+```
+Read the log (farm22):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && L=$(ls -t /nfs/team361/sb75/review_exports/minicorpus/logs/ablation/minicorpus/xhs1022_eval_silver_*.out | head -n 1) && echo "$L" && grep -a -E "sections of dataset|Reference test set|Norm factors|Factor copy|-> copy|cleaned copy|WARNING|Wrote|is complete|Error|ERROR|Successfully completed|Exited with|Max Memory|Run time" "$L" "${L%.out}.err" | cut -c1-400
+```
+**Expected:**
+- `36 sections of dataset 1022 found in silver/xhs1022-*55b_1p.`;
+- `Reference test set .../ep299_xhs1022-55b_1p_test_set.json: the 36 sections' 565,132 cells agree.`;
+- `Norm factors: ... probed genes, columns [...]: all finite and positive.`;
+- `Factor copy: the one of the mini-corpus build record .../silver/hst_corpus_110m_train_sub0p1pct_knn10/minicorpus_provenance.json; probed genes with filled factors or never detected in the training cells: 0.`;
+- `Wrote 36 section files (36 links, 0 cleaned copies) and xhs1022_eval_silver.json to .../silver/xhs1022_heldout36: 565,132 cells, ...`.
+  A section whose kept cells store zeros shows `[k/36] 1022_batch<b>: ... n stored zeros, ... -> copy` and
+  `1022_batch<b>: wrote a cleaned copy (n stored zeros removed).`; the `Wrote` line counts it among the cleaned
+  copies.
+
+A `WARNING` about counts in genes with filled factors can only follow a factor fill in step 3. It is recorded in
+`xhs1022_eval_silver.json` and does not stop the job; report it with the scores. Report any ERROR; do not work around
+it. A rerun after a crash needs ` --overwrite` added inside the quotes.
+
+Then the 22 tokenizations (farm22, as step 4; a rerun skips finished datasets):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && bash submit_tokenization.sh datasets/xhs1022_eval_minicorpus.env standard
+```
+**Expected:** `Tokenizations (standard): 1,2,...,22; gene sets: all_genes` and one array
+`corpus0p1xhs1022mini_tokenize_standard[1-22]%6`. Until the folder's `xhs1022_eval_silver.json` exists, it stops with
+`SILVER_FILE_PATHS is empty`. Logs: `/nfs/team361/sb75/terra-reproducibility/artifacts/corpus0p1_ablation/eval_xhs1022/tokenization/logs/`.
+It may run while step 4's array runs (each array runs 6 jobs at a time). After the array (farm22):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && D=/nfs/team361/sb75/terra-reproducibility/artifacts/corpus0p1_ablation/eval_xhs1022/tokenization/logs && echo "datasets: $(ls -d /lustre/scratch126/cellgen/lotfollahi/DATASETS/gold/*/xhs1022_heldout36/xhs1022_heldout36_*.dataset | grep -c -v _incomplete)" && echo "failed elements: $(grep -l 'Exited with' $D/tokenize_*.out | wc -l)" && echo "stored-zero warnings: $(cat $D/tokenize_*.out $D/tokenize_*.err | grep -c 'explicit zeros')"
+```
+**Expected:** `datasets: 22`, `failed elements: 0` and `stored-zero warnings: 0`. TERRA warns
+`adata.X stores N explicit zeros` for a file with stored zeros; the cleaned copies have none. Resubmit failed
+elements by rerunning the submit line; their old logs stay in the folder.
+
+## 9. Scoring on xhs1022 (tiger head node, after steps 6 and 8)
+
+`submit_xhs1022_ablation_eval.py` of the `review/xhs1022-eval` export (`analysis/inference`) submits one GPU job per
+trained, unscored row that is not queued (job name `xhs1022_<run id>`), corpus and mini-corpus rows alike. A
+mini-corpus row waits until its xhs1022 dataset of step 8 is complete and was tokenized as its training data (its
+docstring has the details). Export the branch (tiger head node, seconds):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && E=/nfs/team361/sb75/review_exports/xhs1022_eval && mkdir -p $E && git archive origin/review/xhs1022-eval analysis/inference | tar -x -C $E && git rev-parse origin/review/xhs1022-eval > $E/REPRO_COMMIT && echo "exported $(cat $E/REPRO_COMMIT)"
+```
+Dry run of rows 68-139 (tiger head node; prints the state of every row, submits nothing):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/xhs1022_eval/analysis/inference && /nfs/team361/sb75/.venvs/terra/bin/python submit_xhs1022_ablation_eval.py --artifact_folder_path /nfs/team361/sb75/terra-reproducibility/artifacts/corpus0p1_ablation --terra_src /nfs/team361/sb75/retok_checks/review_panel_subsampling/terra_f025864e/src --select 68-139 --dry_run
+```
+**Expected:** one line per row, then the counts. A row shows one of these states:
+- `not trained`, `evaluated` or `queued or running`;
+- `waiting for evaluation data: ...`, while its dataset or the folder's record is missing. If it says the dataset
+  differs from the run's training data, report it;
+- `to submit: <its xhs1022 dataset>`.
+
+Then run the same line without `--dry_run`. Add `--max_submit 16` to cap the GPU jobs. Rerun it as more rows finish;
+scored and queued rows are skipped. Without `--select` it also submits the trained, unscored corpus rows. It skips
+those queued by the earlier one-liner loop, which uses the same job names.
+
+Collect the scores (tiger head node):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/xhs1022_eval/analysis/inference && /nfs/team361/sb75/.venvs/terra/bin/python summarize_xhs1022_ablation.py --artifact_folder_path /nfs/team361/sb75/terra-reproducibility/artifacts/corpus0p1_ablation
+```
+**Expected:** the variant tables, and `runs.tsv`, `variants.tsv` and `status.tsv` in
+`/nfs/team361/sb75/terra-reproducibility/artifacts/corpus0p1_ablation/eval_xhs1022`. If it warns that runs were
+scored on different numbers of cells, report it.
