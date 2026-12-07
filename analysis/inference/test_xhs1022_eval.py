@@ -200,6 +200,9 @@ SUBMIT_SCRIPT = 'submit_xhs1022_ablation_eval.py'
 MINI = 'hst_corpus_110m_train_sub0p1pct_knn10'
 EVAL = 'xhs1022_heldout36'
 SECTIONS = [f'1022_batch{batch}' for batch in list(range(0, 20)) + list(range(22, 38))]
+# The note of summarize_xhs1022_ablation.py under the tables (followed by ': <flagged variants>')
+PER_FILE_NOTE = ("per-file statistics: training = mini-corpus file (no file_statistics in the training dataset's "
+                 'ablation_provenance.json), evaluation = full section; compare with care')
 
 
 def error_text(function) -> str:
@@ -349,8 +352,8 @@ def test_summarize(root: Path):
           'k-grid means, the grid, the matched k and per-k scores in runs.tsv (where recorded)')
     flagged = runs.groupby('index')['per_file_statistics'].first().to_dict()
     check(flagged == {1: False, 2: False, 4: False, 5: False, 9: False, 10: True, 12: False},
-          'per_file_statistics: mini-corpus runs normalized with Seurat v3 / Pearson residuals only (not a corpus '
-          'run with such a key)')
+          'per_file_statistics: mini-corpus runs normalized with Seurat v3 / Pearson residuals whose training dataset '
+          'has no file_statistics (row 10: no provenance file) only (not a corpus run with such a key)')
     state = dict(zip(status['index'], status['state']))
     check(state == {1: 'evaluated (no k-grid, legacy file name)', 2: 'evaluated', 3: 'trained, not evaluated',
                     4: 'evaluated', 5: 'evaluated', 6: 'not trained', 7: 'evaluated before training finished',
@@ -392,8 +395,8 @@ def test_summarize(root: Path):
           in result.stdout and 'row 13 mean_rep3' in result.stdout,
           'legacy scores and scores of an older checkpoint or other data are printed')
     tables, _, rest = result.stdout.partition('Rows per category:')
-    check('per-file statistics: training = mini-corpus file, evaluation = full section; compare with care: seurat'
-          in tables, 'a note under the tables names the variants normalized with per-file statistics')
+    check(f'{PER_FILE_NOTE}: seurat' in tables,
+          'a note under the tables names the variants normalized with per-file statistics')
     check('WARNING' not in result.stdout, 'no warning when every run was scored on the same cells and k')
     # A k-grid mean over fewer k than the others
     write_scores(folder[12], scores12, k_grid=grid12, checkpoint=current, matched=(3,))
@@ -422,6 +425,105 @@ def test_summarize(root: Path):
     result = run_summary(artifact, '--clustering', 'leiden')
     check(result.returncode == 0 and pd.read_csv(output / 'runs.tsv', sep='\t')['run_id'].tolist()
           == ['08_mask_rep1_abcdef03'], '--clustering leiden reads only the leiden scores')
+
+
+def test_summarize_file_statistics(root: Path):
+    """per_file_statistics of runs.tsv and the note under the tables: a mini-corpus run normalized with Seurat v3 or
+    Pearson residuals is flagged only while the ablation_provenance.json of its training dataset (params.yaml
+    data.tokenized_data_folder_path) has no file_statistics entry; corpus runs never."""
+    root = root / 'summarize_file_statistics'
+    artifact = root / 'artifacts' / 'campaign'
+    artifact.mkdir(parents=True)
+    rows = write_manifest(artifact, [
+        ('base', 'base', 'Base', 1, 'corpus'),                                                      # 1
+        ('05_mask', 'masking_ratio', '0.5', 1, 'corpus'),                                           # 2 Pearson key
+        ('seurat', 'normalization_full', 'Seurat v3', 1, 'minicorpus'),                             # 3 file statistics
+        ('seurat', 'normalization_full', 'Seurat v3', 2, 'minicorpus'),                             # 4 file statistics
+        ('pearson_residuals', 'normalization_full', 'Pearson Residuals', 1, 'minicorpus'),          # 5 no entry
+        ('no_norm_pearson_residuals_rank', 'normalization_unnormalized_counts', 'Pearson Residuals', 1,
+         'minicorpus'),                                                                             # 6 empty entry
+        ('seurat_no_norm_rank', 'normalization_unnormalized_ranks', 'Seurat v3', 1, 'minicorpus'),  # 7 no provenance
+        ('mean', 'normalization_full', 'Mean', 1, 'minicorpus')])                                   # 8 mean norm
+    folder = {int(row['index']): Path(row['run_folder_path']) for row in rows}
+    gold = root / 'DATASETS' / 'gold' / 'cell-graph-tokenizer'
+    corpus = gold / 'hst_corpus_110m' / 'hst_corpus_110m_x.dataset'
+    entry = {'folder': str(root / 'DATASETS' / 'statistics' / MINI), 'record_sha256': 'a' * 64}
+    provenance = {'code_version': 'terra 3a620d7', 'norm_factor_md5': 'nf'}
+
+    def trained(name):
+        return gold / MINI / f'{MINI}_{name}.dataset'
+
+    def write_provenance(dataset, content):
+        dataset.mkdir(parents=True, exist_ok=True)
+        path = dataset / 'ablation_provenance.json'
+        path.write_text(content if isinstance(content, str) else json.dumps(content))
+        return path
+
+    write_provenance(corpus, provenance)  # no file_statistics: never read for corpus runs
+    write_provenance(trained('seurat'), dict(provenance, file_statistics=entry))
+    pearson = write_provenance(trained('pearson_residuals'), provenance)
+    write_provenance(trained('no_norm_pearson_residuals_rank'), dict(provenance, file_statistics={}))
+    write_provenance(trained('mean'), provenance)
+    norms = {2: {'count_count_norm_method': 'analytic_pearson_residuals'},
+             3: {'rank_gene_norm_method': 'seurat_v3', 'count_gene_norm_method': 'seurat_v3'},
+             5: {'rank_count_norm_method': 'analytic_pearson_residuals',
+                 'count_count_norm_method': 'analytic_pearson_residuals'},
+             6: {'rank_count_norm_method': 'analytic_pearson_residuals'}, 7: {'count_gene_norm_method': 'seurat_v3'},
+             8: {'rank_gene_norm_method': 'mean'}}
+    norms[4] = norms[3]
+    three = {'all': (0.30, 0.10), 'psoriasis': (0.31, 0.11), 'eczema': (0.29, 0.09)}
+    for index, row in enumerate(rows, start=1):
+        if row['source'] == 'corpus':
+            write_params(folder[index], corpus, **norms.get(index, {}))
+            write_scores(folder[index], three)
+        else:
+            write_params(folder[index], trained(row['variant']), **norms[index])
+            write_scores(folder[index], three, data={'tokenized_data_folder_path':
+                                                     str(gold / EVAL / f"{EVAL}_{row['variant']}.dataset")})
+
+    def summary(*extra):
+        """The flag of every run, the note line under the tables ('' without one), the result."""
+        result = run_summary(artifact, *extra)
+        if result.returncode != 0:
+            return None, '', result
+        runs = pd.read_csv(artifact / 'eval_xhs1022' / 'runs.tsv', sep='\t')
+        tables = result.stdout.partition('Rows per category:')[0]
+        note = next((line for line in tables.splitlines() if line.startswith('per-file statistics')), '')
+        return runs.groupby('index')['per_file_statistics'].first().to_dict(), note, result
+
+    flags, note, result = summary()
+    check(result.returncode == 0 and flags == {1: False, 2: False, 3: False, 4: False, 5: True, 6: True, 7: True,
+                                               8: False},
+          'per_file_statistics: a Seurat / Pearson mini-corpus run is flagged when its training dataset has no '
+          'file_statistics (none, empty, no provenance file), not with one; corpus and mean runs never '
+          f'({flags or result.stderr.strip()[-300:]})')
+    status = pd.read_csv(artifact / 'eval_xhs1022' / 'status.tsv', sep='\t')
+    check(set(status['state']) == {'evaluated'} and len(status) == 8, 'the flag does not change the state of a row')
+    check(note == f'{PER_FILE_NOTE}: pearson_residuals, no_norm_pearson_residuals_rank, seurat_no_norm_rank',
+          f'the note names exactly the flagged variants, not those trained with file statistics ({note!r})')
+    _, note, result = summary('--categories', 'normalization_full')
+    check(result.returncode == 0 and note == f'{PER_FILE_NOTE}: pearson_residuals',
+          '--categories: the note names the flagged variants of the selected categories')
+    pearson.write_text('{"code_version": ')
+    _, _, result = summary()
+    check(result.returncode != 0 and 'ERROR' in result.stderr and str(pearson) in result.stderr,
+          'a training provenance that is not readable JSON stops the summary, naming the file')
+    pearson.write_text('[]')
+    _, _, result = summary()
+    check(result.returncode != 0 and f'{pearson} holds no JSON object' in result.stderr,
+          'a training provenance that holds no JSON object stops the summary, naming the file')
+    # The datasets are tokenized again with the statistics of the full source files
+    write_provenance(trained('pearson_residuals'), dict(provenance, file_statistics=entry))
+    write_provenance(trained('no_norm_pearson_residuals_rank'), dict(provenance, file_statistics=None))
+    write_provenance(trained('seurat_no_norm_rank'), dict(provenance, file_statistics=entry))
+    flags, note, result = summary()
+    check(result.returncode == 0 and [index for index, flag in flags.items() if flag] == [6]
+          and note == f'{PER_FILE_NOTE}: no_norm_pearson_residuals_rank',
+          'a file_statistics entry of null still flags the run; the others are no longer flagged')
+    write_provenance(trained('no_norm_pearson_residuals_rank'), dict(provenance, file_statistics=entry))
+    flags, note, result = summary()
+    check(result.returncode == 0 and not any(flags.values()) and 'per-file statistics' not in result.stdout,
+          'every Seurat / Pearson training dataset with file statistics: no run flagged, no note')
 
 
 class _Logger:
@@ -1312,6 +1414,7 @@ def main():
     test_score_niches()
     test_leiden_k_grid()
     test_summarize(root)
+    test_summarize_file_statistics(root)
     test_check_eval_tokenization(root)
     test_eval_helpers(root)
     test_submit(root)

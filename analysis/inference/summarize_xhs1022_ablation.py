@@ -12,8 +12,12 @@ record has this method) for every row of the campaign's manifest.tsv, and writes
   the training distribution for runs trained with special_token_pad_ratio 0, e.g. the base), the tokenized dataset the
   cells were read from (the corpus for corpus rows; for mini-corpus rows the sections tokenized with the run's
   tokenization, submit_xhs1022_ablation_eval.py) and per_file_statistics: a mini-corpus run whose normalization takes
-  per-file statistics (a *_norm_method of its params.yaml is seurat_v3 or analytic_pearson_residuals), which came from
-  its mini-corpus file in training but from the full section in the evaluation (printed as a note);
+  per-file statistics (a *_norm_method of its params.yaml is seurat_v3 or analytic_pearson_residuals) and whose
+  training dataset was tokenized with the statistics of its mini-corpus files (the ablation_provenance.json of the
+  params.yaml's data.tokenized_data_folder_path has no file_statistics entry, or the dataset has no provenance file):
+  its statistics came from a mini-corpus file (about 1 % of a section) in training but from the full section in the
+  evaluation (printed as a note). Not flagged: corpus runs, and mini-corpus runs whose training dataset was tokenized
+  with the statistics of the full source files (file_statistics), which take full-section statistics in both;
 - variants.tsv: per variant and scope, the number of runs, and for each metric (NMI, ARI, NMI_kgrid, ARI_kgrid) the
   number of runs with a value, the mean and sd (n - 1), the differences
   of the means to the base's (unpaired) and the differences paired by replicate (the campaign gives replicate r of
@@ -46,8 +50,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from submit_xhs1022_ablation_eval import (DEFAULT_EVAL_DATASET_NAME, DEFAULT_MINICORPUS_NAME, eval_data_of,
-                                          read_params, read_scores, stale_reasons, write_tag_of)
+from submit_xhs1022_ablation_eval import (DEFAULT_EVAL_DATASET_NAME, DEFAULT_MINICORPUS_NAME, PROVENANCE_FILE_NAME,
+                                          eval_data_of, read_params, read_scores, stale_reasons, write_tag_of)
 
 DATASET_NAME = 'xhs1022-55b_1p'
 SCOPES = ('all', 'psoriasis', 'eczema')
@@ -63,10 +67,15 @@ UNFINISHED = 'evaluated before training finished'
 PENDING = 'trained, not evaluated'
 NOT_TRAINED = 'not trained'
 STATES = (EVALUATED, LEGACY, STALE, UNFINISHED, PENDING, NOT_TRAINED)
-# Normalizations that take statistics of the whole file (the section) being tokenized
+# Normalizations that take statistics of the whole file being tokenized (in the evaluation a full section; in a
+# mini-corpus run's training a mini-corpus file, unless its dataset has FILE_STATISTICS_KEY)
 PER_FILE_STATISTICS_METHODS = ('seurat_v3', 'analytic_pearson_residuals')
-PER_FILE_STATISTICS_NOTE = ('per-file statistics: training = mini-corpus file, evaluation = full section; compare with '
-                            'care')
+# Entry of a tokenized dataset's ablation_provenance.json (ablation_pipeline/tokenize_dataset.py) when the dataset was
+# tokenized with these statistics computed on the full source file of each mini-corpus file (the record of the
+# statistics folder, with at least its sha256) instead of on the mini-corpus file
+FILE_STATISTICS_KEY = 'file_statistics'
+PER_FILE_STATISTICS_NOTE = ('per-file statistics: training = mini-corpus file (no file_statistics in the training '
+                            "dataset's ablation_provenance.json), evaluation = full section; compare with care")
 
 
 def read_manifest(manifest_file_path: Path) -> list[dict]:
@@ -83,6 +92,38 @@ def uses_per_file_statistics(params: dict) -> bool:
     PER_FILE_STATISTICS_METHODS)."""
     return any(str(key).endswith('_norm_method') and value in PER_FILE_STATISTICS_METHODS
                for key, value in (params.get('data') or {}).items())
+
+
+def read_provenance(dataset_path: Path) -> dict | None:
+    """The ablation_provenance.json of a tokenized dataset; None without one."""
+    path = Path(dataset_path) / PROVENANCE_FILE_NAME
+    if not path.is_file():
+        return None
+    try:
+        provenance = json.loads(path.read_text())
+    except ValueError as error:
+        raise ValueError(f'{path} is not readable JSON ({error}).') from error
+    if not isinstance(provenance, dict):
+        raise ValueError(f'{path} holds no JSON object.')
+    return provenance
+
+
+def trained_with_file_statistics(trained_path: Path) -> bool:
+    """Whether a mini-corpus run's training dataset was tokenized with the per-file statistics of the full source files
+    (each mini-corpus file normalized with those of its source file, as a corpus-scale tokenization would): its
+    ablation_provenance.json has a FILE_STATISTICS_KEY entry. A dataset without a provenance file, or an entry that
+    holds nothing (null, empty), counts as tokenized with the statistics of its mini-corpus files."""
+    return bool((read_provenance(trained_path) or {}).get(FILE_STATISTICS_KEY))
+
+
+def per_file_statistics_caveat(params: dict, data: dict | None) -> bool:
+    """runs.tsv per_file_statistics: whether a run's per-file statistics came from other cells in training than in the
+    evaluation. True for a mini-corpus run (`data`: eval_data_of) that normalizes with per-file statistics
+    (uses_per_file_statistics) and whose training dataset was not tokenized with those of the full source files
+    (trained_with_file_statistics): statistics of a mini-corpus file in training, of the full section in the
+    evaluation. Never for a corpus run (`data` None), which reads full sections in both."""
+    return (data is not None and uses_per_file_statistics(params)
+            and not trained_with_file_statistics(data['trained']))
 
 
 def score_lines(base: dict, record: dict, per_file_statistics: bool) -> list[dict]:
@@ -133,7 +174,7 @@ def collect(rows: list[dict], epoch_tag: str, dataset_name: str, clustering: str
                 state, detail = STALE, '; '.join(stale)
             else:
                 state = LEGACY if legacy else EVALUATED
-                scores += score_lines(base, record, data is not None and uses_per_file_statistics(params))
+                scores += score_lines(base, record, per_file_statistics_caveat(params, data))
         status.append({**base, 'state': state, 'detail': detail})
     columns = RUN_COLUMNS + ['scope', 'n_cells', 'n_labels', 'cluster_key', 'NMI', 'ARI', 'NMI_kgrid', 'ARI_kgrid',
                              'kgrid_n_matched', 'k_grid', 'kgrid_matched']
