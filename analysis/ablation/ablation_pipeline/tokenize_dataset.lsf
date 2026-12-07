@@ -3,7 +3,8 @@
 # ST-JEPA v2 tokenizer, of the training data (GENE_SET all_genes) or of the shared-gene evaluation data (shared_genes).
 # Submit with submit_tokenization.sh <env file> standard|large from this directory, which sets the queue, memory,
 # indices and logs and passes the dataset values below through bsub -env (GCRD_CONSTANTS only if the env file sets
-# it: the mini-corpus of the corpus campaign).
+# it: the mini-corpus of the corpus campaign; FILE_STATISTICS_FOLDER_PATH only if the env file sets it: the file
+# statistics env files, whose Seurat v3 / Pearson residual tokenizations read the statistics of the full source files).
 #BSUB -G team361
 #BSUB -n 12
 
@@ -19,9 +20,14 @@ done
 
 source "${ENV_PATH}/bin/activate"
 export PYTHONPATH="${CODE_PATH}/src${PYTHONPATH:+:${PYTHONPATH}}"
+FILE_STATISTICS_ARGUMENTS=()
+if [ -n "${FILE_STATISTICS_FOLDER_PATH:-}" ]; then
+    FILE_STATISTICS_ARGUMENTS=(--file_statistics_folder_path "${FILE_STATISTICS_FOLDER_PATH}")
+fi
 
 # shellcheck disable=SC2086
 python -u tokenize_dataset.py --tokenization_index "${LSB_JOBINDEX}" --plan_file_path "${PLAN_FILE_PATH}" \
     --data_directory_path "${DATA_DIRECTORY_PATH}" --dataset_name "${DATASET_NAME}" --gene_set "${GENE_SET}" \
     --silver_file_paths ${SILVER_FILE_PATHS} --norm_factor_file_path "${NORM_FACTOR_FILE_PATH}" \
-    --token_dictionary_file_path "${TOKEN_DICTIONARY_FILE_PATH}" ${GCRD_CONSTANTS:+--gcrd_constants ${GCRD_CONSTANTS}}
+    --token_dictionary_file_path "${TOKEN_DICTIONARY_FILE_PATH}" ${GCRD_CONSTANTS:+--gcrd_constants ${GCRD_CONSTANTS}} \
+    ${FILE_STATISTICS_ARGUMENTS[@]+"${FILE_STATISTICS_ARGUMENTS[@]}"}

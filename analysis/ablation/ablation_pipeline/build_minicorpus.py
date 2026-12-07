@@ -46,11 +46,15 @@ the corpus file, so the mini-corpus run configs must name it (`generate_corpus_a
 --minicorpus_norm_factor_file_path`); without the option the copy is byte-identical (checked by sha256) and the
 configs may keep the corpus file.
 
-Approximations (tokenizer statistics of a file are computed from the cells of that file): Seurat v3 (gene means,
+Per-file statistics: the per-cell and factor-based normalizations (read depth, gene-corrected read depth, mean, nonzero
+mean, shifted log) give the index cells their corpus values from the mini-corpus files. Seurat v3 (gene means,
 variances and their LOESS fit) and analytic Pearson residuals (gene sums, total counts and the clip at sqrt(n_cells))
-see the mini-corpus section (its index cells and their neighbours, spatially clustered, ~10x the index cells) instead
-of the full section; the per-cell and factor-based normalizations (read depth, gene-corrected read depth, mean,
-nonzero mean, shifted log) are exact. The cells and neighbour counts per section are recorded.
+take statistics of the file the tokenizer reads, which would be the mini-corpus file (its index cells and their
+neighbours, spatially clustered, about 1 % of the section; their LOESS fit can fail). Their 6 tokenizations are
+therefore made with the statistics of each mini-corpus file's full source file (`compute_minicorpus_file_statistics.py`
+from the build record's `source_file`, `tokenize_dataset.py --file_statistics_folder_path`, the file statistics env
+file; FARM_minicorpus.md section 10), which gives the index cells the rows of a tokenization of the full sections. The
+cells and neighbour counts per section are recorded.
 
 Also writes `--minicorpus_plan_file_path`, the plan `tokenize_dataset.py` tokenizes the mini-corpus with (only the
 mini-corpus tokenizations, ties broken by the corpus tie-break column; `corpus_ablation_utils.minicorpus_plan`), and

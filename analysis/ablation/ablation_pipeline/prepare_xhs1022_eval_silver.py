@@ -6,10 +6,12 @@ labels: batches 0-19 (psoriasis) and 22-37 (eczema); 20 and 21 are training batc
 Corpus runs read these sections from the corpus. Mini-corpus runs were trained on other tokenizations, so they need
 the sections tokenized with each of the 22 mini-corpus tokenizations, with the settings of the runs' training data
 (the mini-corpus's plan, factor file, gcrd constants and pinned code; submit_tokenization.sh with the env file). The
-Seurat v3 and analytic Pearson residual tokenizations compute statistics per file, though (gene means and variances
-with their LOESS fit; gene sums, total counts and the clip at sqrt(n_cells)): in training from a mini-corpus file (the
-index cells and their neighbours, about 1 % of a section), here from the full section. The per-cell and factor-based
-normalizations give the same values in both.
+Seurat v3 and analytic Pearson residual tokenizations compute statistics per file (gene means and variances with their
+LOESS fit; gene sums, total counts and the clip at sqrt(n_cells)), here of the full sections. Their training datasets
+are normalized with the statistics of the full source sections of the mini-corpus files too, and their datasets here
+are made again the same way (compute_minicorpus_file_statistics.py --mode sections on this folder; the file statistics
+env files, FARM_minicorpus.md section 10), so both take full-section statistics. The per-cell and factor-based
+normalizations give the same values in both anyway.
 
 The folder <data directory>/silver/<name> holds one file <section>.h5ad per section, made from the section's silver
 file of the corpus dataset folders silver/xhs1022-*55b_1p. The tokenizer builds each section's neighbour graph from its

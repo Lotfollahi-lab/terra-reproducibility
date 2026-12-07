@@ -38,7 +38,8 @@ dataset-specific defaults. Two datasets are defined:
 | `test_corpus_ablation.py` | Offline tests of the corpus campaign scripts (generator, submit guards, manifest parsing of the job). |
 | `datasets/minicorpus_sub0p1pct.env`, `build_minicorpus.py` / `.lsf` | Corpus campaign, mini-corpus ([Mini-corpus](#mini-corpus-rows-68-139)): per section the subset's index cells and their 10 nearest neighbours as silver files, the factor copy and the mini-corpus plan. |
 | `write_minicorpus_index_splits.py`, `check_minicorpus.py`, `minicorpus_splits.lsf` | Mini-corpus: the index-cell split of each tokenized dataset; its shifted_log rows checked against the corpus. |
-| `test_minicorpus.py`, `FARM_minicorpus.md` | Mini-corpus: end-to-end test on synthetic data with the pinned TERRA; the farm steps. |
+| `test_minicorpus.py`, `FARM_minicorpus.md` | Mini-corpus: end-to-end test on synthetic data with the pinned TERRA (its file statistics part with the file statistics export); the farm steps. |
+| `compute_minicorpus_file_statistics.py` / `.lsf`, `file_statistics_datasets.py`, `datasets/*_file_statistics.env` | Mini-corpus: the Seurat v3 / Pearson residual statistics of the full source files, the plan of their 6 tokenizations and the env files that tokenize them with these statistics; the state (and removal) of their datasets made without them. |
 
 ## Dataset parameter file
 
@@ -615,8 +616,15 @@ every probed gene a finite positive factor) and the gcrd constants those factors
 rows with the corpus rows the corpus runs read (identical up to neighbours that tie in distance at the 10th).
 - **Exact:** the cells, neighbours, counts and every per-cell or factor-based normalization (shifted log, read depth,
   gene-corrected read depth, mean, nonzero mean) of the index cells' rows.
-- **Approximate:** Seurat v3 and analytic Pearson residuals compute gene statistics (and the Pearson clip at
-  sqrt(cells)) over the cells of a file, here the mini-corpus section instead of the full section.
+- **Statistics of the full sections:** Seurat v3 and analytic Pearson residuals compute gene statistics (and the
+  Pearson clip at sqrt(cells)) over the cells of the file the tokenizer reads, which would be the mini-corpus file
+  (about 1 % of a section; its LOESS fit can fail). Their 6 tokenizations (18 runs) are made with the statistics of
+  each mini-corpus file's full source file instead (`compute_minicorpus_file_statistics.py` with TERRA's
+  `compute_file_statistics`; `tokenize_dataset.py --file_statistics_folder_path` with TERRA's
+  `file_statistics_folder_path`, exp/minicorpus-file-statistics exported on its own; the env file
+  `datasets/minicorpus_sub0p1pct_file_statistics.env` and the plan of these 6 tokenizations, whose datasets keep their
+  names), which gives the index cells the rows of a tokenization of the full sections; their provenance records the
+  statistics (`file_statistics`). Their xhs1022 datasets are made the same way, with the statistics of each section.
 - Genes that the corpus training cells never detect have no factors (NaN); the build stops on them, or fills them in
   its copy with `--fill_undetected_factors` (their counts are zero in every mini-corpus cell), after which the
   mini-corpus configs must be regenerated with `--minicorpus_norm_factor_file_path` (corpus rows unchanged).

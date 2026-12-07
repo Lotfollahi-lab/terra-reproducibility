@@ -4,8 +4,10 @@ The 72 runs whose tokenizations the corpus does not hold (21 normalization arms 
 22 tokenizations) train on a mini-corpus: per training section, the index cells of the 0.1 % subset and their 10
 nearest neighbours. Steps: build it (one farm22 job), tokenize it (`submit_tokenization.sh`, 22 jobs), write the
 index-cell splits and check the shifted_log rows against the corpus (one job), then submit rows 68-139 on tiger.
-Sections 8 and 9 score them on the ablation evaluation set xhs1022. Design, checks and approximations: README.md
-(Mini-corpus) and the docstrings of `build_minicorpus.py` and `prepare_xhs1022_eval_silver.py`.
+Sections 8 and 9 score them on the ablation evaluation set xhs1022. Section 10 tokenizes the 6 Seurat v3 / Pearson
+residual tokenizations (18 rows) again with the statistics of the full sections, as a corpus-scale tokenization computes
+them. Design and checks: README.md (Mini-corpus) and the docstrings of `build_minicorpus.py`,
+`prepare_xhs1022_eval_silver.py` and `compute_minicorpus_file_statistics.py`.
 
 - **Branch:** terra-reproducibility `review/minicorpus` (on `review/corpus-ablation` 715ff04d). Jobs run from its
   export `E=/nfs/team361/sb75/review_exports/minicorpus`; the shared checkout is only fetched, never pulled.
@@ -31,8 +33,9 @@ xhs1022 evaluation set (step 8):
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/minicorpus && bsub -G team361 -q normal -n 2 -M 16G -R "select[mem>16G] rusage[mem=16G]" -W 1:00 -o ../../../logs/ablation/minicorpus/test_%J.out -e ../../../logs/ablation/minicorpus/test_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_minicorpus.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_corpus_ablation.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml && /nfs/team361/sb75/.venvs/terra/bin/python test_xhs1022_eval_silver.py"
 ```
-**Expected:** the `.out` ends with `All 45 checks passed.` (test_minicorpus.py), `All 49 checks passed.`
-(test_corpus_ablation.py) and `All 35 checks passed.` (test_xhs1022_eval_silver.py).
+**Expected:** the `.out` ends with `All 58 checks passed.` (test_minicorpus.py; with the pinned TERRA it prints
+`SKIP the file statistics tests: ...`, which section 10 runs with its export), `All 49 checks passed.`
+(test_corpus_ablation.py) and `All 36 checks passed.` (test_xhs1022_eval_silver.py).
 
 ## 2. Dry run of the build (optional, farm22, about 10-20 min, writes nothing)
 
@@ -86,7 +89,10 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```
 **Expected:** `Tokenizations (standard): 1,2,...,22; gene sets: all_genes` and one array
 `corpus0p1mini_tokenize_standard[1-22]%6`. Logs: `/nfs/team361/sb75/terra-reproducibility/artifacts/corpus0p1_ablation/minicorpus/logs/tokenize_<job>_<index>.out`.
-A failed element is resubmitted by rerunning the line (finished datasets are skipped, made from the same inputs).
+A failed element is resubmitted by rerunning the line (finished datasets are skipped, made from the same inputs). The
+Seurat v3 and Pearson residual tokenizations (9, 10, 15, 16, 21, 22) normalize here with the statistics of each
+mini-corpus file; section 10 makes them again with those of the full sections (after it, their elements of this array
+stop on the datasets it made: do not resubmit them here).
 
 ## 5. Index-cell splits and the check (farm22, after the tokenization)
 
@@ -97,7 +103,8 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && L=$(ls -t /nfs/team361/sb75/review_exports/minicorpus/logs/ablation/minicorpus/minicorpus_splits_*.out | head -n 1) && echo "$L" && grep -a -E "Index splits written|index rows of|Mini-corpus shifted_log|PASS|FAIL|Error|Successfully completed|Exited with|Run time" "$L" "${L%.out}.err" | cut -c1-400
 ```
-**Expected:** `Index splits written: 22, kept: 0, datasets not tokenized yet: 0.` and
+**Expected:** `Index splits written: 22, kept: 0, datasets not tokenized yet: 0.` (after section 10:
+`Index splits written: 6, kept: 16, ...`) and
 `PASS: N rows identical, M differ only by equidistant neighbours, R only by float32 rounding of values (at most 2 ULP).`
 with N + M + R = 96,032 and M, R small. The rounding rows have the cells, genes and coordinates of the corpus rows;
 some values differ in the last bit because numpy's float32 log1p rounds differently on different CPUs, and the corpus
@@ -128,6 +135,15 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 `DRY_RUN: bsub -J corpus0p1_train\[68-139\]%4 ...`. Then the same line without `DRY_RUN=1`. (Rows whose dataset or
 split is missing are reported as waiting for data and left out.)
 
+Until section 10 is done, submit the other 54 rows only: the 18 rows of the Seurat v3 / Pearson residual
+tokenizations are made again there, and the 9 Pearson residual rows have a dataset and split now (with the statistics
+of the mini-corpus files), so `68-139` would submit them:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && MAX_CONCURRENT=4 DRY_RUN=1 bash submit_corpus_ablation_array.sh datasets/corpus_sub0p1pct.env 68-77,80-83,86-89,92-101,104-107,110-113,116-125,128-131,134-137
+```
+**Expected:** 54 rows listed, none of 78, 79, 84, 85, 90, 91, 102, 103, 108, 109, 114, 115, 126, 127, 132, 133, 138,
+139 (rows already trained or queued are counted as such).
+
 ## 7. Only after a factor fill (step 3): regenerate the mini-corpus configs
 
 The filled copy differs from the corpus factors, and TERRA's train() compares the config's factor file (sha256) with
@@ -143,9 +159,10 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 Rows 68-139 are scored on the ablation evaluation set like the corpus rows (xhs1022-55b_1p, its 36 held-out sections
 with niche labels; terra-reproducibility `review/xhs1022-eval`). The corpus rows read those sections from the corpus;
 these rows read them tokenized with their own tokenization, with the plan, factor copy, gcrd constants, token
-dictionary and pinned code of the mini-corpus (`datasets/xhs1022_eval_minicorpus.env`). The settings are those of the
-training data, but Seurat v3 and Pearson residuals compute their statistics per file: in training from the mini-corpus
-files (about 1 % of a section), here from the full sections. Read these 6 tokenizations (18 runs) with that in mind.
+dictionary and pinned code of the mini-corpus (`datasets/xhs1022_eval_minicorpus.env`), so every dataset gets the
+settings of the training data. Seurat v3 and Pearson residuals compute statistics per file: here from the full
+sections. Their training datasets normalize with the statistics of the full source sections too (section 10, which
+also makes their 6 datasets of this step again, with the TERRA and file statistics of the training datasets).
 Needs step 3 (the plan, the factor copy with its `.done` and the build record). Disk: about 6 GB per tokenization
 (565,132 cells), about 130 GB in all (estimate).
 
@@ -245,3 +262,160 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 **Expected:** the variant tables, and `runs.tsv`, `variants.tsv` and `status.tsv` in
 `/nfs/team361/sb75/terra-reproducibility/artifacts/corpus0p1_ablation/eval_xhs1022`. If it warns that runs were
 scored on different numbers of cells, report it.
+
+## 10. Seurat v3 and Pearson residuals with the statistics of the full sections (18 rows)
+
+Six tokenizations normalize with statistics of the file they tokenize: Seurat v3 (`seurat_no_norm_rank`, `seurat`,
+`no_norm_seurat_rank`: gene means and variances, LOESS fit of the log variances on the log means) and analytic Pearson
+residuals (`pearson_residuals_no_norm_rank`, `pearson_residuals`, `no_norm_pearson_residuals_rank`: gene sums, total
+count, clip at sqrt(cells)). Step 4 computed them per mini-corpus file (about 1 % of a section, sometimes 11 cells): the
+3 Seurat v3 tokenizations failed (skmisc `There are other near singularities as well`) and the 3 Pearson residual
+datasets hold the statistics of the mini-corpus files. Here the statistics are computed on the full source file of each
+mini-corpus file (the section, or each silver file of a section stored in several, as the corpus tokenizer read them)
+and the 6 tokenizations are made again with them, so the index cells' rows are those a corpus-scale tokenization gives
+them; their xhs1022 datasets (step 8) are made again the same way (statistics of the sections themselves, the same
+TERRA). Their 18 training rows wait for this section: 78, 79, 84, 85, 90, 91, 102, 103, 108, 109, 114, 115, 126, 127,
+132, 133, 138, 139. The other 54 mini-corpus rows, their datasets, splits, configs and run ids are not touched.
+- **Env files:** `datasets/minicorpus_sub0p1pct_file_statistics.env` and
+  `datasets/xhs1022_eval_minicorpus_file_statistics.env`: the mini-corpus and evaluation set values with the plan of
+  the 6 tokenizations (`minicorpus_file_statistics_plan.yaml`; the same dataset names, so the run configs stay valid),
+  the statistics folders `<DATA>/silver/<dataset>_file_statistics`, TERRA exp/minicorpus-file-statistics (`854945f`)
+  exported to `/nfs/team361/sb75/terra_corpus_ablation_stats`, and job names of their own
+  (`corpus0p1ministats_*`, `corpus0p1xhs1022ministats_*`). The campaign's pinned code
+  (`/nfs/team361/sb75/terra_corpus_ablation`, 3a620d7) is not changed: training reads the new datasets with it.
+- **Needs first:** TERRA `exp/minicorpus-file-statistics` (854945f) pushed to Lotfollahi-lab/terra; this branch pushed
+  to `review/minicorpus` and exported again (step 0); for 10h, the file statistics fix of `review/xhs1022-eval` exported
+  (section 9's export line).
+- Not run on the farm yet: runtimes and memory are estimates (UNVERIFIED).
+
+### 10a. Export the TERRA with file statistics (farm22 head node, minutes)
+
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && bash setup_code.sh datasets/minicorpus_sub0p1pct_file_statistics.env
+```
+**Expected:** `854945f31051a0eb9061784fe95bfb55a215e714 is not in /nfs/team361/sb75/terra; fetching it from
+https://github.com/Lotfollahi-lab/terra.git...` (or `Using ... from /nfs/team361/sb75/terra.`), the environment
+check and `Pinned TERRA code at /nfs/team361/sb75/terra_corpus_ablation_stats: terra 854945f31051a0eb9061784fe95bfb55a215e714`.
+A rerun only checks the environment. `fatal: ... not our ref` means the TERRA branch is not pushed yet.
+
+Optional, once: numpy of the farm venv reduces as the blocked statistics assume, so they equal those of the dense path
+bit for bit (farm22 head node, seconds; the smallest xhs1022 section, 200 genes):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation_stats/src /nfs/team361/sb75/.venvs/terra/bin/python -c "import glob,os,numpy as np,anndata as ad;from terra.preprocessors.normalizers import seurat_v3_statistics as s,normalize_by_seurat as n;f=min(glob.glob('/lustre/scratch126/cellgen/lotfollahi/DATASETS/silver/xhs1022_heldout36/**/*.h5ad',recursive=True),key=os.path.getsize);x=ad.read_h5ad(f).X[:,:200];a=s(x,0.3,block_bytes=x.shape[0]*x.dtype.itemsize*7);print(f,x.shape,x.dtype,'numpy',np.__version__,'blocked statistics equal the dense path:',np.array_equal(n(x,0.3,statistics=a),n(x,0.3)))"
+```
+**Expected:** the line ends with `True`. `False`: the statistics differ from the dense path in the last bits; report
+it before 10b.
+
+Optional: the end-to-end test with the export (farm22, about 15 min): the statistics, the removal line of 10c as
+written, the 6 tokenizations, the index cells' rows against full sections, and the 18 run configs with the pinned
+TERRA:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/minicorpus && bsub -G team361 -q normal -n 2 -M 16G -R "select[mem>16G] rusage[mem=16G]" -W 1:00 -o ../../../logs/ablation/minicorpus/test_file_statistics_%J.out -e ../../../logs/ablation/minicorpus/test_file_statistics_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation_stats/src /nfs/team361/sb75/.venvs/terra/bin/python test_minicorpus.py --pinned_terra_src /nfs/team361/sb75/terra_corpus_ablation/src"
+```
+**Expected:** the `.out` ends with `All 115 checks passed.` and has no `SKIP the file statistics tests`.
+
+### 10b. The statistics (farm22: two jobs, about 1 h and minutes)
+
+`compute_minicorpus_file_statistics.lsf` computes, with the exported TERRA (`compute_file_statistics`), the statistics
+of every mini-corpus file's source silver file (417 files of the build record), resp. of each xhs1022 section file
+itself, writes them as `<stem>.npz` and the folder record `terra_file_statistics.json` last, and writes the plan of the
+6 tokenizations. A LOESS fit that fails on a full section stops the job after all files, with the list of the files
+(no record; no fallback): report it.
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/minicorpus && bsub -o ../../../logs/ablation/minicorpus/file_statistics_minicorpus_%J.out -e ../../../logs/ablation/minicorpus/file_statistics_minicorpus_%J.err -env "all,DATASET_ENV_FILE_PATH=datasets/minicorpus_sub0p1pct_file_statistics.env" < compute_minicorpus_file_statistics.lsf
+```
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/minicorpus && bsub -o ../../../logs/ablation/minicorpus/file_statistics_xhs1022_%J.out -e ../../../logs/ablation/minicorpus/file_statistics_xhs1022_%J.err -env "all,DATASET_ENV_FILE_PATH=datasets/xhs1022_eval_minicorpus_file_statistics.env" < compute_minicorpus_file_statistics.lsf
+```
+Read both logs:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && D=/nfs/team361/sb75/review_exports/minicorpus/logs/ablation/minicorpus && for L in $(ls -t $D/file_statistics_minicorpus_*.out | head -n 1) $(ls -t $D/file_statistics_xhs1022_*.out | head -n 1); do echo "== $L"; grep -a -E "File statistics plan|files of|LOESS|is complete|Wrote the statistics|Error|ERROR|Successfully completed|Exited with|Max Memory|Run time" "$L" "${L%.out}.err" | cut -c1-400; done
+```
+**Expected** (per log):
+- `File statistics plan .../corpus0p1_ablation/minicorpus/minicorpus_file_statistics_plan.yaml: 6 tokenizations (seurat_no_norm_rank, pearson_residuals_no_norm_rank, seurat, pearson_residuals, no_norm_seurat_rank, no_norm_pearson_residuals_rank); Seurat v3 LOESS span 0.3.`;
+- `417 files of .../silver/hst_corpus_110m_train_sub0p1pct_knn10 (minicorpus: statistics of their source files); TERRA terra 854945f31051a0eb9061784fe95bfb55a215e714.`,
+  resp. `36 files of .../silver/xhs1022_heldout36 (sections: statistics of the files themselves); ...`;
+- `Wrote the statistics of 417 files (416 sections; ...-... cells each) and terra_file_statistics.json (sha256 ...) to .../silver/hst_corpus_110m_train_sub0p1pct_knn10_file_statistics in ... s.`,
+  resp. `Wrote the statistics of 36 files (36 sections; ...) ... to .../silver/xhs1022_heldout36_file_statistics ...`;
+- no `LOESS FAILED`, `Error` or `ERROR` line, `Successfully completed.`; `Max Memory` below the 200 GB of the job.
+The per-file lines (`[k/417] <section>: N cells, G genes (<dtype>) of <source file> -> <stem>.npz`) are not shown;
+a failed fit shows as `[k/417] <section>: LOESS FAILED on <source file>`. A rerun with a complete folder only reports
+it (`is complete`); after a crash, submit again with `STATISTICS_OPTIONS="--overwrite" bsub ...`. Out of memory: the
+same with `-n 4` (fewer files at a time).
+
+### 10c. Remove the 6 + 6 stale datasets (farm22 head node, seconds)
+
+List the datasets of the 6 tokenizations in the mini-corpus and the evaluation set (removes nothing):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && source datasets/minicorpus_sub0p1pct_file_statistics.env && ${ENV_PATH}/bin/python file_statistics_datasets.py --plan_file_path ${PLAN_FILE_PATH} --data_directory_path ${DATA_DIRECTORY_PATH} --dataset_names ${DATASET_NAME} xhs1022_heldout36
+```
+**Expected:** both statistics folders with a record, one line per dataset, and
+`12 datasets: file statistics 0, other file statistics 0, stale 9, missing 3; index split files of stale or missing datasets: 3.`
+(stale: the 3 Pearson residual mini-corpus datasets and the 6 xhs1022 datasets, made without file statistics; missing:
+the 3 Seurat v3 mini-corpus datasets; split files: those of the 3 Pearson residual datasets).
+
+Then remove them. The line refuses while a tokenization job of the mini-corpus or the evaluation set, or an index split
+job (step 5), is not finished (or bjobs fails), and the script refuses while one of the 18 rows has a run folder or is
+queued (training on a stale dataset); then it removes exactly the stale datasets and their index split files:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && source datasets/minicorpus_sub0p1pct_file_statistics.env && if { for N in corpus0p1mini_tokenize corpus0p1xhs1022mini_tokenize corpus0p1ministats_tokenize corpus0p1xhs1022ministats_tokenize minicorpus_splits; do bjobs -o stat -noheader -J "$N*" 2>&1 || true; done; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "REFUSED: a tokenization or index split job of the mini-corpus or the evaluation set is not finished, or bjobs failed; nothing removed"; else ${ENV_PATH}/bin/python file_statistics_datasets.py --plan_file_path ${PLAN_FILE_PATH} --data_directory_path ${DATA_DIRECTORY_PATH} --dataset_names ${DATASET_NAME} xhs1022_heldout36 --campaign_folder_path ${CAMPAIGN_ARTIFACT_FOLDER_PATH} --experiment_tag ${CAMPAIGN_EXPERIMENT_TAG} --remove_stale; fi
+```
+**Expected:** the listing again, then `Removed 9 stale datasets and 3 index split files: ...`. `REFUSED: ...`: wait for
+the job, or report the rows it names; nothing was removed.
+
+### 10d. Tokenization (farm22, 2 arrays of 6 jobs of 200 GB)
+
+`submit_tokenization.sh` refuses until the folder's record of 10b exists, and unless the export of 10a is at the env
+file's commit (its `CODE_VERSION`). Each job tokenizes with the exported TERRA and the statistics folder; it stops on a
+dataset that was not removed in 10c:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && bash submit_tokenization.sh datasets/minicorpus_sub0p1pct_file_statistics.env standard
+```
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && bash submit_tokenization.sh datasets/xhs1022_eval_minicorpus_file_statistics.env standard
+```
+**Expected:** `Tokenizations (standard): 1,2,3,4,5,6; gene sets: all_genes` and the arrays
+`corpus0p1ministats_tokenize_standard[1-6]%6` resp. `corpus0p1xhs1022ministats_tokenize_standard[1-6]%6`. Logs (as
+steps 4 and 8): `.../corpus0p1_ablation/minicorpus/logs/` and `.../corpus0p1_ablation/eval_xhs1022/tokenization/logs/`,
+each with `Tokenization k (<name>) of <dataset>: ...; code terra 854945f...; Seurat v3 / Pearson residual statistics of
+<folder> (record sha256 ...).` and `Saved tokenized dataset to ...`. A failed element is resubmitted by rerunning the
+line.
+
+### 10e. After the arrays (farm22 head node)
+
+The listing of 10c (the first line there) is decisive:
+**Expected:** `12 datasets: file statistics 12, other file statistics 0, stale 0, missing 0; index split files of stale or missing datasets: 0.`
+`missing`: an element failed (its log); `stale`: a dataset was made with the mini-corpus env file of step 4 or 8.
+
+### 10f. Index-cell splits (farm22, after 10e)
+
+The step-5 job with the mini-corpus env file (all 22 tokenizations; existing splits are kept):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/minicorpus && bsub -env "all,DATASET_ENV_FILE_PATH=datasets/minicorpus_sub0p1pct.env" < minicorpus_splits.lsf
+```
+Read its log with the step-5 line. **Expected:** `Index splits written: 6, kept: 16, datasets not tokenized yet: 0.`
+and the shifted_log check's `PASS: ...` as in step 5.
+
+### 10g. Training of the 18 rows (tiger head node)
+
+As step 6 (lower the running arrays' limits first to keep 8 GPUs in all):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && MAX_CONCURRENT=4 DRY_RUN=1 bash submit_corpus_ablation_array.sh datasets/corpus_sub0p1pct.env 78,79,84,85,90,91,102,103,108,109,114,115,126,127,132,133,138,139
+```
+**Expected:** `trained: 0, queued or running: 0, waiting for data: 0, to submit: 18`,
+`Rows: 78-79,84-85,90-91,102-103,108-109,114-115,126-127,132-133,138-139 (at most 4 at a time, one GPU each)` and the
+`DRY_RUN: bsub ...` line. Then the same line without `DRY_RUN=1`. Rows waiting for data: their dataset or split is
+missing (10e, 10f).
+
+### 10h. Scoring on xhs1022 (tiger head node, after 10g)
+
+Section 9, from the export of `review/xhs1022-eval` with the file statistics fix (its evaluation jobs compare the
+tokenizer records of training and evaluation data without the statistics folder and record, which differ by design;
+both must have them). Dry run of the 18 rows:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/xhs1022_eval/analysis/inference && /nfs/team361/sb75/.venvs/terra/bin/python submit_xhs1022_ablation_eval.py --artifact_folder_path /nfs/team361/sb75/terra-reproducibility/artifacts/corpus0p1_ablation --terra_src /nfs/team361/sb75/retok_checks/review_panel_subsampling/terra_f025864e/src --select 78,79,84,85,90,91,102,103,108,109,114,115,126,127,132,133,138,139 --dry_run
+```
+**Expected:** trained rows `to submit: <its xhs1022 dataset>`. `waiting for evaluation data: ... differs from the run's
+training data in ['code_version']` or `... was tokenized without file statistics ...`: its xhs1022 dataset was not made
+in 10d; report it. Then the line without `--dry_run`; the summary (section 9) no longer flags these rows as per-file
+statistics.

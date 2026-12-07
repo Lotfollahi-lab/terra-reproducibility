@@ -20,13 +20,22 @@ files named as `--silver_file_paths`), with the same tokenization, token diction
 normalization targets A + B * genes instead of the tokenizer's default (153.4768, 0.0487): the constants the factor
 file's gene_corrected_read_depth_* columns were computed with (corpus factors: compute_cohort_norm_factors.py). They are
 recorded in the provenance (only when given, so the provenance of the other datasets is unchanged).
+With `--file_statistics_folder_path` (env FILE_STATISTICS_FOLDER_PATH of the file statistics env files, e.g.
+datasets/minicorpus_sub0p1pct_file_statistics.env; needs TERRA with `terra.tokenizers.file_statistics`), a tokenization
+with a seurat_v3 or analytic_pearson_residuals normalization normalizes each silver file with the statistics of
+`<folder>/<stem>.npz` (TERRA's CellGraphTokenizer `file_statistics_folder_path`; compute_minicorpus_file_statistics.py:
+those of the mini-corpus file's full source file) instead of statistics of the file's own cells, and the provenance
+gains `file_statistics` (the folder, the sha256 of its record terra_file_statistics.json and its number of files).
+Other tokenizations ignore the folder (their provenance is unchanged). A dataset made with file statistics is never
+skipped as made from the same inputs as one without, or the other way round.
 
 Usage (`submit_tokenization.sh` runs the first two; `tokenize_dataset.lsf` the last):
 ```bash
 python tokenize_dataset.py --list [DATASET ARGS]                                  # index, name, memory class, path
 python tokenize_dataset.py --list_indices standard [DATASET ARGS]                 # indices of one memory class
 python tokenize_dataset.py --tokenization_index ${LSB_JOBINDEX} [DATASET ARGS] \
-    --silver_file_paths ... --norm_factor_file_path ... --token_dictionary_file_path ...   # create one dataset
+    --silver_file_paths ... --norm_factor_file_path ... --token_dictionary_file_path ... \
+    [--gcrd_constants A B] [--file_statistics_folder_path ...]                    # create one dataset
 ```
 DATASET ARGS: --plan_file_path ... --data_directory_path ... --dataset_name ... [--gene_set all_genes|shared_genes]
 """
@@ -34,6 +43,7 @@ DATASET ARGS: --plan_file_path ... --data_directory_path ... --dataset_name ... 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 from pathlib import Path
@@ -41,6 +51,7 @@ from pathlib import Path
 from ablation_utils import (EVAL_GENE_SETS,
                             NORM_METHOD_KEYS,
                             NUM_SHARDS,
+                            PROVENANCE_FILE_NAME,
                             get_code_version,
                             get_gene_set_dataset_name,
                             get_gene_set_silver_file_paths,
@@ -51,6 +62,9 @@ from ablation_utils import (EVAL_GENE_SETS,
                             provenance_differences,
                             shared_gene_folder_differences,
                             write_provenance)
+from corpus_ablation_utils import (FILE_STATISTICS_PROVENANCE_KEY,
+                                   file_statistics_provenance,
+                                   uses_file_statistics)
 
 
 def check_silver_files(silver_folder_path: Path, silver_file_paths: list[str]):
@@ -63,6 +77,22 @@ def check_silver_files(silver_folder_path: Path, silver_file_paths: list[str]):
     if tokenizer_inputs != given:
         raise ValueError(f"The tokenizer would read {sorted(tokenizer_inputs)} from {silver_folder_path}, but the "
                          f"silver files are {sorted(given)}: move other files out of the folder or list them.")
+
+
+def recorded_provenance(dataset_path: Path) -> dict:
+    """The ablation_provenance.json of a dataset ({} without one)."""
+    provenance_file_path = Path(dataset_path) / PROVENANCE_FILE_NAME
+    return json.loads(provenance_file_path.read_text()) if provenance_file_path.is_file() else {}
+
+
+def existing_dataset_differences(output_path: Path, provenance: dict) -> list[str]:
+    """Why an existing dataset was not made from the inputs of `provenance` (empty: it was): the provenance keys whose
+    recorded value differs, and file statistics recorded with a dataset that this tokenization makes without them."""
+    differences = provenance_differences(output_path, provenance)
+    if (FILE_STATISTICS_PROVENANCE_KEY not in provenance
+            and recorded_provenance(output_path).get(FILE_STATISTICS_PROVENANCE_KEY)):
+        differences.append(FILE_STATISTICS_PROVENANCE_KEY)
+    return differences
 
 
 def main(args):
@@ -102,15 +132,37 @@ def main(args):
                                              args.norm_factor_file_path, args.token_dictionary_file_path)
     if args.gcrd_constants is not None:
         provenance["gcrd_constants"] = list(args.gcrd_constants)
+    # Seurat v3 / Pearson residual statistics of other files (the full source files of the mini-corpus files): only
+    # for the tokenizations that normalize with them
+    file_statistics_folder_path = None
+    if args.file_statistics_folder_path and uses_file_statistics(tokenization):
+        if args.gene_set != "all_genes":
+            raise ValueError(f"--file_statistics_folder_path is for the training data (all_genes), not {args.gene_set}: "
+                             "the statistics are of the full gene panel.")
+        file_statistics_folder_path = os.path.abspath(args.file_statistics_folder_path)
+        provenance[FILE_STATISTICS_PROVENANCE_KEY] = file_statistics_provenance(file_statistics_folder_path)
+    elif args.file_statistics_folder_path:
+        print(f"Tokenization {name} normalizes with no file statistics: --file_statistics_folder_path is not used.")
     if output_path.exists():
-        differences = provenance_differences(output_path, provenance)
+        differences = existing_dataset_differences(output_path, provenance)
         if differences:
+            hint = ""
+            if FILE_STATISTICS_PROVENANCE_KEY in differences:
+                hint = (" It was tokenized with file statistics, this tokenization is without them: submit it with "
+                        "its file statistics env file (datasets/*_file_statistics.env)."
+                        if FILE_STATISTICS_PROVENANCE_KEY not in provenance else
+                        " This tokenization uses file statistics: remove the datasets made without them first "
+                        "(file_statistics_datasets.py --remove_stale, FARM_minicorpus.md section 10); move one made "
+                        "with other statistics away by hand.")
             raise ValueError(f"{output_path} exists, but was not made from the current inputs (differs in: "
-                             f"{', '.join(differences)}). Move or delete it and resubmit.")
+                             f"{', '.join(differences)}). Move or delete it and resubmit.{hint}")
         print(f"{output_path} already exists, made from the same inputs. Skipping tokenization...")
         return
     print(f"Tokenization {args.tokenization_index} ({name}) of {dataset_name}: {tokenization}; code "
-          f"{provenance['code_version']}.")
+          f"{provenance['code_version']}"
+          + (f"; Seurat v3 / Pearson residual statistics of {file_statistics_folder_path} (record sha256 "
+             f"{provenance[FILE_STATISTICS_PROVENANCE_KEY]['record_sha256']})" if file_statistics_folder_path else "")
+          + ".")
 
     from terra.tokenizers.cell_tokenizers import CellGraphTokenizer, CellNeighborhoodTokenizer
 
@@ -129,6 +181,10 @@ def main(args):
         # seq_len_cell is model_input_size / 2 (equal split) or None (n_neighs + 1 blocks; checked by load_plan)
         tokenizer_kwargs["split_cell_neigh_equally"] = tokenization["seq_len_cell"] is not None
         tokenizer_kwargs["aggregate_own_neighbors"] = tokenization["aggregate_own_neighbors"]
+    if file_statistics_folder_path is not None:
+        # TERRA checks the record (every silver file listed, sha256 per file) and each file's genes, count dtype and
+        # LOESS span against its statistics
+        tokenizer_kwargs["file_statistics_folder_path"] = file_statistics_folder_path
     # Sequential processing (one silver file at a time): parallel mode pickles every tokenized file back from a worker
     # process, which doubles the peak memory (without the ranked-list cut: ~1.4 TB for the dense-path OVCA tokenizations)
     tk = Tokenizer(
@@ -213,6 +269,14 @@ if __name__ == '__main__':
                         metavar=('BASIS', 'PER_GENE'),
                         help='Gene-corrected read depth target constants of the factor file (default: the '
                              'tokenizer\'s, 153.4768 and 0.0487).')
+    parser.add_argument('--file_statistics_folder_path',
+                        type=str,
+                        default=None,
+                        help='Folder of Seurat v3 / Pearson residual statistics, one <stem>.npz per silver file, and '
+                             'its record (compute_minicorpus_file_statistics.py; FILE_STATISTICS_FOLDER_PATH of the '
+                             'file statistics env files): tokenizations with a seurat_v3 or analytic_pearson_residuals '
+                             'normalization use them instead of statistics of each file\'s own cells (recorded as '
+                             'file_statistics in the provenance); other tokenizations ignore it.')
     args = parser.parse_args()
     if args.tokenization_index is not None:
         for name in ["silver_file_paths", "norm_factor_file_path", "token_dictionary_file_path"]:

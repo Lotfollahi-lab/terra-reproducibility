@@ -1,0 +1,60 @@
+#!/bin/bash
+# Mini-corpus of the corpus ablation campaign: the Seurat v3 / Pearson residual statistics of the full source files of
+# the mini-corpus files (FILE_STATISTICS_MODE minicorpus), or of the sections of the xhs1022 evaluation set (sections),
+# their record (written last; submit_tokenization.sh waits for it) and the plan of the 6 tokenizations that read them
+# (compute_minicorpus_file_statistics.py), with the separately exported TERRA of the file statistics env file
+# (CODE_PATH at TERRA_COMMIT, checked; setup_code.sh with that env file). Takes a file statistics env file through
+# bsub -env; submit from this directory (FARM_minicorpus.md section 10):
+#   mkdir -p ../../../logs/ablation/minicorpus
+#   bsub -env "all,DATASET_ENV_FILE_PATH=datasets/minicorpus_sub0p1pct_file_statistics.env" < compute_minicorpus_file_statistics.lsf
+# STATISTICS_OPTIONS (environment, e.g. "--overwrite") are passed on.
+# Peak memory (UNVERIFIED): TERRA reads each source file whole (X, obs and var are kept: about 3 x X for the largest
+# sections of 1.6M cells, ~20 GB); one file per job slot, largest first.
+#BSUB -G team361
+#BSUB -J file_statistics                                                               # Job name
+#BSUB -o ../../../logs/ablation/minicorpus/file_statistics_%J.out                      # Standard output (%J = job ID)
+#BSUB -e ../../../logs/ablation/minicorpus/file_statistics_%J.err                      # Standard error
+#BSUB -q normal                                                                        # Queue name
+#BSUB -n 8                                                                             # One file per core
+#BSUB -M 200GB                                                                         # Memory
+#BSUB -R "select[mem>200GB] rusage[mem=200GB] span[hosts=1]"                           # Resource requirements
+#BSUB -W 12:00                                                                         # Walltime (hh:mm)
+
+set -euo pipefail
+
+if [ -z "${DATASET_ENV_FILE_PATH:-}" ] || [ ! -f "${DATASET_ENV_FILE_PATH}" ]; then
+    echo "ERROR: pass the env file: bsub -env \"all,DATASET_ENV_FILE_PATH=datasets/minicorpus_sub0p1pct_file_statistics.env\"" \
+         "< compute_minicorpus_file_statistics.lsf" >&2
+    exit 1
+fi
+# Only from the env file
+unset FILE_STATISTICS_FOLDER_PATH FILE_STATISTICS_MODE MINICORPUS_PLAN_FILE_PATH TERRA_COMMIT
+source "${DATASET_ENV_FILE_PATH}"
+for NAME in FILE_STATISTICS_FOLDER_PATH FILE_STATISTICS_MODE MINICORPUS_PLAN_FILE_PATH PLAN_FILE_PATH TERRA_COMMIT; do
+    if [ -z "${!NAME:-}" ]; then
+        echo "ERROR: ${NAME} is not set in ${DATASET_ENV_FILE_PATH}: pass a file statistics env file" \
+             "(datasets/*_file_statistics.env)." >&2
+        exit 1
+    fi
+done
+# The export of the env file's commit (the record holds its code version, as the tokenized datasets do)
+if [ "$(cat "${CODE_PATH}/CODE_VERSION" 2>/dev/null)" != "terra ${TERRA_COMMIT}" ]; then
+    echo "ERROR: ${CODE_PATH}/CODE_VERSION ($(cat "${CODE_PATH}/CODE_VERSION" 2>/dev/null || echo missing)) is not" \
+         "terra ${TERRA_COMMIT}; run setup_code.sh ${DATASET_ENV_FILE_PATH} first." >&2
+    exit 1
+fi
+
+# TERRA environment with the exported TERRA code (file statistics); one thread per process
+set +u
+source "${ENV_PATH}/bin/activate"
+set -u
+export PYTHONPATH="${CODE_PATH}/src${PYTHONPATH:+:${PYTHONPATH}}"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMBA_NUM_THREADS=1 HDF5_USE_FILE_LOCKING=FALSE
+python3 -c "import terra, terra.tokenizers.file_statistics; assert terra.__file__.startswith('${CODE_PATH}/'), terra.__file__"
+mkdir -p "${ARTIFACT_FOLDER_PATH}"
+
+# STATISTICS_OPTIONS unquoted: one argument per option
+python -u compute_minicorpus_file_statistics.py --mode "${FILE_STATISTICS_MODE}" \
+    --data_directory_path "${DATA_DIRECTORY_PATH}" --dataset_name "${DATASET_NAME}" \
+    --file_statistics_folder_path "${FILE_STATISTICS_FOLDER_PATH}" --source_plan_file_path "${MINICORPUS_PLAN_FILE_PATH}" \
+    --plan_file_path "${PLAN_FILE_PATH}" --workers "${LSB_DJOB_NUMPROC:-1}" ${STATISTICS_OPTIONS:-}

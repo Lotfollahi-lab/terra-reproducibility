@@ -9,7 +9,9 @@
 # checked (it has the options of the plan; ENV_PATH imports it) before CODE_VERSION (the commit) is written and it is
 # moved to CODE_PATH; generate_ablation_runs.py records CODE_VERSION in every run config. If CODE_PATH is up to date,
 # only the environment check is rerun. If it exists with another version, the script stops (jobs may be running on it):
-# move it away and rerun.
+# move it away and rerun. An env file with FILE_STATISTICS_FOLDER_PATH (the file statistics env files,
+# datasets/*_file_statistics.env: TERRA_COMMIT exp/minicorpus-file-statistics, CODE_PATH a folder of its own, so the
+# campaign's pinned code is not touched) also needs the file statistics of the tokenizer, which is checked.
 #
 # Usage: bash setup_code.sh ENV_FILE          (e.g. datasets/mouse.env)
 # Optional: REPO_PATH=<checkout> TERRA_URL=<git url> bash setup_code.sh ENV_FILE
@@ -20,11 +22,13 @@ if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
     echo "Usage: bash setup_code.sh ENV_FILE  (e.g. datasets/mouse.env)" >&2
     exit 1
 fi
+# FILE_STATISTICS_FOLDER_PATH only from the env file
+unset FILE_STATISTICS_FOLDER_PATH
 source "$1"
 REPO_PATH="${REPO_PATH:-/nfs/team361/sb75/terra}"
 TERRA_URL="${TERRA_URL:-https://github.com/Lotfollahi-lab/terra.git}"
 # The commit of the dataset campaigns; an env file may pin another one (TERRA_COMMIT, full hash: the corpus campaign,
-# whose compact corpus needs TERRA feat)
+# whose compact corpus needs TERRA feat; the file statistics env files)
 COMMIT="${TERRA_COMMIT:-d29e262f9c0cdd12fdf4cf3fe91692c98eb796a2}"
 if ! [[ "${COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then
     echo "ERROR: TERRA_COMMIT must be a full 40-character commit hash, not ${COMMIT}." >&2
@@ -38,9 +42,14 @@ fi
 
 # The jobs run the pinned code in ENV_PATH (fix ENV_PATH in the env file if this fails); scib_metrics (with pynndescent
 # and jax) computes the batch-integration metrics of datasets with two or more sections, wandb logs the training
+# (and, for a file statistics env file, the file statistics of the tokenizer)
+EXTRA_IMPORTS=""
+if [ -n "${FILE_STATISTICS_FOLDER_PATH:-}" ]; then
+    EXTRA_IMPORTS=", terra.tokenizers.file_statistics"
+fi
 check_env() {
     PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$1/src" "${ENV_PATH}/bin/python" -c "
-import terra, terra.inference.embed, terra.tokenizers.cell_tokenizers, terra.training.train
+import terra, terra.inference.embed, terra.tokenizers.cell_tokenizers, terra.training.train${EXTRA_IMPORTS}
 import datasets, igraph, leidenalg, scanpy, scib_metrics, squidpy, torch, wandb, yaml
 assert terra.__file__.startswith('$1/'), terra.__file__
 print('Environment ${ENV_PATH} imports the pinned TERRA code at $1 (torch', torch.__version__ + ').')"
@@ -74,14 +83,21 @@ BUILD_PATH="$(mktemp -d "${CODE_PATH}.setup.XXXXXX")"
 TEMPORARY_PATHS+=("${BUILD_PATH}")
 git -C "${SOURCE_REPO_PATH}" archive "${COMMIT}" | tar -x -C "${BUILD_PATH}"
 # The options the plan and the base config switch on (ablation_plan.yaml, tokenizer_options and training_options;
-# base_config.yaml) and the metatoken inference option of the evaluation
+# base_config.yaml), the metatoken inference option of the evaluation and, for a file statistics env file, the
+# tokenizer's file statistics
 TERRA_SRC="${BUILD_PATH}/src/terra"
-for CHECK in "pad_masks_to_batch_max:masks/block_masking.py" "keep_special_tokens:inference/embed.py" \
-             "stable_rank_ties:tokenizers/cell_tokenizers.py" "rank_tie_break_norm_factor:tokenizers/cell_tokenizers.py" \
-             "zero_expr_from_raw_counts:tokenizers/cell_tokenizers.py" \
-             "seurat_loess_span:tokenizers/cell_tokenizers.py" "aggregate_own_neighbors:tokenizers/cell_tokenizers.py" \
-             "zero_fully_masked_attention_rows:training/train.py" \
-             "zero_fully_masked_attention_rows:utils/helper.py"; do
+CHECKS=("pad_masks_to_batch_max:masks/block_masking.py" "keep_special_tokens:inference/embed.py"
+        "stable_rank_ties:tokenizers/cell_tokenizers.py" "rank_tie_break_norm_factor:tokenizers/cell_tokenizers.py"
+        "zero_expr_from_raw_counts:tokenizers/cell_tokenizers.py"
+        "seurat_loess_span:tokenizers/cell_tokenizers.py" "aggregate_own_neighbors:tokenizers/cell_tokenizers.py"
+        "zero_fully_masked_attention_rows:training/train.py"
+        "zero_fully_masked_attention_rows:utils/helper.py")
+if [ -n "${FILE_STATISTICS_FOLDER_PATH:-}" ]; then
+    CHECKS+=("file_statistics_folder_path:tokenizers/cell_tokenizers.py"
+             "compute_file_statistics:tokenizers/file_statistics.py"
+             "seurat_v3_statistics:preprocessors/normalizers.py")
+fi
+for CHECK in "${CHECKS[@]}"; do
     if ! grep -q "${CHECK%%:*}" "${TERRA_SRC}/${CHECK#*:}"; then
         echo "ERROR: ${CHECK%%:*} is missing from ${TERRA_SRC}/${CHECK#*:}." >&2
         exit 1
