@@ -125,24 +125,24 @@ tokens`: report it before training.
 
 ## 6. Training of rows 68-139 (tiger head node)
 
-From this export: its submit script skips rows already queued or running in any array of the campaign, so it can
-submit rows 68-139 while the corpus array (rows 1-67) runs. Each array has its own limit: to keep 8 GPUs in all,
-lower the running corpus array's limit first (`bmod -J "%4" <its job id>`) and submit these with 4:
+Until section 10 is done, submit the 54 rows outside the Seurat v3 / Pearson residual tokenizations only. Their 18
+rows (78, 79, 84, 85, 90, 91, 102, 103, 108, 109, 114, 115, 126, 127, 132, 133, 138, 139) are made again in section 10:
+the 9 Pearson residual rows have a dataset and split now, made with the statistics of the mini-corpus files, so a
+`68-139` submission would start them on these.
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && MAX_CONCURRENT=4 DRY_RUN=1 bash submit_corpus_ablation_array.sh datasets/corpus_sub0p1pct.env 68-139
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && MAX_CONCURRENT=16 DRY_RUN=1 bash submit_corpus_ablation_array.sh datasets/corpus_sub0p1pct.env 68-77,80-83,86-89,92-101,104-107,110-113,116-125,128-131,134-137
 ```
-**Expected:** `trained: 0, queued or running: 0, waiting for data: 0, to submit: 72` and
-`DRY_RUN: bsub -J corpus0p1_train\[68-139\]%4 ...`. Then the same line without `DRY_RUN=1`. (Rows whose dataset or
-split is missing are reported as waiting for data and left out.)
+**Expected:** `trained: 0, queued or running: 0, waiting for data: 0, to submit: 54` (rows already trained or queued
+are counted as such) and `DRY_RUN: bsub -J corpus0p1_train\[68-77\,80-83\,86-89\,92-101\,104-107\,110-113\,116-125\,128-131\,134-137\]%16 ...`. Then the same line
+without `DRY_RUN=1`. The submit script skips rows queued or running in any array of the campaign. Each array has its
+own limit, so the GPUs of all arrays add up: choose MAX_CONCURRENT so that the total stays within the allowance
+(`bmod -G s10396 -J "%4" <job id>` lowers a running array's limit).
 
-Until section 10 is done, submit the other 54 rows only: the 18 rows of the Seurat v3 / Pearson residual
-tokenizations are made again there, and the 9 Pearson residual rows have a dataset and split now (with the statistics
-of the mini-corpus files), so `68-139` would submit them:
+Only after section 10 (all 22 tokenizations with their splits), the whole range submits what is left of the 72 rows:
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && MAX_CONCURRENT=4 DRY_RUN=1 bash submit_corpus_ablation_array.sh datasets/corpus_sub0p1pct.env 68-77,80-83,86-89,92-101,104-107,110-113,116-125,128-131,134-137
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && MAX_CONCURRENT=16 DRY_RUN=1 bash submit_corpus_ablation_array.sh datasets/corpus_sub0p1pct.env 68-139
 ```
-**Expected:** 54 rows listed, none of 78, 79, 84, 85, 90, 91, 102, 103, 108, 109, 114, 115, 126, 127, 132, 133, 138,
-139 (rows already trained or queued are counted as such).
+**Expected (after section 10):** the rows not yet trained or queued as `to submit`, none `waiting for data`.
 
 ## 7. Only after a factor fill (step 3): regenerate the mini-corpus configs
 
@@ -340,10 +340,26 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && D=/nfs/team361
 - no `LOESS FAILED`, `Error` or `ERROR` line, `Successfully completed.`; `Max Memory` below the 200 GB of the job.
 The per-file lines (`[k/417] <section>: N cells, G genes (<dtype>) of <source file> -> <stem>.npz`) are not shown;
 a failed fit shows as `[k/417] <section>: LOESS FAILED on <source file>`. A rerun with a complete folder only reports
-it (`is complete`); after a crash, submit again with `STATISTICS_OPTIONS="--overwrite" bsub ...`. Out of memory: the
-same with `-n 4` (fewer files at a time).
+it (`is complete`). After a crash or an out-of-memory kill (files without a record), submit the job of that log again
+with `--overwrite` and 4 files at a time instead of 8 (farm22 head node), the mini-corpus resp. the evaluation set:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/minicorpus && STATISTICS_OPTIONS="--overwrite" bsub -n 4 -o ../../../logs/ablation/minicorpus/file_statistics_minicorpus_%J.out -e ../../../logs/ablation/minicorpus/file_statistics_minicorpus_%J.err -env "all,DATASET_ENV_FILE_PATH=datasets/minicorpus_sub0p1pct_file_statistics.env" < compute_minicorpus_file_statistics.lsf
+```
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/minicorpus && STATISTICS_OPTIONS="--overwrite" bsub -n 4 -o ../../../logs/ablation/minicorpus/file_statistics_xhs1022_%J.out -e ../../../logs/ablation/minicorpus/file_statistics_xhs1022_%J.err -env "all,DATASET_ENV_FILE_PATH=datasets/xhs1022_eval_minicorpus_file_statistics.env" < compute_minicorpus_file_statistics.lsf
+```
 
 ### 10c. Remove the 6 + 6 stale datasets (farm22 head node, seconds)
+
+First, on the tiger head node: none of the 18 rows may be queued, running or trained (the removal script's bjobs check
+on farm22 cannot see tiger's training arrays). The dry run of the submit script shows their states and submits
+nothing:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && DRY_RUN=1 bash submit_corpus_ablation_array.sh datasets/corpus_sub0p1pct.env 78,79,84,85,90,91,102,103,108,109,114,115,126,127,132,133,138,139
+```
+**Expected:** 9 Pearson residual rows `to submit` and 9 Seurat v3 rows `waiting for data`; no `queued or running` and
+no `trained`. Do not submit them now. A row `queued or running`: `bkill` its element first (`bjobs -w -J
+"corpus0p1_train*"` names it); a row `trained` or with a run folder: report it before going on.
 
 List the datasets of the 6 tokenizations in the mini-corpus and the evaluation set (removes nothing):
 ```bash

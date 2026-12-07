@@ -20,8 +20,10 @@ script.
 Before removing anything, --remove_stale refuses (and removes nothing) if a training row of the campaign's manifest
 (--campaign_folder_path/manifest.tsv; its config's data.tokenized_data_folder_path) reads one of the datasets to be
 removed and has a run folder (training started on the stale dataset: move the run folder away first) or bjobs lists its
-element <--experiment_tag>_train[<row>] in a state other than DONE or EXIT (any other failure of bjobs refuses too). The
-runbook's one-liner refuses before running this script while a tokenization job of the campaign is not finished.
+element <--experiment_tag>_train[<row>] in a state other than DONE or EXIT (any other failure of bjobs refuses too).
+bjobs sees only the LSF cluster it runs on: run on farm22, it cannot see the training arrays on tiger, so the runbook
+checks the 18 rows on tiger first (FARM_minicorpus.md 10c). The runbook's one-liner refuses before running this script
+while a tokenization job of the campaign is not finished.
 
 Usage (FARM_minicorpus.md section 10, with the values of datasets/minicorpus_sub0p1pct_file_statistics.env):
 ```bash
