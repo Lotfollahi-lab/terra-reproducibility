@@ -49,7 +49,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from ablation_utils import get_runs, get_tokenized_dataset_path, load_plan  # noqa: E402
 from build_minicorpus import composition_file_path_of, needed_factor_columns, split_section_by_file  # noqa: E402
-from check_minicorpus import compare  # noqa: E402
+from check_minicorpus import MAX_ROUNDING_ULP, compare, ulp_distance  # noqa: E402
+from diagnose_minicorpus_values import example_cell_ids  # noqa: E402
 from corpus_ablation_utils import (CORPUS_GCRD_CONSTANTS, MINICORPUS_INDEX_COLUMN, MINICORPUS_INDEX_FILE_NAME,  # noqa: E402
                                    MINICORPUS_PROVENANCE_FILE_NAME, index_split_path, minicorpus_dataset_path,
                                    minicorpus_plan, minicorpus_tokenizations)
@@ -251,7 +252,30 @@ def test_units():
           and compare(row, dict(row, batch_value=4), 3, seg) == "special value batch_value"
           and compare(row, dict(row, gene_expr=[1.0] * seg + [2.0] * (2 * seg)), 3, seg) == "values of segment 1",
           "check: equal rows, equidistant neighbours (tie), other neighbours, special values, values")
+    up = [np.float32(1.0)]
+    for _ in range(3):
+        up.append(np.nextafter(up[-1], np.float32(2.0)))
+    one_ulp, three_ulp = float(up[1]), float(up[3])
+    check(MAX_ROUNDING_ULP == 2
+          and compare(row, dict(row, gene_expr=[1.0] * seg + [one_ulp] + [1.0] * (2 * seg - 1)), 3, seg) == "rounding"
+          and compare(dict(row, gene_expr=[one_ulp] + [1.0] * (3 * seg - 1)), row, 3, seg) == "rounding"
+          and compare(row, dict(row, gene_expr=[1.0] * seg + [three_ulp] + [1.0] * (2 * seg - 1)), 3, seg)
+          == "values of segment 1"
+          and compare(row, dict(far, gene_expr=[1.0] * seg + [one_ulp] + [1.0] * (2 * seg - 1)), 3, seg)
+          == "neighbour segment 2",
+          "check: values of the same cells within 2 float32 ULP (log1p on another CPU) are rounding; larger "
+          "differences and other neighbours still fail")
+    check(ulp_distance([0.0, 1.0, -1.0, 2.5], [-0.0, one_ulp, float(np.nextafter(np.float32(-1.0), np.float32(-2.0))),
+                                               2.5]).tolist() == [0, 1, 1, 0],
+          "ulp_distance: +0/-0 equal, adjacent floats 1 apart on both signs")
+    log_path = Path(tempfile.mkdtemp(prefix="test_minicorpus_log_")) / "minicorpus_splits_1.out"
+    log_path.write_text("Index splits written: 22\nMini-corpus shifted_log vs corpus at 11 x 64: {'equal': 5, "
+                        "'values of segment 2': 1, 'tie': 1}; examples {'equal': ['a'], 'values of segment 2': "
+                        "['100_batch0_7'], 'tie': ['b']}\nFAIL: 1 index cells differ\n")
+    check(example_cell_ids(log_path) == ["100_batch0_7"],
+          "diagnose_minicorpus_values.py: the example cells of the 'values of segment' outcomes of the check's log")
     for name in ["build_minicorpus.py", "write_minicorpus_index_splits.py", "check_minicorpus.py",
+                 "diagnose_minicorpus_values.py",
                  "corpus_ablation_utils.py", "generate_corpus_ablation_runs.py", "tokenize_dataset.py",
                  "test_minicorpus.py"]:
         ast.parse((HERE / name).read_text(), feature_version=(3, 10))
@@ -423,6 +447,13 @@ def test_tokenize_and_splits(root: Path, paths: dict):
                        "--minicorpus_name", MINICORPUS_NAME, "--chunk_size", "7"])
     check(status == 0 and f"PASS: {paths['n_index']} rows identical, 0 differ" in out,
           f"shifted_log mini-corpus rows equal the corpus rows at 10 x 64 ({out.strip().splitlines()[-1]})")
+    some_cells = pd.read_csv(paths["data"] / "silver" / MINICORPUS_NAME / MINICORPUS_INDEX_FILE_NAME, sep="\t",
+                             dtype={"cell_id": str})["cell_id"].tolist()[:2]
+    status, out = run(["diagnose_minicorpus_values.py", "--corpus_dataset_path", str(paths["corpus"]),
+                       "--plan_file_path", str(paths["mini_plan"]), "--data_directory_path", str(paths["data"]),
+                       "--minicorpus_name", MINICORPUS_NAME, "--cell_ids", ",".join(some_cells)])
+    check(status == 0 and "2 cells: no value differs from its corpus row." in out,
+          f"diagnose_minicorpus_values.py reads the corpus and mini-corpus rows of index cells ({out.strip()[-160:]})")
 
     # The mini-corpus configs of the generator against the tokenized datasets
     import generate_corpus_ablation_runs as gen

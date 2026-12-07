@@ -98,8 +98,23 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && L=$(ls -t /nfs/team361/sb75/review_exports/minicorpus/logs/ablation/minicorpus/minicorpus_splits_*.out | head -n 1) && echo "$L" && grep -a -E "Index splits written|index rows of|Mini-corpus shifted_log|PASS|FAIL|Error|Successfully completed|Exited with|Run time" "$L" "${L%.out}.err" | cut -c1-400
 ```
 **Expected:** `Index splits written: 22, kept: 0, datasets not tokenized yet: 0.` and
-`PASS: N rows identical, M differ only by equidistant neighbours.` with N + M = 96,032 and M small. If tokenizations
-were still missing, rerun step 5 (without -w) after resubmitting them: existing splits are kept.
+`PASS: N rows identical, M differ only by equidistant neighbours, R only by float32 rounding of values (at most 2 ULP).`
+with N + M + R = 96,032 and M, R small. The rounding rows have the cells, genes and coordinates of the corpus rows;
+some values differ in the last bit because numpy's float32 log1p rounds differently on different CPUs, and the corpus
+and the mini-corpus were tokenized on different farm nodes. If tokenizations were still missing, rerun step 5 (without
+-w) after resubmitting them: existing splits are kept.
+
+A `FAIL` with `values of segment k` outcomes (from a check before the rounding rule): show the differing values of
+the check's example cells (farm22, one small job, minutes), then read its log:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/minicorpus/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/minicorpus && source datasets/minicorpus_sub0p1pct.env && L=$(ls -t /nfs/team361/sb75/review_exports/minicorpus/logs/ablation/minicorpus/minicorpus_splits_*.out | head -n 1) && echo "check log: $L" && bsub -G team361 -q normal -n 1 -M 16G -R "select[mem>16G] rusage[mem=16G]" -W 1:00 -o ../../../logs/ablation/minicorpus/diagnose_values_%J.out -e ../../../logs/ablation/minicorpus/diagnose_values_%J.err "PYTHONPATH=${CODE_PATH}/src ${ENV_PATH}/bin/python diagnose_minicorpus_values.py --corpus_dataset_path ${CORPUS_DATASET_PATH} --plan_file_path ${PLAN_FILE_PATH} --data_directory_path ${DATA_DIRECTORY_PATH} --minicorpus_name ${DATASET_NAME} --check_log_file_path ${L}"
+```
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && L=$(ls -t /nfs/team361/sb75/review_exports/minicorpus/logs/ablation/minicorpus/diagnose_values_*.out | head -n 1) && echo "$L" && grep -a -E "values differ|ULP|other gene tokens|no value differs|ERROR|Traceback|Error:|Successfully completed|Exited with" "$L" "${L%.out}.err" | cut -c1-300
+```
+**Expected:** per example cell a line `<cell> segment k: n of 64 values differ, at most 1 ULP` with its values, and a
+last line `... at most 1 ULP apart (within 2 ULP: float32 log1p rounding).` Anything `beyond rounding` or `other gene
+tokens`: report it before training.
 
 ## 6. Training of rows 68-139 (tiger head node)
 

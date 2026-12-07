@@ -7,11 +7,16 @@ corpus runs read from the corpus (its first `n_neighs + 1` segments, first `seq_
 the values as float32 (both are numpy's float32 log1p of the counts), the relative coordinates of the cell and its
 neighbours as float32, and the special token values.
 
-Where the rows can legitimately differ: the corpus took the first 10 of 16 neighbours, the mini-corpus tokenizer
-computes 10 neighbours, so where distances tie at the 10th neighbour the two can hold different (equidistant) cells
-from that segment on. Such rows are reported as ties (same neighbour distances, other cells). Any other difference
-fails the check: in the index cell's own segment (tokenization), in the values or coordinates of segments with the
-same tokens, in the special values, or in neighbours at other distances.
+Where the rows can legitimately differ:
+- the corpus took the first 10 of 16 neighbours, the mini-corpus tokenizer computes 10 neighbours, so where distances
+  tie at the 10th neighbour the two can hold different (equidistant) cells from that segment on. Such rows are
+  reported as ties (same neighbour distances, other cells);
+- numpy's float32 log1p can round differently in the last bit on different CPUs (its SIMD code depends on the CPU;
+  TERRA's compact.py notes it), and the corpus and the mini-corpus were tokenized on different farm nodes. A segment
+  with the same tokens and coordinates whose values differ by at most MAX_ROUNDING_ULP units in the last place of
+  float32 is reported as rounding (diagnose_minicorpus_values.py shows the values of such cells).
+Any other difference fails the check: in the index cell's own segment (tokenization), in the values (beyond rounding)
+or coordinates of segments with the same tokens, in the special values, or in neighbours at other distances.
 
 Usage (pinned TERRA first on PYTHONPATH; FARM_minicorpus.md):
 ```bash
@@ -33,6 +38,19 @@ from corpus_ablation_utils import MINICORPUS_INDEX_FILE_NAME, minicorpus_silver_
 
 SPECIAL_VALUE_COLUMNS = ["batch_value", "gene_panel_value", "assay_value", "species_value", "tissue_value"]
 COLUMNS = ["cell_id", "gene_tokens", "gene_expr", "rel_x_coord", "rel_y_coord"]
+# Values of a segment with the same tokens and coordinates that differ by at most this many units in the last place
+# of float32: rounding of float32 log1p on another CPU, not another cell or count
+MAX_ROUNDING_ULP = 2
+
+
+def ulp_distance(first, second) -> np.ndarray:
+    """Distance of float32 values in units in the last place (0 for equal values, also +0 and -0; 1 for adjacent
+    floats)."""
+    keys = []
+    for values in (first, second):
+        bits = np.asarray(values, dtype=np.float32).view(np.int32).astype(np.int64)
+        keys.append(np.where(bits < 0, -(bits & 0x7FFFFFFF), bits))
+    return np.abs(keys[0] - keys[1])
 
 
 def corpus_segments(row: dict, n_segments: int, seq_len_cell: int) -> tuple[np.ndarray, np.ndarray]:
@@ -55,7 +73,8 @@ def corpus_segments(row: dict, n_segments: int, seq_len_cell: int) -> tuple[np.n
 
 
 def compare(corpus_row: dict, mini_row: dict, n_segments: int, seq_len_cell: int) -> str:
-    """'equal', 'tie' (rows differ from a neighbour segment on whose neighbours are equidistant) or the reason the rows
+    """'equal', 'tie' (rows differ from a neighbour segment on whose neighbours are equidistant), 'rounding' (same
+    cells, tokens and coordinates; values differ by at most MAX_ROUNDING_ULP in the last place) or the reason the rows
     differ."""
     corpus_tokens, corpus_values = corpus_segments(corpus_row, n_segments, seq_len_cell)
     mini_tokens = np.asarray(mini_row["gene_tokens"], dtype=np.int64).reshape(n_segments, seq_len_cell)
@@ -72,19 +91,23 @@ def compare(corpus_row: dict, mini_row: dict, n_segments: int, seq_len_cell: int
         return f"{len(mini_x)} segments"
     if not np.array_equal(corpus_tokens[0], mini_tokens[0]):
         return "own segment tokens"
+    rounded = False
     for segment in range(n_segments):
         same_cell = (np.array_equal(corpus_tokens[segment], mini_tokens[segment])
                      and corpus_x[segment] == mini_x[segment] and corpus_y[segment] == mini_y[segment])
         if same_cell:
-            if not np.array_equal(corpus_values[segment], mini_values[segment]):
-                return f"values of segment {segment}"
+            differ = corpus_values[segment] != mini_values[segment]
+            if differ.any():
+                if ulp_distance(corpus_values[segment][differ], mini_values[segment][differ]).max() > MAX_ROUNDING_ULP:
+                    return f"values of segment {segment}"
+                rounded = True
             continue
         # From here on other cells: legitimate only as equidistant neighbours (a tie at the k-th neighbour)
         corpus_distance = np.hypot(corpus_x[segment:], corpus_y[segment:])
         mini_distance = np.hypot(mini_x[segment:], mini_y[segment:])
         return "tie" if np.array_equal(np.sort(corpus_distance), np.sort(mini_distance)) and segment > 0 else \
             f"neighbour segment {segment}"
-    return "equal"
+    return "rounding" if rounded else "equal"
 
 
 def main(args):
@@ -125,14 +148,15 @@ def main(args):
                 examples[outcome].append(cell_id)
         print(f"{min(start + args.chunk_size, len(index_cells)):,} of {len(index_cells):,} index cells compared: "
               f"{outcomes}", flush=True)
-    failures = {outcome: n for outcome, n in outcomes.items() if outcome not in ("equal", "tie")}
+    failures = {outcome: n for outcome, n in outcomes.items() if outcome not in ("equal", "tie", "rounding")}
     print(f"Mini-corpus {args.tokenization} vs corpus at {n_segments} x {seq_len_cell}: {outcomes}; examples "
           f"{examples}")
     if failures:
         print(f"FAIL: {sum(failures.values())} index cells differ beyond neighbour-distance ties: {failures}")
         sys.exit(1)
     print(f"PASS: {outcomes.get('equal', 0):,} rows identical, {outcomes.get('tie', 0):,} differ only by "
-          "equidistant neighbours.")
+          f"equidistant neighbours, {outcomes.get('rounding', 0):,} only by float32 rounding of values (at most "
+          f"{MAX_ROUNDING_ULP} ULP).")
 
 
 if __name__ == "__main__":
