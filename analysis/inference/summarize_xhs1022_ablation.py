@@ -50,8 +50,9 @@ from pathlib import Path
 
 import pandas as pd
 
-from submit_xhs1022_ablation_eval import (DEFAULT_EVAL_DATASET_NAME, DEFAULT_MINICORPUS_NAME, PROVENANCE_FILE_NAME,
-                                          eval_data_of, read_params, read_scores, stale_reasons, write_tag_of)
+from submit_xhs1022_ablation_eval import (DEFAULT_EVAL_DATASET_NAME, DEFAULT_MINICORPUS_NAME, FILE_STATISTICS_KEY,
+                                          PROVENANCE_FILE_NAME, eval_data_of, read_params, read_scores, stale_reasons,
+                                          write_tag_of)
 
 DATASET_NAME = 'xhs1022-55b_1p'
 SCOPES = ('all', 'psoriasis', 'eczema')
@@ -70,10 +71,10 @@ STATES = (EVALUATED, LEGACY, STALE, UNFINISHED, PENDING, NOT_TRAINED)
 # Normalizations that take statistics of the whole file being tokenized (in the evaluation a full section; in a
 # mini-corpus run's training a mini-corpus file, unless its dataset has FILE_STATISTICS_KEY)
 PER_FILE_STATISTICS_METHODS = ('seurat_v3', 'analytic_pearson_residuals')
-# Entry of a tokenized dataset's ablation_provenance.json (ablation_pipeline/tokenize_dataset.py) when the dataset was
-# tokenized with these statistics computed on the full source file of each mini-corpus file (the record of the
-# statistics folder, with at least its sha256) instead of on the mini-corpus file
-FILE_STATISTICS_KEY = 'file_statistics'
+# FILE_STATISTICS_KEY (submit_xhs1022_ablation_eval.py): the entry of a tokenized dataset's ablation_provenance.json
+# (ablation_pipeline/tokenize_dataset.py) when the dataset was tokenized with these statistics computed on the full
+# source file of each mini-corpus file (the folder, the sha256 of its record and its number of files) instead of on the
+# mini-corpus file
 PER_FILE_STATISTICS_NOTE = ('per-file statistics: training = mini-corpus file (no file_statistics in the training '
                             "dataset's ablation_provenance.json), evaluation = full section; compare with care")
 

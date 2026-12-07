@@ -13,11 +13,13 @@ UNKWN and ZOMBI, as submit_corpus_ablation_array.sh).
   prepare_xhs1022_eval_silver.py and submit_tokenization.sh with datasets/xhs1022_eval_minicorpus.env), and the cells'
   labels from RAW_DATA = <data directory>/silver/<eval dataset name> (the links to the sections' silver files). A row
   waits until that dataset is complete. Before submitting, its ablation_provenance.json must give the training
-  dataset's code version, tokenization, token dictionary, norm factors and gcrd constants, and name exactly the
-  linked sections; the cells per section of the silver record (xhs1022_eval_silver.json, n_cells) must be the corpus
-  rows of the sections, i.e. the batch_counts of the test set record (<run>/ep<epoch>_xhs1022-55b_1p_test_set.json)
-  of the first corpus row of the manifest that has one (without one, the cells are not compared: the script says so).
-  In the job, test_model_checkpoint.py checks the TERRA tokenizer records (eval_utils.check_eval_tokenization).
+  dataset's code version, tokenization, token dictionary, norm factors and gcrd constants, have file statistics
+  (file_statistics: the Seurat v3 / Pearson residual statistics of other files, ablation_pipeline/tokenize_dataset.py;
+  their folders differ by design) exactly if the training dataset's has, and name exactly the linked sections; the
+  cells per section of the silver record (xhs1022_eval_silver.json, n_cells) must be the corpus rows of the sections,
+  i.e. the batch_counts of the test set record (<run>/ep<epoch>_xhs1022-55b_1p_test_set.json) of the first corpus row
+  of the manifest that has one (without one, the cells are not compared: the script says so). In the job,
+  test_model_checkpoint.py checks the TERRA tokenizer records (eval_utils.check_eval_tokenization).
 
 States of a row:
 - evaluated: <run>/ep<epoch>_xhs1022-55b_1p_niche_scores_<clustering>.json holds the scores of the run's last
@@ -86,6 +88,10 @@ PROVENANCE_FILE_NAME = 'ablation_provenance.json'
 TOKENIZER_PARAMS_FILE = 'terra_tokenizer_params.json'
 # Provenance keys a mini-corpus run's evaluation dataset must share with its training dataset
 SHARED_PROVENANCE_KEYS = ('code_version', 'tokenization', 'token_dictionary_md5', 'norm_factor_md5', 'gcrd_constants')
+# Provenance key of a dataset tokenized with the Seurat v3 / Pearson residual statistics of other files (the folder and
+# record of the statistics: of the full source sections for a mini-corpus training dataset, of the sections themselves
+# for the evaluation set): an evaluation dataset must have one exactly if the run's training dataset has
+FILE_STATISTICS_KEY = 'file_statistics'
 XHS1022_SECTIONS = [f'1022_batch{batch}' for batch in list(range(0, 20)) + list(range(22, 38))]
 # bjobs states of an unfinished job (as submit_corpus_ablation_array.sh): a job in UNKWN or ZOMBI may still run
 QUEUED_STATES = ('PEND', 'PROV', 'WAIT', 'RUN', 'PSUSP', 'USUSP', 'SSUSP', 'UNKWN', 'ZOMBI')
@@ -320,6 +326,11 @@ def eval_data_problems(trained_path: Path, dataset_path: Path, silver_folder_pat
         if differing:
             problems.append(f"{dataset_path} differs from the run's training data in {differing}: not tokenized "
                             'as the training data')
+        with_statistics = bool(provenance.get(FILE_STATISTICS_KEY))
+        if with_statistics != bool(trained_provenance.get(FILE_STATISTICS_KEY)):
+            problems.append(f"{dataset_path} was tokenized {'with' if with_statistics else 'without'} file statistics "
+                            f"({FILE_STATISTICS_KEY} of {PROVENANCE_FILE_NAME}), the run's training data "
+                            f"{'without' if with_statistics else 'with'} them: not tokenized as the training data")
     return problems
 
 

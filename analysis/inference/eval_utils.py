@@ -1225,6 +1225,14 @@ def evaluates_other_tokenized_data(override, used, trained) -> bool:
 # another path; the records compare the files by sha256)
 RECORD_KEYS_NOT_COMPARED = ('terra_version',)
 RECORD_KEY_SUFFIX_NOT_COMPARED = '_file_path'
+# Keys of the Seurat v3 / Pearson residual statistics of other files (TERRA's
+# CellGraphTokenizer file_statistics_folder_path; recorded only with it):
+# each dataset records its own statistics folder and record (a mini-corpus
+# training dataset those of its full source sections, the evaluation set
+# those of its sections), so their values differ by design and only whether
+# a record has them is compared
+RECORD_KEYS_PRESENCE_COMPARED = ('file_statistics_folder_path',
+                                 'file_statistics_record_sha256')
 _ABSENT = object()
 
 
@@ -1233,7 +1241,9 @@ def tokenizer_record_differences(recorded, trained) -> dict:
     The keys whose values differ between two TERRA tokenizer records (a key
     only one of them has differs), leaving out RECORD_KEYS_NOT_COMPARED and
     keys ending in RECORD_KEY_SUFFIX_NOT_COMPARED: key -> (value in
-    `recorded`, value in `trained`; '<absent>' for a missing key).
+    `recorded`, value in `trained`; '<absent>' for a missing key). The keys
+    of RECORD_KEYS_PRESENCE_COMPARED differ only when one record has them and
+    the other not ('<present>' for a value).
     """
     differences = {}
     for key in sorted(set(recorded) | set(trained)):
@@ -1241,6 +1251,12 @@ def tokenizer_record_differences(recorded, trained) -> dict:
                 or key.endswith(RECORD_KEY_SUFFIX_NOT_COMPARED)):
             continue
         first, second = recorded.get(key, _ABSENT), trained.get(key, _ABSENT)
+        if key in RECORD_KEYS_PRESENCE_COMPARED:
+            if (first is _ABSENT) != (second is _ABSENT):
+                differences[key] = tuple(
+                    '<absent>' if value is _ABSENT else '<present>'
+                    for value in (first, second))
+            continue
         if first != second:
             differences[key] = tuple('<absent>' if value is _ABSENT else value
                                      for value in (first, second))
@@ -1265,7 +1281,11 @@ def check_eval_tokenization(data_config, logger,
     (`tokenizer_record_differences`: everything but file paths and the TERRA
     version), e.g. in the token dictionary (sha256), the tokenizer,
     model_input_size and n_neighs, which reconcile_tokenizer_params does not
-    compare for every tokenizer. Every error names both datasets.
+    compare for every tokenizer; of the statistics of other files (TERRA's
+    file_statistics_folder_path: a mini-corpus training dataset normalized
+    with those of its full source sections, the evaluation set with those of
+    its sections) both records must have them or neither. Every error names
+    both datasets.
     `data_config` (with the evaluation dataset as tokenized_data_folder_path)
     is not changed. Returns the evaluation dataset's record.
     """

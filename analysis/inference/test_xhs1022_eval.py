@@ -1,8 +1,9 @@
 """
 Offline tests of the ablation evaluation set xhs1022: test_model_checkpoint.py --include_xhs1022 (its main() with
-stand-ins for TERRA and the model), eval_utils.score_niches / leiden_k_grid / check_eval_tokenization and the checks
-of the evaluated data (other tokenized data, metadata folder, checkpoint, cached inputs), summarize_xhs1022_ablation.py,
-submit_xhs1022_ablation_eval.py with stand-ins for bsub and bjobs, and DATASET_FLAGS / EXTRA_FLAGS / RAW_DATA /
+stand-ins for TERRA and the model), eval_utils.score_niches / leiden_k_grid / check_eval_tokenization (also of datasets
+tokenized with the statistics of other files) and the checks of the evaluated data (other tokenized data, metadata
+folder, checkpoint, cached inputs), summarize_xhs1022_ablation.py, submit_xhs1022_ablation_eval.py with stand-ins for
+bsub and bjobs (also the file statistics of a mini-corpus row's datasets), and DATASET_FLAGS / EXTRA_FLAGS / RAW_DATA /
 ARTIFACTS_FOLDER of test_model_checkpoint_epochs.lsf. Needs numpy, pandas, anndata, scikit-learn, scanpy, matplotlib
 and pyyaml (no torch or GPU); the real-Leiden check runs only if scanpy's leiden backend is installed, and the checks
 against TERRA's reconcile_tokenizer_params and collect_adata_from_folder only if TERRA imports (e.g.
@@ -626,6 +627,37 @@ def test_check_eval_tokenization(root: Path):
                       {'a': 1, 'x_file_path': 'q', 'terra_version': '2'}) == {}
           and differences({'a': 1}, {'a': 2, 'b': None}) == {'a': (1, 2), 'b': ('<absent>', None)},
           'tokenizer_record_differences: every key but file paths and terra_version')
+    # The statistics of other files (TERRA's file_statistics_folder_path): each dataset has its own folder and record,
+    # so only whether a record has them is compared
+    statistics = {'file_statistics_folder_path': '/DATA/silver/mini_file_statistics',
+                  'file_statistics_record_sha256': 'a' * 64}
+    eval_statistics = {'file_statistics_folder_path': '/DATA/silver/xhs1022_heldout36_file_statistics',
+                       'file_statistics_record_sha256': 'b' * 64}
+    check(differences({'a': 1, **eval_statistics}, {'a': 1, **statistics}) == {}
+          and differences({'a': 1}, {'a': 1, **statistics}) == {
+              'file_statistics_folder_path': ('<absent>', '<present>'),
+              'file_statistics_record_sha256': ('<absent>', '<present>')}
+          and differences({'a': 2, **statistics}, {'a': 1}) == {
+              'a': (2, 1), 'file_statistics_folder_path': ('<present>', '<absent>'),
+              'file_statistics_record_sha256': ('<present>', '<absent>')},
+          'tokenizer_record_differences: the file statistics folder and record are compared by presence only')
+    (dataset / eval_utils.TOKENIZER_PARAMS_FILE).write_text(json.dumps(dict(record, **eval_statistics)))
+    trained_record_file.write_text(json.dumps(dict(trained_record, **statistics)))
+    logger.messages.clear()
+    returned = checked(config, str(trained))
+    check(returned == dict(record, **eval_statistics) and any("and the training data's record" in message
+                                                              for message in logger.messages),
+          'an evaluation dataset and a training dataset with file statistics of their own folders are accepted')
+    trained_record_file.write_text(json.dumps(trained_record))
+    text = error_text(lambda: checked(config, str(trained)))
+    check("differ in ['file_statistics_folder_path', 'file_statistics_record_sha256']" in text
+          and str(dataset) in text and str(trained) in text,
+          'an evaluation dataset with file statistics is refused for a training dataset without them')
+    (dataset / eval_utils.TOKENIZER_PARAMS_FILE).write_text(json.dumps(record))
+    trained_record_file.write_text(json.dumps(dict(trained_record, **statistics)))
+    check("differ in ['file_statistics_folder_path', 'file_statistics_record_sha256']"
+          in error_text(lambda: checked(config, str(trained))),
+          'an evaluation dataset without file statistics is refused for a training dataset with them')
     trained_record_file.write_text(json.dumps(trained_record))
     try:
         from terra.tokenizers import params as terra_params  # noqa: F401
@@ -652,6 +684,14 @@ def test_check_eval_tokenization(root: Path):
     check(raises(lambda: eval_utils.check_eval_tokenization(config, logger, str(trained)), ValueError,
                  "differ in ['token_dictionary_sha256']"),
           'TERRA: a dataset tokenized with another token dictionary than the training data is refused')
+    (dataset / eval_utils.TOKENIZER_PARAMS_FILE).write_text(json.dumps(dict(record, **eval_statistics)))
+    trained_record_file.write_text(json.dumps(dict(trained_record, **statistics)))
+    returned = eval_utils.check_eval_tokenization(config, logger, str(trained))
+    check(returned == dict(record, **eval_statistics) and config == original,
+          "TERRA: reconcile_tokenizer_params accepts records with the statistics of other files; with the training "
+          "dataset's, of another folder, the records agree (config unchanged)")
+    (dataset / eval_utils.TOKENIZER_PARAMS_FILE).write_text(json.dumps(record))
+    trained_record_file.write_text(json.dumps(trained_record))
 
 
 def write_h5ad(path: Path, section: str, n: int = 3):
@@ -1019,6 +1059,38 @@ def test_submit(root: Path):
           'a run whose last checkpoint is not --epoch is refused')
     result = run_driver(c, '--select', '6', terra_src='')
     check(result.returncode != 0 and '--terra_src' in result.stderr, 'submitting needs --terra_src')
+
+
+def test_submit_file_statistics(root: Path):
+    """A mini-corpus row's evaluation dataset must have file statistics (the file_statistics entry of its
+    ablation_provenance.json) exactly if the run's training dataset has; their folders and records differ."""
+    c = build_campaign(root / 'submit_file_statistics', [('mean', 'normalization_full', 'Mean', 1, 'minicorpus')])
+    write_run(c.folder[1], c.tokenized['mean'], trained=True)
+    trained_file = c.tokenized['mean'] / 'ablation_provenance.json'
+    eval_file = c.eval_paths['mean'] / 'ablation_provenance.json'
+    trained, evaluation = json.loads(trained_file.read_text()), json.loads(eval_file.read_text())
+    entries = {'trained': {'folder_path': '/DATA/silver/mini_file_statistics', 'record_sha256': 'a' * 64,
+                           'n_files': 417},
+               'eval': {'folder_path': '/DATA/silver/xhs1022_heldout36_file_statistics', 'record_sha256': 'b' * 64,
+                        'n_files': 36}}
+    outcomes = {}
+    for label, (train_entry, eval_entry) in {'neither': (None, None), 'both': (entries['trained'], entries['eval']),
+                                             'training only': (entries['trained'], None),
+                                             'evaluation only': (None, entries['eval']),
+                                             'empty training entry': ({}, entries['eval'])}.items():
+        for path, provenance, entry in [(trained_file, trained, train_entry), (eval_file, evaluation, eval_entry)]:
+            path.write_text(json.dumps(provenance if entry is None else dict(provenance, file_statistics=entry)))
+        result = run_driver(c, '--dry_run')
+        outcomes[label] = (result.returncode, row_texts(result.stdout).get(1, ''))
+    check(all(status == 0 for status, _ in outcomes.values())
+          and outcomes['neither'][1].startswith('to submit') and outcomes['both'][1].startswith('to submit'),
+          'a mini-corpus row is submitted when both datasets have file statistics (of their own folders) or neither')
+    check(outcomes['training only'][1].startswith('waiting for evaluation data')
+          and 'was tokenized without file statistics' in outcomes['training only'][1]
+          and outcomes['evaluation only'][1].startswith('waiting for evaluation data')
+          and 'was tokenized with file statistics' in outcomes['evaluation only'][1]
+          and 'was tokenized with file statistics' in outcomes['empty training entry'][1],
+          f"a row waits while only one of the datasets has file statistics ({outcomes['training only'][1][:160]})")
 
 
 def test_submit_environment(root: Path):
@@ -1418,6 +1490,7 @@ def main():
     test_check_eval_tokenization(root)
     test_eval_helpers(root)
     test_submit(root)
+    test_submit_file_statistics(root)
     test_submit_environment(root)
     test_submit_cell_counts(root)
     test_scripts(root)
