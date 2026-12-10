@@ -26,6 +26,14 @@ batch-mates.
 The authors' gather_data is swapped, inside embed only, for a copy that caches its
 constant rank-offset tensor (cached_gather_data; identical outputs, ~5x faster).
 
+The backbone builds a dense (s x s) attention mask (bert_extended_attention_mask) that
+the flash-attention layers never read (flash_attn_varlen_func on the full sequence).
+At Visium spot length (up to ~37k tokens with 10 neighbours) it takes > 20 GB and ran
+the 46 GB L40S out of memory on CAMEO thymus. Inside embed it is replaced by a
+(b, 1, 1, s) mask (no_dense_attention_mask; only if every attention layer is the flash
+one). The first cells of the first section are embedded with and without the swap and
+must be bit-identical (check_mask_swap).
+
 The authors' DataModule and Lightning writer are replaced by a loop that builds the
 same input rows (byte-identical; checks/test_aido_tissue.py) and pools on the GPU,
 because:
@@ -63,6 +71,7 @@ score.py. Run in the aido_tissue environment (envs/aido_tissue.sh) on a GPU:
 (README: settings per dataset.)
 """
 import argparse
+import contextlib
 import hashlib
 import importlib.metadata
 import os
@@ -98,6 +107,10 @@ import modelgenerator.backbones.backbones as mgen_backbones  # noqa: E402
 from modelgenerator.backbones import gb_tissue_60m  # noqa: E402
 from modelgenerator.data import gather_data as authors_gather_data  # noqa: E402
 from modelgenerator.data.data import next_16x  # noqa: E402
+import modelgenerator.huggingface_models.cellspatialfoundation.modeling_cellspatialfoundation as mgen_csf  # noqa: E402,E501
+
+authors_extended_mask = mgen_csf.bert_extended_attention_mask
+N_MASK_CHECK_CELLS = 3    # cells embedded with and without the mask swap (shortest inputs)
 
 sys.path.append(str(Path(__file__).parent))
 from bench_utils import (SECTION_KEY, Timer, ensembl_ids,  # noqa: E402
@@ -360,8 +373,43 @@ class fast_gather_data:
         mgen_backbones.gather_data = authors_gather_data
 
 
+def small_extended_attention_mask(attention_mask):
+    """bert_extended_attention_mask without the (s x s) outer product: True for pad,
+    shape (b, 1, 1, s). Its only reader, the flash-attention layer, ignores it."""
+    return (attention_mask < 0.5)[:, None, None, :]
+
+
+class no_dense_attention_mask:
+    """Use small_extended_attention_mask in the backbone inside this block only."""
+
+    def __init__(self, backbone):
+        layers = [m for m in backbone.modules() if isinstance(m, mgen_csf.CellSpatialFoundationAttention)]
+        if not layers or not all(isinstance(m.self, mgen_csf.BertSelfFlashAttention) for m in layers):
+            raise RuntimeError('Not every attention layer is the flash one; the dense mask may be read.')
+
+    def __enter__(self):
+        if mgen_csf.bert_extended_attention_mask is not authors_extended_mask:
+            raise RuntimeError('bert_extended_attention_mask is already replaced.')
+        mgen_csf.bert_extended_attention_mask = small_extended_attention_mask
+
+    def __exit__(self, *exc):
+        mgen_csf.bert_extended_attention_mask = authors_extended_mask
+
+
+def check_mask_swap(backbone, X, rows, device):
+    """Embed the N_MASK_CHECK_CELLS cells with the shortest inputs with the authors'
+    dense mask and with the swap; the embeddings must be bit-identical."""
+    pick = np.argsort(sequence_lengths(X, rows), kind='stable')[:N_MASK_CHECK_CELLS]
+    ref, _ = embed(backbone, X, rows[pick], device, 0, log_every=0, dense_mask=True)
+    new, _ = embed(backbone, X, rows[pick], device, 0, log_every=0)
+    if not np.array_equal(ref, new):
+        raise RuntimeError(f'Mask swap changes the embedding (max abs diff {np.abs(ref - new).max():.3g}).')
+    print(f'Mask swap check: {len(pick)} cells bit-identical with the dense mask', flush=True)
+    return len(pick)
+
+
 @torch.inference_mode()
-def embed(backbone, X, rows, device, num_workers=NUM_WORKERS, log_every=50000):
+def embed(backbone, X, rows, device, num_workers=NUM_WORKERS, log_every=50000, dense_mask=False):
     """Max over each centre cell's output tokens, one cell per forward pass.
 
     rows: (n, c) row indices into X, centre cell first (c = 1: the cell alone).
@@ -377,7 +425,8 @@ def embed(backbone, X, rows, device, num_workers=NUM_WORKERS, log_every=50000):
     loader = DataLoader(NeighbourRows(X, rows), batch_size=1, shuffle=False,
                         num_workers=num_workers, pin_memory=True)
     start = time.perf_counter()
-    with torch.autocast('cuda', dtype=torch.bfloat16), fast_gather_data():
+    mask = contextlib.nullcontext() if dense_mask else no_dense_attention_mask(backbone)
+    with torch.autocast('cuda', dtype=torch.bfloat16), fast_gather_data(), mask:
         for i, sequence in enumerate(loader):
             result = backbone(input_ids=sequence.to(device, non_blocking=True))
             hidden = result.last_hidden_state[0]
@@ -434,6 +483,7 @@ def main(args):
     cell_emb = np.full_like(emb, np.nan)
     seq_len = np.zeros(adata.n_obs, dtype=np.int64)
     sections, seconds = [], t_load.seconds
+    n_mask_checked = 0
     for section in adata.obs[SECTION_KEY].cat.categories:
         rows = np.where((adata.obs[SECTION_KEY] == section).values)[0]
         if not len(rows):
@@ -441,6 +491,8 @@ def main(args):
         Xs = X[rows]
         neighbours = nearest_cells(xy_all[rows])
         diag = neighbour_diagnostics(xy_all[rows], neighbours)
+        if not n_mask_checked:
+            n_mask_checked = check_mask_swap(backbone, Xs, neighbours, device)
         with Timer() as t_section:
             emb[rows], _ = embed(backbone, Xs, neighbours, device, args.num_workers)
         with Timer() as t_cell:
@@ -484,6 +536,8 @@ def main(args):
         device=torch.cuda.get_device_name(),
         peak_gpu_memory_gb=torch.cuda.max_memory_allocated() / 1e9,
         package_versions={p: importlib.metadata.version(p) for p in PACKAGES},
+        attention_mask='(b, 1, 1, s) instead of the unread dense (s x s) mask; '
+                       f'{n_mask_checked} cells checked bit-identical',
         params=dict(seed=SEED, neighbor_num=NEIGHBOR_NUM, batch_size=1,
                     precision='bf16 autocast (Lightning bf16-mixed)',
                     deterministic_algorithms=torch.are_deterministic_algorithms_enabled(),

@@ -54,6 +54,8 @@ def select(scan, k_grid):
             dist = (scan['n_niches'] - k).abs()
             run = scan[dist == dist.min()].sort_values('leiden_resolution').iloc[0]
         rows.append(dict(k=k, leiden_resolution=run['leiden_resolution'], n_niches=int(run['n_niches']),
+                         n_clusters_all=run.get('n_clusters_all', np.nan),
+                         min_cluster_cells=run.get('min_cluster_cells', np.nan),
                          NMI=run['NMI'], ARI=run['ARI'], matched=bool(run['n_niches'] == k), grid=run['grid']))
     return pd.DataFrame(rows)
 
@@ -64,7 +66,8 @@ def kmeans_grid(adata, emb_key, k_grid):
     rows = []
     for k in k_grid:
         labels = KMeans(n_clusters=k, random_state=0).fit_predict(X)
-        rows.append(dict(k=k, leiden_resolution=np.nan, n_niches=int(len(np.unique(labels))),
+        rows.append(dict(k=k, leiden_resolution=np.nan, n_niches=scoring.count_clusters(labels),
+                         n_clusters_all=int(len(np.unique(labels))), min_cluster_cells=scoring.MIN_CLUSTER_CELLS,
                          **scoring.niche_metrics(adata.obs['niche_gt'], labels), matched=True, grid='kmeans'))
     return pd.DataFrame(rows)
 
@@ -86,6 +89,10 @@ def main(args):
     run_info = json.load(open(RESULTS / method / f'{prefix}_run_info.json'))
     emb_key = run_info['emb_key']
     clustering = run_info.get('clustering', 'leiden')
+    if args.reuse_scan and not current_rule(scan_path if clustering == 'leiden' else scores_path):
+        print(f'{method} / {dataset}: saved results predate the {scoring.MIN_CLUSTER_CELLS}-cell cluster rule; '
+              'full rescan', flush=True)
+        args.reuse_scan = False
     if args.reuse_scan:
         if reuse(method, dataset, clustering, k_grid, run_info, scan_path, scores_path):
             return
@@ -115,6 +122,14 @@ def main(args):
         selected = select(scan, k_grid)
 
     write_scores(selected, method, dataset, run_info, scores_path)
+
+
+def current_rule(path):
+    """True when a saved scan / scores table counts clusters with the current minimum cluster size."""
+    if not path.exists():
+        return False
+    df = pd.read_csv(path)
+    return 'min_cluster_cells' in df and (df['min_cluster_cells'] == scoring.MIN_CLUSTER_CELLS).all()
 
 
 def write_scores(selected, method, dataset, run_info, scores_path):

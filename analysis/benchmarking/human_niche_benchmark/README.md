@@ -12,6 +12,15 @@ so all methods are compared on identical cells with an identical protocol.
 - **Spatial graphs** are built per tissue section (`obs['section']`); no
   cross-section neighbours.
 - **Target number of clusters**: ground-truth niches with > 100 cells.
+- **Cluster count**: the same threshold applies to the predicted clusters. Only
+  clusters with > 100 cells count towards the target (or k); every cell is still
+  scored, and small clusters stay their own labels in NMI/ARI
+  (`scoring.MIN_CLUSTER_CELLS`; score tables: `n_niches` = clusters with > 100
+  cells, `n_clusters_all` = all clusters). Without it, a few tiny clusters
+  (e.g. identical embeddings of zero-count cells, disconnected in the kNN graph)
+  used up the cluster budget, so the matching clustering was one giant cluster
+  plus tiny ones (NMI ~0; CIFM on CAMEO Xenium breast, zero-shot TERRA on
+  Visium HD lung).
 - **Clustering** (`scoring.py`, every method): 15-NN graph on the embedding,
   Leiden (igraph, 2 iterations, seed 0). One upward scan on a 0.01 resolution
   grid, every run scored, until the cluster count has been above the target for
@@ -43,7 +52,7 @@ so all methods are compared on identical cells with an identical protocol.
 
 | File | Role |
 |---|---|
-| `bench_utils.py` | Paths, protocol constants, `DATASETS`, method registry `METHODS`, `NOT_APPLICABLE`, `load_benchmark_dataset`, `save_embedding` |
+| `bench_utils.py` | Paths, protocol constants, `DATASETS`, method registry `METHODS`, `NOT_APPLICABLE`, `NOT_RUN`, `load_benchmark_dataset`, `save_embedding` |
 | `run_neigh_expr_pca.py` | Example method (neighbourhood-expression PCA); template for new methods |
 | `scoring.py`, `score.py` | The only clustering and scoring code (reference environment) |
 | `job_wrapper.sh`, `config.sh` | Job steps (method → scoring → verified copy to the result folder); environments and job paths |
@@ -96,7 +105,9 @@ Results: `<repo>/artifacts/benchmarking/human/<method>/`, one folder per method:
    `method` argument of `save_embedding` and the result folder name), figure
    label, unique colour, note. Add `(method, dataset)` to `NOT_APPLICABLE` for
    datasets the method cannot handle (e.g. an unsupported technology), with the
-   reason.
+   reason. Pairs that could not be run with the compute available go in
+   `NOT_RUN` ("not run" in the figures): NicheCompass on Visium HD breast
+   (1.55M bins x 18,085 genes needs an 80 GB GPU and ~450 GB RAM).
 3. **Environment**: add a line `PYTHON_<NAME>=/path/to/env/bin/python` to
    `config.sh`. The method environment never needs the scoring packages.
 4. **Smoke test**, then the full runs (below). Add a row to the method table in
@@ -142,8 +153,8 @@ methods; scoring itself fits in 48–96 GB.
 
 ```bash
 python collect_results.py   # tables only: summary/headline.csv, scan.csv, sweep.csv, matched.csv, batch.csv
-python plot_results.py      # collects, then main figure: summary/figures/niche_{NMI,ARI}_comparison_human[_matched].*
-python plot_results.py --dataset vhb3003-3b_1p          # bars for one dataset: summary/figures/<dataset>/
+python plot_results.py      # collects, then all bars: summary/figures/ (k-grid) and summary/figures/target/
+python plot_results.py --dataset vhb3003-3b_1p          # one dataset's table (+ --maps): summary/datasets/<dataset>/
 python plot_results.py --dataset vhb3003-3b_1p --maps   # + spatial maps (high memory, run via LSF)
 ```
 

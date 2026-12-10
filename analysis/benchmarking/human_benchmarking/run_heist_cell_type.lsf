@@ -1,0 +1,24 @@
+#!/bin/bash
+# HEIST embeddings of the cell-type datasets without a niche-benchmark HEIST run (run_heist_cell_type.py), GPU on
+# tiger (HEIST needs >= 35 GB free GPU memory). Array index: 1 xhp1016-18b_1p | 2 shp75-4b_1p
+# Submit from this folder:
+#   export LSB_DEFAULT_USERGROUP=s10396
+#   bsub -J 'heist_ct[1-2]' < run_heist_cell_type.lsf
+#
+#BSUB -q inference                                                          # Queue name
+#BSUB -G s10396                                                             # Group
+#BSUB -n 8                                                                  # CPU cores
+#BSUB -M 96GB                                                               # Memory
+#BSUB -R "select[mem>96GB && hname!='farm-gpu0405' && hname!='farm-gpu0407' && hname!='farm-gpu0408'] rusage[mem=96GB] span[hosts=1]"
+#BSUB -gpu "num=1:mode=exclusive_process:aff=no"                            # 1 GPU
+#BSUB -W 12:00                                                              # Walltime (hh:mm)
+#BSUB -o ../../../artifacts/benchmarking/human_cell_type/logs/heist_cell_type_%J_%I.out
+#BSUB -e ../../../artifacts/benchmarking/human_cell_type/logs/heist_cell_type_%J_%I.err
+set -euo pipefail
+PYTHON=/nfs/team361/jr43/.venvs/heist/bin/python
+export OMP_NUM_THREADS=${LSB_DJOB_NUMPROC:-8}
+export MKL_NUM_THREADS=$OMP_NUM_THREADS
+export OPENBLAS_NUM_THREADS=$OMP_NUM_THREADS
+echo "Host: $(hostname) | Job: $LSB_JOBID[$LSB_JOBINDEX]"
+nvidia-smi --query-gpu=name,memory.total --format=csv 2>/dev/null || echo 'No GPU'
+"$PYTHON" run_heist_cell_type.py --index "$LSB_JOBINDEX"

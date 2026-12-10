@@ -4,7 +4,7 @@ Reads ``section_folds_k_grid/<method>/<dataset>_<method>_section_folds_k_grid.cs
 ``<FINAL_OUTPUT_FOLDER_PATH>/summary/``:
 - ``section_folds_k_grid.csv``: one row per method, dataset and fold (NMI/ARI averaged over the k-grid; number of
   k values not reached exactly);
-- ``figures/section_folds_k_grid/niche_{NMI,ARI}_section_folds_k_grid{,_models,_ablation}.{svg,pdf,png}``:
+- ``extra_figures/section_folds_k_grid/niche_{NMI,ARI}_section_folds_k_grid{,_models,_ablation}.{svg,pdf,png}``:
   paper-style bars as niche_{NMI,ARI}_k_grid (bar = mean over the held-out folds, error bar = 1 SD, dots = folds,
   each the mean over k); ``_models`` = TERRA vs the other methods, ``_ablation`` = TERRA and its variants.
 
@@ -25,7 +25,7 @@ from bench_utils import ALL_DATASETS, MULTI_SECTION_DATASETS, DATASET_LABELS, FI
 
 DATASETS = MULTI_SECTION_DATASETS   # as score_section_folds_k_grid
 RESULTS = Path(FINAL_OUTPUT_FOLDER_PATH)
-OUT = RESULTS / 'summary' / 'figures' / 'section_folds_k_grid'
+OUT = RESULTS / 'summary' / 'extra_figures' / 'section_folds_k_grid'
 
 
 def collect():

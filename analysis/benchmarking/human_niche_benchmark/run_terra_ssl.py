@@ -7,6 +7,9 @@ every dataset gets the same number of optimizer steps as the eczema run on all 3
 x 20 epochs), so num_epochs = max(1, round(TARGET_STEPS / steps per epoch)); warm-up stays 10% of training
 (warmup_epochs = 0.1 x num_epochs) and the EMA/lr/weight-decay schedules span the whole run as before. Datasets with
 more than TARGET_STEPS x 144 cells get one epoch (more steps than TARGET_STEPS; recorded in the run info).
+At most MAX_EPOCHS = 20 epochs (the eczema run's 20 passes): small datasets would otherwise pass over the same cells
+many more times than in the calibration run (lymph node chln3004-1b_1p at batch 72 and thymus vht3006-22b_1p: 27).
+Capped runs are written to SSL_ROOT/<recipe>_max20ep/<dataset>/ (earlier uncapped runs stay where they are).
 
 Recipes (--recipe; settings in RECIPES):
     repo  config_Visium_IJEPA.yaml as above (lr 1e-3, LoRA alpha 256, EMA 0.9995 -> 1): methods terra_ssl and
@@ -15,6 +18,9 @@ Recipes (--recipe; settings in RECIPES):
           Best non-collapsing config of the eczema sweep (human_benchmarking/terra_ssl_sweep.py, collect_ssl_sweep.py).
     lr1e-4  lr 1e-4, LoRA alpha 256, EMA 0.996 -> 1: methods terra_ssl_lr1e-4(_context); fallback for datasets where
           a16 collapses.
+    lr1e-5  lr 1e-5 (= start and final lr: constant), LoRA alpha 256, EMA 0.996 -> 1: method terra_ssl_lr1e-5; the
+          gentle setting of the eczema sweep (best 15-NN cell-type accuracy, smallest change of the embedding
+          geometry), run on the paper datasets as a second, pre-specified configuration next to a16.
 Collapse is checked without labels after embedding (mean pairwise cosine and effective rank of 2000 random cells,
 next to the zero-shot TERRA embedding; run info 'collapse_check', warning when the mean cosine is >= 0.9).
 
@@ -68,18 +74,22 @@ SSL_ROOT = Path(os.environ.get('TERRA_SSL_ROOT',
 SEED = 0
 BATCH_SIZE = 144
 TARGET_STEPS = 372 * 20     # eczema run on all 3 sections: 53,655 cells // 144 = 372 steps per epoch, 20 epochs
+MAX_EPOCHS = 20             # never more passes over the data than the eczema run
 RECIPES = {
     'repo': dict(lr=1e-3, peft_alpha=256, ema_momentum=0.9995),
     'a16': dict(lr=1e-3, peft_alpha=16, ema_momentum=0.996),
     'lr1e-4': dict(lr=1e-4, peft_alpha=256, ema_momentum=0.996),
+    'lr1e-5': dict(lr=1e-5, peft_alpha=256, ema_momentum=0.996),
 }
 N_COLLAPSE_CELLS = 2000
 
 
-def ssl_args(n_cells, n_workers, recipe='repo', batch_size=BATCH_SIZE):
+def ssl_args(n_cells, n_workers, recipe='repo', batch_size=BATCH_SIZE, max_epochs=None):
     """config_Visium_IJEPA.yaml settings with the step budget and the recipe's lr, LoRA alpha and EMA momentum."""
     steps_per_epoch = n_cells // batch_size
     num_epochs = max(1, round(TARGET_STEPS / steps_per_epoch))
+    if max_epochs is not None:
+        num_epochs = min(num_epochs, max_epochs)
     return {
         'seed': SEED,
         'model': {'pretrained_checkpoint_path': MODEL},
@@ -136,7 +146,11 @@ def main(args):
     adata = load_benchmark_dataset(args.dataset, subsample=args.smoke or None)
     dataset = args.dataset
     tok_root = SSL_ROOT / ('smoke' if args.smoke else '') / dataset
-    root = tok_root if args.recipe == 'repo' else SSL_ROOT / ('smoke' if args.smoke else '') / args.recipe / dataset
+    _, uncapped_steps = ssl_args(adata.n_obs, 1, args.recipe, args.ssl_batch_size)
+    _, capped_steps = ssl_args(adata.n_obs, 1, args.recipe, args.ssl_batch_size, max_epochs=args.max_epochs)
+    capped = capped_steps < uncapped_steps
+    run_name = args.recipe + (f'_max{args.max_epochs}ep' if capped else '')
+    root = (tok_root if run_name == 'repo' else SSL_ROOT / ('smoke' if args.smoke else '') / run_name / dataset)
     root.mkdir(parents=True, exist_ok=True)
     cell_ids = adata.obs_names.astype(str)
     multi_section = adata.obs[SECTION_KEY].nunique() > 1
@@ -155,7 +169,7 @@ def main(args):
     cols = [c for c in tok.column_names if c != 'cell_id']
 
     # 2. Self-supervised fine-tuning (all cells, no labels)
-    args_ssl, n_steps = ssl_args(len(tok), n_workers, args.recipe, args.ssl_batch_size)
+    args_ssl, n_steps = ssl_args(len(tok), n_workers, args.recipe, args.ssl_batch_size, max_epochs=args.max_epochs)
     if args.smoke:   # CPU pipeline check: 2 steps of batch 2
         tok_train = tok.select(range(4))
         args_ssl['data'].update(batch_size=2, pin_memory=False)
@@ -213,14 +227,16 @@ def main(args):
               f'{float(np.dot(adata.obsm[EMB_KEY][0], adata.obsm["spatial_cell_emb"][0]) / (np.linalg.norm(adata.obsm[EMB_KEY][0]) * np.linalg.norm(adata.obsm["spatial_cell_emb"][0]))):.3f}')
         return
     # 4. Save for scoring
-    base = METHOD if args.recipe == 'repo' else f'{METHOD}_{args.recipe}'
+    base = (METHOD if args.recipe == 'repo' else f'{METHOD}_{args.recipe}') + (
+        '' if args.max_epochs == MAX_EPOCHS else f'_max{args.max_epochs}ep')
     method = base if args.encoder == 'target' else f'{base}_context'
     save_embedding(adata, method, EMB_KEY, dict(
         embedding_seconds=time.time() - start,
         params=dict(model=MODEL, labels_used=False, train_cells='all benchmark cells (transductive)',
                     model_dir=str(model_dir), run_dir=None if run_dir is None else str(run_dir),
                     reused_model=bool(args.model_dir) or args.encoder == 'context', embedding_encoder=args.encoder,
-                    target_steps=TARGET_STEPS,
+                    target_steps=TARGET_STEPS, max_epochs=args.max_epochs, epoch_capped=capped,
+                    steps_without_cap=uncapped_steps, ssl_root=str(root),
                     steps=None if args.model_dir else n_steps, settings=args_ssl,
                     epoch_loss=losses, zero_shot_tokenization_check=zs_check, collapse_check=collapse,
                     recipe_name=args.recipe, recipe_settings=RECIPES[args.recipe], ssl_batch_size=args.ssl_batch_size,
@@ -251,6 +267,9 @@ if __name__ == '__main__':
     parser.add_argument('--ssl_batch_size', type=int, default=BATCH_SIZE,
                         help='Fine-tuning batch size (default 144 as the recipe; smaller for GPU memory, the step '
                              'budget stays TARGET_STEPS).')
+    parser.add_argument('--max_epochs', type=int, default=MAX_EPOCHS,
+                        help='Epoch cap (default MAX_EPOCHS); another cap -> method terra_ssl_<recipe>_max<N>ep '
+                             '(configuration sweep on the non-paper datasets).')
     parser.add_argument('--smoke', type=int, default=0, metavar='N_CELLS',
                         help='CPU pipeline check on N_CELLS random cells (>= 11 per section), 2 training steps; '
                              'outputs in SSL_ROOT/smoke, nothing saved for scoring.')

@@ -58,6 +58,17 @@ FINE_STEP = 0.001         # only used if no grid point hits the target
 SCAN_PATIENCE = 5         # stop after this many consecutive steps above target
 SCAN_MAX_RES = 5.0
 N_SWEEP_STEPS = 4         # sweep = +/- 4 grid steps around the matching range
+# Cluster count: only predicted clusters with more than MIN_CLUSTER_CELLS cells count towards the target number, the
+# same threshold that defines the target (ground-truth niches with > 100 cells; bench_utils.MIN_CELLS_PER_NICHE).
+# Without it, a few tiny clusters (e.g. groups of identical embeddings of zero-count cells, disconnected in the kNN
+# graph) use up the cluster budget and the "matching" clustering is one giant cluster plus tiny ones. Every cell is
+# still scored; small clusters stay their own labels in NMI/ARI. n_clusters_all = all clusters.
+MIN_CLUSTER_CELLS = 100
+
+
+def count_clusters(labels) -> int:
+    """Number of clusters with more than MIN_CLUSTER_CELLS cells."""
+    return int((pd.Series(np.asarray(labels)).value_counts() > MIN_CLUSTER_CELLS).sum())
 
 _SCAN_STATE = {}
 
@@ -70,7 +81,7 @@ def _leiden(adata, neighbors_key, resolution, key_added):
                  flavor='igraph',
                  n_iterations=2,
                  random_state=0)
-    return adata.obs[key_added].nunique()
+    return count_clusters(adata.obs[key_added])
 
 
 def _scan_worker(resolution):
@@ -78,9 +89,11 @@ def _scan_worker(resolution):
     adata = _SCAN_STATE['adata']
     key = f'_scan_{resolution}'
     n = _leiden(adata, _SCAN_STATE['neighbors_key'], resolution, key)
+    n_all = int(adata.obs[key].nunique())
     scores = niche_metrics(adata.obs['niche_gt'], adata.obs[key])
     del adata.obs[key]
-    return dict(leiden_resolution=float(resolution), n_niches=int(n), **scores)
+    return dict(leiden_resolution=float(resolution), n_niches=int(n), n_clusters_all=n_all,
+                min_cluster_cells=MIN_CLUSTER_CELLS, **scores)
 
 
 def _run_resolutions(pool, resolutions):
@@ -278,7 +291,8 @@ def kmeans_and_score(adata: ad.AnnData,
         if seed == 0:
             adata.obs['predicted_niche'] = pd.Categorical(labels.astype(str))
         rows.append(dict(leiden_resolution=np.nan, seed=seed,
-                         n_niches=int(len(np.unique(labels))),
+                         n_niches=count_clusters(labels), n_clusters_all=int(len(np.unique(labels))),
+                         min_cluster_cells=MIN_CLUSTER_CELLS,
                          **niche_metrics(adata.obs['niche_gt'], labels)))
     df = pd.DataFrame(rows)
     df['grid'] = 'kmeans'

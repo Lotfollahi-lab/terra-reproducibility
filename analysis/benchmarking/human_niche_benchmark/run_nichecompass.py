@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import scanpy as sc
 import squidpy as sq
 import nichecompass
 from nichecompass.models import NicheCompass
@@ -109,8 +110,14 @@ def main(args):
     print(adata)
 
     n_sections = adata.obs[SECTION_KEY].nunique()
+    if args.n_hvg:
+        # Top variable genes on raw counts (seurat_v3, per section), for panels too large to train in the walltime.
+        sc.pp.highly_variable_genes(adata, n_top_genes=args.n_hvg, flavor='seurat_v3', batch_key=SECTION_KEY)
+        adata = adata[:, adata.var['highly_variable']].copy()
+        print(f'Restricted to {adata.n_vars} highly variable genes')
     params = dict(PARAMS, n_epochs=args.n_epochs or PARAMS['n_epochs'],
-                  edge_batch_size=args.edge_batch_size or PARAMS['edge_batch_size'])
+                  edge_batch_size=args.edge_batch_size or PARAMS['edge_batch_size'],
+                  lr=args.lr or PARAMS['lr'], n_hvg=args.n_hvg)
 
     with Timer() as t_embed:
         gp_dict, n_omnipath_dropped = build_gene_programs()
@@ -152,6 +159,12 @@ def main(args):
             latent_key=EMB_KEY,
             conv_layer_encoder=params['conv_layer_encoder'],
             active_gp_thresh_ratio=params['active_gp_thresh_ratio'])
+        if args.checkpoint_dir:
+            import nichecompass_checkpoint
+            ckpt_path = nichecompass_checkpoint.enable(args.checkpoint_dir, dict(
+                dataset=dataset, n_obs=adata.n_obs, genes=list(adata.var_names), n_gps=n_gps,
+                params={k: v for k, v in params.items() if k != 'n_epochs'}))
+            params['checkpoint'] = str(ckpt_path)
         model.train(n_epochs=params['n_epochs'],
                     n_epochs_all_gps=params['n_epochs_all_gps'],
                     lr=params['lr'],
@@ -187,7 +200,16 @@ if __name__ == '__main__':
                         help='Random subset of cells (smoke tests only).')
     parser.add_argument('--n_epochs', type=int, default=None,
                         help='Override n_epochs (smoke tests only).')
+    parser.add_argument('--lr', type=float, default=None,
+                        help='Override lr (default 1e-3). Visium HD breast diverged at 1e-3 (loss x140 at epoch 3, '
+                             'NaN at epoch 4) and runs at 1e-4.')
     parser.add_argument('--edge_batch_size', type=int, default=None,
                         help='Override edge_batch_size (default 4096); smaller values reduce GPU memory for '
                              'whole-transcriptome data (recorded in the run info).')
+    parser.add_argument('--checkpoint_dir', default=None,
+                        help='Save the training state after every epoch here and resume from it if present '
+                             '(runs longer than the queue walltime; resubmit the same command to continue).')
+    parser.add_argument('--n_hvg', type=int, default=None,
+                        help='Train on the top N highly variable genes (seurat_v3 on counts, per section); default '
+                             'all genes. Used for Visium HD breast, where all 18,085 genes need >90 h (48 h limit).')
     main(parser.parse_args())

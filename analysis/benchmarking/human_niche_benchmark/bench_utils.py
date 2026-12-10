@@ -181,6 +181,13 @@ MULTI_SECTION_DATASETS = [name for name, cfg in DATASETS.items() if len(cfg['fil
 # Datasets of the main figure (plot_results.py); the others get their own
 # figures (plot_results.py --dataset).
 MAIN_DATASETS = ['xhs1000-39b_1p', 'xhs49-1b_1p', 'chr78-11b_1p', 'chl59-8b_1p']
+# Datasets by the source of their ground-truth niches (model-comparison figures per source, plot_results.py).
+# The ISS reproductive tract (chr78-11b_1p) has no annotation source given; it is shown with the pathologist group.
+ANNOTATION_SOURCES = {
+    'pathologist': ['chln3004-1b_1p', 'xhl3001-22b_1p', 'xhb3005-7b_1p', 'vht3006-22b_1p', 'vhl3002-1b_1p',
+                    'vhb3003-3b_1p', 'chr78-11b_1p'],
+    'computational': ['xhs1000-39b_1p', 'xhs49-1b_1p', 'chl59-8b_1p'],
+}
 
 # ---------------------------------------------------------------------------
 # Methods: order, labels and colours as in the paper's mouse figure
@@ -216,6 +223,8 @@ METHODS = {
                               note='same fine-tuning, embedded with the context encoder (LoRA merged)'),
     # SSL fine-tuning with the non-collapsing recipes of the eczema sweep (run_terra_ssl.py --recipe a16 / lr1e-4);
     # fine-tuned on all cells of the dataset without labels (transductive, as the baselines trained on the dataset)
+    # the fine-tuned TERRA of the figures: a16 was selected by the configuration sweep (highest mean k-grid NMI on
+    # chl59, vhl3002, xhb3005, vht3006; rule fixed before the results)
     'terra_ssl_a16': dict(label='TERRA SSL fine-tuned', color='#2f9e7e',
                           note='self-supervised LoRA fine-tuning on the dataset (lr 1e-3, LoRA alpha 16, EMA 0.996); '
                                'EMA target encoder'),
@@ -225,13 +234,25 @@ METHODS = {
                              note='fallback recipe (lr 1e-4, LoRA alpha 256, EMA 0.996); EMA target encoder'),
     'terra_ssl_lr1e-4_context': dict(label='TERRA SSL fine-tuned (lr 1e-4, context enc.)', color='#3f7f6e',
                                      note='fallback recipe, embedded with the context encoder'),
+    # configuration of the sweep, not selected (not in the figures)
+    'terra_ssl_lr1e-5': dict(label='TERRA SSL fine-tuned (lr 1e-5)', color='#8fd1bb',
+                             note='self-supervised LoRA fine-tuning on the dataset (lr 1e-5, LoRA alpha 256, '
+                                  'EMA 0.996); EMA target encoder'),
+    # configuration sweep of the SSL recipe on the non-paper datasets (run_terra_ssl.py --max_epochs 3): selected on
+    # chl59, vhl3002, xhb3005, vht3006, then applied unchanged to the paper datasets
+    'terra_ssl_lr1e-5_max3ep': dict(label='TERRA SSL fine-tuned (lr 1e-5, max 3 epochs)', color='#3fae8c',
+                                    note='lr1e-5 recipe, at most 3 epochs'),
+    'terra_ssl_a16_max3ep': dict(label='TERRA SSL fine-tuned (a16, max 3 epochs)', color='#a9dccb',
+                                 note='a16 recipe, at most 3 epochs'),
+    'terra_ssl_lr1e-4_max3ep': dict(label='TERRA SSL fine-tuned (lr 1e-4, max 3 epochs)', color='#7cc4ad',
+                                    note='lr1e-4 recipe, at most 3 epochs'),
     'neigh_expr_pca': dict(label='Neigh. Expr. PCA', color='#f4a6a6', note=''),
     # Left out of the figures (results kept on disk): scVI latent averaged over 10
     # spatial neighbours ('scvi_nbavg'), TERRA-96M cell embedding with and without
     # neighbour averaging ('terra_cell_emb', 'terra_cell_emb_nbavg'), the
     # no-neighbour model's cell embedding ('terra_noneigh_cell_emb') and the
     # cell-type composition baseline clustered with Leiden ('cell_type_composition').
-    'cell_type_composition_kmeans': dict(label='Neigh. Cell-Type Comp. (k-means)',
+    'cell_type_composition_kmeans': dict(label='Cell-type comp.',
                                          color='#8fa35a',
                                          note='annotated cell types (finest level), '
                                               'k-means at the common cluster number '
@@ -266,6 +287,18 @@ METHODS = {
                              'in its pretraining data'),
 }
 
+# (method, dataset) pairs that could not be run with the compute available ("not run" in the figures).
+# Pretrained foundation models (all TERRA variants included; also Novae, as in the niche-transfer figures). The
+# other methods are fitted on each dataset (BANKSY, CellCharter, NicheCompass, neighbourhood PCA, cell-type
+# composition). Marked in the summary heatmap (plot_summary.py).
+FOUNDATION_MODELS = {m for m in METHODS if m.startswith('terra')} | {
+    'novae', 'nicheformer', 'nicheformer_rerun', 'cellplm', 'scgpt-spatial', 'cifm', 'heist', 'stofm', 'aido_tissue'}
+NOT_RUN = {
+    # 1.55M bins x 18,085 genes: out of GPU memory on a 46 GB L40S at the default edge batch 4096; at 1024 ~2.3 h per
+    # epoch (> 48 h); host memory peak ~444 GB. Needs an 80 GB H100 with ~480 GB RAM, which never became free.
+    ('nichecompass', 'vhb3003-3b_1p'): 'Needs an 80 GB GPU and ~450 GB RAM',
+}
+
 # (method, dataset) pairs left out (n/a) although results exist on disk.
 NOT_APPLICABLE = {
     # Nicheformer has no ISS technology token, and its ISS technology mean covers
@@ -278,6 +311,10 @@ NOT_APPLICABLE = {
     # only MERFISH, Xenium, CosMx, ISS and dissociated data, and the 'visium' assay token (9) is the same id the
     # Xenium tokenization notebooks use for Xenium.
     ('nicheformer_rerun', 'vht3006-22b_1p'): 'Visium (spots) not supported by Nicheformer',
+    # The ground-truth niches of both skin datasets were annotated with NicheCompass, so NicheCompass would be scored
+    # against its own output.
+    ('nichecompass', 'xhs1000-39b_1p'): 'Ground-truth niches annotated with NicheCompass',
+    ('nichecompass', 'xhs49-1b_1p'): 'Ground-truth niches annotated with NicheCompass',
 }
 
 

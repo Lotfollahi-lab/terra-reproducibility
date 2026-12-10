@@ -321,9 +321,14 @@ def tokenize(X, loc, tokens, norm_factors, chunk=TOKENIZE_CHUNK):
     Returns the tokens and the number of dictionary genes detected per cell."""
     X = sp.csr_matrix(X)
     n_counts = np.asarray(X.sum(axis=1)).ravel()
-    if (n_counts <= 0).any():
-        raise ValueError(f'{(n_counts <= 0).sum()} cells without counts: the authors\' '
-                         'normalization divides by their total.')
+    if (n_counts < 0).any():
+        raise ValueError('Negative counts.')
+    # Cells without any counts (960 in xhb3005-7b_1p, 73 in xhl3001-22b_1p, none elsewhere): the authors'
+    # normalization gives 0/0 = NaN, which tokenize_cell counts as detected, so the cell would get every gene in
+    # arbitrary order. Dividing by 1 instead gives all zeros, i.e. an empty sentence (<cls> only), as for a cell with
+    # no dictionary genes; SE(2) still embeds them with their spatial context, and the other cells are unchanged.
+    # The other methods also keep these cells. Counted in n_zero_count_cells and n_cells_without_dictionary_genes.
+    n_counts = np.where(n_counts == 0, 1, n_counts)
     cells, n_detected = [], []
     for start in range(0, X.shape[0], chunk):
         rows = slice(start, start + chunk)
@@ -581,6 +586,7 @@ def main(args):
         code=dict(repo='PharMolix/SToFM', commit=code_commit, path=str(STOFM_CODE_PATH),
                   geneformer=str(Path(geneformer.__file__).parent)),
         **matching,
+        n_zero_count_cells=int((np.asarray(X.sum(axis=1)).ravel() == 0).sum()),
         n_cells_without_dictionary_genes=int((n_detected == 0).sum()),
         n_cells_truncated=int((n_detected >= MAX_INPUT_SIZE).sum()),
         median_dictionary_genes_per_cell=float(np.median(n_detected)),

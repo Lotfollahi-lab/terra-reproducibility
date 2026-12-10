@@ -53,6 +53,10 @@ RESULTS = Path(FINAL_OUTPUT_FOLDER_PATH)
 OUT = RESULTS / 'section_folds'
 
 
+MIN_FOLD_TARGET = 2   # held-out sections with fewer niches of > MIN_CELLS_PER_NICHE cells are not scored (no niche
+                      # structure to recover; every method scored 0 with one cluster)
+
+
 def pairs():
     """(method, dataset) pairs in METHODS x DATASETS order: refitted methods, or methods with a main result."""
     return [(m, d) for m in METHODS for d in DATASETS
@@ -205,6 +209,11 @@ def main(args):
     for fold, section in enumerate(sections, start=1):
         test = np.flatnonzero(section_values == section)
         train = np.flatnonzero(section_values != section)
+        n_target = int((obs['niche_gt'].iloc[test].astype(str).value_counts() > MIN_CELLS_PER_NICHE).sum())
+        if n_target < MIN_FOLD_TARGET:   # e.g. CAMEO thymus 3006_batch13: 306 spots, no niche with > 100 cells
+            print(f'  fold {fold} ({section}, {len(test)} cells): skipped, {n_target} niches with '
+                  f'> {MIN_CELLS_PER_NICHE} cells', flush=True)
+            continue
         if method == 'neigh_expr_pca':
             emb = pca_fold(X, train, test)
         elif method == 'banksy':

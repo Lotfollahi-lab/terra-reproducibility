@@ -4,9 +4,9 @@ Reads ``<method>/<dataset>_<method>_fixed_resolution_scores.csv`` for the main-f
 reproductive tract and writes to
 ``<FINAL_OUTPUT_FOLDER_PATH>/summary/``:
 - ``fixed_resolution.csv``: every run (method, dataset, resolution, number of clusters, NMI, ARI);
-- ``figures/fixed_resolution/niche_{NMI,ARI}_fixed_resolution.{svg,pdf,png}``: paper-style bars as
+- ``extra_figures/fixed_resolution/niche_{NMI,ARI}_fixed_resolution.{svg,pdf,png}``: paper-style bars as
   niche_{NMI,ARI}_comparison_human (bar = mean over the fixed resolutions, error bar = 1 SD, dots = resolutions);
-- ``figures/fixed_resolution/{NMI,ARI,n_clusters}_vs_resolution.{svg,png}``: one line per method and dataset; the
+- ``extra_figures/fixed_resolution/{NMI,ARI,n_clusters}_vs_resolution.{svg,png}``: one line per method and dataset; the
   dashed line in the cluster-number panels is the ground-truth niche number.
 
 Usage (terra environment):
@@ -27,7 +27,7 @@ from bench_utils import ALL_DATASETS, MULTI_SECTION_DATASETS, DATASET_LABELS, FI
 RESULTS = Path(FINAL_OUTPUT_FOLDER_PATH)
 # Main-figure datasets of score_fixed_resolutions.py without the ISS reproductive tract (left out here)
 DATASETS = ALL_DATASETS   # every registered dataset with results
-OUT = RESULTS / 'summary' / 'figures' / 'fixed_resolution'
+OUT = RESULTS / 'summary' / 'extra_figures' / 'fixed_resolution'
 # Clustered with Leiden here, not k-means
 P.METHODS['cell_type_composition_kmeans'] = dict(P.METHODS['cell_type_composition_kmeans'],
                                                  label='Neigh. Cell-Type Comp.')

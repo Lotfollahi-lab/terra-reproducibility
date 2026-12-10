@@ -27,14 +27,16 @@ DATASET = 'xhs1000-39b_1p'
 # Supervised fine-tuning (terra_finetune_cell_type.py) stays in the scores CSV but not in the figure.
 # SSL: embedded with the fine-tuned context encoder; the EMA target encoder ('TERRA SSL fine-tuned, ...') collapses
 # with this recipe and stays in the scores CSV only.
-METHODS = ['TERRA', 'TERRA SSL fine-tuned (context enc.), held-out (cell)',
-           'TERRA SSL fine-tuned (context enc.), all 3 sections (cell)',
-           'TERRA (spatial cell emb.)', 'TERRA SSL fine-tuned (context enc.), held-out (spatial)',
-           'TERRA SSL fine-tuned (context enc.), all 3 sections (spatial)',
+# TERRA SSL fine-tuned: the a16 recipe on all cells of the 3 sections (round 7 of the niche benchmark); the earlier
+# repo-recipe runs collapse (SSL sweep) and are left out of the figures (still in the scores CSV).
+METHODS = ['TERRA', 'TERRA SSL fine-tuned (a16 recipe), all 3 sections (cell)',
+           'TERRA SSL fine-tuned (a16 recipe, context enc.), all 3 sections (cell)',
+           'TERRA (spatial cell emb.)', 'TERRA SSL fine-tuned (a16 recipe), all 3 sections (spatial)',
+           'TERRA SSL fine-tuned (a16 recipe, context enc.), all 3 sections (spatial)',
            'CellPLM', 'Nicheformer', 'scGPT-spatial', 'scVI (held-out)', 'scVI (trained on all 3 sections)']
 # Simplified figure (<DATASET>_cell_type_sections_simple.*): one TERRA SSL variant and short labels.
 SIMPLE = {'TERRA': 'TERRA (zero-shot)',
-          'TERRA SSL fine-tuned (context enc.), all 3 sections (cell)': 'TERRA SSL fine-tuned (all 3 sections)',
+          'TERRA SSL fine-tuned (a16 recipe), all 3 sections (cell)': 'TERRA SSL fine-tuned (all 3 sections)',
           'CellPLM': 'CellPLM', 'Nicheformer': 'Nicheformer', 'scGPT-spatial': 'scGPT-spatial',
           'scVI (held-out)': 'scVI (held-out)', 'scVI (trained on all 3 sections)': 'scVI (all 3 sections)'}
 SECTION_LABELS = {'1000_batch11': 'batch11 (BK18)', '1000_batch19': 'batch19 (BK39)', '1000_batch32': 'batch32 (BK30)'}

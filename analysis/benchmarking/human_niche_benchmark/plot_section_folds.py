@@ -4,7 +4,7 @@ Reads ``section_folds/<method>/<dataset>_<method>_section_folds.csv`` and writes
 ``<FINAL_OUTPUT_FOLDER_PATH>/summary/``:
 - ``section_folds.csv``: one row per method, dataset and held-out section (mean NMI/ARI over the section's sweep,
   headline NMI/ARI, cluster number and target);
-- ``figures/section_folds/niche_{NMI,ARI}_section_folds{,_models,_ablation}.{svg,pdf,png}``: paper-style bars as
+- ``extra_figures/section_folds/niche_{NMI,ARI}_section_folds{,_models,_ablation}.{svg,pdf,png}``: paper-style bars as
   niche_{NMI,ARI}_comparison_human (bar = mean over the held-out sections, error bar = 1 SD, dots = held-out
   sections); ``_models`` = TERRA vs the other methods, ``_ablation`` = TERRA and its variants.
 
@@ -22,10 +22,10 @@ import pandas as pd  # noqa: E402
 sys.path.append(str(Path(__file__).parent))
 import plot_results as P  # noqa: E402
 from bench_utils import DATASET_LABELS, FINAL_OUTPUT_FOLDER_PATH, METHODS  # noqa: E402
-from score_section_folds import DATASETS  # noqa: E402
+from score_section_folds import DATASETS, MIN_FOLD_TARGET  # noqa: E402
 
 RESULTS = Path(FINAL_OUTPUT_FOLDER_PATH)
-OUT = RESULTS / 'summary' / 'figures' / 'section_folds'
+OUT = RESULTS / 'summary' / 'extra_figures' / 'section_folds'
 
 
 def collect():
@@ -35,7 +35,8 @@ def collect():
     keys = ['method', 'dataset', 'fold', 'held_out_section']
     sweep = runs[runs['in_sweep']].groupby(keys)[['NMI', 'ARI']].mean()
     head = runs[runs['headline']].set_index(keys)[['NMI', 'ARI', 'n_niches', 'n_target', 'n_cells']]
-    return sweep.join(head.add_prefix('headline_')).reset_index()
+    folds = sweep.join(head.add_prefix('headline_')).reset_index()
+    return folds[folds['headline_n_target'] >= MIN_FOLD_TARGET]   # older outputs still hold such folds
 
 
 def main():

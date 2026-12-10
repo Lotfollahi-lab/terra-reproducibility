@@ -2,12 +2,12 @@
 
 Reads ``<method>/<dataset>_<method>_k_grid_scores.csv`` and writes to ``<FINAL_OUTPUT_FOLDER_PATH>/summary/``:
 - ``k_grid.csv``: one row per method, dataset and k (selected resolution, cluster number, NMI, ARI, matched);
-- ``figures/k_grid/niche_{NMI,ARI}_k_grid.{svg,pdf,png}``: paper-style bars as niche_{NMI,ARI}_comparison_human
+- ``extra_figures/k_grid/niche_{NMI,ARI}_k_grid.{svg,pdf,png}``: paper-style bars as niche_{NMI,ARI}_comparison_human
   (bar = mean over the k-grid, error bar = 1 SD, dots = k values; hollow dots = k not reached exactly, closest
   cluster number used);
-- ``figures/k_grid/niche_{NMI,ARI}_k_grid_{models,ablation}.*``: the same bars split into TERRA vs the other methods
+- ``extra_figures/k_grid/niche_{NMI,ARI}_k_grid_{models,ablation}.*``: the same bars split into TERRA vs the other methods
   and TERRA and its variants (plot_results.ABLATION);
-- ``figures/k_grid/{NMI,ARI}_vs_k.{svg,png}``: one line per method and dataset; dashed line = ground-truth niche
+- ``extra_figures/k_grid/{NMI,ARI}_vs_k.{svg,png}``: one line per method and dataset; dashed line = ground-truth niche
   number; ``{NMI,ARI}_vs_k_{models,ablation}.*``: the same split as the bars.
 
 Usage (terra environment):
@@ -26,7 +26,7 @@ import plot_results as P  # noqa: E402
 from bench_utils import ALL_DATASETS, MULTI_SECTION_DATASETS, DATASET_LABELS, FINAL_OUTPUT_FOLDER_PATH, METHODS  # noqa: E402
 
 RESULTS = Path(FINAL_OUTPUT_FOLDER_PATH)
-OUT = RESULTS / 'summary' / 'figures' / 'k_grid'
+OUT = RESULTS / 'summary' / 'extra_figures' / 'k_grid'
 DATASETS = ALL_DATASETS   # every registered dataset with results
 LABELS = DATASET_LABELS
 

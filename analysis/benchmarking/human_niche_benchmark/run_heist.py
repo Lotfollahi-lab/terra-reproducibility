@@ -207,6 +207,20 @@ def no_voronoi_polygons():
         yield
 
 
+def safe_duplicate_check():
+    """Inside: graphtools' kNNGraph._check_duplicates (run by MAGIC in the authors' preprocess) only warns.
+    graphtools' own version only warns too, but raises an IndexError when a tile has cells at zero distance of which
+    none has a lower-index duplicate (its list of pairs is then empty), as on Visium HD lung. The graph is unchanged."""
+    import graphtools.graphs
+
+    def check(self, distances, indices):
+        n = int(np.sum(distances[:, 1:] == 0))
+        if n:
+            warnings.warn(f'Detected zero distance between {n} pairs of samples.', RuntimeWarning)
+
+    return patched(graphtools.graphs.kNNGraph, '_check_duplicates', check)
+
+
 def on_each_tile(callback):
     """Inside: callback(obs_names, graph name, graphs) runs after embed_adata's preprocess
     has built (or loaded from the cache) the graphs of each tile."""
@@ -280,7 +294,7 @@ def embed_section(model, vocab, a, cache_dir, name, seed=SEED):
         tiles.append((tile_name[len(name) + 1:], idx, *tile_diagnostics(graphs, counts[idx])))
 
     seed_everything(seed)
-    with reproducible_gene_networks(), no_voronoi_polygons(), on_each_tile(diagnose):
+    with reproducible_gene_networks(), no_voronoi_polygons(), safe_duplicate_check(), on_each_tile(diagnose):
         emb = embed_adata(a, model, vocab, str(cache_dir), name)
     return emb, tiles
 

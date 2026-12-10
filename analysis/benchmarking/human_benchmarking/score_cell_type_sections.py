@@ -16,7 +16,8 @@ TERRA zero-shot / fine-tuned x cell-only context / spatial context. Zero-shot: t
 `spatial_cell_emb` (same file), and the classifier-head inputs with the pretrained weights (X_terra_zs: same
 representation as the fine-tuned one, only the weights differ). Self-supervised fine-tuned TERRA (no labels;
 terra_ssl_finetune.py): held-out (fold k model, its held-out section) and all 3 sections (one model, every section),
-each with cell_emb and spatial_cell_emb.
+each with cell_emb and spatial_cell_emb; the first runs used the repo recipe, which collapses (SSL sweep). With the
+a16 recipe: the round-7 models of the niche benchmark (SSL_A16), fine-tuned on the same 3 sections.
 
 Writes artifacts/benchmarking/human_cell_type/sections/xhs1000-39b_1p_cell_type_section_scores.csv (one row per
 method, section and resolution) and ..._section_info.csv (target, base resolution, cells per method and section).
@@ -67,6 +68,12 @@ SSL_KEYS = [('cell', 'cell_emb'), ('spatial', 'spatial_cell_emb')]
 # File suffix, label: embedded with the EMA target encoder (collapses with this recipe) or the context encoder
 # (terra_ssl_finetune.py --encoder context)
 SSL_VARIANTS = [('', ''), ('_context', ' (context enc.)')]
+# Self-supervised fine-tuning with the non-collapsing recipe of the eczema sweep (lr 1e-3, LoRA alpha 16, EMA 0.996;
+# human_niche_benchmark/run_terra_ssl.py --recipe a16, round 7): fine-tuned on all cells of xhs1000-39b_1p, which are
+# exactly the 3 sections of this benchmark, so the same setting as 'all 3 sections' above. Target and context encoder.
+NICHE_DIR = CELL_TYPE_DIR.parent / 'human'
+SSL_A16 = [('TERRA SSL fine-tuned (a16 recipe), all 3 sections ({c})', 'terra_ssl_a16'),
+           ('TERRA SSL fine-tuned (a16 recipe, context enc.), all 3 sections ({c})', 'terra_ssl_a16_context')]
 
 
 def read(path, key):
@@ -160,6 +167,21 @@ def main(args):
                 print(f'Missing (not run yet): {path}')
                 continue
             method = f'TERRA SSL fine-tuned{variant}, all 3 sections ({context})'
+            df, emb = read(path, key)
+            if set(df['cell_id']) != reference:
+                raise ValueError(f'{method}: cells differ from the benchmark cells.')
+            if not args.skip_joint:
+                score(method, 'all', df, emb, rows, infos)
+            for section in SECTIONS:
+                m = (df['section'] == section).values
+                score(method, section, df[m].reset_index(drop=True), emb[m], rows, infos)
+    for label, method_dir in SSL_A16:
+        path = NICHE_DIR / method_dir / f'{DATASET}_{method_dir}_embedded_clustered.h5ad'
+        if not path.exists():
+            print(f'Missing (not run yet): {path}')
+            continue
+        for context, key in SSL_KEYS:
+            method = label.format(c=context)
             df, emb = read(path, key)
             if set(df['cell_id']) != reference:
                 raise ValueError(f'{method}: cells differ from the benchmark cells.')
