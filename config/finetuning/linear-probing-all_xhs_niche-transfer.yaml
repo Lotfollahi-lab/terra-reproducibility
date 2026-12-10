@@ -1,0 +1,20 @@
+# Linear probing of every model's frozen embeddings for niche label transfer (all foundation models and the
+# non-foundation-model baselines), with one identical setup: a single linear layer (embedding dim -> n niches,
+# terra.evaluation.LinearClassifier), SGD with momentum 0.9 and cosine schedule, the same lr grid, epochs, batch
+# size and early stopping as terra-linear-probing_xhs_niche-transfer.yaml.
+# Embeddings differ in scale and dimension (20 to 512), so every feature is z-scored with the outer-fold training
+# mean/sd, and the head initialization and shuffling are seeded.
+# Source embeddings: {task_dir}/model_artifacts/{model}/outer-fold_N/ (--model on the command line);
+# results: {task_dir}/model_artifacts/{model without -zeroshot}-linear-probing/.
+task_dir: /nfs/team361/me13/TERRA/tasks/xhs_niche-transfer
+
+linear_config:
+  n_epochs: 50
+  batch_size: 100
+  patience: 10
+  lr_values:
+    - 0.001
+    - 0.01
+    - 0.1
+  standardize: true
+  seed: 0

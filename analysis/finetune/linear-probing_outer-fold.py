@@ -202,6 +202,10 @@ def main():
     n_epochs   = linear_cfg.get('n_epochs', 500)
     batch_size = linear_cfg.get('batch_size', 100)
     patience   = linear_cfg.get('patience', 10)
+    # Comparisons across embeddings of different scales and dimensions: z-score every feature with the outer-fold
+    # training mean/sd, and seed the linear head and shuffling (both off by default = earlier behaviour)
+    standardize = linear_cfg.get('standardize', False)
+    seed       = linear_cfg.get('seed', None)
     selection_type = cfg.get('embed', {}).get('selection_type')
 
     output_model    = get_output_model_name(args.model)
@@ -230,6 +234,13 @@ def main():
     test_features  = np.load(model_fold_dir / test_filename)
     test_labels    = np.load(model_fold_dir / "test_labels.npy", allow_pickle=True)
     print(f"Train: {train_features.shape}, Test: {test_features.shape}")
+    if standardize:
+        mean = train_features.mean(axis=0, dtype=np.float64)
+        sd = train_features.std(axis=0, dtype=np.float64)
+        sd[sd == 0] = 1.0
+        train_features = ((train_features - mean) / sd).astype(np.float32)
+        test_features = ((test_features - mean) / sd).astype(np.float32)
+        print(f"Standardized features with the outer-fold training mean/sd (seed={seed})")
 
     n_classes = len(np.unique(np.concatenate([train_labels, test_labels])))
     print(f"n_classes (inferred): {n_classes}")
@@ -307,6 +318,7 @@ def main():
                 patience=patience,
                 n_classes=n_classes,
                 results_save_path=None,
+                seed=seed,
             )
             metrics = compute_metrics(val_labels, val_preds, val_logits, n_classes)
             val_accuracies[lr] = metrics['accuracy']
@@ -333,6 +345,7 @@ def main():
             patience=patience,
             n_classes=n_classes,
             results_save_path=str(output_inner_dir / "val_cls_report.txt"),
+            seed=seed,
         )
         save_cls_report_csv(val_labels, best_preds, output_inner_dir / f"val_cls_report_lr={best_lr}.csv", best_lr)
         torch.save(best_model.state_dict(), output_inner_dir / f"model_lr={best_lr}.pt")
@@ -373,6 +386,7 @@ def main():
         patience=patience,
         n_classes=n_classes,
         results_save_path=str(output_fold_dir / "test_cls_report.txt"),
+        seed=seed,
     )
     test_metrics = compute_metrics(test_labels, test_preds, test_logits, n_classes)
     test_acc = test_metrics['accuracy']

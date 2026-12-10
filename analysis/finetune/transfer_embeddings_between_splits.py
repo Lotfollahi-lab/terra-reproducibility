@@ -17,7 +17,9 @@ Two source modes:
         --source-dir /lustre/.../xhs_niche-transfer \
         --target-dir /lustre/.../xhs_disease-classification-patient
 
-Valid --models choices: terra, terra-cell, terra-nbr, scgpt-spatial, novae, cellplm, nicheformer
+Valid --models choices: terra, terra-cell, terra-nbr, scgpt-spatial, novae, cellplm, nicheformer,
+                       neigh-expr-pca, cell-type-composition, banksy, cellcharter, nichecompass,
+                       cifm, stofm, aido-tissue, terra-ssl
 Model name to output directory mapping:
   terra        -> model_artifacts/terra-zeroshot/
   terra-cell   -> model_artifacts/terra-cell/
@@ -54,6 +56,17 @@ def get_model_dir_name(model_name: str) -> str:
         "novae": "novae-zeroshot",
         "cellplm": "cellplm-zeroshot",
         "nicheformer": "nicheformer-zeroshot",
+        # Non-foundation-model baselines (analysis/inference/compute_baseline_embeddings.py)
+        "neigh-expr-pca": "neigh-expr-pca",
+        "cell-type-composition": "cell-type-composition",
+        "banksy": "banksy",
+        "cellcharter": "cellcharter",
+        "nichecompass": "nichecompass",
+        # Further foundation models and TERRA SSL (analysis/inference/compute_fm_extra_embeddings.py)
+        "cifm": "cifm-zeroshot",
+        "stofm": "stofm-zeroshot",
+        "aido-tissue": "aido-tissue-zeroshot",
+        "terra-ssl": "terra-ssl-zeroshot",
     }
     if model_name not in mapping:
         raise ValueError(f"Unknown model name: {model_name}. Must be one of {list(mapping.keys())}")
@@ -409,7 +422,9 @@ def main():
         "--models",
         nargs="+",
         required=True,
-        choices=["terra", "terra-cell", "terra-nbr", "scgpt-spatial", "novae", "cellplm", "nicheformer"],
+        choices=["terra", "terra-cell", "terra-nbr", "scgpt-spatial", "novae", "cellplm", "nicheformer",
+                 "neigh-expr-pca", "cell-type-composition", "banksy", "cellcharter", "nichecompass",
+                 "cifm", "stofm", "aido-tissue", "terra-ssl"],
         help="Model names to transfer (can specify multiple)",
     )
     parser.add_argument(
