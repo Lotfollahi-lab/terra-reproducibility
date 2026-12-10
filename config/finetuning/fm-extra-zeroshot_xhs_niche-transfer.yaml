@@ -1,0 +1,13 @@
+# kNN on frozen embeddings for CIFM, SToFM, AIDO.Tissue and TERRA SSL (analysis/inference/compute_fm_extra_embeddings.py),
+# with the k grid of the other foundation models (e.g. scgpt-spatial-zeroshot_xhs_niche-transfer.yaml); results in
+# the task folder of the baselines.
+task_dir: /nfs/team361/me13/TERRA/tasks/xhs_niche-transfer
+
+evaluation:
+  k_values:
+    - 4
+    - 8
+    - 12
+    - 16
+    - 20
+  knn_batch_size: 10000

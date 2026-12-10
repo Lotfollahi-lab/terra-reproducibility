@@ -1,0 +1,26 @@
+#!/bin/bash
+# Baseline embeddings for the xhs tasks (compute_baseline_embeddings.py), one method per job.
+# Submit from the repository root:
+#   METHOD=neigh-expr-pca bsub < analysis/inference/compute_baseline_embeddings.lsf
+#   METHOD=cell-type-composition bsub < analysis/inference/compute_baseline_embeddings.lsf
+#   METHOD=banksy bsub -M 600GB -R "select[mem>600GB] rusage[mem=600GB] span[hosts=1]" < analysis/inference/compute_baseline_embeddings.lsf
+#
+#BSUB -G team361                                                                                 # LSF group
+#BSUB -J compute_baseline_embeddings                                                             # Job name
+#BSUB -o logs/inference/compute_baseline_embeddings/compute_baseline_embeddings_%J.out           # Standard output
+#BSUB -e logs/inference/compute_baseline_embeddings/compute_baseline_embeddings_%J.err           # Standard error
+#BSUB -q long                                                                                    # Queue name
+#BSUB -n 8                                                                                       # Number of CPU cores
+#BSUB -M 200GB                                                                                   # Memory
+#BSUB -R "select[mem>200GB] rusage[mem=200GB] span[hosts=1]"                                     # Resource requirements
+#BSUB -W 48:00                                                                                   # Walltime (hh:mm)
+set -euo pipefail
+: "${METHOD:?Set METHOD (neigh-expr-pca | cell-type-composition | banksy)}"
+
+export OMP_NUM_THREADS=${LSB_DJOB_NUMPROC:-8}
+export NUMBA_CPU_NAME=generic
+
+# banksy environment (pyBANKSY, harmonypy, scanpy, squidpy)
+source /nfs/team361/sb75/.venvs/banksy/bin/activate
+
+python -u analysis/inference/compute_baseline_embeddings.py --method "$METHOD"
