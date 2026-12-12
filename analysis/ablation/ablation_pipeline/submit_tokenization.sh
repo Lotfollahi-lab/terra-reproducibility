@@ -22,6 +22,8 @@ if [ "$#" -ne 2 ] || [ ! -f "$1" ]; then
     echo "Usage: bash submit_tokenization.sh ENV_FILE standard|large  (ENV_FILE: e.g. datasets/ovca.env)" >&2
     exit 1
 fi
+# GCRD_CONSTANTS only from the env file (the jobs get the whole submission environment)
+unset GCRD_CONSTANTS
 source "$1"
 MEMORY_CLASS="$2"
 cd "$(dirname "${BASH_SOURCE[0]}")"  # the jobs run tokenize_dataset.py from here
@@ -110,6 +112,10 @@ echo "Tokenizations (${MEMORY_CLASS}): ${INDICES}; gene sets: ${GENE_SETS[*]}"
 # space-separated list of silver files intact)
 export PLAN_FILE_PATH DATA_DIRECTORY_PATH DATASET_NAME SILVER_FILE_PATHS NORM_FACTOR_FILE_PATH \
     TOKEN_DICTIONARY_FILE_PATH CODE_PATH ENV_PATH GENE_SET
+# Optional (the mini-corpus env file): the gcrd constants of its corpus factors
+if [ -n "${GCRD_CONSTANTS:-}" ]; then
+    export GCRD_CONSTANTS
+fi
 mkdir -p "${ARTIFACT_FOLDER_PATH}/logs"
 TRAINING_JOB_NAME="${EXPERIMENT_TAG}_tokenize_${MEMORY_CLASS}"
 for GENE_SET in "${GENE_SETS[@]}"; do

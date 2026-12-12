@@ -325,6 +325,33 @@ def write_provenance(dataset_path: Path | str, provenance: dict):
         json.dump(provenance, file, indent=1)
 
 
+def file_md5s_by_name(file_paths: list, md5_cache: dict | None = None) -> dict:
+    """
+    {file name: md5} of the files in the given order, the form in which the provenance of a tokenized dataset records
+    its silver files (`silver_file_md5s`); the names must be unique. `md5_cache` keeps the md5 of each file across
+    calls, keyed by its absolute path, size and modification time (a rewritten file is hashed again).
+    """
+    md5_cache = {} if md5_cache is None else md5_cache
+    md5s = {}
+    for file_path in file_paths:
+        name = Path(file_path).name
+        if name in md5s:
+            raise ValueError(f"Two of the files are named {name} ({list(map(str, file_paths))}); their md5s are "
+                             f"recorded by file name.")
+        status = os.stat(file_path)
+        key = (os.path.abspath(file_path), status.st_size, status.st_mtime_ns)
+        if key not in md5_cache:
+            md5_cache[key] = file_md5(file_path)
+        md5s[name] = md5_cache[key]
+    return md5s
+
+
+def format_file_md5s(md5s: dict) -> str:
+    """`<file name>=<md5>` items of `file_md5s_by_name`, separated by spaces (e.g. label_file_md5s of
+    evaluation_complete)."""
+    return " ".join(f"{name}={md5}" for name, md5 in md5s.items())
+
+
 def ties_at_cut(adata, token_dict: dict, seq_lens, chunk_size: int = 100_000) -> dict:
     """
     How often the tie order decides which genes a raw-count ranking keeps (the base and every arm whose rank is not

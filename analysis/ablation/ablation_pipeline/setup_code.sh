@@ -23,7 +23,13 @@ fi
 source "$1"
 REPO_PATH="${REPO_PATH:-/nfs/team361/sb75/terra}"
 TERRA_URL="${TERRA_URL:-https://github.com/Lotfollahi-lab/terra.git}"
-COMMIT="d29e262f9c0cdd12fdf4cf3fe91692c98eb796a2"
+# The commit of the dataset campaigns; an env file may pin another one (TERRA_COMMIT, full hash: the corpus campaign,
+# whose compact corpus needs TERRA feat)
+COMMIT="${TERRA_COMMIT:-d29e262f9c0cdd12fdf4cf3fe91692c98eb796a2}"
+if ! [[ "${COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "ERROR: TERRA_COMMIT must be a full 40-character commit hash, not ${COMMIT}." >&2
+    exit 1
+fi
 CODE_VERSION="terra ${COMMIT}"
 if [[ "${CODE_PATH}" != /* ]]; then
     echo "ERROR: CODE_PATH must be an absolute path, not ${CODE_PATH}." >&2
