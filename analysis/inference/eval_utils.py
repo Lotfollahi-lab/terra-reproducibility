@@ -1483,12 +1483,267 @@ LEIDEN_K_GRID_FORMAT = 'terra_leiden_k_grid_v1'
 LEIDEN_K_GRID_STEP = 0.01
 LEIDEN_K_GRID_MAX_RESOLUTION = 5.0
 LEIDEN_K_GRID_STOP_AFTER = 10
+# Worker processes of the scan (leiden_k_grid n_jobs; 1: the scan runs in this
+# process). Each resolution's Leiden clustering is deterministic (scanpy's
+# seed 0), so the workers give the clusterings the sequential scan gives
+LEIDEN_K_GRID_JOBS = 1
+# An idle worker takes the next resolution, up to this many per worker beyond
+# the next one the scan takes, so that a slow resolution does not leave the
+# other workers idle
+LEIDEN_K_GRID_AHEAD = 4
+# Seconds in which the workers used no CPU time while a resolution was
+# pending, after which they count as hung and the scan goes on in this process
+# (None: no limit). The CPU time is read from /proc, so only on Linux, and
+# the seconds are counted in readings LEIDEN_K_GRID_POLL apart, so that a
+# suspended job (LSF bstop) does not count as hung when it resumes
+LEIDEN_K_GRID_STALL_TIMEOUT = 1800
+# Seconds between two readings of the workers' CPU time
+LEIDEN_K_GRID_POLL = 60
+# A progress line every this many resolutions of the scan
+LEIDEN_K_GRID_PROGRESS_EVERY = 25
+# The graph of the parallel scan, inherited by its forked worker processes:
+# (AnnData with the neighbors graph only, its neighbors key)
+_K_GRID_GRAPH = None
+# scanpy warns once per process that its default Leiden backend will change;
+# the workers do not repeat it
+_LEIDEN_BACKEND_WARNING = 'In the future, the default backend for leiden'
+
+
+def _k_grid_graph(adata, emb_key):
+    """An AnnData with only the cells and the neighbors graph `emb_key` of
+    `adata` (uns entry and graph matrices): what sc.tl.leiden reads."""
+    import anndata as ad
+    graph = ad.AnnData(obs=pd.DataFrame(index=adata.obs_names.copy()))
+    neighbors = dict(adata.uns[emb_key])
+    for key in ('connectivities_key', 'distances_key'):
+        if neighbors.get(key) in adata.obsp:
+            graph.obsp[neighbors[key]] = adata.obsp[neighbors[key]]
+    graph.uns[emb_key] = neighbors
+    return graph
+
+
+def _k_grid_leiden(resolution: float) -> tuple:
+    """Worker of the parallel k-grid scan: scanpy's Leiden clustering of the
+    inherited graph at `resolution`, called as the sequential scan calls it, as
+    (cluster names, code per cell)."""
+    import scanpy as sc
+    graph, emb_key = _K_GRID_GRAPH
+    sc.tl.leiden(graph, neighbors_key=emb_key, key_added='_k_grid_scan',
+                 resolution=resolution)
+    clusters = graph.obs['_k_grid_scan']
+    return list(clusters.cat.categories), clusters.cat.codes.to_numpy()
+
+
+def _k_grid_worker(connection, inherited) -> None:
+    """A worker process of the parallel scan: clusters each resolution it
+    receives through `connection` (`_k_grid_leiden`) and sends back
+    ('clusters', clustering) or ('error', traceback), until the scan closes
+    the pipe. `inherited`: the scan's ends of the pipes, closed here so that
+    a worker sees the end of its pipe when the scan's process ends. An
+    interrupt (Ctrl-C, LSF bkill) is left to the scan, which kills the
+    workers."""
+    import signal
+    import traceback
+    import warnings
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    for other in inherited:
+        other.close()
+    warnings.filterwarnings('ignore', category=FutureWarning,
+                            message=_LEIDEN_BACKEND_WARNING)
+    while True:
+        try:
+            resolution = connection.recv()
+        except (EOFError, OSError):
+            return
+        try:
+            reply = ('clusters', _k_grid_leiden(resolution))
+        except Exception:  # noqa: BLE001 (sent to the scan, which goes on in its process)
+            reply = ('error', traceback.format_exc())
+        try:
+            connection.send(reply)
+        except (OSError, ValueError):
+            return
+
+
+def _start_k_grid_workers(n_workers: int) -> list:
+    """`n_workers` forked worker processes of the parallel scan, each with a
+    pipe of its own (so a worker that dies holds no lock the others need), as
+    [process, the scan's end of its pipe, index of the resolution it is
+    clustering or None]."""
+    import multiprocessing
+    import signal
+    import threading
+    context = multiprocessing.get_context('fork')
+    workers = []
+    # A SIGINT during a fork would be raised in CPython's at-fork callbacks
+    # (logging's), which swallow it, or end a worker before it ignores
+    # SIGINT: while forking, the main thread only records it, and the
+    # handler it had gets it afterwards
+    interrupted = []
+    handler = (signal.getsignal(signal.SIGINT)
+               if threading.current_thread() is threading.main_thread()
+               else None)
+    if callable(handler):
+        signal.signal(signal.SIGINT, lambda *_: interrupted.append(True))
+    try:
+        try:
+            for _ in range(n_workers):
+                connection, child_end = context.Pipe()
+                inherited = [connection] + [worker[1] for worker in workers]
+                try:
+                    process = context.Process(
+                        target=_k_grid_worker, daemon=True,
+                        args=(child_end, inherited))
+                    process.start()
+                except BaseException:
+                    connection.close()
+                    raise
+                finally:
+                    child_end.close()
+                workers.append([process, connection, None])
+        finally:
+            if callable(handler):
+                signal.signal(signal.SIGINT, handler)
+        if interrupted:
+            handler(signal.SIGINT, None)
+    except BaseException:
+        _stop_k_grid_workers(workers)
+        raise
+    return workers
+
+
+def _stop_k_grid_workers(workers: list) -> None:
+    """Kill the worker processes of the parallel scan and close their pipes."""
+    for process, _, _ in workers:
+        process.kill()
+    for process, connection, _ in workers:
+        process.join()
+        process.close()
+        connection.close()
+
+
+def _cpu_seconds(processes) -> float | None:
+    """User and system CPU seconds the `processes` have used, from /proc; None
+    where /proc cannot be read (not Linux)."""
+    try:
+        ticks = os.sysconf('SC_CLK_TCK')
+        total = 0
+        for process in processes:
+            with open(f'/proc/{process.pid}/stat') as handle:
+                fields = handle.read().rsplit(')', 1)[1].split()
+            total += int(fields[11]) + int(fields[12])
+    except (OSError, ValueError, IndexError):
+        return None
+    return total / ticks
+
+
+def _scan_in_workers(adata, emb_key, resolutions, n_jobs, take,
+                     stall_timeout, poll) -> tuple:
+    """
+    Cluster `resolutions` in `n_jobs` forked worker processes and pass the
+    clusterings to `take` in order until it stops the scan. An idle worker
+    gets the next resolution, up to LEIDEN_K_GRID_AHEAD per worker beyond the
+    next one to take. Returns (rest, finished, reason): ([], {}, None) when
+    the scan ended here; otherwise the workers stopped for `reason` (a worker
+    died or failed, they used no CPU time for `stall_timeout` seconds while a
+    resolution was pending, or they could not be started; each is printed as
+    a WARNING), and the caller scans `rest` in its process, reusing
+    `finished` (resolution -> clustering the workers had finished). The
+    workers are killed when the scan ends either way.
+    """
+    global _K_GRID_GRAPH
+    from multiprocessing.connection import wait
+    if not resolutions:
+        return [], {}, None
+    finished = {}
+    index = 0
+
+    def stopped(reason):
+        print(f'WARNING Leiden k-grid: {reason}; the scan goes on in this '
+              f'process from resolution {resolutions[index]}, reusing the '
+              f'clusterings the workers finished', flush=True)
+        return (resolutions[index:],
+                {resolutions[i]: clusters for i, clusters in finished.items()},
+                reason)
+
+    _K_GRID_GRAPH = (_k_grid_graph(adata, emb_key), emb_key)
+    workers = []
+    try:
+        try:
+            workers = _start_k_grid_workers(min(n_jobs, len(resolutions)))
+        except OSError as error:
+            return stopped(f'the worker processes could not be started '
+                           f'({error})')
+        limit = n_jobs * LEIDEN_K_GRID_AHEAD
+        sent = 0
+        cpu, idle_readings = None, 0
+        while index < len(resolutions):
+            if index in finished:
+                if take(resolutions[index], finished.pop(index)):
+                    return [], {}, None
+                index += 1
+                continue
+            for worker in workers:
+                if (worker[2] is None
+                        and sent < min(len(resolutions), index + limit)):
+                    try:
+                        worker[1].send(resolutions[sent])
+                    except OSError as error:
+                        return stopped(f'worker process {worker[0].pid} '
+                                       f'ended ({error})')
+                    worker[2], sent = sent, sent + 1
+            ready = wait([worker[1] for worker in workers
+                          if worker[2] is not None]
+                         + [worker[0].sentinel for worker in workers],
+                         timeout=poll)
+            for worker in workers:
+                if worker[2] is None or worker[1] not in ready:
+                    continue
+                resolution = resolutions[worker[2]]
+                try:
+                    kind, value = worker[1].recv()
+                except (EOFError, OSError):
+                    return stopped(f'worker process {worker[0].pid} ended '
+                                   f'while clustering resolution '
+                                   f'{resolution}')
+                if kind == 'error':
+                    return stopped(f'clustering resolution {resolution} '
+                                   f'failed in worker process '
+                                   f'{worker[0].pid}:\n{value.rstrip()}')
+                names, codes = value
+                finished[worker[2]] = pd.Categorical.from_codes(
+                    codes, categories=names)
+                worker[2] = None
+                cpu, idle_readings = None, 0
+            dead = [worker[0].pid for worker in workers
+                    if worker[0].sentinel in ready]
+            if dead:
+                return stopped(f'worker process {dead[0]} ended')
+            if ready or stall_timeout is None:
+                continue
+            # Readings without CPU progress are counted, not the time since the
+            # last progress, so a suspended job does not count as hung
+            used = _cpu_seconds([worker[0] for worker in workers])
+            if used is None or cpu is None or used > cpu:
+                cpu, idle_readings = used, 0
+            else:
+                idle_readings += 1
+                if idle_readings * poll >= stall_timeout:
+                    return stopped(f'the worker processes used no CPU time '
+                                   f'for {stall_timeout:.0f} s')
+        return [], {}, None
+    finally:
+        _stop_k_grid_workers(workers)
+        _K_GRID_GRAPH = None
 
 
 def leiden_k_grid(adata, emb_key, obs_col, k_grid=LEIDEN_K_GRID,
                   step=LEIDEN_K_GRID_STEP,
                   max_resolution=LEIDEN_K_GRID_MAX_RESOLUTION,
-                  stop_after=LEIDEN_K_GRID_STOP_AFTER, leiden=None) -> dict:
+                  stop_after=LEIDEN_K_GRID_STOP_AFTER, leiden=None,
+                  n_jobs=LEIDEN_K_GRID_JOBS,
+                  stall_timeout=LEIDEN_K_GRID_STALL_TIMEOUT,
+                  poll=LEIDEN_K_GRID_POLL) -> dict:
     """
     For each k of `k_grid`, the Leiden clustering of the neighbors graph
     `emb_key` at the lowest resolution step, 2 step, ... that gives exactly
@@ -1501,43 +1756,83 @@ def leiden_k_grid(adata, emb_key, obs_col, k_grid=LEIDEN_K_GRID,
     it) is reported with the closest counts tried and no score, and the
     means are over the matched k (n_matched). The matched clusterings are
     kept as adata.obs['<emb_key>_emb_leiden_k<k>']. `leiden(adata,
-    resolution, key)` replaces the scanpy call (tests). Returns a record.
+    resolution, key)` replaces the scanpy call (tests; the scan then runs in
+    this process). With `n_jobs` > 1, the resolutions are clustered in
+    `n_jobs` forked worker processes (each with the graph only and a pipe of
+    its own; an idle worker takes the next resolution) and taken in order,
+    so the record and the kept clusterings are those of the sequential scan
+    (each resolution's clustering is deterministic); clusterings past the
+    end of the scan are discarded. If a worker dies or fails, the workers
+    use no CPU time for `stall_timeout` seconds while a resolution is
+    pending (checked every `poll` seconds, on Linux), or they cannot be
+    started, the rest of the scan runs in this process, reusing the
+    clusterings the workers finished (record: fallback_reason, and
+    in_process_from, the first resolution clustered here, None when the
+    workers' clusterings ended the scan). Prints a progress line every
+    LEIDEN_K_GRID_PROGRESS_EVERY resolutions. Returns a record.
     """
     from sklearn.metrics.cluster import (adjusted_rand_score,
                                          normalized_mutual_info_score)
+    grid = sorted({int(k) for k in k_grid})
+    if not grid or grid[0] < 2:
+        raise ValueError(f'The k grid needs numbers of clusters of at least 2, '
+                         f'got {list(k_grid)!r}.')
+    if int(n_jobs) < 1:
+        raise ValueError(f'n_jobs must be at least 1, got {n_jobs!r}.')
+    parallel = leiden is None and int(n_jobs) > 1
     if leiden is None:
         import scanpy as sc
 
         def leiden(data, resolution, key):
             sc.tl.leiden(data, neighbors_key=emb_key, key_added=key,
                          resolution=resolution)
-    grid = sorted({int(k) for k in k_grid})
-    if not grid or grid[0] < 2:
-        raise ValueError(f'The k grid needs numbers of clusters of at least 2, '
-                         f'got {list(k_grid)!r}.')
     t0 = time.time()
     labels = adata.obs[obs_col].astype(str).to_numpy()
     scan_key = f'{emb_key}_emb_leiden_kgrid_scan'
-    found, tried, above = {}, [], 0
-    for i in range(1, int(round(max_resolution / step)) + 1):
-        resolution = round(i * step, 6)
-        leiden(adata, resolution, scan_key)
-        n_clusters = int(adata.obs[scan_key].nunique())
+    resolutions = [round(i * step, 6)
+                   for i in range(1, int(round(max_resolution / step)) + 1)]
+    found, tried = {}, []
+    above = 0
+
+    def take(resolution, clusters) -> bool:
+        """One resolution of the scan, in order (`clusters`: its clustering,
+        one category per cell); True when the scan stops."""
+        nonlocal above
+        n_clusters = int(pd.Series(clusters).nunique())
         tried.append((resolution, n_clusters))
         if n_clusters in grid and n_clusters not in found:
             cluster_key = f'{emb_key}_emb_leiden_k{n_clusters}'
-            adata.obs[cluster_key] = adata.obs[scan_key].values
-            predicted = adata.obs[scan_key].astype(str).to_numpy()
+            adata.obs[cluster_key] = clusters
+            predicted = np.asarray(clusters).astype(str)
             found[n_clusters] = {
                 'k': n_clusters, 'resolution': resolution,
                 'cluster_key': cluster_key,
                 'NMI': float(normalized_mutual_info_score(
                     labels, predicted, average_method='arithmetic')),
                 'ARI': float(adjusted_rand_score(labels, predicted))}
+        if len(tried) % LEIDEN_K_GRID_PROGRESS_EVERY == 0:
+            print(f'Leiden k-grid: {len(tried)} resolutions (to {resolution}),'
+                  f' {n_clusters} clusters, matched k {sorted(found)}, '
+                  f'{time.time() - t0:.0f} s', flush=True)
         if len(found) == len(grid):
-            break
+            return True
         above = above + 1 if n_clusters > grid[-1] else 0
-        if above >= stop_after:
+        return above >= stop_after
+
+    remaining, finished, reason = resolutions, {}, None
+    if parallel:
+        remaining, finished, reason = _scan_in_workers(
+            adata, emb_key, resolutions, int(n_jobs), take, stall_timeout,
+            poll)
+    in_process_from = None
+    for resolution in remaining:
+        clusters = finished.pop(resolution, None)
+        if clusters is None:
+            if in_process_from is None:
+                in_process_from = resolution
+            leiden(adata, resolution, scan_key)
+            clusters = adata.obs[scan_key].values
+        if take(resolution, clusters):
             break
     if scan_key in adata.obs:
         del adata.obs[scan_key]
@@ -1563,6 +1858,9 @@ def leiden_k_grid(adata, emb_key, obs_col, k_grid=LEIDEN_K_GRID,
         'n_calls': len(tried),
         'last_resolution': tried[-1][0] if tried else None,
         'seconds': round(time.time() - t0, 1),
+        'n_jobs': int(n_jobs) if parallel else 1,
+        'in_process_from': in_process_from if parallel else None,
+        'fallback_reason': reason,
         'per_k': per_k,
         'n_matched': len(matched),
         'NMI_mean': (float(np.mean([entry['NMI'] for entry in matched]))

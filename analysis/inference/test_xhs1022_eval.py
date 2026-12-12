@@ -139,6 +139,75 @@ def test_score_niches():
     check(len(graphs) == 3 and all(same), 'Leiden: each group is clustered on a graph of its own cells')
 
 
+K_GRID_LEIDEN = eval_utils._k_grid_leiden
+
+
+def dying_k_grid_leiden(resolution):
+    """A worker of the parallel k-grid scan that dies at resolution 0.05."""
+    if resolution == 0.05:
+        os._exit(3)
+    return K_GRID_LEIDEN(resolution)
+
+
+def dying_early_k_grid_leiden(resolution):
+    """A worker of the parallel k-grid scan that dies at resolution 0.02."""
+    if resolution == 0.02:
+        os._exit(3)
+    return K_GRID_LEIDEN(resolution)
+
+
+class DelayedFirstWait:
+    """multiprocessing.connection.wait whose first call starts 1 s late, so that the scan reads the first worker's
+    clustering and the second worker's death in the same round."""
+
+    def __init__(self):
+        import multiprocessing.connection
+        self.wait = multiprocessing.connection.wait
+        self.calls = 0
+
+    def __call__(self, object_list, timeout=None):
+        self.calls += 1
+        if self.calls == 1:
+            time.sleep(1)
+        return self.wait(object_list, timeout)
+
+
+def failing_k_grid_leiden(resolution):
+    """A worker of the parallel k-grid scan whose Leiden call fails at resolution 0.05."""
+    if resolution == 0.05:
+        raise RuntimeError('stand-in failure at 0.05')
+    return K_GRID_LEIDEN(resolution)
+
+
+def hanging_k_grid_leiden(resolution):
+    """A worker of the parallel k-grid scan that hangs, without using CPU time, at resolution 0.05."""
+    if resolution == 0.05:
+        time.sleep(600)
+    return K_GRID_LEIDEN(resolution)
+
+
+def pausing_k_grid_leiden(resolution):
+    """A worker of the parallel k-grid scan that takes 3 s more at resolution 0.05."""
+    if resolution == 0.05:
+        time.sleep(3)
+    return K_GRID_LEIDEN(resolution)
+
+
+class SuspendedReadings:
+    """Workers' CPU seconds of a job suspended between its first two readings (LSF bstop): the second comes 2 s
+    later and shows no progress, the later ones do."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, processes):
+        self.calls += 1
+        if self.calls == 2:
+            time.sleep(2)
+            return 1.0
+        return float(self.calls)
+
+
 def test_leiden_k_grid():
     adata = synthetic_adata({0: 60, 22: 60})
     # Scripted numbers of clusters per resolution: 5 and 20 are jumped over
@@ -195,6 +264,107 @@ def test_leiden_k_grid():
     check(record['n_calls'] >= 1 and all(entry['resolution'] is None or entry['NMI'] is not None
                                          for entry in record['per_k']),
           f"real scanpy Leiden scan: {record['n_matched']} of 2 k matched in {record['n_calls']} calls")
+
+    # The parallel scan: the record and the kept clusterings of the sequential scan (real scanpy Leiden), also when
+    # a worker dies, fails or hangs, or the workers cannot be started, and the scan goes on in this process
+    # (an unstructured embedding, so that the number of clusters grows with the resolution)
+    import multiprocessing
+    import multiprocessing.connection
+    import warnings
+    rng = np.random.default_rng(5)
+    adata = ad.AnnData(obs=pd.DataFrame({'niche_type': rng.integers(0, 6, 800).astype(str)},
+                                        index=[f'cell{i}' for i in range(800)]))
+    adata.obsm['neighborhood_emb_layer_3'] = rng.normal(size=(800, 8)).astype(np.float32)
+    sc.pp.neighbors(adata, n_neighbors=15, use_rep='neighborhood_emb_layer_3', key_added='neighborhood')
+    own_cpu = eval_utils._cpu_seconds([multiprocessing.current_process()])
+    check(own_cpu is None or own_cpu > 0, f'CPU seconds of a process from /proc ({own_cpu}; None without /proc)')
+
+    def no_workers(n_workers):
+        raise BlockingIOError(11, 'Resource temporarily unavailable')
+
+    # Without /proc (macOS) the stand-in reads the workers' CPU time as constant
+    hanging = {'_k_grid_leiden': hanging_k_grid_leiden,
+               **({} if own_cpu is not None else {'_cpu_seconds': lambda processes: 1.0})}
+    cases = [('sequential', {}, {}), ('parallel', {'n_jobs': 3}, {}),
+             ('dying worker', {'n_jobs': 2}, {'_k_grid_leiden': dying_k_grid_leiden}),
+             ('failing worker', {'n_jobs': 2}, {'_k_grid_leiden': failing_k_grid_leiden}),
+             ('hanging worker', {'n_jobs': 2, 'stall_timeout': 1, 'poll': 0.2}, hanging),
+             ('suspended job', {'n_jobs': 2, 'stall_timeout': 1, 'poll': 0.2},
+              {'_k_grid_leiden': pausing_k_grid_leiden, '_cpu_seconds': SuspendedReadings()}),
+             ('death read with a clustering', {'n_jobs': 2},
+              {'_k_grid_leiden': dying_early_k_grid_leiden, (multiprocessing.connection, 'wait'): DelayedFirstWait()}),
+             ('workers not started', {'n_jobs': 2}, {'_start_k_grid_workers': no_workers})]
+    runs = {}
+    for name, options, patches in cases:
+        data = adata.copy()
+        # Patched attributes: of eval_utils, or (module, name)
+        targets = {key if isinstance(key, tuple) else (eval_utils, key): value for key, value in patches.items()}
+        saved = {target: getattr(*target) for target in targets}
+        for (owner, attribute), value in targets.items():
+            setattr(owner, attribute, value)
+        start = time.time()
+        try:
+            record = eval_utils.leiden_k_grid(data, 'neighborhood', 'niche_type', max_resolution=3.0, **options)
+        finally:
+            for (owner, attribute), value in saved.items():
+                setattr(owner, attribute, value)
+        runs[name] = (data, record, time.time() - start, multiprocessing.active_children())
+
+    def comparable(record):
+        return {key: value for key, value in record.items()
+                if key not in ('seconds', 'n_jobs', 'in_process_from', 'fallback_reason')}
+
+    first = runs['sequential'][1]
+    keys = [entry['cluster_key'] for entry in first['per_k'] if entry['cluster_key']]
+    check(first['n_matched'] >= 3 and len(keys) == first['n_matched'],
+          f"the scan of the unstructured embedding matches {first['n_matched']} of 5 k")
+    check(first['n_jobs'] == 1 and first['in_process_from'] is None and first['fallback_reason'] is None,
+          'sequential scan by default')
+    # name: (n_jobs, test of in_process_from (the first resolution clustered in this process), text of the reason)
+    expected = {'parallel': (3, lambda value: value is None, None),
+                'dying worker': (2, lambda value: value is not None and value <= 0.05, 'ended'),
+                'failing worker': (2, lambda value: value is not None and value <= 0.05,
+                                   'RuntimeError: stand-in failure at 0.05'),
+                'hanging worker': (2, lambda value: value == 0.05, 'used no CPU time for 1 s'),
+                'suspended job': (2, lambda value: value is None, None),
+                # 0.01 comes from the worker that finished it, so the first clustered here is 0.02
+                'death read with a clustering': (2, lambda value: value == 0.02, 'ended'),
+                'workers not started': (2, lambda value: value == 0.01, 'could not be started')}
+    for name, (n_jobs, first_here, reason) in expected.items():
+        data, record, seconds, children = runs[name]
+        same = (comparable(record) == comparable(first)
+                and all((data.obs[key].astype(str) == runs['sequential'][0].obs[key].astype(str)).all()
+                        for key in keys)
+                and 'neighborhood_emb_leiden_kgrid_scan' not in data.obs)
+        fallback = (first_here(record['in_process_from'])
+                    and (record['fallback_reason'] is None if reason is None
+                         else reason in (record['fallback_reason'] or '')))
+        check(same and record['n_jobs'] == n_jobs and fallback and not children and seconds < 120,
+              f"{name}: the record and clusterings of the sequential scan ({first['n_matched']} k matched in "
+              f"{first['n_calls']} calls), in this process from {record['in_process_from']}, no worker left "
+              f"({seconds:.1f} s)")
+    check(eval_utils._K_GRID_GRAPH is None, 'worker graph freed')
+
+    # The workers do not repeat scanpy's warning about its future default Leiden backend (shown as by default)
+    with warnings.catch_warnings(), tempfile.TemporaryFile(mode='w+') as captured:
+        warnings.resetwarnings()
+        warnings.simplefilter('default')
+        sys.stderr.flush()
+        saved_stderr = os.dup(2)
+        os.dup2(captured.fileno(), 2)
+        try:
+            record = eval_utils.leiden_k_grid(adata.copy(), 'neighborhood', 'niche_type', max_resolution=0.1,
+                                              n_jobs=2)
+        finally:
+            sys.stderr.flush()
+            os.dup2(saved_stderr, 2)
+            os.close(saved_stderr)
+        captured.seek(0)
+        output = captured.read()
+    check(record['n_calls'] >= 1 and eval_utils._LEIDEN_BACKEND_WARNING not in output,
+          "the workers do not print scanpy's Leiden backend warning")
+    check(raises(lambda: eval_utils.leiden_k_grid(adata, 'neighborhood', 'niche_type', n_jobs=0), ValueError,
+                 'n_jobs'), 'n_jobs below 1 is refused')
 
 
 SUBMIT_SCRIPT = 'submit_xhs1022_ablation_eval.py'
@@ -800,7 +970,7 @@ def test_eval_helpers(root: Path):
 # Variables of test_model_checkpoint_epochs.lsf the stand-in bsub records
 JOB_VARIABLES = ('COHORT_NAME', 'LOAD_TIMESTAMP', 'WRITE_TAG', 'EPOCHS', 'DATASET_FLAGS', 'EVAL_FILES', 'CLUSTERING',
                  'TERRA_SRC', 'TOKENIZED_DATA', 'RAW_DATA', 'ARTIFACTS_FOLDER', 'TERRA_REF', 'TRAINING_GENES',
-                 'EVAL_FILES_FOLDER', 'KMEANS_THREADS', 'LEIDEN_MAX_ITERATIONS', 'EXTRA_FLAGS')
+                 'EVAL_FILES_FOLDER', 'KMEANS_THREADS', 'LEIDEN_MAX_ITERATIONS', 'LEIDEN_K_GRID_JOBS', 'EXTRA_FLAGS')
 
 
 def fake_lsf(root: Path) -> dict:
@@ -1100,9 +1270,10 @@ def test_submit_environment(root: Path):
     for index, tokenized in ((1, c.corpus), (2, c.tokenized['mean']), (3, c.corpus)):
         write_run(c.folder[index], tokenized)
     pinned = {'TERRA_REF': '', 'TRAINING_GENES': 'auto', 'EVAL_FILES_FOLDER': '', 'KMEANS_THREADS': '2',
-              'LEIDEN_MAX_ITERATIONS': '50', 'EXTRA_FLAGS': ''}
+              'LEIDEN_MAX_ITERATIONS': '50', 'LEIDEN_K_GRID_JOBS': '10', 'EXTRA_FLAGS': ''}
     shell = {**c.env, 'TERRA_REF': 'f' * 40, 'TRAINING_GENES': 'none', 'EVAL_FILES_FOLDER': '/elsewhere',
-             'KMEANS_THREADS': '8', 'LEIDEN_MAX_ITERATIONS': '3', 'EXTRA_FLAGS': '--cache_adata',
+             'KMEANS_THREADS': '8', 'LEIDEN_MAX_ITERATIONS': '3', 'LEIDEN_K_GRID_JOBS': '1',
+             'EXTRA_FLAGS': '--cache_adata',
              'ARTIFACTS_FOLDER': '/elsewhere', 'TOKENIZED_DATA': '/elsewhere', 'RAW_DATA': '/elsewhere',
              'CLUSTERING': 'leiden', 'EPOCHS': '7', 'TERRA_SRC': '/elsewhere'}
     result = run_driver(c, '--dry_run', environment=shell)
@@ -1110,7 +1281,7 @@ def test_submit_environment(root: Path):
                     '')
     ok = (result.returncode == 0 and f'TERRA_SRC={c.terra_src} ARTIFACTS_FOLDER={c.artifacts}' in settings
           and "TERRA_REF='' TRAINING_GENES=auto EVAL_FILES_FOLDER='' KMEANS_THREADS=2 LEIDEN_MAX_ITERATIONS=50 "
-              "EXTRA_FLAGS=''" in settings and 'EPOCHS=299' in settings and 'CLUSTERING=kmeans' in settings)
+              "LEIDEN_K_GRID_JOBS=10 EXTRA_FLAGS=''" in settings and 'EPOCHS=299' in settings and 'CLUSTERING=kmeans' in settings)
     check(ok, '--dry_run prints the settings every job gets' + ('' if ok else f' ({settings or result.stderr})'))
     result = run_driver(c, '--select', '1', environment=shell)
     job = submitted_jobs(c.root)[-1]
@@ -1118,7 +1289,7 @@ def test_submit_environment(root: Path):
                 'CLUSTERING': 'kmeans', 'EPOCHS': '299', 'TERRA_SRC': str(c.terra_src)}
     check(result.returncode == 0 and {key: job[key] for key in expected} == expected,
           'no job setting comes from the submitting shell (TERRA_REF, TRAINING_GENES, EVAL_FILES_FOLDER, '
-          'KMEANS_THREADS, LEIDEN_MAX_ITERATIONS, EXTRA_FLAGS, ...)')
+          'KMEANS_THREADS, LEIDEN_MAX_ITERATIONS, LEIDEN_K_GRID_JOBS, EXTRA_FLAGS, ...)')
     result = run_driver(c, '--select', '2', '--extra_flags=--cache_adata', cwd=c.root, terra_src='terra_src',
                         artifacts_root='artifacts')
     job = submitted_jobs(c.root)[-1]
@@ -1239,6 +1410,10 @@ def test_scripts(root: Path):
     check('${EXTRA[@]+"${EXTRA[@]}"}' in text, 'EXTRA_FLAGS reach the command of every element')
     check('RAW_DATA=${RAW_DATA:-}' in text and '--overwrite_raw_data_folder_path "$RAW_DATA"' in text,
           'RAW_DATA reaches the command (empty: the run\'s metadata folder)')
+    check('LEIDEN_K_GRID_JOBS=${LEIDEN_K_GRID_JOBS:-10}' in text
+          and '--leiden_k_grid_jobs "$LEIDEN_K_GRID_JOBS"' in text
+          and "k_grid_kwargs={'n_jobs': args.leiden_k_grid_jobs}" in source,
+          'LEIDEN_K_GRID_JOBS reaches the command (default 10) and the k-grid scan of every scope')
     check('ARTIFACTS_FOLDER=${ARTIFACTS_FOLDER:-/nfs/team361/sb75/terra-reproducibility/artifacts}' in text
           and '--artifacts_folder_path "$ARTIFACTS_FOLDER"' in text,
           "ARTIFACTS_FOLDER reaches the command (default: test_model_checkpoint.py's)")
@@ -1253,7 +1428,7 @@ MAIN_DEFAULTS = {'load_timestamp': '', 'read_checkpoint': 'terra-ep299.pth.tar',
                  'include_xhb1002': False, 'include_chl59': False, 'include_chr78': False, 'include_xhs1022': True,
                  'leiden_k_grid': '', 'cache_adata': False, 'batch_size': 128, 'eval_files': 'off',
                  'eval_files_folder_path': '', 'clustering': 'kmeans', 'kmeans_n_init': 1, 'kmeans_random_state': 0,
-                 'kmeans_threads': 1, 'leiden_max_iterations': 50, 'training_genes': 'auto',
+                 'kmeans_threads': 1, 'leiden_max_iterations': 50, 'leiden_k_grid_jobs': 1, 'training_genes': 'auto',
                  'overwrite_raw_data_folder_path': '', 'overwrite_tokenized_data_folder_path': ''}
 
 
@@ -1319,6 +1494,11 @@ def stubbed_main(spec_file: str):
     module('terra.utils.distributed', init_distributed=None)
     module('terra.utils.embedding', collect_adata_from_folder=None)
     module('terra.utils.evaluation', clustering_metrics=None, classification_metrics=None)
+    if importlib.util.find_spec('umap') is None:
+        # scanpy's default connectivities need umap-learn; without it the k-grid cases use gauss connectivities
+        import scanpy as sc
+        neighbors = sc.pp.neighbors
+        sc.pp.neighbors = lambda *args, **kwargs: neighbors(*args, **{'method': 'gauss', **kwargs})
     import test_model_checkpoint as tmc
 
     tmc.prepare_eval_dataset = prepare
@@ -1410,6 +1590,10 @@ def test_stubbed_main(root: Path):
                                         'args': dict(mini_args, overwrite_tokenized_data_folder_path=str(eval_other))}],
              ['mini_without_aws_run', {'params': mini_params, 'args': dict(mini_args, aws_run=False)}],
              ['corpus', {'params': corpus_params, 'args': corpus_args}],
+             ['corpus_kgrid', {'params': corpus_params,
+                               'args': dict(corpus_args, leiden_k_grid='3,5', leiden_k_grid_jobs=2)}],
+             ['corpus_kgrid_sequential', {'params': corpus_params,
+                                          'args': dict(corpus_args, leiden_k_grid='3,5', leiden_k_grid_jobs=1)}],
              ['corpus_cache', {'params': corpus_params, 'args': dict(corpus_args, cache_adata=True)}],
              ['corpus_cache_reused', {'params': corpus_params, 'args': dict(corpus_args, cache_adata=True)}],
              ['corpus_cache_new_checkpoint', {'params': corpus_params, 'args': dict(corpus_args, cache_adata=True),
@@ -1455,6 +1639,21 @@ def test_stubbed_main(root: Path):
                                                       ['infer', str(corpus_dataset), str(corpus_silver)]]
           and (case['record'] or {}).get('data', {}).get('tokenized_data_folder_path') == str(corpus_dataset),
           'a corpus run reads its training data, unchecked, and its own metadata folder')
+    parallel, sequential = seen['corpus_kgrid'], seen['corpus_kgrid_sequential']
+
+    def k_grid_records(case):
+        return [{key: value for key, value in score.get('leiden_k_grid', {}).items()
+                 if key not in ('seconds', 'n_jobs')} for score in (case['record'] or {}).get('scores', [])]
+
+    def k_grid_jobs(case):
+        return [score.get('leiden_k_grid', {}).get('n_jobs') for score in (case['record'] or {}).get('scores', [])]
+
+    ok = (parallel['error'] is None and sequential['error'] is None and k_grid_jobs(parallel) == [2, 2, 2]
+          and k_grid_jobs(sequential) == [1, 1, 1] and k_grid_records(parallel) == k_grid_records(sequential)
+          and all(record['k_grid'] == [3, 5] for record in k_grid_records(parallel)))
+    check(ok, 'main() with --leiden_k_grid: --leiden_k_grid_jobs reaches the scan of every scope, which gives the '
+              'records of the sequential scan'
+              + ('' if ok else f" ({parallel['error'] or sequential['error'] or k_grid_jobs(parallel)})"))
     check(seen['corpus_cache']['calls'][-1][0] == 'infer' and seen['corpus_cache']['cache']
           == {'tokenized_data_folder_path': str(corpus_dataset),
               'checkpoint': (seen['corpus_cache']['record'] or {}).get('checkpoint')},

@@ -39,6 +39,9 @@
 # slightly) or CLUSTERING=leiden (the former Leiden resolution search, at most
 # LEIDEN_MAX_ITERATIONS calls, default 50; reproduces past runs whose search matched
 # within them).
+# LEIDEN_K_GRID_JOBS (default 10 of the job's 12 cores): worker processes of the Leiden k-grid
+# scan of --include_xhs1022, which clusters that many resolutions at a time with the same
+# results as one at a time.
 # TRAINING_GENES: 'auto' (default) gives the model only the genes of the run's training-gene list
 # (training_genes.json in the run folder; runs without one use all genes), 'none' all genes, or a list file;
 # a choice other than the run default adds '_allgenes' / '_traingenes<sha>' to the output names, e.g.
@@ -89,6 +92,7 @@ EVAL_FILES_FOLDER=${EVAL_FILES_FOLDER:-}
 CLUSTERING=${CLUSTERING:-kmeans}
 KMEANS_THREADS=${KMEANS_THREADS:-2}
 LEIDEN_MAX_ITERATIONS=${LEIDEN_MAX_ITERATIONS:-50}
+LEIDEN_K_GRID_JOBS=${LEIDEN_K_GRID_JOBS:-10}
 # Genes the model is given (see the header)
 TRAINING_GENES=${TRAINING_GENES:-auto}
 
@@ -200,6 +204,7 @@ python test_model_checkpoint.py \
     --clustering "$CLUSTERING" \
     --kmeans_threads "$KMEANS_THREADS" \
     --leiden_max_iterations "$LEIDEN_MAX_ITERATIONS" \
+    --leiden_k_grid_jobs "$LEIDEN_K_GRID_JOBS" \
     --training_genes "$TRAINING_GENES" \
     ${EXTRA[@]+"${EXTRA[@]}"} \
     "$dataset"

@@ -41,7 +41,8 @@ The run folder's last checkpoint is read as epoch --epoch (link <write_tag>-ep<e
 Job settings: per row COHORT_NAME, LOAD_TIMESTAMP, WRITE_TAG, TOKENIZED_DATA and RAW_DATA; for every row EPOCHS,
 DATASET_FLAGS, EVAL_FILES, CLUSTERING, TERRA_SRC (--terra_src, absolute), ARTIFACTS_FOLDER (--artifacts_root,
 absolute), EXTRA_FLAGS (--extra_flags) and TERRA_REF='', TRAINING_GENES=auto, EVAL_FILES_FOLDER='', KMEANS_THREADS=2,
-LEIDEN_MAX_ITERATIONS=50, so that no variable of the job script comes from the submitting shell. Logs:
+LEIDEN_MAX_ITERATIONS=50, LEIDEN_K_GRID_JOBS=10 (worker processes of the Leiden k-grid scan, same results as one at a
+time), so that no variable of the job script comes from the submitting shell. Logs:
 ../../logs/inference/test_model_checkpoint/xhs1022_<run id>_<job id>.out and .err.
 --dry_run prints the job settings and the state of every selected row, and submits and links nothing. Run it from
 anywhere on the head node of the GPU cluster; jobs are submitted from this folder (the job script's relative log and
@@ -98,7 +99,7 @@ QUEUED_STATES = ('PEND', 'PROV', 'WAIT', 'RUN', 'PSUSP', 'USUSP', 'SSUSP', 'UNKW
 # Variables of the job script that no row sets, pinned to its defaults so that none comes from the submitting shell
 # (EXTRA_FLAGS: --extra_flags)
 PINNED_JOB_SETTINGS = {'TERRA_REF': '', 'TRAINING_GENES': 'auto', 'EVAL_FILES_FOLDER': '', 'KMEANS_THREADS': '2',
-                       'LEIDEN_MAX_ITERATIONS': '50'}
+                       'LEIDEN_MAX_ITERATIONS': '50', 'LEIDEN_K_GRID_JOBS': '10'}
 SUBMISSION_FORMAT = 'terra_xhs1022_submission_v1'
 
 EVALUATED = 'evaluated'

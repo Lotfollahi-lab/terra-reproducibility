@@ -949,7 +949,8 @@ def main(args):
                               leiden_max_iterations=args.leiden_max_iterations,
                               kmeans_n_init=args.kmeans_n_init,
                               kmeans_random_state=args.kmeans_random_state,
-                              kmeans_threads=args.kmeans_threads)
+                              kmeans_threads=args.kmeans_threads,
+                              k_grid_kwargs={'n_jobs': args.leiden_k_grid_jobs})
         for score in scores:
             scope_name = (dataset_name if score['scope'] == 'all'
                           else f"{dataset_name}_{score['scope']}")
@@ -1076,6 +1077,12 @@ if __name__ == '__main__':
                              'lowest resolution 0.01, 0.02, ... giving exactly k clusters (15-NN graph of the '
                              'neighborhood embedding, scanpy\'s leiden defaults), NMI and ARI per k and their '
                              'mean. Comma-separated k; empty to skip.')
+    parser.add_argument('--leiden_k_grid_jobs',
+                        type=int,
+                        default=10,
+                        help='Worker processes of the Leiden k-grid scan (--leiden_k_grid): this many '
+                             'resolutions at a time, with the same clusterings and scores as one at a time '
+                             '(eval_utils.leiden_k_grid); 1 scans in the job\'s process.')
     parser.add_argument("--cache_adata",
                         action=argparse.BooleanOptionalAction,
                         default=False,
@@ -1158,6 +1165,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.leiden_max_iterations < 1:
         parser.error('--leiden_max_iterations must be at least 1.')
+    if args.leiden_k_grid_jobs < 1:
+        parser.error('--leiden_k_grid_jobs must be at least 1.')
     if args.kmeans_n_init < 1:
         parser.error('--kmeans_n_init must be at least 1.')
     if args.kmeans_threads < 1:
