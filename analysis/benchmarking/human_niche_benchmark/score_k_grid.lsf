@@ -5,7 +5,7 @@
 #   EXTRA_ARGS='--datasets chr78-11b_1p xhl3001-22b_1p' bsub -J 'human_niche_k_grid[1-25]' < score_k_grid.lsf
 #
 #BSUB -G team361                                                                  # LSF group
-#BSUB -J human_niche_k_grid[1-70]                                              # Array job: one per method x dataset
+#BSUB -J human_niche_k_grid[1-229]                                             # Array job: one per method x dataset
 #BSUB -o ../../../artifacts/benchmarking/human/logs/k_grid_%J_%I.out           # Standard output
 #BSUB -e ../../../artifacts/benchmarking/human/logs/k_grid_%J_%I.err           # Standard error
 #BSUB -q normal                                                                   # Queue name

@@ -4,7 +4,7 @@
 #   bsub < score_fixed_resolutions.lsf
 #
 #BSUB -G team361                                                                  # LSF group
-#BSUB -J human_niche_fixed_res[1-58]                                              # Array job: one per method x dataset
+#BSUB -J human_niche_fixed_res[1-229]                                             # Array job: one per method x dataset
 #BSUB -o ../../../artifacts/benchmarking/human/logs/fixed_res_%J_%I.out           # Standard output
 #BSUB -e ../../../artifacts/benchmarking/human/logs/fixed_res_%J_%I.err           # Standard error
 #BSUB -q normal                                                                   # Queue name

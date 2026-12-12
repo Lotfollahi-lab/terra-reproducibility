@@ -21,32 +21,50 @@ so all methods are compared on identical cells with an identical protocol.
   used up the cluster budget, so the matching clustering was one giant cluster
   plus tiny ones (NMI ~0; CIFM on CAMEO Xenium breast, zero-shot TERRA on
   Visium HD lung).
-- **Clustering** (`scoring.py`, every method): 15-NN graph on the embedding,
-  Leiden (igraph, 2 iterations, seed 0). One upward scan on a 0.01 resolution
-  grid, every run scored, until the cluster count has been above the target for
-  5 consecutive steps. From that table:
+- **Clustering** (every method): 15-NN graph on the embedding, Leiden (igraph,
+  2 iterations, seed 0), one upward scan on a 0.01 resolution grid (refined on a
+  0.001 grid at the crossing). Methods whose own clustering is k-means can use
+  k-means instead (10 seeds).
+- **Default protocol: k-grid** (`score_k_grid.py`; all paper figures). Each
+  embedding is clustered at k = 3, 5, 10, 15 and 20 niches (per k the lowest
+  resolution giving exactly k clusters; if k is unreachable, the closest number
+  is used and flagged, ‡ in the figures). A method's score on a dataset is the
+  mean over the five k. The k-grid is run after the method job (see Running).
+- **Target-matched protocol** (`scoring.py` / `score.py`, the original protocol;
+  run automatically in every method job). The scan continues until the cluster
+  count has been above the target for 5 consecutive steps. From that table:
   - **headline** = lowest grid resolution giving exactly the target;
   - **matched** = all runs giving exactly the target;
-  - **sweep** = ±4 grid steps around the median matching resolution (the bars in
-    the main figure).
+  - **sweep** = ±4 grid steps around the median matching resolution (the bars
+    of the `summary/figures/target/` figures).
 
-  If no grid point hits the target, the first crossing is refined on a 0.001
-  grid; if still unreachable, the best reachable number is used and flagged.
-  Methods whose own clustering is k-means can use k-means at the target
-  instead (10 seeds).
+  If no grid point hits the target, the best reachable number is used and flagged.
+- **Further options**, each for one question: k-grid scored per section
+  (`score_k_grid_sections.py`), k-grid on held-out section folds
+  (`score_section_folds_k_grid.py`) and fixed Leiden resolutions
+  (`score_fixed_resolutions.py`); see "Additional analyses".
 - **Metrics**: NMI and ARI vs. the ground truth; for multi-section datasets also
   iLISI, batch ASW and MMD (mean over section pairs).
 - All clustering and scoring runs in one reference environment (banksy), so
   every method uses the same igraph / leidenalg / scanpy versions;
   `scoring.py` refuses to run anywhere else.
 
-| Dataset | Technology | Sections | Ground truth | Target |
-|---|---|---|---|---|
-| `xhs1000-39b_1p` | Xenium skin (eczema) | 3 | `niche_type` | 11 |
-| `xhs49-1b_1p` | Xenium skin (melanoma) | 1 | `niche_name` | 7 |
-| `chr78-11b_1p` | ISS reproductive tract | 11 | `broad_anatomy` | 19 |
-| `chl59-8b_1p` | CosMx lung (NSCLC) | 6 | `niche` | 12 |
-| `vhb3003-3b_1p` | Visium HD breast, 8 µm bins (separate figure) | 3 | pathology annotation | 8 |
+| Dataset | Technology | Sections | Ground truth | Target | Paper figures |
+|---|---|---|---|---|---|
+| `xhs1000-39b_1p` | Xenium skin (eczema) | 3 | `niche_type` | 11 | yes |
+| `xhs49-1b_1p` | Xenium skin (melanoma) | 1 | `niche_name` | 7 | yes |
+| `xhl3001-22b_1p` | Xenium lung (fibrosis, CAMEO) | 22 | `niche` (pathologist) | 22 | yes |
+| `chln3004-1b_1p` | CosMx lymph node | 1 | `niche` (expert annotation) | 4 | yes |
+| `chr78-11b_1p` | ISS reproductive tract | 11 | `broad_anatomy` | 19 | yes |
+| `vhb3003-3b_1p` | Visium HD breast, 8 µm bins | 3 | `niche` (pathologist) | 8 | yes |
+| `chl59-8b_1p` | CosMx lung (NSCLC) | 6 | `niche` | 12 | no (full heatmap) |
+| `xhb3005-7b_1p` | Xenium breast (CAMEO) | 7 | `niche` (pathologist) | 13 | no (full heatmap) |
+| `vht3006-22b_1p` | Visium thymus (CAMEO) | 22 | `niche` (pathologist) | 10 | no (full heatmap) |
+| `vhl3002-1b_1p` | Visium HD lung (LUAD, segmented cells) | 1 | `niche` (pathologist) | 3 | no (left out of the summary: every method except CellCharter and neighbourhood PCA fails) |
+
+Data folders, files and preprocessing per dataset: `DATASETS` in `bench_utils.py`. The paper figures use the six
+datasets of `plot_summary.PAPER_GROUPS`, ordered by how far each is from TERRA's pretraining data (`HELD_OUT`:
+held-out section, dataset or technology).
 
 ## Files
 
@@ -57,7 +75,14 @@ so all methods are compared on identical cells with an identical protocol.
 | `scoring.py`, `score.py` | The only clustering and scoring code (reference environment) |
 | `job_wrapper.sh`, `config.sh` | Job steps (method → scoring → verified copy to the result folder); environments and job paths |
 | `run_method.lsf`, `score.lsf` | LSF jobs: one method on one dataset; re-scoring a finished result |
-| `collect_results.py`, `plot_results.py` | Result tables; figures (main figure, one dataset, spatial maps) |
+| `score_k_grid.py`, `score_k_grid.lsf` | **Default protocol**: k-grid scores (k = 3, 5, 10, 15, 20) |
+| `score_k_grid_sections.py` (`.lsf`) | k-grid clustering scored per section (multi-section paper datasets) |
+| `score_section_folds_k_grid.py` (`.lsf`), `score_section_folds.py` (`.lsf`) | k-grid / target protocol on held-out section folds |
+| `score_fixed_resolutions.py` (`.lsf`) | fixed Leiden resolutions 0.1–1.0 |
+| `collect_results.py`, `plot_results.py` | Result tables; bar figures (k-grid and target), paper per-dataset figures (`--paper`, `--ablation`), one dataset, spatial maps |
+| `plot_summary.py` | Summary heatmaps (scaled scores, mean rank, coverage); paper version with `--paper` |
+| `plot_section_scores.py`, `plot_section_folds_k_grid.py`, `plot_section_folds.py`, `plot_k_grid.py`, `plot_fixed_resolutions.py` | Figures of the further options |
+| `nichecompass_checkpoint.py` | Per-epoch checkpoints so NicheCompass training continues across chained jobs |
 | `checks/test_resolution_scan.py` | Check of the resolution scan against brute force |
 | `run_cifm.py`, `checks/test_cifm.py` | CIFM zero-shot embeddings; check against the authors' code |
 | `run_heist.py`, `checks/test_heist.py` | HEIST zero-shot embeddings; check against the authors' code |
@@ -151,9 +176,16 @@ methods; scoring itself fits in 48–96 GB.
 
 ## Results and figures
 
+After the method jobs, score the k-grid (banksy env; one array task per method × dataset, the array size in the
+`.lsf` must cover the number of pairs), then collect and plot (terra or banksy env):
+
 ```bash
+bsub < score_k_grid.lsf     # array [1-229] = method x dataset pairs now; raise it (or -J '...[1-N]') when methods are added
+python score_k_grid.py --method <method> --dataset <dataset>   # or one pair only (e.g. a new method)
 python collect_results.py   # tables only: summary/headline.csv, scan.csv, sweep.csv, matched.csv, batch.csv
 python plot_results.py      # collects, then all bars: summary/figures/ (k-grid) and summary/figures/target/
+python plot_results.py --paper [--ablation]   # paper per-dataset bars: summary/figures/paper/
+python plot_summary.py [--paper]              # summary heatmaps
 python plot_results.py --dataset vhb3003-3b_1p          # one dataset's table (+ --maps): summary/datasets/<dataset>/
 python plot_results.py --dataset vhb3003-3b_1p --maps   # + spatial maps (high memory, run via LSF)
 ```
@@ -727,14 +759,15 @@ method script.
 | `terra_hvg` | `run_terra.py --preprocess hvg` | `PYTHON_TERRA` | 2000 HVGs among the genes TERRA's vocabulary knows (> 10 pretraining occurrences) before tokenization |
 | `terra_random` | `run_terra.py --random_init` | `PYTHON_TERRA` | same architecture, untrained (capacity control) |
 | `terra_noneigh` | `run_terra.py --model noneigh` | `PYTHON_TERRA` | TERRA-96M retrained with neighbour cells masked |
+| `terra_ssl_a16` | `run_terra_ssl.py --recipe a16` | `PYTHON_TERRA` (GPU) | TERRA SSL fine-tuned: self-supervised LoRA fine-tuning on each dataset, no labels; the recipe chosen on the non-paper datasets. The other recipes (`terra_ssl`, `terra_ssl_lr1e-4`, `terra_ssl_lr1e-5`, `_context`, `_max3ep`) are kept as diagnostics |
 | `terra_noneigh_cell_emb_nbavg` | `reuse_embedding.py --source terra_noneigh --emb_key cell_emb --neighbour_average` | `PYTHON_BANKSY` | its cell embedding averaged over 10 spatial neighbours |
 | `neigh_expr_pca` | `run_neigh_expr_pca.py` | `PYTHON_BANKSY` | summed 10-NN counts, CP10k + log1p, PCA 20 |
 | `cell_type_composition_kmeans` | `run_cell_type_composition.py --clustering kmeans` | `PYTHON_BANKSY` | annotated cell types (finest level), k-means at the target (10 seeds); n/a for ISS |
 | `banksy` | `run_banksy.py` (`--n_top_genes 2000` for Visium HD) | `PYTHON_BANKSY` | raw counts, 10 NN, λ 0.8, PCA 20, + Harmony (forced integration) |
 | `cellcharter` | `run_cellcharter.py` | `PYTHON_CELLCHARTER` (GPU) | scVI (section as batch) + 3-layer aggregation |
-| `nichecompass` | `run_nichecompass.py` | `PYTHON_NICHECOMPASS` (GPU ≥ 40 GB) | mouse-notebook hyperparameters; OmniPath / NicheNet / MEBOCOST gene programs from local files |
+| `nichecompass` | `run_nichecompass.py` | `PYTHON_NICHECOMPASS` (GPU ≥ 40 GB) | mouse-notebook hyperparameters; OmniPath / NicheNet / MEBOCOST gene programs from local files; n/a on both skin datasets (their ground truth was annotated with NicheCompass); Visium HD breast with `--checkpoint_dir` (`nichecompass_checkpoint.py`) across chained 48 h jobs |
 | `novae` | `run_novae.py` (or `import_fm.py --method novae`) | `PYTHON_NOVAE` (CPU) | `MICS-Lab/novae-human-0`, zero-shot; Leiden on Novae's batch-corrected embedding |
-| `nicheformer_rerun` | `run_nicheformer.py` | `PYTHON_NICHEFORMER` (GPU) | authors' recipe; n/a for ISS and Visium HD (no technology token) |
+| `nicheformer_rerun` | `run_nicheformer.py` | `PYTHON_NICHEFORMER` (GPU) | authors' recipe; n/a for ISS, Visium HD and Visium spots (no technology token) |
 | `cellplm` | `run_cellplm.py` (`--batch_size 50000` for Visium HD) | `PYTHON_CELLPLM` (GPU) | `20231027_85M`, no spatial context |
 | `scgpt-spatial` | `run_scgpt_spatial.py` | `PYTHON_SCGPT_SPATIAL` (L40S; fails on H100) | `scGPT_spatial_v1`, per section |
 
@@ -744,6 +777,9 @@ recomputing them. `reuse_embedding.py` registers another embedding of a
 finished result as its own method (`--source --emb_key --method`, optional
 `--neighbour_average`, `--clustering kmeans`). `run_harmony.py` (post-hoc
 Harmony on a finished embedding) was tested and is not in the figures.
+The zero-shot models of the section above (CIFM, HEIST, SToFM, AIDO.Tissue) are also in the results; HEIST is left
+out of the paper figures (`plot_summary.PAPER_EXCLUDE`: its embedding mostly encodes its per-tile preprocessing
+clusters) and kept in the full heatmap.
 
 Examples:
 ```bash
@@ -762,13 +798,23 @@ SCRIPT=reuse_embedding.py PYTHON_ENV=PYTHON_BANKSY DATASET=xhs1000-39b_1p \
 - **Fixed resolutions** (`score_fixed_resolutions.py` / `.lsf`, banksy env):
   every method clustered at Leiden resolutions 0.1, 0.2, ..., 1.0 instead of
   matching the target; `plot_fixed_resolutions.py` → `summary/figures/fixed_resolution/`.
-- **Common cluster numbers** (`score_k_grid.py` / `.lsf`, banksy env): every
-  method clustered at k = 5, 10, ..., 30 (lowest resolution giving exactly k);
-  `plot_k_grid.py` → `summary/figures/k_grid/` (hollow dots: k not reached
-  exactly).
+- **k-grid** (`score_k_grid.py` / `.lsf`): the default protocol since it replaced the
+  target protocol in the figures (see Protocol); k = 3, 5, 10, 15, 20 (an earlier grid,
+  k = 5, 10, ..., 30, is kept in `summary/k_grid_5-30_backup/`). `plot_k_grid.py` →
+  `summary/extra_figures/k_grid/` (NMI/ARI against k).
+- **Per-section scores** (`score_k_grid_sections.py` / `.lsf`, banksy env; one pair:
+  `--method --dataset`): the k-grid clustering redone (all sections together) and
+  scored within each section, with the donor of each section; single-section
+  datasets copy their dataset-wide scores. `plot_section_scores.py` →
+  `summary/section_scores_k_grid*.csv` and `summary/extra_figures/sections_k_grid/`
+  (sections as replicates; sections with < 2 ground-truth niches left out).
+- **Held-out section folds** (`score_section_folds_k_grid.py` / `.lsf`; target
+  protocol: `score_section_folds.py`): fitted methods refitted without the held-out
+  sections, which are clustered on their own. `plot_section_folds_k_grid.py` →
+  `summary/extra_figures/section_folds_k_grid/`.
 
-Both read the finished results (`*_embedded_clustered.h5ad`) and pick up any
-method in `METHODS` automatically; the array size in the `.lsf` must cover the
+All read the finished results (`*_embedded_clustered.h5ad`) and pick up any
+method in `METHODS` automatically; the array size in a `.lsf` must cover the
 number of method × dataset pairs.
 
 ## Diagnostics and checks
@@ -785,8 +831,12 @@ number of method × dataset pairs.
 - The environments are sb75's (`/nfs/team361/sb75/.venvs/*`); `envs/*.txt`
   lists their package versions. TERRA and NicheCompass are imported from sb75's
   checkouts; each run records the checkout's commit in its `run_info.json`.
-- NicheFormer on ISS: 27.7% of cells have identical embeddings, so 19 clusters
-  are unreachable (n/a in the figures).
+- Nicheformer on ISS is n/a: it has no ISS technology token, and its ISS technology
+  mean covers only 27 of the 169 panel genes (the earlier run gave identical
+  embeddings for 27.7% of the cells).
+- NicheCompass on Visium HD breast (1.55M bins × 18,085 genes) needs an 80 GB GPU and
+  ~450 GB RAM; it is "not run" in the figures (`NOT_RUN`) until the checkpointed run
+  finishes.
 - Novae needs a newer NVIDIA driver than the farm and tiger GPU nodes have; it
   runs on the CPU (`--accelerator cpu`, default).
 - NicheCompass logs show `omnipathdb.org` connection errors from the omnipath

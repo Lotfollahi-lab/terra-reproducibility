@@ -1,0 +1,20 @@
+#!/bin/bash
+# Per-section scores of the k-grid clusterings (score_k_grid_sections.py), one array element per method x dataset
+# pair of the paper models and multi-section paper datasets (elements beyond the number of pairs exit without work).
+# Submit from this folder:
+#   bsub < score_k_grid_sections.lsf
+#
+#BSUB -G team361                                                                  # LSF group
+#BSUB -J human_niche_k_grid_sections[1-100]                                       # Array job: one per method x dataset
+#BSUB -o ../../../artifacts/benchmarking/human/logs/k_grid_sections_%J_%I.out  # Standard output
+#BSUB -e ../../../artifacts/benchmarking/human/logs/k_grid_sections_%J_%I.err  # Standard error
+#BSUB -q normal                                                                   # Queue name
+#BSUB -n 10                                                                       # Parallel Leiden runs
+#BSUB -M 128GB                                                                    # Memory (largest dataset)
+#BSUB -R "select[mem>128GB] rusage[mem=128GB] span[hosts=1]"                      # Reserve memory on one host
+#BSUB -W 8:00                                                                     # Walltime (hh:mm)
+set -euo pipefail
+source "$LS_SUBCWD/config.sh"
+
+echo "Host: $(hostname) | Job: $LSB_JOBID[$LSB_JOBINDEX]"
+"$PYTHON_BANKSY" score_k_grid_sections.py --index "$LSB_JOBINDEX"

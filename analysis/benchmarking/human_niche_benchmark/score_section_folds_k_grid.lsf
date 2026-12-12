@@ -4,7 +4,7 @@
 #   bsub < score_section_folds_k_grid.lsf
 #
 #BSUB -G team361                                                                  # LSF group
-#BSUB -J human_niche_section_folds_k_grid[1-48]                                   # Array job: one per method x dataset
+#BSUB -J human_niche_section_folds_k_grid[1-147]                                  # Array job: one per method x dataset
 #BSUB -o ../../../artifacts/benchmarking/human/logs/section_folds_k_grid_%J_%I.out  # Standard output
 #BSUB -e ../../../artifacts/benchmarking/human/logs/section_folds_k_grid_%J_%I.err  # Standard error
 #BSUB -q normal                                                                   # Queue name
