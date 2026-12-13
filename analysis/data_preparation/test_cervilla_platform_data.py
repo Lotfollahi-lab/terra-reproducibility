@@ -237,24 +237,25 @@ def aligned_xenium_xy(cosmx_slide_mm: np.ndarray, cosmx_fov: np.ndarray, tumour:
                       n_outside: int = 150, offset: float = 3000.0) -> tuple[np.ndarray, np.ndarray]:
     """Xenium centroids (um) of a serial section aligned with CosMx cells by the authors' transform: `density` x the
     CosMx cells of each FOV inside its box, `n_outside` cells outside every box and two anchors that put the frame's
-    minimum at 0, mapped back through the rotation. Returns the centroids and whether each lies in a box."""
+    minimum at 0, mapped back through the rotation. Returns the centroids and the FOV whose box each was drawn in (-1
+    outside every box)."""
     alignment = {"Breast": (-165, 2150, 725), "Colorectal": (73, 400, 3050), "Lung": (18, 720, 975)}
     angle, shift_x, shift_y = alignment[tumour]
     cos_um = (cosmx_slide_mm - cosmx_slide_mm.min(axis=0)) * 1000 + np.array([shift_x, shift_y])
-    frame, inside = [], []
+    frame, drawn_in = [], []
     for fov in np.unique(cosmx_fov):
         box = cos_um[cosmx_fov == fov]
         n = int(round(density * len(box)))
         frame.append(rng.uniform(box.min(axis=0), box.max(axis=0), (n, 2)))
-        inside.append(np.ones(n, dtype=bool))
+        drawn_in.append(np.full(n, fov))
     top = cos_um.max(axis=0)
     frame.append(top + rng.uniform(100, 1500, (n_outside, 2)))
     frame.append(np.array([[0.0, top[1] + 2000], [top[0] + 2000, 0.0]]))
-    inside += [np.zeros(n_outside, dtype=bool), np.zeros(2, dtype=bool)]
+    drawn_in += [np.full(n_outside, -1), np.full(2, -1)]
     frame = np.vstack(frame)
     theta = -angle * np.pi / 180
     rotate_back = np.array([[np.cos(theta), np.sin(theta)], [-np.sin(theta), np.cos(theta)]])
-    return frame @ rotate_back.T + offset, np.concatenate(inside)
+    return frame @ rotate_back.T + offset, np.concatenate(drawn_in)
 
 
 def xenium_zip(zip_path: Path, stem: str, bundle_folder: Path, rng, xoa3: bool = False):

@@ -1,0 +1,51 @@
+#!/bin/bash
+# Cervilla data preparation (prepare_cervilla_data.py): one silver AnnData per section with the pre-registered labels,
+# the shared area, the corpus-overlap check, the label QC and the section summary; <DATA>/silver/cervilla_xc_3p.done
+# last. Takes the evaluation env file through bsub -env; submit from this directory of the export (FARM_metatoken.md):
+#   mkdir -p ../../../logs/ablation/corpus_eval
+#   bsub -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_cervilla_xc_3p.env" < prepare_cervilla_data.lsf
+# With a reviewed FOV override TSV: -env "all,EVAL_ENV_FILE_PATH=...,COSMX_FOV_OVERRIDES=/path/to/overrides.tsv";
+# to rerun only the overlap check: PREP_EXTRA_ARGS=--overlap_only. Memory and time (UNVERIFIED): 1.5-3.5 million cells
+# of 12 sections held at once (the labels need the label genes of every section), per-section Leiden on the marker
+# genes, and backed reads of the corpus silver files of the overlap check: 1-3 h estimated.
+#BSUB -G team361
+#BSUB -J prepare_cervilla_data                                                         # Job name
+#BSUB -o ../../../logs/ablation/corpus_eval/prepare_cervilla_data_%J.out               # Standard output (%J = job ID)
+#BSUB -e ../../../logs/ablation/corpus_eval/prepare_cervilla_data_%J.err               # Standard error
+#BSUB -q normal                                                                        # Queue name (12 h limit)
+#BSUB -n 8                                                                             # Number of CPU cores
+#BSUB -M 128GB                                                                         # Memory
+#BSUB -R "select[mem>128GB] rusage[mem=128GB] span[hosts=1]"                           # Resource requirements
+#BSUB -W 12:00                                                                         # Walltime (hh:mm)
+
+set -euo pipefail
+
+if [ -z "${EVAL_ENV_FILE_PATH:-}" ] || [ ! -f "${EVAL_ENV_FILE_PATH}" ]; then
+    echo "ERROR: pass the env file: bsub -env \"all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_cervilla_xc_3p.env\" <" \
+         "prepare_cervilla_data.lsf" >&2
+    exit 1
+fi
+source "${EVAL_ENV_FILE_PATH}"
+if [ ! -f "${CERVILLA_SECTIONS_TABLE}" ]; then
+    echo "ERROR: ${CERVILLA_SECTIONS_TABLE} does not exist; export analysis/inference with the pipeline" \
+         "(FARM_metatoken.md, section 0)." >&2
+    exit 1
+fi
+
+# TERRA environment (harmonize_bronze_to_silver.py dependencies, scanpy for the labels) with the campaign's pinned
+# TERRA code on the path
+set +u
+source "${ENV_PATH}/bin/activate"
+set -u
+export PYTHONPATH="${CODE_PATH}/src${PYTHONPATH:+:${PYTHONPATH}}"
+export HDF5_USE_FILE_LOCKING=FALSE
+export OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 MKL_NUM_THREADS=8
+
+# shellcheck disable=SC2086
+python -u prepare_cervilla_data.py --bronze_directory_path "${BRONZE_DIRECTORY_PATH}" \
+    --sections_table_file_path "${CERVILLA_SECTIONS_TABLE}" --dataset_name "${EVAL_NAME}" \
+    --silver_directory_path "${DATA_DIRECTORY_PATH}/silver/${EVAL_NAME}" \
+    --gene_mapping_dict_file_path "${GENE_MAPPING_DICT_FILE_PATH}" \
+    --token_dictionary_file_path "${TOKEN_DICTIONARY_FILE_PATH}" --norm_factor_file_path "${NORM_FACTOR_FILE_PATH}" \
+    --batch_token_dataset_id "${BATCH_TOKEN_DATASET_ID}" --n_special_values "${N_SPECIAL_VALUES}" \
+    ${COSMX_FOV_OVERRIDES:+--cosmx_fov_overrides "${COSMX_FOV_OVERRIDES}"} ${PREP_EXTRA_ARGS:-}
