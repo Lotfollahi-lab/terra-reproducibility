@@ -485,7 +485,7 @@ def run(args) -> int:
     # Modes of this arm and phase per set
     cell_sets = mc.check_sets(args.cell_sets, registry)
     tables = mc.load_section_tables(registry_path, registry, cell_sets)
-    names_by_set = {s: mm.phase_modes(registry, args.phase, arm, s) for s in cell_sets}
+    names_by_set = {s: mc.refusing(mm.phase_modes, registry, args.phase, arm, s) for s in cell_sets}
     keep_modes = any(n.split('-', 1)[0] in mm.KEEP_MODE_KINDS for names in names_by_set.values() for n in names)
     if not any(names_by_set.values()):
         raise mc.Refusal(f'{args.run_id} ({arm}, {variant}) has no modes in phase {args.phase} (no_metatk runs '

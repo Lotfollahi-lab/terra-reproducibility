@@ -768,6 +768,13 @@ def test_embed(root: Path, fx: dict, built: dict):
     # Refusals
     code, out = call(em.main, embed_args(fx, built['draft'], mi, run_id, '1a'))
     check(code == 2 and 'status' in out, 'a draft registry is refused')
+    no_refs = root / 'testbeds_no_refs'
+    shutil.copytree(registry.parent, no_refs)
+    data = yaml.safe_load((no_refs / 'registry.yaml').read_text())
+    data['r1'].pop('ref_list')
+    (no_refs / 'registry.yaml').write_text(yaml.safe_dump(data, sort_keys=False))
+    code, out = call(em.main, embed_args(fx, no_refs / 'registry.yaml', mi, run_id, '1b'))
+    check(code == 2 and 'r1.ref_list' in out, 'phase 1b without the registered REF rows is refused')
     em.device_name = lambda: 'Tesla T4'
     code, out = call(em.main, embed_args(fx, registry, mi, run_id, '1a'))
     em.device_name = lambda: 'NVIDIA L40S'
