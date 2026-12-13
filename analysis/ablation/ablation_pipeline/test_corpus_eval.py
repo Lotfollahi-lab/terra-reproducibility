@@ -36,7 +36,9 @@ Offline tests of the evaluation of the corpus ablation campaign on labelled held
    end after 6): the tokenizer config against the corpus configs with include_special_tokens: true, the env file, the
    config and record checks with --include_special_tokens, and tokenize_corpus_eval_data.lsf on three Cervilla-like
    sections with borrowed slots (it waits for the preparation's .done file; the record and the special token columns,
-   check (f) of the batch values, its refusal of a wrong batch value, and the refusals across the two settings).
+   check (f) of the batch values, its refusal of a wrong batch value, and the refusals across the two settings). These
+   10 checks need files of the metatoken export (CERVILLA_EXPORT_FILES); in the corpus_eval export of
+   FARM_corpus_eval.md, which lacks them, they are skipped (SKIP lines; 130 checks instead of 140).
 
 Usage (about 6-10 minutes; 13 minutes on a laptop CPU):
 ```bash
@@ -89,6 +91,11 @@ CERVILLA_NAME = "cervilla_xc_3p"
 CERVILLA_ENV = "corpus_eval_cervilla_xc_3p.env"
 CERVILLA_CONFIG = "config/cell-graph-tokenizer/cell-graph-tokenizer_cervilla_xc_3p.yaml"
 SPECIAL_TOKEN_COLUMNS = ["assay_value", "species_value", "tissue_value", "gene_panel_value", "batch_value"]
+# The Cervilla cases need files of the metatoken export (FARM_metatoken.md) that the corpus_eval export
+# (FARM_corpus_eval.md) does not hold; without them the 10 Cervilla checks are skipped (130 checks)
+CERVILLA_EXPORT_FILES = ["analysis/data_preparation/heldout_batch_ids.py",
+                         "analysis/inference/metatoken_testbeds/cervilla_sections.tsv", CERVILLA_CONFIG]
+N_CERVILLA_UNIT_CHECKS, N_CERVILLA_END_TO_END_CHECKS = 4, 6
 # Synthetic genes: 120 vocabulary genes; the corpus part probes 0-74, the held-out panel 0-79 (75-79 never detected in
 # the corpus training cells) and 5 genes outside the vocabulary
 N_VOCABULARY = 120
@@ -131,6 +138,11 @@ def format_ranges(indices) -> str:
         else:
             parts.append([index, index])
     return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in parts)
+
+
+def cervilla_files_missing() -> list:
+    """The files of CERVILLA_EXPORT_FILES that this checkout or export lacks."""
+    return [name for name in CERVILLA_EXPORT_FILES if not (REPO_ROOT / name).is_file()]
 
 
 def file_md5(file_path: Path) -> str:
@@ -324,18 +336,20 @@ def package(row: dict, token_dict: dict, seed: int):
 
 def make_export(root: Path, campaign: dict) -> Path:
     """The export of FARM_corpus_eval.md (ablation pipeline, create_tokenized_dataset.py, the tokenizer configs of the
-    lung, the Cervilla data and the corpus reference) and heldout_batch_ids.py (check (f) of the Cervilla data, which
-    the metatoken export holds), the configs with the campaign's test paths."""
+    lung and the corpus reference), with the Cervilla tokenizer config and heldout_batch_ids.py (check (f) of the
+    Cervilla data) when they are there (the metatoken export holds them), the configs with the campaign's test paths."""
     export = root / "export"
     shutil.copytree(HERE, export / "analysis" / "ablation" / "ablation_pipeline",
                     ignore=shutil.ignore_patterns("__pycache__"))
     (export / "analysis" / "tokenization").mkdir(parents=True)
     shutil.copy(REPO_ROOT / "analysis" / "tokenization" / "create_tokenized_dataset.py",
                 export / "analysis" / "tokenization")
-    (export / "analysis" / "data_preparation").mkdir(parents=True)
-    shutil.copy(REPO_ROOT / "analysis" / "data_preparation" / "heldout_batch_ids.py",
-                export / "analysis" / "data_preparation")
-    for config_name in [LUNG_CONFIG, REFERENCE_CONFIG, CERVILLA_CONFIG]:
+    with_cervilla = not cervilla_files_missing()
+    if with_cervilla:
+        (export / "analysis" / "data_preparation").mkdir(parents=True)
+        shutil.copy(REPO_ROOT / "analysis" / "data_preparation" / "heldout_batch_ids.py",
+                    export / "analysis" / "data_preparation")
+    for config_name in [LUNG_CONFIG, REFERENCE_CONFIG] + ([CERVILLA_CONFIG] if with_cervilla else []):
         config = yaml.safe_load(open(REPO_ROOT / config_name))
         config["paths"].update({"data_directory_path": f"{campaign['data']}/",
                                 "norm_factor_file_path": str(campaign["factors"]),
@@ -516,63 +530,6 @@ def test_units(corpus_config: Path):
           "its settings are the corpus model config's (16 x 512, shifted_log, ties by tie_break_mean, stored zeros "
           "removed, empty neighbours padded, compact; zero_expr_from_raw_counts at the default false)")
 
-    # The tokenizer config of the Cervilla data: a corpus config with another name and include_special_tokens: true
-    # written explicitly (the corpus configs leave it at the tokenizer default, true)
-    cervilla_config = yaml.safe_load(open(REPO_ROOT / CERVILLA_CONFIG))
-    cervilla_tokenization = dict(cervilla_config["tokenization"])
-    check(cervilla_tokenization.pop("include_special_tokens") is True
-          and all("include_special_tokens" not in corpus["tokenization"] for corpus in corpus_configs)
-          and all(cervilla_tokenization == corpus["tokenization"] for corpus in corpus_configs)
-          and "special_tokens" not in cervilla_tokenization
-          and cervilla_config["paths"] == reference["paths"] and cervilla_config["wandb"] == reference["wandb"]
-          and {key: value for key, value in cervilla_config["experiment"].items()
-               if key not in ("experiment_name", "experiment_description")}
-          == {key: value for key, value in reference["experiment"].items()
-              if key not in ("experiment_name", "experiment_description")}
-          and cervilla_config["experiment"]["experiment_name"] == CERVILLA_NAME,
-          "Cervilla tokenizer config = each of the 158 corpus configs except name, description and "
-          "include_special_tokens: true (no special_tokens key: all five tokens are read)")
-    import check_corpus_eval_dataset as checker
-
-    def config_check(config_name, include_special_tokens):
-        config_values = yaml.safe_load(open(REPO_ROOT / config_name))
-        silver = Path(config_values["paths"]["data_directory_path"]) / "silver" / config_values["experiment"]["experiment_name"]
-        return checker.config_problems(REPO_ROOT / config_name, REPO_ROOT / REFERENCE_CONFIG,
-                                       tokenizer_config_dataset_path(config_values),
-                                       Path(config_values["paths"]["norm_factor_file_path"]),
-                                       Path(config_values["paths"]["token_dictionary_file_path"]),
-                                       sorted(str(path) for path in silver.glob("**/*.h5ad")), include_special_tokens)
-
-    cervilla_true, cervilla_false = config_check(CERVILLA_CONFIG, True), config_check(CERVILLA_CONFIG, False)
-    lung_false, lung_true = config_check(LUNG_CONFIG, False), config_check(LUNG_CONFIG, True)
-    check(cervilla_true == [] and lung_false == [] and len(cervilla_false) == len(lung_true) == 1
-          and "include_special_tokens is True, must be False" in cervilla_false[0]
-          and "include_special_tokens is False, must be True" in lung_true[0],
-          "the config check takes include_special_tokens from --include_special_tokens (Cervilla true, lung false)")
-    folder = Path(tempfile.mkdtemp(prefix="test_corpus_eval_records_"))
-    (folder / "factors.csv").write_text("gene_id,tie_break_mean\nENSG00000000000,1.0\n")
-    (folder / "token_dictionary.pkl").write_bytes(pickle.dumps(token_dictionary()))
-    sha256 = {name: hashlib.sha256((folder / name).read_bytes()).hexdigest()
-              for name in ["factors.csv", "token_dictionary.pkl"]}
-    corpus_record = {"tokenizer": "CellGraphTokenizer", "terra_version": "0.0.0", "n_neighs": 16,
-                     "model_input_size": 8704, "include_special_tokens": True, "special_tokens": None,
-                     "storage_format": "compact", "norm_factor_file_path": "/corpus/factors.csv",
-                     "norm_factor_sha256": sha256["factors.csv"], "token_dictionary_sha256": sha256["token_dictionary.pkl"]}
-    cervilla_record = {**corpus_record, "terra_version": "1.0.0", "norm_factor_file_path": str(folder / "factors.csv")}
-    lung_record = {**cervilla_record, "include_special_tokens": False}
-
-    def record_check(record, include_special_tokens):
-        return checker.record_problems(record, corpus_record, folder / "factors.csv", folder / "token_dictionary.pkl",
-                                       include_special_tokens)
-
-    check(record_check(cervilla_record, True) == [] and record_check(lung_record, False) == []
-          and record_check(cervilla_record, False) == ["include_special_tokens is True, must be False"]
-          and record_check(lung_record, True) == ["include_special_tokens is False, must be True"]
-          and record_check({**cervilla_record, "special_tokens": ["batch"]}, True) != []
-          and checker.expected_record() == checker.EXPECTED_RECORD == {"include_special_tokens": False},
-          "the record check (a) takes include_special_tokens from --include_special_tokens; the lung default is "
-          "unchanged and every other key (e.g. special_tokens) must still be the corpus record's")
-
     # Env files
     corpus = source_env(HERE / "datasets" / "corpus_sub0p1pct.env",
                         ["EXPERIMENT_TAG", "ARTIFACT_FOLDER_PATH", "DATA_DIRECTORY_PATH", "CODE_PATH", "ENV_PATH",
@@ -637,35 +594,14 @@ def test_units(corpus_config: Path):
           f"its job tag and artifact folder are its own ({mini_eval['EXPERIMENT_TAG']}; lung, mini-corpus, campaign: "
           f"{tags[1:]})")
 
-    # The Cervilla env file: the campaign's values, the Cervilla data with their labels, drop mode, the special token
-    # columns, the corpus-layout dataset where create_tokenized_dataset.py writes it, the preparation inputs
-    cervilla = source_env(HERE / "datasets" / CERVILLA_ENV,
-                          names + ["EVAL_INCLUDE_SPECIAL_TOKENS", "EVAL_PREP_DONE_FILE_PATH", "BRONZE_DIRECTORY_PATH",
-                                   "CERVILLA_SECTIONS_TABLE", "BATCH_TOKEN_DATASET_ID", "GENE_MAPPING_DICT_FILE_PATH",
-                                   "TOKEN_DICTIONARY_FILE_PATH", "N_SPECIAL_VALUES"])
-    lung_inputs = source_env(HERE / "datasets" / "lung.env", ["GENE_MAPPING_DICT_FILE_PATH"])
-    check(all(cervilla[key] == corpus[key] for key in ["EXPERIMENT_TAG", "ARTIFACT_FOLDER_PATH", "DATA_DIRECTORY_PATH",
-                                                       "CODE_PATH", "ENV_PATH", "PLAN_FILE_PATH",
-                                                       "NORM_FACTOR_FILE_PATH", "TOKEN_DICTIONARY_FILE_PATH"])
-          and (cervilla["EVAL_NAME"], cervilla["LABEL_KEYS"], cervilla["UNASSIGNED_LABEL"], cervilla["METATOKEN_MODES"],
-               cervilla["EVAL_INCLUDE_SPECIAL_TOKENS"])
-          == (CERVILLA_NAME, "cell_class niche_class", "Unassigned", "drop", "true")
-          and Path(cervilla["EVAL_CORPUS_DATASET_PATH"]) == corpus_layout_dataset_path(corpus["DATA_DIRECTORY_PATH"],
-                                                                                      CERVILLA_NAME)
-          == tokenizer_config_dataset_path(cervilla_config)
-          and cervilla["CORPUS_DATASET_PATH"] == evaluation["CORPUS_DATASET_PATH"]
-          and (REPO_ROOT / cervilla["EVAL_TOKENIZER_CONFIG_FILE"]).resolve() == (REPO_ROOT / CERVILLA_CONFIG).resolve()
-          and cervilla["CORPUS_TOKENIZER_CONFIG_FILE"] == evaluation["CORPUS_TOKENIZER_CONFIG_FILE"]
-          and (HERE / cervilla["CERVILLA_SECTIONS_TABLE"]).resolve()
-          == (REPO_ROOT / "analysis" / "inference" / "metatoken_testbeds" / "cervilla_sections.tsv").resolve()
-          and (HERE / cervilla["CERVILLA_SECTIONS_TABLE"]).is_file()
-          and cervilla["BATCH_TOKEN_DATASET_ID"] == "1022" and cervilla["N_SPECIAL_VALUES"] == "1448"
-          and cervilla["GENE_MAPPING_DICT_FILE_PATH"] == lung_inputs["GENE_MAPPING_DICT_FILE_PATH"]
-          and cervilla["BRONZE_DIRECTORY_PATH"] == "/nfs/team361/sb75/DATASETS/bronze/cervilla_platforms"
-          and cervilla["EVAL_PREP_DONE_FILE_PATH"] == f"{corpus['DATA_DIRECTORY_PATH']}/silver/{CERVILLA_NAME}.done"
-          and cervilla["EVAL_ARTIFACT_FOLDER_PATH"] == f"{corpus['ARTIFACT_FOLDER_PATH']}/eval_{CERVILLA_NAME}",
-          "the Cervilla env file: campaign values, the Cervilla data and labels, drop mode, special token columns, "
-          "its corpus-layout dataset, the sections table and the preparation inputs")
+    # The Cervilla data (only in an export with the metatoken files; the corpus_eval export of FARM_corpus_eval.md
+    # lacks them)
+    missing = cervilla_files_missing()
+    if missing:
+        print(f"SKIP the {N_CERVILLA_UNIT_CHECKS} Cervilla unit checks: {missing} not in this export (the metatoken "
+              f"export has them)", flush=True)
+    else:
+        test_cervilla_units(corpus_configs, reference, corpus, evaluation, names)
 
     # The jobs and submit scripts source the env files under `set -euo pipefail`, also before their data folders exist
     # (here: the farm paths, absent)
@@ -715,6 +651,97 @@ def test_units(corpus_config: Path):
     except ValueError:
         refused = True
     check(refused, "a row whose source disagrees with the plan is refused")
+
+
+def test_cervilla_units(corpus_configs: list, reference: dict, corpus: dict, evaluation: dict, names: list):
+    """The unit checks of the Cervilla data (section 7): the tokenizer config, the config and record checks with
+    --include_special_tokens, the env file."""
+    # The tokenizer config of the Cervilla data: a corpus config with another name and include_special_tokens: true
+    # written explicitly (the corpus configs leave it at the tokenizer default, true)
+    cervilla_config = yaml.safe_load(open(REPO_ROOT / CERVILLA_CONFIG))
+    cervilla_tokenization = dict(cervilla_config["tokenization"])
+    check(cervilla_tokenization.pop("include_special_tokens") is True
+          and all("include_special_tokens" not in corpus["tokenization"] for corpus in corpus_configs)
+          and all(cervilla_tokenization == corpus["tokenization"] for corpus in corpus_configs)
+          and "special_tokens" not in cervilla_tokenization
+          and cervilla_config["paths"] == reference["paths"] and cervilla_config["wandb"] == reference["wandb"]
+          and {key: value for key, value in cervilla_config["experiment"].items()
+               if key not in ("experiment_name", "experiment_description")}
+          == {key: value for key, value in reference["experiment"].items()
+              if key not in ("experiment_name", "experiment_description")}
+          and cervilla_config["experiment"]["experiment_name"] == CERVILLA_NAME,
+          "Cervilla tokenizer config = each of the 158 corpus configs except name, description and "
+          "include_special_tokens: true (no special_tokens key: all five tokens are read)")
+    import check_corpus_eval_dataset as checker
+
+    def config_check(config_name, include_special_tokens):
+        config_values = yaml.safe_load(open(REPO_ROOT / config_name))
+        silver = Path(config_values["paths"]["data_directory_path"]) / "silver" / config_values["experiment"]["experiment_name"]
+        return checker.config_problems(REPO_ROOT / config_name, REPO_ROOT / REFERENCE_CONFIG,
+                                       tokenizer_config_dataset_path(config_values),
+                                       Path(config_values["paths"]["norm_factor_file_path"]),
+                                       Path(config_values["paths"]["token_dictionary_file_path"]),
+                                       sorted(str(path) for path in silver.glob("**/*.h5ad")), include_special_tokens)
+
+    cervilla_true, cervilla_false = config_check(CERVILLA_CONFIG, True), config_check(CERVILLA_CONFIG, False)
+    lung_false, lung_true = config_check(LUNG_CONFIG, False), config_check(LUNG_CONFIG, True)
+    check(cervilla_true == [] and lung_false == [] and len(cervilla_false) == len(lung_true) == 1
+          and "include_special_tokens is True, must be False" in cervilla_false[0]
+          and "include_special_tokens is False, must be True" in lung_true[0],
+          "the config check takes include_special_tokens from --include_special_tokens (Cervilla true, lung false)")
+    folder = Path(tempfile.mkdtemp(prefix="test_corpus_eval_records_"))
+    (folder / "factors.csv").write_text("gene_id,tie_break_mean\nENSG00000000000,1.0\n")
+    (folder / "token_dictionary.pkl").write_bytes(pickle.dumps(token_dictionary()))
+    sha256 = {name: hashlib.sha256((folder / name).read_bytes()).hexdigest()
+              for name in ["factors.csv", "token_dictionary.pkl"]}
+    corpus_record = {"tokenizer": "CellGraphTokenizer", "terra_version": "0.0.0", "n_neighs": 16,
+                     "model_input_size": 8704, "include_special_tokens": True, "special_tokens": None,
+                     "storage_format": "compact", "norm_factor_file_path": "/corpus/factors.csv",
+                     "norm_factor_sha256": sha256["factors.csv"], "token_dictionary_sha256": sha256["token_dictionary.pkl"]}
+    cervilla_record = {**corpus_record, "terra_version": "1.0.0", "norm_factor_file_path": str(folder / "factors.csv")}
+    lung_record = {**cervilla_record, "include_special_tokens": False}
+
+    def record_check(record, include_special_tokens):
+        return checker.record_problems(record, corpus_record, folder / "factors.csv", folder / "token_dictionary.pkl",
+                                       include_special_tokens)
+
+    check(record_check(cervilla_record, True) == [] and record_check(lung_record, False) == []
+          and record_check(cervilla_record, False) == ["include_special_tokens is True, must be False"]
+          and record_check(lung_record, True) == ["include_special_tokens is False, must be True"]
+          and record_check({**cervilla_record, "special_tokens": ["batch"]}, True) != []
+          and checker.expected_record() == checker.EXPECTED_RECORD == {"include_special_tokens": False},
+          "the record check (a) takes include_special_tokens from --include_special_tokens; the lung default is "
+          "unchanged and every other key (e.g. special_tokens) must still be the corpus record's")
+
+    # The Cervilla env file: the campaign's values, the Cervilla data with their labels, drop mode, the special token
+    # columns, the corpus-layout dataset where create_tokenized_dataset.py writes it, the preparation inputs
+    cervilla = source_env(HERE / "datasets" / CERVILLA_ENV,
+                          names + ["EVAL_INCLUDE_SPECIAL_TOKENS", "EVAL_PREP_DONE_FILE_PATH", "BRONZE_DIRECTORY_PATH",
+                                   "CERVILLA_SECTIONS_TABLE", "BATCH_TOKEN_DATASET_ID", "GENE_MAPPING_DICT_FILE_PATH",
+                                   "TOKEN_DICTIONARY_FILE_PATH", "N_SPECIAL_VALUES"])
+    lung_inputs = source_env(HERE / "datasets" / "lung.env", ["GENE_MAPPING_DICT_FILE_PATH"])
+    check(all(cervilla[key] == corpus[key] for key in ["EXPERIMENT_TAG", "ARTIFACT_FOLDER_PATH", "DATA_DIRECTORY_PATH",
+                                                       "CODE_PATH", "ENV_PATH", "PLAN_FILE_PATH",
+                                                       "NORM_FACTOR_FILE_PATH", "TOKEN_DICTIONARY_FILE_PATH"])
+          and (cervilla["EVAL_NAME"], cervilla["LABEL_KEYS"], cervilla["UNASSIGNED_LABEL"], cervilla["METATOKEN_MODES"],
+               cervilla["EVAL_INCLUDE_SPECIAL_TOKENS"])
+          == (CERVILLA_NAME, "cell_class niche_class", "Unassigned", "drop", "true")
+          and Path(cervilla["EVAL_CORPUS_DATASET_PATH"]) == corpus_layout_dataset_path(corpus["DATA_DIRECTORY_PATH"],
+                                                                                      CERVILLA_NAME)
+          == tokenizer_config_dataset_path(cervilla_config)
+          and cervilla["CORPUS_DATASET_PATH"] == evaluation["CORPUS_DATASET_PATH"]
+          and (REPO_ROOT / cervilla["EVAL_TOKENIZER_CONFIG_FILE"]).resolve() == (REPO_ROOT / CERVILLA_CONFIG).resolve()
+          and cervilla["CORPUS_TOKENIZER_CONFIG_FILE"] == evaluation["CORPUS_TOKENIZER_CONFIG_FILE"]
+          and (HERE / cervilla["CERVILLA_SECTIONS_TABLE"]).resolve()
+          == (REPO_ROOT / "analysis" / "inference" / "metatoken_testbeds" / "cervilla_sections.tsv").resolve()
+          and (HERE / cervilla["CERVILLA_SECTIONS_TABLE"]).is_file()
+          and cervilla["BATCH_TOKEN_DATASET_ID"] == "1022" and cervilla["N_SPECIAL_VALUES"] == "1448"
+          and cervilla["GENE_MAPPING_DICT_FILE_PATH"] == lung_inputs["GENE_MAPPING_DICT_FILE_PATH"]
+          and cervilla["BRONZE_DIRECTORY_PATH"] == "/nfs/team361/sb75/DATASETS/bronze/cervilla_platforms"
+          and cervilla["EVAL_PREP_DONE_FILE_PATH"] == f"{corpus['DATA_DIRECTORY_PATH']}/silver/{CERVILLA_NAME}.done"
+          and cervilla["EVAL_ARTIFACT_FOLDER_PATH"] == f"{corpus['ARTIFACT_FOLDER_PATH']}/eval_{CERVILLA_NAME}",
+          "the Cervilla env file: campaign values, the Cervilla data and labels, drop mode, special token columns, "
+          "its corpus-layout dataset, the sections table and the preparation inputs")
 
 
 # ---- 2. end to end
@@ -1825,7 +1852,7 @@ def test_cervilla_tokenization(root: Path, e2e: dict):
           and json.loads((eval_path / CORPUS_EVAL_CHECK_FILE_NAME).read_text())["include_special_tokens"] is True
           and eval_dataset_problem(eval_path, "corpus", label_files) is None,
           f"Cervilla: tokenize_corpus_eval_data.lsf tokenizes and checks with --include_special_tokens true "
-          f"({out.strip().splitlines()[-1]})")
+          f"({(result.stdout.strip().splitlines() or [''])[-1]})")
     record = json.loads((eval_path / "terra_tokenizer_params.json").read_text())
     columns = json.loads((eval_path / "dataset_info.json").read_text())["features"]
     check(record["include_special_tokens"] is True and record["special_tokens"] is None
@@ -1897,7 +1924,12 @@ def main():
         e2e = test_end_to_end(root, corpus_config, terra_src)
         test_guard(root, e2e)
         test_data_change(root, e2e)
-        test_cervilla_tokenization(root, e2e)
+        missing = cervilla_files_missing()
+        if missing:
+            print(f"SKIP the {N_CERVILLA_END_TO_END_CHECKS} Cervilla end-to-end checks: {missing} not in this export "
+                  f"(the metatoken export has them)", flush=True)
+        else:
+            test_cervilla_tokenization(root, e2e)
     test_submit(root, corpus_config)
     test_summary(root, corpus_config)
     print(f"\nAll {N_PASS} checks passed.")
