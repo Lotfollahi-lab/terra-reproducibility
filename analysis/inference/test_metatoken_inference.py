@@ -363,6 +363,15 @@ def test_builder(root: Path, fx: dict) -> dict:
           'the dry run lists every section with its rows, index rows dropped, eligible and selected cells')
     code, out = call(mc.main, builder_args(fx, draft, mi, ['xhs1022']))
     check(code == 2 and 'status is' in out and not mi.exists(), 'a draft registry is refused without --dry_run')
+    params_path = Path(fx['runs']['base_rep2']['run_folder_path']) / 'params.yaml'
+    original_params = params_path.read_text()
+    params_path.write_text(original_params.replace('\nseed: 2000\n', '\nseed: 7\n'))
+    try:
+        code, out = call(mc.main, builder_args(fx, draft, mi, ['h2'], ['--dry_run']))
+    finally:
+        params_path.write_text(original_params)
+    check(code == 2 and 'Run seeds' in out and 'params seed 7' in out and not mi.exists(),
+          "a run whose params.yaml seed is not 1000 x replicate is refused")
     code, out = call(mc.main, builder_args(fx, registry, mi, sets))
     check(code == 0 and all((mi / 'cellsets' / s / 'split.pkl.json').is_file() for s in sets),
           'builder writes the 4 cell sets of a registered registry')
@@ -422,6 +431,14 @@ def test_builder(root: Path, fx: dict) -> dict:
     check(set(cerv.match_token_section) == {'900_batch2', '900_batch3'}
           and set(h2.match_token_section) == {'900_batch3', '900_batch1', '900_batch0'},
           'match_token_section aliases are resolved (REF_b -> r1.ref_list[1])')
+    cerv_record = json.loads((mi / 'cellsets' / 'cervilla' / 'split.pkl.json').read_text())
+    town_targets = set(fixture.FIXTURE_REF_LIST) | {'900_batch0', '900_batch1', '900_batch2', '900_batch3'}
+    check(set(cerv_record['full_value_check']) == {'902_batch0', '902_batch1', '900_batch0', '900_batch2',
+                                                   '900_batch3'}
+          and set(cerv_record['token_targets']) == {'900_batch0', '900_batch2', '900_batch3'}
+          and set(record['full_value_check']) == set(record['sections']) | town_targets
+          and cerv_record['full_value_check']['902_batch0']['key'] == 'spv_902_batch0',
+          "value checks of a set's records: its sections (Cervilla: the borrowed slots) and its own token targets")
     # The selection: per (section, quota label, eligibility) the cap smallest keys among the eligible cells
     caps = fixture.write_fixture_testbeds(root / 'testbeds_caps', status='registered',
                                           caps={'901_batch1': 1000, '902_batch0': 1000, 'cosmx_lung1': 3,
@@ -768,6 +785,13 @@ def test_embed(root: Path, fx: dict, built: dict):
     # Refusals
     code, out = call(em.main, embed_args(fx, built['draft'], mi, run_id, '1a'))
     check(code == 2 and 'status' in out, 'a draft registry is refused')
+    manifest = pd.read_csv(fx['dir'] / 'manifest.tsv', sep='\t', dtype=str, keep_default_na=False)
+    manifest.loc[manifest['run_id'] == run_id, 'source'] = 'minicorpus'
+    manifest.to_csv(root / 'manifest_minicorpus.tsv', sep='\t', index=False)
+    args = embed_args(fx, registry, mi, run_id, '1a', ['--dry_run'])
+    args[args.index('--manifest_file_path') + 1] = str(root / 'manifest_minicorpus.tsv')
+    code, out = call(em.main, args)
+    check(code == 2 and "source 'minicorpus'" in out, 'a run of another source than the corpus is refused')
     no_refs = root / 'testbeds_no_refs'
     shutil.copytree(registry.parent, no_refs)
     data = yaml.safe_load((no_refs / 'registry.yaml').read_text())

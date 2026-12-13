@@ -732,6 +732,11 @@ def build(args) -> int:
 
     runs = registered_runs(registry, read_manifests(args.manifest_file_path))
     params = {run['run_id']: read_params(run['run_folder_path']) for run in runs}
+    # The top-level seed of each run's params.yaml is 1000 x replicate (generate_corpus_ablation_runs.py)
+    wrong_seeds = [f"{run['run_id']} (params seed {params[run['run_id']].get('seed')!r}, expected {run['seed']})"
+                   for run in runs if str(params[run['run_id']].get('seed')) != str(run['seed'])]
+    if wrong_seeds:
+        raise Refusal('Run seeds: ' + '; '.join(wrong_seeds))
     shared = {}
     for key in ('token_dict_folder_path', 'tokenized_data_folder_path', 'raw_data_folder_path'):
         values = {str(p['data'].get(key)) for p in params.values()}
@@ -850,7 +855,7 @@ def select_set(cell_set: str, frame: pd.DataFrame, table: pd.DataFrame, registry
 
 def finish_set(args, cell_set, kind, registry_path, registry, table, dataset, dataset_path, frame, selected,
                sections_report, quota, eligibility, token_dict, token_dict_path, token_dict_sha256, subtract,
-               full_value_check, targets, runs, resolve, extra_record, spatial_lookup):
+               full_value_check, runs, resolve, extra_record, spatial_lookup):
     """Print the set, then (unless --dry_run) write its files and record."""
     extra_record = dict(extra_record)
     dataset_extra = extra_record.pop('dataset_extra', {})
@@ -884,6 +889,9 @@ def finish_set(args, cell_set, kind, registry_path, registry, table, dataset, da
                  'sha256': file_sha256(folder / 'check_split.pkl'),
                  'rows_sha256': file_sha256(folder / 'check_rows.parquet')}
     modes_bytes = modes_json_bytes(cell_set, modes, registry_path, rows_sha256, token_dict_sha256)
+    # The value check of this set: its sections (Cervilla: their borrowed batch slots) and its own token targets
+    batch_ids = [entry['batch_id'] for entry in sections_report.values()]
+    own_targets = target_sections(registry, {cell_set: table}, resolve)
     others = embeddings_with_other_modes(Path(args.mi_root), cell_set, hashlib.sha256(modes_bytes).hexdigest())
     if others:
         logger.warning(f'{cell_set}: {len(others)} keep-mode embeddings were made with another modes.json; their '
@@ -911,8 +919,8 @@ def finish_set(args, cell_set, kind, registry_path, registry, table, dataset, da
                    'split_sha256': file_sha256(folder / 'split.pkl'), 'check_split': check},
         'modes_json_sha256': hashlib.sha256(modes_bytes).hexdigest(),
         'full_value_check': {s: full_value_check[s] for s in sorted(
-            set(sections_report) | set(targets), key=section_sort_key) if s in full_value_check},
-        'token_targets': {s: targets[s] for s in sorted(targets, key=section_sort_key)},
+            set(batch_ids) | set(own_targets), key=section_sort_key) if s in full_value_check},
+        'token_targets': {s: own_targets[s] for s in sorted(own_targets, key=section_sort_key)},
         **extra_record}
     write_json_atomic(folder / 'split.pkl.json', record)
     print(f'{cell_set}: wrote {folder} (rows sha256 {rows_sha256[:12]}, modes {list(modes) or "-"})')
@@ -980,7 +988,7 @@ def build_corpus_set(args, cell_set, registry_path, registry, table, corpus, row
                                    'sha256': file_sha256(args.composition_file_path)}}
     return finish_set(args, cell_set, 'corpus', registry_path, registry, table, corpus, str(args.corpus_dataset_path),
                       frame, selected, report, quota, eligibility, token_dict, token_dict_path, token_dict_sha256,
-                      subtract, full_value_check, targets, runs, resolve, subset_info, spatial)
+                      subtract, full_value_check, runs, resolve, subset_info, spatial)
 
 
 def build_cervilla_set(args, cell_set, registry_path, registry, table, corpus_path, token_dict, token_dict_path,
@@ -1056,7 +1064,7 @@ def build_cervilla_set(args, cell_set, registry_path, registry, table, corpus_pa
                                         'sha256': file_sha256(args.cervilla_sections_json)}}
     return finish_set(args, cell_set, 'cervilla', registry_path, registry, table, dataset, dataset_path, frame,
                       selected, report, quota, eligibility, token_dict, token_dict_path, token_dict_sha256, subtract,
-                      full_check, targets, runs, resolve, extra, spatial)
+                      full_check, runs, resolve, extra, spatial)
 
 
 def main(argv=None) -> int:

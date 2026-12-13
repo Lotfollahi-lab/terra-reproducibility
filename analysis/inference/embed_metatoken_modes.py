@@ -464,6 +464,8 @@ def run(args) -> int:
     variant = run_row.get('variant')
     if variant not in VARIANT_SETTINGS:
         raise mc.Refusal(f'{args.run_id}: variant {variant!r} is not one of {list(VARIANT_SETTINGS)}.')
+    if run_row.get('source', 'corpus') != 'corpus':
+        raise mc.Refusal(f"{args.run_id}: source {run_row.get('source')!r} (the test embeds the corpus runs only).")
     arm = mc.arm_of_variant(registry).get(variant)
     seed, replicate = int(run_row['seed']), int(run_row['replicate'])
     if seed != 1000 * replicate:
