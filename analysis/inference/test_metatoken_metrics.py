@@ -7,9 +7,11 @@ a registry, section tables and a manifest of 9 runs: 3 arms x 3 seeds, planted b
 metatoken_integration_metrics.py (stages a0 / 1a / 1b, markers, blinding of the token runs, refusals, Harmony without
 harmonypy, the strata report), summarize_metatoken_integration.py (calibrate, verdict, its refusals, planted HELPS /
 NO_EFFECT / HURTS / OVER_MIXING / INVALID / UNTESTABLE scenarios, the guard margins, the verdicts.tsv columns),
-plot_metatoken_integration.py, submit_metatoken_metrics.sh with stand-ins for bsub and bjobs, and
+the claims rules of calibrate and verdict, unscorable contrasts as calibration inputs, partly scored comparisons, the
+inputs behind the embedding records (job record checks, checkpoint, training genes, a stale cell set), mechanism.json
+after an amendment, plot_metatoken_integration.py, submit_metatoken_metrics.sh with stand-ins for bsub and bjobs, and
 metatoken_integration_baselines.py on synthetic silver files. Needs numpy, pandas, pyarrow, pyyaml, scikit-learn,
-scib-metrics, scanpy, anndata and matplotlib (no TERRA, no GPU); about 7 minutes.
+scib-metrics, scanpy, anndata and matplotlib (no TERRA, no GPU); about 8 minutes.
 
 Usage: python test_metatoken_metrics.py [--scratch DIR]
 (a new temporary folder is made inside DIR, default the system's; nothing is deleted)
@@ -37,6 +39,7 @@ import yaml
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import eval_utils  # noqa: E402
 import metatoken_decision as md  # noqa: E402
 import metatoken_metrics_core as mc  # noqa: E402
 
@@ -582,6 +585,7 @@ class World:
                 (folder / "params.yaml").write_text(yaml.safe_dump(
                     {"seed": seed, "data": {"special_tokens": tokens,
                                             "special_token_pad_ratio": 0.5 if arm == "A2" else 0.0}}))
+                (folder / "terra-latest.pth.tar").write_bytes(f"checkpoint of {run_id}".encode())
                 row = {"index": index, "run_id": run_id, "run_name": f"{variant}_rep{replicate}", "variant": variant,
                        "category": "metatoken", "label": variant, "replicate": replicate, "seed": seed,
                        "code_version": "test", "config_file_path": str(folder / "params.yaml"),
@@ -769,19 +773,28 @@ class World:
         cs_record = json.loads((cellsets / "split.pkl.json").read_text())
         modes = json.loads((cellsets / "modes.json").read_text())["modes"]
         kind = "REF" if mode.startswith("REF-") else mode
+        checkpoint = Path(run["run_folder_path"]) / "terra-latest.pth.tar"
         record = {"format": "terra_metatoken_embedding_v1", "created": "2026-12-13T00:00:00", "host": "test-gpu",
                   "lsf_job_id": job_id, "code": {"repro_commit": "embed-test"},
                   "terra": {"path": "-", "commit": TERRA_COMMIT, "torch": "-", "cuda": "-", "gpu_name": GPU_NAME,
                             "gpu_name_normalized": "nvidial40s", "expected_gpu": "NVIDIAL40S"},
                   "run": {"run_id": run["run_id"], "manifest_index": run["index"], "variant": run["variant"],
-                          "arm": arm, "replicate": run["replicate"], "seed": seed, "loaded_epoch": 299},
+                          "arm": arm, "replicate": run["replicate"], "seed": seed, "loaded_epoch": 299,
+                          "run_folder": run["run_folder_path"], "read_checkpoint": checkpoint.name,
+                          "checkpoint": {"identity": eval_utils.checkpoint_identity(checkpoint),
+                                         "sha256": sha256_of(checkpoint)}},
                   "cell_set": {"name": cell_set, "split_sha256": cs_record["split_sha256"],
                                "rows_sha256": cs_record["rows_sha256"], "n_cells": len(self.rows[cell_set])},
                   "mode": {"name": mode, "kind": kind, "keep_special_tokens": kind not in ("NONE", "PAD"),
                            "lookup": [dict(e, stored_trained=False, fed_trained=True, n_cells=1)
                                       for e in modes.get(mode, {}).get("lookup", [])]},
                   "hook": {"loads": 1, "calls": 1, "cells": len(self.rows[cell_set]), "expected_output_ok": True},
-                  "inference": {"batch_size": 128, "emb_layers": [3]}, "outputs": outputs}
+                  "inference": {"batch_size": 128, "emb_layers": [3],
+                                "training_genes": {"choice": "auto", "applied": False, "suffix": "",
+                                                   "reason": "the model folder has no training_genes.json",
+                                                   "list_path": "", "list_sha256": "", "list_source": "",
+                                                   "n_training_genes": 0}},
+                  "outputs": outputs}
         write_json(folder / "record.json", record)
 
     # -- helpers for the tests ------------------------------------------------------------------------------------
@@ -1032,6 +1045,19 @@ def test_end_to_end(root: Path):
     check(code == 0 and png.is_file() and png.stat().st_size > 20_000
           and (summary / "figures" / "metatoken_integration.pdf").is_file(),
           f"the figure renders (pdf and png, {png.stat().st_size // 1000 if png.is_file() else 0} kB)")
+    code, out, err = in_process(smi.main, w.summary_argv("verdict", None, "--claims", "P"))
+    only_p = json.loads((summary / "claims.json").read_text()) if code == 0 else {}
+    rows_p = pd.read_csv(summary / "verdicts.tsv", sep="\t", dtype=str, keep_default_na=False) if code == 0 else None
+    x_primary = rows_p[(rows_p["contrast"] == "cervilla_cosmx_vs_mt") & (rows_p["comparison"] == "C2")
+                       & (rows_p["space"] == "pca50")
+                       & (rows_p["embedding"] == "neighborhood_emb_layer_3")] if code == 0 else None
+    check(code == 0 and "P" in only_p and "X" not in only_p and only_p["P"]["verdict"] == claims["P"]["verdict"]
+          and "claim X: not evaluated (--claims P)" in only_p["not_scored"]
+          and list(x_primary["interval"]) == ["pooled"],
+          "verdict --claims P answers P alone (X listed as not evaluated; X's primary row keeps the pooled interval)")
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    check(code == 0 and {"X", "P"} <= set(json.loads((summary / "claims.json").read_text())),
+          "verdict without --claims answers both claims again")
     print(f"     (end to end: {time.time() - t0:.0f} s)")
     return w
 
@@ -1175,6 +1201,211 @@ def test_summary_scenarios(root: Path):
     check(code == 0 and claims["family"]["gate_override"] == "user decision: keep 3 seeds (test)"
           and claims["family"]["gate"]["family"]["extend_to_5_seeds"] is True,
           "with r2.gate_override the verdict proceeds and records the override")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# 4b. Claims, calibration inputs, partly scored comparisons and the inputs behind the embedding records
+# ----------------------------------------------------------------------------------------------------------------------
+H2_NONE = {"role": "secondary", "claim": "P", "cell_set": "h2", "unit_key": "donor", "label_key": "niche_type",
+           "batch_key": "panel", "batches": ["xenium_prime5k", "xenium_skin256"], "filter": {"donor": "BK99"},
+           "require_all": True}
+
+
+def test_claims_and_inputs(root: Path):
+    import metatoken_integration_metrics as mim
+    import summarize_metatoken_integration as smi
+
+    t0 = time.time()
+    w = World(root / "claims", contrasts=["cervilla_cosmx_vs_mt", "h2_5k_vs_256", "town_pairs"])
+    shutil.rmtree(w.mi_root / "cellsets" / "cervilla")          # the Cervilla data not prepared; claim X still active
+    w.set_registry(contrasts__h2_none=H2_NONE)                   # a contrast without a qualifying stratum
+    summary = w.mi_root / "summary"
+
+    def metric(arm, seed, stage, *extra):
+        return in_process(mim.main, w.metric_argv(w.run(arm, seed), stage, *extra))
+
+    def summarize(stage, *extra):
+        return in_process(smi.main, w.summary_argv(stage, None, *extra))
+
+    def status(arm, seed, stage):
+        return mim.stage_status(mim.load_registry(w.registry_path), w.mi_root, w.run(arm, seed), stage,
+                                registry_path=w.registry_path)
+
+    for seed in SEEDS:
+        code, out, err = metric("A0", seed, "a0")
+        assert code == 0, err
+    markers = [w.mi_root / "metrics" / w.run("A0", s)["run_id"] / "complete_a0.json" for s in SEEDS]
+    first = json.loads(markers[0].read_text())
+    check("h2_none" in first["unscorable_contrasts"] and "cervilla_cosmx_vs_mt" in first["skipped_contrasts"],
+          "stage a0: an unscorable contrast and a contrast of an unbuilt cell set are recorded in the marker")
+    # Claims at calibrate: every active claim is calibrated and gated together
+    code, out, err = summarize("calibrate")
+    check(code == 2 and "claim X" in err and "not_tested" in err,
+          "calibrate refuses while claim X is active and its primary contrast has no A0 metrics")
+    code, out, err = summarize("calibrate", "--claims", "P")
+    check(code == 2 and "leaves out the active claims ['X']" in err and not (summary / "calibration.json").exists(),
+          "calibrate --claims P refuses while claim X is active (no calibration, no family gate on P alone)")
+    code, out, err = summarize("calibrate", "--claims", "Q")
+    check(code == 2 and "unknown claims ['Q']" in err, "--claims refuses an unknown claim")
+    w.set_registry(claims__X={"status": "not_tested", "primary_contrast": "cervilla_cosmx_vs_mt"})
+    code, out, err = summarize("calibrate")
+    cal = json.loads((summary / "calibration.json").read_text()) if code == 0 else {}
+    check(code == 0 and cal["claims"] == ["P"] and list(cal["gates"]["per_claim"]) == ["P"]
+          and cal["contrasts"]["h2_none"]["testable"] is False
+          and set(cal["unscorable_markers"]) == {str(p) for p in markers}
+          and all(set(v) == {"h2_none"} for v in cal["unscorable_markers"].values())
+          and not any(p.endswith("complete_a0.json") for p in cal["inputs"]),
+          "with claims.X.status not_tested, P is calibrated alone; the unscorable contrast's reasons are recorded, "
+          "the a0 markers are not calibration inputs")
+    sha = mim.sha256_file(summary / "calibration.json")
+    w.set_registry(status="calibrated", r2={"calibration_sha256": sha, "gate_override": "test: synthetic data"})
+    for arm in ("A1", "A2"):
+        for seed in SEEDS:
+            code, out, err = metric(arm, seed, "1a")
+            assert code == 0, err
+    before = markers[0].read_bytes()
+    time.sleep(1.1)                                               # the marker's 'created' has 1 s resolution
+    code, out, err = metric("A0", 1000, "a0")
+    rewritten = code == 0 and "kept" in out and markers[0].read_bytes() != before
+    code, out, err = summarize("verdict")
+    claims = json.loads((summary / "claims.json").read_text()) if code == 0 else {}
+    check(rewritten and code == 0 and "P" in claims and "X" not in claims,
+          "rerunning an unchanged a0 job rewrites its marker; the verdict still runs (the reasons are unchanged)")
+    saved = markers[1].read_bytes()
+    changed = json.loads(saved)
+    changed["unscorable_contrasts"] = {}
+    markers[1].write_text(json.dumps(changed))
+    code, out, err = summarize("verdict")
+    check(code == 2 and "no longer finds the contrasts ['h2_none'] unscorable" in err,
+          "the verdict refuses when an a0 marker no longer finds a calibrated contrast unscorable")
+    markers[1].write_bytes(saved)
+    w.set_registry(claims__X={"status": "active", "primary_contrast": "cervilla_cosmx_vs_mt"})
+    code, out, err = summarize("verdict")
+    check(code == 2 and "are not the calibrated ones" in err,
+          "the verdict refuses when the registry's active claims are not the calibrated ones (X made active later)")
+    w.set_registry(claims__X={"status": "not_tested", "primary_contrast": "cervilla_cosmx_vs_mt"})
+    code, out, err = summarize("verdict", "--claims", "X")
+    check(code == 2 and "status not_tested" in err, "verdict --claims refuses a claim that is not_tested")
+    # Phase 1b scored for two of the three A2 seeds (e.g. Phase-2 runs embedded in Phase 1a only)
+    for arm in ("A1", "A2"):
+        for seed in SEEDS:
+            if (arm, seed) != ("A2", 3000):
+                code, out, err = metric(arm, seed, "1b")
+                assert code == 0, err
+    code, out, err = summarize("verdict")
+    claims = json.loads((summary / "claims.json").read_text()) if code == 0 else {}
+    partly = [s for s in claims.get("not_scored", []) if "partly scored" in s]
+    check(code == 0 and claims["P"]["class"] in md.CLAIM_CLASS.values()
+          and any(s.startswith("A2REF on h2_5k_vs_256") and "lacks seeds [3000]" in s for s in partly)
+          and any(s.startswith("MATCH_REF on h2_5k_vs_256") for s in partly)
+          and any(s.startswith("mechanism A2: partly scored") and "[3000]" in s for s in partly)
+          and set(claims["mechanism"]) == {"A1"},
+          "Phase 1b missing for one A2 seed: claim P is answered, the A2 comparisons and the A2 mechanism are listed "
+          "as partly scored (the missing seed named), never computed on fewer seeds")
+    pad = w.mi_root / "metrics" / w.run("A2", 3000)["run_id"] / "h2_5k_vs_256" / "PAD" / "neighborhood.pca50.json"
+    pad_bytes = pad.read_bytes()
+    pad.unlink()
+    code, out, err = summarize("verdict")
+    check(code == 2 and "lacks seeds [3000]" in err, "a partly scored primary comparison refuses the verdict stage")
+    pad.write_bytes(pad_bytes)
+    code, out, err = metric("A2", 3000, "1b")
+    assert code == 0, err
+    code, out, err = summarize("verdict")
+    claims = json.loads((summary / "claims.json").read_text()) if code == 0 else {}
+    mech = json.loads((w.mi_root / "metrics" / w.run("A2", 1000)["run_id"] / "mechanism.json").read_text())
+    check(code == 0 and set(claims["mechanism"]) == {"A1", "A2"} and set(mech["B_source"].values()) == {"metric file"},
+          "with every seed scored the A2 mechanism is called; mechanism.json takes B from the current metric files")
+    # The job record behind an embedding record (MONCHECK / IDCHECK)
+    run = w.run("A2", 2000)
+    record = json.loads((w.mi_root / "embeddings" / run["run_id"] / "h2" / "PAD" / "record.json").read_text())
+    job = w.mi_root / "embeddings" / run["run_id"] / f"job_{record['lsf_job_id']}.json"
+    job_bytes = job.read_bytes()
+    job.unlink()
+    state, detail = status("A2", 2000, "1a")
+    code, out, err = metric("A2", 2000, "1a", "--overwrite")
+    check(state == "waiting" and f"{job.name} not found" in detail and code == 2 and f"{job.name} not found" in err,
+          "an embedding record whose job record is gone: the stage waits and the metric job refuses (not first at "
+          "the verdict)")
+    data = json.loads(job_bytes)
+    data["MONCHECK"]["pass"] = False
+    job.write_text(json.dumps(data))
+    state, detail = status("A2", 2000, "1a")
+    check(state == "waiting" and "MONCHECK" in detail and "did not pass" in detail,
+          "a job record whose MONCHECK did not pass: the stage waits")
+    job.write_bytes(job_bytes)
+    check(status("A2", 2000, "1a")[0] == "complete", "with the job record restored the stage is complete again")
+    # The run's checkpoint and training genes
+    folder = Path(w.run("A0", 1000)["run_folder_path"])
+    checkpoint = folder / "terra-latest.pth.tar"
+    stat = checkpoint.stat()
+    os.utime(checkpoint, ns=(stat.st_atime_ns, stat.st_mtime_ns + 60 * 10 ** 9))
+    state, detail = status("A0", 1000, "a0")
+    code, out, err = metric("A0", 1000, "a0")
+    code_v, out_v, err_v = summarize("verdict")
+    check(state == "waiting" and "is not the one embedded" in detail and code == 2 and "checkpoint" in err
+          and code_v == 2 and "not made from the run's current inputs" in err_v,
+          "a checkpoint replaced after embedding (size / mtime): the stage waits, the metric job and the summary "
+          "refuse")
+    os.utime(checkpoint, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    (folder / "training_genes.json").write_text("{}")
+    state, detail = status("A0", 1000, "a0")
+    check(state == "waiting" and "training genes" in detail and "now holds training_genes.json" in detail,
+          "a training_genes.json added to the run folder after embedding ('auto' would now apply it): waiting")
+    (folder / "training_genes.json").unlink()
+    check(status("A0", 1000, "a0")[0] == "complete", "checkpoint and training genes restored: complete again")
+    # A cell set that its sections table no longer gives (embed_cap changed after the build)
+    table = w.testbeds / "h2_sections.tsv"
+    table_bytes = table.read_bytes()
+    frame = pd.read_csv(table, sep="\t", dtype=str, keep_default_na=False)
+    frame.loc[frame["section"] == "1000_batch0", "embed_cap"] = "500"
+    frame.to_csv(table, sep="\t", index=False)
+    state, detail = status("A2", 1000, "1a")
+    code, out, err = metric("A2", 1000, "1a", "--overwrite")
+    report = subprocess.run([sys.executable, str(HERE / "metatoken_integration_metrics.py"), "--registry",
+                             str(w.registry_path), "--mi_root", str(w.mi_root), "--strata_report", "--contrasts",
+                             "h2_5k_vs_256"], capture_output=True, text=True)
+    check(state == "waiting" and "cell set h2 is stale" in detail and code == 2 and "rebuild" in err
+          and "CELL SET STALE" in report.stdout and "NESTING FAILS" in report.stdout,
+          "a sections table changed after the build (no per-section values in the record: its sha256): the stage "
+          "waits, the metric job refuses, the strata report flags the set and the primary's nesting")
+    record_path = w.mi_root / "cellsets" / "h2" / "split.pkl.json"
+    record_bytes = record_path.read_bytes()
+    cellset = json.loads(record_bytes)
+    for section in cellset["sections"]:
+        cellset["sections"][section]["table_values"] = {"role": "primary", "embed_cap": 1000}
+    write_json(record_path, cellset)
+    frame = pd.read_csv(table, sep="\t", dtype=str, keep_default_na=False)
+    frame["embed_cap"] = "1000"
+    frame["timepoint"] = "D7"
+    frame.to_csv(table, sep="\t", index=False)
+    registry = mim.load_registry(w.registry_path)
+    caps, problems = mim.built_caps(registry, w.registry_path, "h2", cellset)
+    state = status("A2", 1000, "1a")[0]
+    frame.loc[frame["section"] == "1000_batch0", "embed_cap"] = "1500"
+    frame.to_csv(table, sep="\t", index=False)
+    caps_2, problems_2 = mim.built_caps(registry, w.registry_path, "h2", cellset)
+    check(not problems and state == "complete" and caps_2["1000_batch0"] == 1000
+          and problems_2 == ["embed_cap changed since the build: 1000_batch0 1000 -> 1500"],
+          "with the builder's per-section table values: a table change that keeps every embed_cap is not stale; a "
+          "raised embed_cap is, and the caps the rows were built with are the ones the nesting rule uses")
+    table.write_bytes(table_bytes)
+    record_path.write_bytes(record_bytes)
+    # mechanism.json after an amendment of town_pairs: stage 1b rerun before stage 1a
+    run = w.run("A2", 1000)
+    mech_path = w.mi_root / "metrics" / run["run_id"] / "mechanism.json"
+    old_pad = json.loads(mech_path.read_text())["B_town_pairs"]["PAD"]
+    w.set_registry(contrasts__town_pairs__filter={"role": "pair", "pair_id": ["NL_BK18"]})
+    code, out, err = metric("A2", 1000, "1b")
+    mech = json.loads(mech_path.read_text()) if code == 0 else {}
+    code_1a, out, err_1a = metric("A2", 1000, "1a")
+    pad_now = json.loads((w.mi_root / "metrics" / run["run_id"] / "town_pairs" / "PAD" /
+                          "neighborhood.pca50.json").read_text())["endpoints"]["B"]
+    check(code == 0 and code_1a == 0 and mech["B_source"]["PAD"] == "recomputed"
+          and abs(mech["B_town_pairs"]["PAD"] - pad_now) < 1e-12 and abs(pad_now - old_pad) > 1e-6
+          and status("A2", 1000, "1b")[0] == "complete",
+          "after an amendment of town_pairs, stage 1b run before stage 1a recomputes B(PAD) on the new strata (the "
+          "stale stage-1a file is not reused): it equals the rerun stage-1a value")
+    print(f"     (claims and inputs: {time.time() - t0:.0f} s)")
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -1366,6 +1597,7 @@ def main():
     test_nested_selection()
     world = test_end_to_end(root)
     test_summary_scenarios(root)
+    test_claims_and_inputs(root)
     test_submit(root / "submit", world)
     test_baselines(root, world)
     print(f"\nAll {N_PASS} checks passed. ({time.time() - t0:.0f} s; files in {root})")

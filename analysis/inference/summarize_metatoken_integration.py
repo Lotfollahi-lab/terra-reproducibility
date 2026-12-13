@@ -5,10 +5,12 @@ metatoken_decision.py. Writes into MI_ROOT/summary.
 
 Common steps: the runs are mapped to (arm, seed) through the manifests (registry runs.arms; A0 / A2 use runs.seeds,
 A1 runs.base_seeds); the registry's seeds must equal metatoken_decision.REGISTERED_SEEDS. Every metric file read must be
-current: its embedding record unchanged (sha256), its contrast definition that of the registry, and per contrast one
-scored_cells_sha256 and one strata_sha256 over every run, mode, embedding and space; every embedding record read must
-come from one checkpoint epoch and one GPU model. A missing seed is an error, never dropped (a comparison none of whose
-runs is scored yet, e.g. Phase 1b before its metric jobs, is listed as not scored).
+current: its embedding record unchanged (sha256) and still made from the run's checkpoint and training genes, its
+contrast definition that of the registry, and per contrast one scored_cells_sha256 and one strata_sha256 over every
+run, mode, embedding and space; every embedding record read must come from one checkpoint epoch and one GPU model. A
+missing seed is an error, never dropped: a comparison none of whose runs is scored yet (e.g. Phase 1b before its metric
+jobs) is listed as not scored; a partly scored one (some seeds or REF rows only) refuses the stage if it is the primary
+comparison of an evaluated claim, and is otherwise listed as not scored with the missing seeds (not compared).
 
 Stage calibrate (after the A0 metric jobs, before the registration R2; reads A0 files only and refuses any other): per
 contrast the Harmony gap G per seed (B of the registered anchor, r1.sesoi_anchor or harmony, minus B of A0 in the
@@ -16,20 +18,22 @@ neighbourhood PCA-50) and its mean, the SESOI dB = sesoi_b(G), testability (G >=
 least 2 units with a qualifying stratum), the offset and noise controls through the registered rule
 (metatoken_decision.control_verdict), the pseudo-batch reference, nmi_random and, for the xhs1022 technical groups,
 their inclusion (G_g >= min_harmony_gap); for the primary contrast of each active claim the seed-count gate, then the
-family gate. Writes calibration.json (deterministic: rerunning on the same inputs gives the same sha256) and
-calibration.tsv, and prints the R2 block to commit (calibration sha256, gates, seeds decision). An active claim whose
-primary contrast has no A0 metrics is refused (record claims.<claim>.status not_tested first if its data cannot be
-prepared).
+family gate. Every active claim is calibrated and gated together: a --claims list that leaves one out is refused.
+Writes calibration.json (deterministic: rerunning on the same inputs gives the same sha256; its inputs are the metric,
+control and record files read, plus the unscorable-contrast reasons of the a0 markers) and calibration.tsv, and
+prints the R2 block to commit (calibration sha256, gates, seeds decision). An active claim whose primary contrast has no
+A0 metrics is refused (record claims.<claim>.status not_tested first if its data cannot be prepared).
 
-Stage verdict (needs registry status calibrated and r2.calibration_sha256 == sha256(calibration.json); if the family
-gate fired and the registry still has 3 seeds, a reason in r2.gate_override): the primary test of each claim, C2 = A2
-PAD - A0 NONE on its primary contrast (neighbourhood PCA-50, pooled interval); secondary comparisons with the paired
-interval, with the primary test's guard margin dF on a claim's primary contrast (in every embedding x space) and dF from
-A0 NONE and A2 PAD of the contrast itself elsewhere: C1 = A1 PAD - A0, C3 = mean over the REF rows of A1 REF - A0
-(per-REF verdicts as flags), PADcost = A1 PAD - A1 REF_mean, A2 REF_mean - A0 (descriptive), MATCH - REF_mean for A1
-and A2 (cell sets with MATCH), C2 on every other contrast, the xhs1022 combined contrast (technical groups with G_g >=
-0.05) plus each group, and C2 in cell_emb_layer_3 x PCA-50 and neighborhood_emb_layer_3 x raw on the primary
-contrasts. Preconditions (metatoken_decision.apply_preconditions): offset
+Stage verdict (needs registry status calibrated, r2.calibration_sha256 == sha256(calibration.json), the calibration's
+inputs unchanged and its claims the registry's active claims; if the family gate fired and the registry still has 3
+seeds, a reason in r2.gate_override; --claims restricts the claims answered, the others are listed as not evaluated):
+the primary test of each claim, C2 = A2 PAD - A0 NONE on its primary contrast (neighbourhood PCA-50, pooled interval);
+secondary comparisons with the paired interval, with the primary test's guard margin dF on a claim's primary contrast
+(in every embedding x space) and dF from A0 NONE and A2 PAD of the contrast itself elsewhere: C1 = A1 PAD - A0, C3 =
+mean over the REF rows of A1 REF - A0 (per-REF verdicts as flags), PADcost = A1 PAD - A1 REF_mean, A2 REF_mean - A0
+(descriptive), MATCH - REF_mean for A1 and A2 (cell sets with MATCH), C2 on every other contrast, the xhs1022 combined
+contrast (technical groups with G_g >= 0.05) plus each group, and C2 in cell_emb_layer_3 x PCA-50 and
+neighborhood_emb_layer_3 x raw on the primary contrasts. Preconditions (metatoken_decision.apply_preconditions): offset
 control, hook (expected_output_ok of every record used, MONCHECK of the PAD / NONE job, IDCHECK of the keep-mode job)
 and NMI_within of every arm above nmi_random; a failed noise control downgrades HELPS. The mechanism of each token arm
 on town_pairs (metatoken_decision.mechanism_call; ABSORPTION = an identity code and the claim's answer YES). The claim
@@ -55,10 +59,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import metatoken_decision as md  # noqa: E402
 from eval_utils import write_json  # noqa: E402
-from metatoken_integration_metrics import (EMBEDDINGS, TOKEN_FREE_MODES, Refusal, anchor_of, arm_seeds,  # noqa: E402
-                                           definition_sha256, load_registry, marker_path, metatoken_runs,
-                                           normalize_gpu_name, read_json, read_manifests, ref_modes, repro_commit,
-                                           sha1_file, sha256_file, write_text_atomic)
+from metatoken_integration_metrics import (EMBEDDINGS, Refusal, anchor_of, arm_seeds,  # noqa: E402
+                                           definition_sha256, job_check_problems, job_record_path, load_registry,
+                                           marker_path, metatoken_runs, normalize_gpu_name, read_json, read_manifests,
+                                           ref_modes, repro_commit, run_input_problems, run_inputs, sha1_file,
+                                           sha256_file, write_text_atomic)
 
 CALIBRATION_FORMAT = "terra_metatoken_calibration_v1"
 SUMMARY_FORMAT = "terra_metatoken_summary_v1"
@@ -103,6 +108,12 @@ def tsv(rows: list[dict], columns: list[str]) -> str:
 # ----------------------------------------------------------------------------------------------------------------------
 # Reading the metric files
 # ----------------------------------------------------------------------------------------------------------------------
+class PartialSide(Refusal):
+    """A comparison side scored for some of its registered seeds (or REF rows) but not all: the comparison cannot be
+    made (a missing seed is never dropped). The primary comparison of an evaluated claim refuses the stage; any other
+    comparison is listed as not scored."""
+
+
 class Store:
     """Reads (and checks) the metric, control and mechanism files and the embedding records behind them; records the
     sha256 of every file read and the facts the common assertions need."""
@@ -119,6 +130,8 @@ class Store:
         self.gpus = {}
         self.code = {}
         self.cache = {}
+        self.current_inputs = {}
+        self.unscorable_used = {}
 
     def run(self, arm: str, seed: int) -> dict:
         if arm not in self.allowed:
@@ -163,6 +176,12 @@ class Store:
                           f"of {run['run_id']}")
         key = (run["run_id"], cell_set, mode)
         if key not in self.records:
+            if run["run_id"] not in self.current_inputs:
+                self.current_inputs[run["run_id"]] = run_inputs(self.registry, run)
+            problems = run_input_problems(record, self.current_inputs[run["run_id"]])
+            if problems:
+                raise Refusal(f"{path} was not made from the run's current inputs ({'; '.join(problems)}): embed it "
+                              "again and rerun the metric job")
             self.records[key] = record
             self.epochs[str(path)] = (record.get("run") or {}).get("loaded_epoch")
             terra = record.get("terra") or {}
@@ -205,9 +224,11 @@ class Store:
             return None
         data = self._read(path)
         mech = self.registry.get("mechanism") or {}
-        if data.get("run_id") != run["run_id"] or data.get("mechanism_definition_sha256") != definition_sha256(mech):
-            raise Refusal(f"{path} is not current (run or mechanism definition differs): rerun stage 1b")
         cid = mech.get("contrast")
+        contrast = self.registry["contrasts"].get(cid)
+        if (data.get("run_id") != run["run_id"] or data.get("mechanism_definition_sha256") != definition_sha256(mech)
+                or contrast is None or data.get("contrast_definition_sha256") != definition_sha256(contrast)):
+            raise Refusal(f"{path} is not current (run, mechanism or {cid} definition differs): rerun stage 1b")
         seen = self.hashes.get(cid)
         if seen and (data.get("scored_cells_sha256"), data.get("strata_sha256")) != (seen["scored_cells_sha256"],
                                                                                     seen["strata_sha256"]):
@@ -217,34 +238,32 @@ class Store:
         return data
 
     def unscorable(self, cid: str, seeds) -> str | None:
-        """The reason every A0 run's complete_a0.json gives for not scoring a contrast (no qualifying stratum)."""
-        reasons = []
+        """The reason every A0 run's complete_a0.json gives for not scoring a contrast (no qualifying stratum). The
+        markers are not calibration inputs (a rerun of an unchanged job rewrites them): the reasons used are kept in
+        unscorable_used, and the verdict stage checks that the markers still give them."""
+        reasons = {}
         for seed in seeds:
             path = marker_path(self.mi_root, self.run("A0", seed)["run_id"], "a0")
             if not path.is_file():
                 return None
-            reason = (self._read(path).get("unscorable_contrasts") or {}).get(cid)
+            reason = (read_json(path).get("unscorable_contrasts") or {}).get(cid)
             if reason is None:
                 return None
-            reasons.append(reason)
-        return reasons[0] if reasons else None
+            reasons[str(path)] = reason
+        for path, reason in reasons.items():
+            self.unscorable_used.setdefault(path, {})[cid] = reason
+        return next(iter(reasons.values()), None)
 
     def job_check(self, run_id: str, record: dict, mode: str) -> list[str]:
         """Problems of the hook checks behind an embedding record: expected_output_ok, and MONCHECK (PAD / NONE) or
-        IDCHECK (keep modes) of the job that wrote it (job_<LSB_JOBID>.json next to the run's embeddings)."""
+        IDCHECK (keep modes) of the job that wrote it (job_<lsf_job_id>.json next to the run's embeddings). The metric
+        job checks the same before it scores; this is read again for the verdict."""
         problems = []
         if (record.get("hook") or {}).get("expected_output_ok") is not True:
             problems.append(f"{run_id}/{mode}: hook expected_output_ok is not true")
-        path = self.mi_root / "embeddings" / run_id / f"job_{record.get('lsf_job_id')}.json"
-        if not path.is_file():
-            problems.append(f"{run_id}/{mode}: job record {path.name} not found")
-            return problems
-        job = self._read(path)
-        name = "MONCHECK" if mode in TOKEN_FREE_MODES else "IDCHECK"
-        result = job.get(name) if isinstance(job.get(name), dict) else (job.get("checks") or {}).get(name)
-        if not isinstance(result, dict) or result.get("pass") is not True:
-            problems.append(f"{run_id}/{mode}: {name} of {path.name} did not pass")
-        return problems
+        path = job_record_path(self.mi_root, run_id, record)
+        job = self._read(path) if path.is_file() else None
+        return problems + [f"{run_id}/{mode}: {p}" for p in job_check_problems(job, path.name, mode)]
 
     def assert_common(self):
         epochs = {e for e in self.epochs.values()}
@@ -259,7 +278,7 @@ class Store:
 def side(store: Store, arm: str, mode: str, seeds, cid: str, stem: str, space: str) -> dict | None:
     """Per-seed values of one arm and mode on a contrast (mode 'REF_mean': the mean over the REF rows): B, F,
     NMI_within (neighbourhood PCA-50 of the same mode), the records used. None if none of its runs is scored; a
-    partly scored side is an error."""
+    partly scored side raises PartialSide (a missing seed is never dropped)."""
     modes = ref_modes(store.registry) if mode == "REF_mean" else [mode]
     per_mode = {}
     for m in modes:
@@ -269,13 +288,13 @@ def side(store: Store, arm: str, mode: str, seeds, cid: str, stem: str, space: s
             continue
         missing = [s for s, x in zip(seeds, metrics) if x is None]
         if missing:
-            raise Refusal(f"{arm} {m} on {cid} ({stem}.{space}) lacks seeds {missing}: a missing seed is an error")
+            raise PartialSide(f"{arm} {m} on {cid} ({stem}.{space}) lacks seeds {missing}: a missing seed is an error")
         per_mode[m] = metrics
     if all(v is None for v in per_mode.values()):
         return None
     absent = [m for m, v in per_mode.items() if v is None]
     if absent:
-        raise Refusal(f"{arm} on {cid} ({stem}.{space}) has some REF rows scored and not {absent}")
+        raise PartialSide(f"{arm} on {cid} ({stem}.{space}) has some REF rows scored and not {absent}")
     out = {"modes": modes, "metrics": per_mode, "B_by_mode": {}, "F_by_mode": {}, "nmi_by_mode": {}}
     for m, metrics in per_mode.items():
         out["B_by_mode"][m] = np.array([x["endpoints"]["B"] for x in metrics], float)
@@ -293,15 +312,36 @@ def side(store: Store, arm: str, mode: str, seeds, cid: str, stem: str, space: s
 # ----------------------------------------------------------------------------------------------------------------------
 # Stage calibrate
 # ----------------------------------------------------------------------------------------------------------------------
-def active_claims(registry: dict, wanted=None) -> list[str]:
-    claims = []
-    for claim, spec in (registry.get("claims") or {}).items():
-        if wanted and claim not in wanted:
-            continue
-        if str((spec or {}).get("status", "active")) == "not_tested":
-            continue
-        claims.append(claim)
-    return claims
+def active_claims(registry: dict) -> list[str]:
+    """The claims of the registry whose status is not not_tested, in registry order."""
+    return [claim for claim, spec in (registry.get("claims") or {}).items()
+            if str((spec or {}).get("status", "active")) != "not_tested"]
+
+
+def selected_claims(registry: dict, wanted) -> list[str]:
+    """The active claims that --claims names (every active claim without it); an unknown or not_tested claim is
+    refused."""
+    active = active_claims(registry)
+    if not wanted:
+        return active
+    known = list(registry.get("claims") or {})
+    unknown = [c for c in wanted if c not in known]
+    if unknown:
+        raise Refusal(f"unknown claims {unknown} (the registry's claims: {known})")
+    inactive = [c for c in wanted if c not in active]
+    if inactive:
+        raise Refusal(f"claims {inactive} have status not_tested in the registry")
+    return [c for c in active if c in wanted]
+
+
+def check_claims(registry: dict):
+    """Every active claim names a primary contrast of the registry (role primary, the same claim)."""
+    for claim in active_claims(registry):
+        cid = (registry["claims"][claim] or {}).get("primary_contrast")
+        entry = registry["contrasts"].get(cid) or {}
+        if entry.get("role") != "primary" or entry.get("claim") != claim:
+            raise Refusal(f"claim {claim}: its primary_contrast {cid!r} is not a contrast of the registry with role "
+                          f"primary and claim {claim}")
 
 
 def check_registry_seeds(registry: dict):
@@ -316,7 +356,12 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
     seeds = arm_seeds(registry, "A0")
     md.check_seeds(seeds)
     anchor = anchor_of(registry)
-    claims = active_claims(registry, args.claims)
+    claims = active_claims(registry)
+    left_out = [c for c in claims if c not in selected_claims(registry, args.claims)]
+    if left_out:
+        raise Refusal(f"--claims leaves out the active claims {left_out}: the calibration gates every active claim "
+                      "together (the family seed gate needs every primary calibrated). Omit --claims, or record "
+                      "claims.<claim>.status not_tested in the registry (a user decision) before R2")
     primaries = {registry["claims"][c]["primary_contrast"]: c for c in claims}
     contrasts, not_scored = {}, {}
     for cid, entry in registry["contrasts"].items():
@@ -397,7 +442,8 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
                    "primary_contrasts": {c: registry["claims"][c]["primary_contrast"] for c in claims},
                    "contrasts": contrasts, "not_scored": not_scored,
                    "gates": {"per_claim": gates, "family": family},
-                   "registry_seeds": list(registry["runs"]["seeds"]), "inputs": dict(sorted(store.read.items()))}
+                   "registry_seeds": list(registry["runs"]["seeds"]), "inputs": dict(sorted(store.read.items())),
+                   "unscorable_markers": dict(sorted(store.unscorable_used.items()))}
     calibration.update(store.assert_common())
     out_dir = Path(args.mi_root) / "summary"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -466,15 +512,18 @@ def verdict_row(claim, cid, comparison, arm, reference, stem, space, interval, s
 
 
 class Verdicts:
-    """The comparisons of the verdict stage on top of a Store and the calibration."""
+    """The comparisons of the verdict stage on top of a Store and the calibration. `primaries`: the primary contrasts
+    of the active claims; `required`: those of the evaluated claims, whose primary comparison must be complete (a
+    partly scored one refuses the stage; any other partly scored comparison is listed as not scored)."""
 
-    def __init__(self, registry, store: Store, calibration: dict):
+    def __init__(self, registry, store: Store, calibration: dict, primaries=(), required=()):
         self.registry = registry
         self.store = store
         self.cal = calibration["contrasts"]
         self.seeds = arm_seeds(registry, "A2")
         self.base_seeds = arm_seeds(registry, "A1")
-        self.primaries = {str((spec or {}).get("primary_contrast")) for spec in (registry.get("claims") or {}).values()}
+        self.primaries = set(primaries)
+        self.required = set(required)
         self.rows = []
         self.records = {}
         self.not_scored = []
@@ -522,14 +571,20 @@ class Verdicts:
             self.not_scored.append(f"{comparison} on {cid} ({stem}.{space}): contrast not calibrated")
             return None
         seeds = self.seeds_of(arm) if arm == "A1" or ref_arm == "A1" else self.seeds
-        a = side(self.store, arm, arm_mode, seeds, cid, stem, space)
-        r = side(self.store, ref_arm, ref_mode, seeds, cid, stem, space)
+        try:
+            a = side(self.store, arm, arm_mode, seeds, cid, stem, space)
+            r = side(self.store, ref_arm, ref_mode, seeds, cid, stem, space)
+            delta_F = None if primary or a is None or r is None else self.guard_margin(cid, stem, space)
+        except PartialSide as error:
+            if primary and cid in self.required:
+                raise
+            self.not_scored.append(f"{comparison} on {cid} ({stem}.{space}): partly scored, not compared ({error})")
+            return None
         if a is None or r is None:
             self.not_scored.append(f"{comparison} on {cid} ({stem}.{space}): {arm} {arm_mode} / {ref_arm} {ref_mode} "
                                    "not scored")
             return None
         cal = self.cal[cid]
-        delta_F = None if primary else self.guard_margin(cid, stem, space)
         if not primary and delta_F is None:
             self.not_scored.append(f"{comparison} on {cid} ({stem}.{space}): no guard margin (A0 NONE / A2 PAD)")
             return None
@@ -557,12 +612,20 @@ class Verdicts:
     def per_ref_flags(self, cid) -> list[str]:
         """C3 per REF row (A1 REF-<s> - A0 NONE) as flags."""
         flags = []
-        delta_F = self.guard_margin(cid, *PRIMARY_SCORING)
+        try:
+            delta_F = self.guard_margin(cid, *PRIMARY_SCORING)
+        except PartialSide as error:
+            self.not_scored.append(f"C3 per REF row on {cid}: partly scored ({error})")
+            return flags
         if delta_F is None:
             return flags
         for mode in ref_modes(self.registry):
-            a = side(self.store, "A1", mode, self.base_seeds, cid, *PRIMARY_SCORING)
-            r = side(self.store, "A0", "NONE", self.base_seeds, cid, *PRIMARY_SCORING)
+            try:
+                a = side(self.store, "A1", mode, self.base_seeds, cid, *PRIMARY_SCORING)
+                r = side(self.store, "A0", "NONE", self.base_seeds, cid, *PRIMARY_SCORING)
+            except PartialSide as error:
+                self.not_scored.append(f"C3[{mode}] on {cid}: partly scored ({error})")
+                continue
             if a is None or r is None:
                 continue
             rec = md.contrast_verdict(a["B"], r["B"], a["F"], r["F"], self.cal[cid]["G"], interval="paired",
@@ -576,8 +639,12 @@ class Verdicts:
         for cid in groups:
             if cid not in self.cal or "G" not in self.cal[cid]:
                 continue
-            a = side(self.store, "A2", "PAD", self.seeds, cid, *PRIMARY_SCORING)
-            r = side(self.store, "A0", "NONE", self.seeds, cid, *PRIMARY_SCORING)
+            try:
+                a = side(self.store, "A2", "PAD", self.seeds, cid, *PRIMARY_SCORING)
+                r = side(self.store, "A0", "NONE", self.seeds, cid, *PRIMARY_SCORING)
+            except PartialSide as error:
+                self.not_scored.append(f"C2_combined on xhs1022: group {cid} partly scored, not combined ({error})")
+                return None
             if a is None or r is None:
                 continue
             per_group[cid] = {"B_arm": a["B"], "B_ref": r["B"], "F_arm": a["F"], "F_ref": r["F"],
@@ -667,16 +734,28 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
     for path, sha in calibration.get("inputs", {}).items():
         if not Path(path).is_file() or sha256_file(path) != sha:
             raise Refusal(f"{path}, an input of the registered calibration, changed or is gone")
+    for path, used in (calibration.get("unscorable_markers") or {}).items():
+        now = (read_json(path).get("unscorable_contrasts") or {}) if Path(path).is_file() else None
+        if now is None or any(now.get(cid) != reason for cid, reason in used.items()):
+            raise Refusal(f"{path} no longer finds the contrasts {sorted(used)} unscorable (or is gone), as it did for "
+                          "the registered calibration: re-calibrate")
+    active = active_claims(registry)
+    if sorted(active) != sorted(calibration.get("claims") or []):
+        raise Refusal(f"the registry's active claims {active} are not the calibrated ones {calibration.get('claims')} "
+                      "(a claim status changed after the calibration): re-calibrate and register R2 again")
     family = calibration["gates"]["family"]
     override = str(registry["r2"].get("gate_override") or "").strip()
     if family.get("extend_to_5_seeds") and len(seeds) == 3 and not override:
         raise Refusal("the family seed gate fired at calibration and the registry still has 3 seeds: extend to 5 "
                       "seeds (R2) or record the user's reason in r2.gate_override")
-    store = Store(registry, args.mi_root, runs)
-    V = Verdicts(registry, store, calibration)
-    claims = [c for c in active_claims(registry, args.claims) if c in calibration["claims"]]
-    primary_of = {c: registry["claims"][c]["primary_contrast"] for c in claims}
+    claims = selected_claims(registry, args.claims)
+    primary_of = {c: registry["claims"][c]["primary_contrast"] for c in active}
     primaries = set(primary_of.values())
+    store = Store(registry, args.mi_root, runs)
+    V = Verdicts(registry, store, calibration, primaries=primaries, required={primary_of[c] for c in claims})
+    for claim in active:
+        if claim not in claims:
+            V.not_scored.append(f"claim {claim}: not evaluated (--claims {' '.join(args.claims)})")
     has_match = {s for s, spec in (registry["modes"].get("1b") or {}).get("A1", {}).items() if "MATCH" in (spec or [])}
     combined_groups = [cid for cid, e in registry["contrasts"].items() if e.get("min_harmony_gap") is not None]
     for cid, entry in registry["contrasts"].items():
@@ -735,7 +814,9 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
             continue
         missing = [s for s, d in zip(arm_seeds_, data) if d is None]
         if missing:
-            raise Refusal(f"mechanism {arm}: mechanism.json missing for seeds {missing} (a missing seed is an error)")
+            V.not_scored.append(f"mechanism {arm}: partly scored, not called (mechanism.json missing for seeds "
+                                f"{missing}; a missing seed is never dropped)")
+            continue
         if "delta_B" not in town_cal:
             V.not_scored.append(f"mechanism {arm}: {mech_reg.get('contrast')} not calibrated (no dB)")
             continue
@@ -857,11 +938,14 @@ def main(argv=None) -> int:
     parser.add_argument("--manifest_file_path", action="append", required=True,
                         help="Campaign manifest.tsv (again for a Phase-2 manifest).")
     parser.add_argument("--stage", required=True, choices=("calibrate", "verdict"))
-    parser.add_argument("--claims", nargs="+", default=None, help="Claims to evaluate (default: every active claim).")
+    parser.add_argument("--claims", nargs="+", default=None,
+                        help="verdict: the claims to answer (default: every active claim). calibrate always "
+                             "calibrates every active claim and refuses a list that leaves one out.")
     args = parser.parse_args(argv)
     try:
         registry = load_registry(args.registry)
         check_registry_seeds(registry)
+        check_claims(registry)
         runs = metatoken_runs(registry, read_manifests(args.manifest_file_path))
         if args.stage == "calibrate":
             return calibrate(args, registry, runs)

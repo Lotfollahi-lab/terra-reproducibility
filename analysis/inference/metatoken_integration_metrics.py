@@ -20,10 +20,14 @@ resubmits a run only when they changed. A job removes the stage's marker before 
 leaves the stage incomplete. Outputs whose inputs are unchanged are kept (--overwrite rescores them).
 
 Inputs are verified before anything is scored: the embedding record (format, run, cell set and its split / rows
-sha256, mode lookup against modes.json, hook expected_output_ok, TERRA commit, batch size and GPU of the registry),
+sha256, mode lookup against modes.json, hook expected_output_ok, TERRA commit, batch size and GPU of the registry, the
+run's checkpoint by size and mtime against the record's checkpoint identity, the run folder's training_genes.json
+against the record's 'auto' training genes, and MONCHECK / IDCHECK passed in the job record job_<lsf_job_id>.json),
 the sha256 of every embedding file, obs.parquet == rows.parquet (same bytes), the rows' sha256 against the cell set's
-record and the stored selection keys against selection_keys() on 10,000 random rows. A primary contrast must satisfy
-the nesting rule (metatoken_metrics_core.nested_in_cap), else the job refuses.
+record and the stored selection keys against selection_keys() on 10,000 random rows. A cell set must still be the one
+its sections table gives (embed_cap of every embedded section as built, else the table's sha256), else the stage
+waits and the job refuses (rebuild the set). A primary contrast must satisfy the nesting rule
+(metatoken_metrics_core.nested_in_cap, with the caps the set was built with), else the job refuses.
 
 Blinding: for A1 / A2 runs nothing but files and timings is printed (no endpoint value); values are read only by the
 summary's verdict stage after the registration R2. The A0 job prints its values (they calibrate the test).
@@ -71,6 +75,7 @@ import yaml  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import eval_utils  # noqa: E402
 from eval_utils import write_json  # noqa: E402
 
 REGISTRY_FORMAT = "terra_metatoken_registry_v1"
@@ -358,10 +363,65 @@ def _lookup_rows(lookup) -> list:
     return sorted(tuple(str(entry.get(key)) for key in LOOKUP_KEYS) for entry in (lookup or []))
 
 
+def job_check_name(mode: str) -> str:
+    """The hook check of the embedding job that vouches for a mode: MONCHECK (PAD / NONE) or IDCHECK (keep modes)."""
+    return "MONCHECK" if mode in TOKEN_FREE_MODES else "IDCHECK"
+
+
+def job_record_path(mi_root, run_id: str, record: dict) -> Path:
+    """job_<lsf_job_id>.json of the embedding job that wrote a record (next to the run's embeddings)."""
+    return Path(mi_root) / "embeddings" / run_id / f"job_{record.get('lsf_job_id')}.json"
+
+
+def job_check_problems(job, job_file: str, mode: str) -> list[str]:
+    """Why a job record (None: missing) does not vouch for a mode: its MONCHECK / IDCHECK (under its name, or under
+    'checks') must be a result with pass true."""
+    if job is None:
+        return [f"job record {job_file} not found"]
+    name = job_check_name(mode)
+    result = job.get(name) if isinstance(job.get(name), dict) else (job.get("checks") or {}).get(name)
+    if not isinstance(result, dict) or result.get("pass") is not True:
+        return [f"{name} of {job_file} did not pass"]
+    return []
+
+
+def run_inputs(registry: dict, run: dict) -> dict:
+    """The run's current inputs that can be checked without TERRA: the identity of its checkpoint
+    (eval_utils.checkpoint_identity of runs.read_checkpoint: real path, size, mtime; None if missing) and whether the
+    run folder holds a training_genes.json (TERRA's 'auto' training genes take that file whenever it exists)."""
+    folder = Path(run["run_folder_path"])
+    path = folder / str(registry["runs"].get("read_checkpoint") or "terra-latest.pth.tar")
+    return {"checkpoint_path": str(path), "checkpoint": eval_utils.checkpoint_identity(path),
+            "training_genes_file": (folder / eval_utils.TRAINING_GENES_FILE).is_file()}
+
+
+def run_input_problems(record: dict, current: dict) -> list[str]:
+    """Why a record was not made from the run's current checkpoint and training genes (the embedding job's
+    completeness rule compares their sha256 / the resolved list with TERRA; here: size and mtime of the checkpoint
+    (eval_utils.same_checkpoint), and the presence of the run folder's list for the 'auto' choice)."""
+    problems = []
+    recorded = ((record.get("run") or {}).get("checkpoint") or {}).get("identity")
+    if current["checkpoint"] is None:
+        problems.append(f"the run's checkpoint {current['checkpoint_path']} does not exist")
+    elif not eval_utils.same_checkpoint(recorded, current["checkpoint"]):
+        problems.append(f"the run's checkpoint {current['checkpoint_path']} is not the one embedded (its size / mtime "
+                        "differ from the record's run.checkpoint.identity)")
+    genes = (record.get("inference") or {}).get("training_genes") or {}
+    if genes.get("choice") == "auto" and "applied" in genes:
+        from_folder = bool(genes.get("applied")) and genes.get("list_source") == "model_folder"
+        if from_folder != current["training_genes_file"]:
+            change = "now holds" if current["training_genes_file"] else "no longer holds"
+            problems.append(f"training genes: the run folder {change} {eval_utils.TRAINING_GENES_FILE} (the record's "
+                            f"'auto' list: applied {genes.get('applied')}, source {genes.get('list_source')!r})")
+    return problems
+
+
 def embedding_record_problems(record: dict, registry: dict, run_id: str, cell_set: str, mode: str,
-                              cellset_rec: dict, modes_json: dict) -> list[str]:
+                              cellset_rec: dict, modes_json: dict, current: dict | None = None,
+                              mi_root=None) -> list[str]:
     """Why an embedding record is not complete for the current inputs (B's view of the record of
-    embed_metatoken_modes.py; the checkpoint and training genes are checked by the embedding job)."""
+    embed_metatoken_modes.py). `current` (run_inputs): also the run's checkpoint and training genes; `mi_root`: also
+    the MONCHECK / IDCHECK of the job record that wrote it."""
     problems = []
     if record.get("format") != EMBEDDING_FORMAT:
         problems.append(f"format {record.get('format')!r}")
@@ -377,10 +437,10 @@ def embedding_record_problems(record: dict, registry: dict, run_id: str, cell_se
     if mode_rec.get("name") != mode:
         problems.append(f"mode {mode_rec.get('name')!r}")
     if mode not in TOKEN_FREE_MODES:
-        current = (modes_json.get(mode) or {}).get("lookup")
-        if current is None:
+        lookup = (modes_json.get(mode) or {}).get("lookup")
+        if lookup is None:
             problems.append(f"modes.json of {cell_set} has no mode {mode}")
-        elif _lookup_rows(mode_rec.get("lookup")) != _lookup_rows(current):
+        elif _lookup_rows(mode_rec.get("lookup")) != _lookup_rows(lookup):
             problems.append("the mode lookup differs from modes.json")
     if (record.get("hook") or {}).get("expected_output_ok") is not True:
         problems.append("hook expected_output_ok is not true")
@@ -403,10 +463,15 @@ def embedding_record_problems(record: dict, registry: dict, run_id: str, cell_se
             problems.append(f"output {key}.f16.npy missing or not ({n_rows}, d) float16")
     if (outputs.get("obs.parquet") or {}).get("sha256") != record_value(cellset_rec, "rows_sha256"):
         problems.append("obs.parquet is not the cell set's rows.parquet")
+    if current is not None:
+        problems += run_input_problems(record, current)
+    if mi_root is not None:
+        path = job_record_path(mi_root, run_id, record)
+        problems += job_check_problems(read_json(path) if path.is_file() else None, path.name, mode)
     return problems
 
 
-def embedding_input(mi_root, registry, run_id, cell_set, mode, cellset_rec, modes_json) -> dict:
+def embedding_input(mi_root, registry, run_id, cell_set, mode, cellset_rec, modes_json, current=None) -> dict:
     """{record_sha256, rows_sha256, problems} of one (cell set, mode) of a run."""
     path = embedding_dir(mi_root, run_id, cell_set, mode) / "record.json"
     out = {"record_sha256": None, "rows_sha256": record_value(cellset_rec, "rows_sha256"), "problems": []}
@@ -415,13 +480,14 @@ def embedding_input(mi_root, registry, run_id, cell_set, mode, cellset_rec, mode
         return out
     out["record_sha256"] = sha256_file(path)
     out["problems"] = embedding_record_problems(read_json(path), registry, run_id, cell_set, mode, cellset_rec,
-                                                modes_json)
+                                                modes_json, current, mi_root)
     return out
 
 
-def stage_plan(registry: dict, mi_root, run: dict, stage: str, contrasts=None) -> dict:
+def stage_plan(registry: dict, mi_root, run: dict, stage: str, contrasts=None, registry_path=None) -> dict:
     """What a stage scores for a run: the contrasts whose cell set is built (with their modes), the skipped ones and
-    the (cell set, mode) inputs with their record sha256 and problems (mechanism: town PAD as well in stage 1b)."""
+    the (cell set, mode) inputs with their record sha256 and problems (mechanism: town PAD as well in stage 1b);
+    with `registry_path`, also the built cell sets that their sections table no longer gives (stale_sets)."""
     arm = run["arm"]
     if arm not in STAGE_ARMS[stage]:
         raise Refusal(f"stage {stage} is for the arms {STAGE_ARMS[stage]}; run {run['run_id']} is {arm}")
@@ -462,28 +528,40 @@ def stage_plan(registry: dict, mi_root, run: dict, stage: str, contrasts=None) -
         for mode in mechanism["modes"]:
             pairs[(mechanism["cell_set"], mode)] = True
     inputs, modes_json = {}, {}
+    current = run_inputs(registry, run) if pairs else None
     for cell_set, mode in pairs:
         if cell_set not in modes_json:
             modes_json[cell_set] = read_modes_json(mi_root, cell_set)
         inputs[f"{cell_set}/{mode}"] = embedding_input(mi_root, registry, run["run_id"], cell_set, mode,
-                                                       built[cell_set], modes_json[cell_set])
-    return {"contrasts": plan, "skipped": skipped, "mechanism": mechanism, "inputs": inputs,
-            "cellsets": {k: v for k, v in built.items() if v is not None}}
+                                                       built[cell_set], modes_json[cell_set], current)
+    cellsets = {k: v for k, v in built.items() if v is not None}
+    stale = {}
+    if registry_path is not None:
+        for cell_set in dict.fromkeys(item["cell_set"] for item in plan.values()):
+            problems = built_caps(registry, registry_path, cell_set, cellsets[cell_set])[1]
+            if problems:
+                stale[cell_set] = problems
+    return {"contrasts": plan, "skipped": skipped, "mechanism": mechanism, "inputs": inputs, "cellsets": cellsets,
+            "stale_sets": stale}
 
 
 def marker_path(mi_root, run_id, stage) -> Path:
     return Path(mi_root) / "metrics" / run_id / f"complete_{stage}.json"
 
 
-def stage_status(registry: dict, mi_root, run: dict, stage: str) -> tuple[str, str]:
+def stage_status(registry: dict, mi_root, run: dict, stage: str, registry_path=None) -> tuple[str, str]:
     """('complete' | 'ready' | 'waiting', detail) of a run's stage: waiting while a required embedding record is
-    missing or not complete; complete if complete_<stage>.json records the current inputs; else ready (to submit)."""
+    missing or not complete (or, with `registry_path`, a cell set is stale: it must be rebuilt); complete if
+    complete_<stage>.json records the current inputs; else ready (to submit)."""
     try:
-        plan = stage_plan(registry, mi_root, run, stage)
+        plan = stage_plan(registry, mi_root, run, stage, registry_path=registry_path)
     except Refusal as error:
         return "waiting", str(error)
     if not plan["contrasts"]:
         return "waiting", "no contrast has a built cell set"
+    if plan["stale_sets"]:
+        cell_set, problems = next(iter(plan["stale_sets"].items()))
+        return "waiting", f"cell set {cell_set} is stale (rebuild it and embed it again): {problems[0]}"
     waiting = {key: item["problems"] for key, item in plan["inputs"].items() if item["problems"]}
     if waiting:
         first = next(iter(waiting))
@@ -561,6 +639,33 @@ def sections_table(registry: dict, registry_path, cell_set: str) -> tuple[dict, 
         raise Refusal(f"{path} has no section / embed_cap column")
     caps = {str(s): int(float(c or 0)) for s, c in zip(table["section"], table["embed_cap"])}
     return caps, sha256_file(path)
+
+
+def built_caps(registry: dict, registry_path, cell_set: str, cellset_rec: dict) -> tuple[dict, list[str]]:
+    """The embed_cap per section that the cell set's rows were selected with, and why the set is not the one its
+    current sections table gives ([] if it is; otherwise it must be rebuilt, as the embedding job refuses it too).
+    From the record's per-section table values (split.pkl.json sections.<section>.table_values.embed_cap, written by
+    metatoken_cellsets.py) when it has them for every section: the embedded sections and their caps must be the
+    table's; else the table's sha256 must be the record's sections_table_sha256."""
+    now, sha = sections_table(registry, registry_path, cell_set)
+    sections = cellset_rec.get("sections") or {}
+    values = {str(s): (v.get("table_values") if isinstance(v, dict) else None) for s, v in sections.items()}
+    if values and all(isinstance(v, dict) and v.get("embed_cap") is not None for v in values.values()):
+        built = {s: int(v["embed_cap"]) for s, v in values.items()}
+        embedded = {s: c for s, c in now.items() if c > 0}
+        problems = []
+        if set(built) != set(embedded):
+            problems.append(f"embedded sections differ from the sections table: {sorted(set(built) ^ set(embedded))}")
+        changed = [f"{s} {built[s]} -> {embedded[s]}" for s in sorted(set(built) & set(embedded))
+                   if built[s] != embedded[s]]
+        if changed:
+            problems.append(f"embed_cap changed since the build: {', '.join(changed)}")
+        return built, problems
+    recorded = record_value(cellset_rec, "sections_table_sha256")
+    if recorded != sha:
+        return now, [f"the sections table (sha256 {sha[:12]}...) is not the one the set was built from "
+                     f"({str(recorded)[:12]}...)"]
+    return now, []
 
 
 def contrast_cells(entry: dict, rows: pd.DataFrame):
@@ -834,10 +939,27 @@ def a0_controls(ctx: Context, cid: str, info: dict, rows: pd.DataFrame, X: np.nd
                f"{rel_sd:.3f}, NMI drop {drop:.4f}) | nmi_random {out['nmi_random']:.4f}")
 
 
+def current_metric_B(path: Path, inputs: dict, info: dict) -> float | None:
+    """B of a metric file computed from exactly these inputs (embedding record and file, rows) and the contrast's
+    current definition, scored cells and strata; None if there is no such file (e.g. the stage-1a file of PAD before
+    stage 1a was rerun after an amendment of the contrast)."""
+    if not path.is_file():
+        return None
+    try:
+        metric = read_json(path)
+    except (OSError, ValueError):
+        return None
+    current = (metric.get("inputs") == inputs and metric.get("contrast_definition_sha256") == info["definition"]
+               and metric.get("scored_cells_sha256") == info["scored_sha"]
+               and metric.get("strata_sha256") == info["strata_sha"])
+    return float(metric["endpoints"]["B"]) if current else None
+
+
 def mechanism(ctx: Context, plan: dict, rows: pd.DataFrame, cellset_rec: dict, info: dict):
-    """mechanism.json of a token run (stage 1b): B of town_pairs per mode (neighbourhood PCA-50), the REF spread,
-    leverage (raw neighbourhood embedding of the scored town_pairs cells) and token following (labelled town cells of
-    the mechanism's section roles)."""
+    """mechanism.json of a token run (stage 1b): B of town_pairs per mode (neighbourhood PCA-50; taken from the mode's
+    metric file only if that is current for these inputs and strata, else recomputed), the REF spread, leverage (raw
+    neighbourhood embedding of the scored town_pairs cells) and token following (labelled town cells of the
+    mechanism's section roles)."""
     import metatoken_metrics_core as mc
 
     mech_reg = ctx.registry["mechanism"]
@@ -848,7 +970,7 @@ def mechanism(ctx: Context, plan: dict, rows: pd.DataFrame, cellset_rec: dict, i
     strata, scored = info["strata"], info["scored"]
     key = EMBEDDINGS["neighborhood"]
     raw = {}
-    B = {}
+    B, B_source = {}, {}
     inputs = {}
     for mode in ["PAD", "OWN", "SWAP"] + refs:
         directory = embedding_dir(ctx.mi_root, ctx.run["run_id"], town, mode)
@@ -856,12 +978,13 @@ def mechanism(ctx: Context, plan: dict, rows: pd.DataFrame, cellset_rec: dict, i
         record_sha = sha256_file(record_path)
         X, file_sha = load_embedding(directory, key, read_json(record_path), len(rows))
         inputs[mode] = {"embedding_record_sha256": record_sha, "embedding_file_sha256": file_sha}
-        metric_path = ctx.out_root / cid / mode / "neighborhood.pca50.json"
-        metric = read_json(metric_path) if metric_path.is_file() else {}
-        if (metric.get("inputs") or {}).get("embedding_record_sha256") == record_sha:
-            B[mode] = float(metric["endpoints"]["B"])
+        reused = current_metric_B(ctx.out_root / cid / mode / "neighborhood.pca50.json",
+                                  dict(inputs[mode], rows_sha256=rows.attrs["sha256"]), info)
+        if reused is not None:
+            B[mode], B_source[mode] = reused, "metric file"
         else:
             B[mode] = float(mc.endpoint_mixing(mc.pca_space(X, scored)[0], strata)[0]["B"])
+            B_source[mode] = "recomputed"
         raw[mode] = X
     B["REF_mean"] = float(np.mean([B[m] for m in refs]))
     sub = rows[rows["role"].isin(list(mech_reg.get("sections_roles") or []))] if "role" in rows.columns else rows
@@ -884,7 +1007,7 @@ def mechanism(ctx: Context, plan: dict, rows: pd.DataFrame, cellset_rec: dict, i
            "arm": ctx.run["arm"], "seed": ctx.run["seed"], "cell_set": town, "contrast": cid,
            "mechanism_definition_sha256": mech["definition_sha256"],
            "contrast_definition_sha256": info["definition"], "embedding": key,
-           "B_town_pairs": {m: B[m] for m in ["PAD", "OWN", "SWAP"] + refs + ["REF_mean"]},
+           "B_town_pairs": {m: B[m] for m in ["PAD", "OWN", "SWAP"] + refs + ["REF_mean"]}, "B_source": B_source,
            "ref_modes": refs, "ref_spread": float(max(B[m] for m in refs) - min(B[m] for m in refs)),
            "leverage": lev, "following": fol, "n_cells": int(len(pos)), "n_cells_leverage": int(len(S)),
            "following_sections": sorted(sub["section"].astype(str).unique().tolist()),
@@ -897,18 +1020,25 @@ def mechanism(ctx: Context, plan: dict, rows: pd.DataFrame, cellset_rec: dict, i
 
 
 def prepare_contrasts(registry: dict, registry_path, cell_set: str, cids: list, rows: pd.DataFrame,
-                      refuse: bool = True) -> dict:
-    """Strata, nesting and hashes of the contrasts of one cell set (identical for every run and mode). A primary
-    contrast that breaks the nesting rule is refused (refuse=False: reported in its 'nesting_problems')."""
+                      cellset_rec: dict, refuse: bool = True) -> dict:
+    """Strata, nesting and hashes of the contrasts of one cell set (identical for every run and mode). The nesting
+    rule uses the caps the set was built with (built_caps). A stale set and a primary contrast that breaks the nesting
+    rule are refused (refuse=False: reported in the contrasts' 'nesting_problems', none of them nested)."""
     import metatoken_metrics_core as mc
 
-    caps, _ = sections_table(registry, registry_path, cell_set)
+    caps, stale = built_caps(registry, registry_path, cell_set, cellset_rec)
+    if stale and refuse:
+        raise Refusal(f"cell set {cell_set} is not the one its sections table gives ({'; '.join(stale)}): rebuild it "
+                      "(metatoken_cellsets.py --overwrite) and embed it again")
     set_reg = registry["cell_sets"][cell_set]
     out = {}
     for cid in cids:
         entry = registry["contrasts"][cid]
         obs, strata, scored = contrast_cells(entry, rows)
         nested, details = mc.nested_in_cap(entry, rows, caps, set_reg["quota_label"], set_reg.get("eligibility") or [])
+        if stale:
+            nested, details = False, dict(details, problems=[f"stale cell set: {p}" for p in stale]
+                                          + details["problems"])
         if refuse and entry.get("role") == "primary" and not nested:
             raise Refusal(f"primary contrast {cid} breaks the nesting rule (its selection among the embedded cells "
                           f"would differ from the selection among all cells): {'; '.join(details['problems'])}")
@@ -937,11 +1067,15 @@ def score_run(args, registry: dict) -> int:
                           "installed: install it, or register the centring anchor by an R1 amendment before any A0 "
                           "metric is computed (never a silent fallback)")
         ctx.say("TEST MODE: harmonypy is not installed; the Harmony control is skipped (--test_without_harmonypy)")
-    plan = stage_plan(registry, args.mi_root, run, stage, args.contrasts)
+    plan = stage_plan(registry, args.mi_root, run, stage, args.contrasts, registry_path=args.registry)
     for cid, reason in plan["skipped"].items():
         ctx.say(f"skipped contrast {cid}: {reason}")
     if not plan["contrasts"]:
         raise Refusal("no contrast to score (no built cell set)")
+    if plan["stale_sets"]:
+        raise Refusal("cell sets that their sections table no longer gives (rebuild them with metatoken_cellsets.py "
+                      "--overwrite and embed them again): " + "; ".join(
+                          f"{s}: {', '.join(p)}" for s, p in plan["stale_sets"].items()))
     waiting = {key: item["problems"] for key, item in plan["inputs"].items() if item["problems"]}
     if waiting:
         raise Refusal("embeddings not complete: " + "; ".join(f"{key}: {', '.join(p)}" for key, p in waiting.items()))
@@ -956,7 +1090,7 @@ def score_run(args, registry: dict) -> int:
         cellset_rec = plan["cellsets"][cell_set]
         rows = load_rows(ctx.mi_root, cell_set, cellset_rec)
         cids = [cid for cid, item in plan["contrasts"].items() if item["cell_set"] == cell_set]
-        prepared = prepare_contrasts(registry, args.registry, cell_set, cids, rows)
+        prepared = prepare_contrasts(registry, args.registry, cell_set, cids, rows, cellset_rec)
         for cid in list(prepared):
             if prepared[cid]["strata"] is None:
                 unscorable[cid] = "no stratum has >= 100 cells in the contrast's batches"
@@ -1025,8 +1159,12 @@ def strata_report(args, registry: dict) -> int:
             continue
         if cell_set not in rows_by_set:
             rows_by_set[cell_set] = load_rows(args.mi_root, cell_set, record)
+            stale = built_caps(registry, args.registry, cell_set, record)[1]
+            if stale:
+                print(f"  CELL SET STALE: {cell_set} is not the one its sections table gives ({'; '.join(stale)}): "
+                      "rebuild it before embedding (the metric job refuses it)")
         rows = rows_by_set[cell_set]
-        prepared = prepare_contrasts(registry, args.registry, cell_set, [cid], rows, refuse=False)[cid]
+        prepared = prepare_contrasts(registry, args.registry, cell_set, [cid], rows, record, refuse=False)[cid]
         if entry.get("role") == "primary" and not prepared["nested"]:
             print("  NESTING FAILS: the metric job refuses this primary contrast")
         print(f"  nested_in_cap {prepared['nested']} (cap_bound {prepared['cap_bound']})"

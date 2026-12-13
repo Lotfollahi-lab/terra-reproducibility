@@ -3,7 +3,9 @@
 # stage: one job per run of the stage (a0: the A0 runs no_metatk; 1a, 1b: the token runs base and metatoken_dropout;
 # the registered seeds of each arm in the manifests), but only when
 #   - the run's required (cell set, mode) embedding records are complete (they exist, match the cell set's record,
-#     modes.json, the registry's TERRA commit, batch size and GPU, and the hook check passed);
+#     modes.json, the registry's TERRA commit, batch size and GPU, the run's checkpoint and training genes, the hook
+#     check passed and so did the MONCHECK / IDCHECK of the job record that wrote them), and every cell set is still
+#     the one its sections table gives (else the set must be rebuilt: waiting);
 #   - its MI_ROOT/metrics/<run id>/complete_<stage>.json is absent or stale (embedding records, rows, contrasts or the
 #     mechanism changed: e.g. the cervilla cell set was added);
 #   - bjobs lists no unfinished job mtk_metrics_<run name>_<stage> (bjobs failing stops the script).
@@ -62,7 +64,7 @@ if not runs:
 for run in runs:
     if wanted and run["run_name"] not in wanted and run["run_id"] not in wanted:
         continue
-    state, detail = stage_status(registry, mi_root, run, stage)
+    state, detail = stage_status(registry, mi_root, run, stage, registry_path=registry_path)
     detail = " ".join(str(detail).split())
     print(f"{run['run_name']}\t{run['run_id']}\t{state}\t{detail}")
 PY
