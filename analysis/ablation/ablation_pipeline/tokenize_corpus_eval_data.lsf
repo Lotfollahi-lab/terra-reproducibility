@@ -1,8 +1,11 @@
 #!/bin/bash
 # Held-out evaluation data of the corpus ablation campaign in the corpus layout (16 x 512 compact rows, corpus training
-# factors, ties by tie_break_mean, no special token columns), the evaluation data of all corpus rows (1-67): checks the
-# tokenizer config, the factors and the label files (check_corpus_eval_dataset.py --config_only), saves the md5 of the
-# label files (the silver files the tokenizer reads), tokenizes them with
+# factors, ties by tie_break_mean; no special token columns for the lung data, with them for the Cervilla data of the
+# metatoken integration test: EVAL_INCLUDE_SPECIAL_TOKENS of the env file, default false, passed to
+# check_corpus_eval_dataset.py --include_special_tokens; an env file with EVAL_PREP_DONE_FILE_PATH, the Cervilla one,
+# also requires that file, which prepare_cervilla_data.py writes last), the evaluation data of all corpus rows (1-67):
+# checks the tokenizer config, the factors and the label files (check_corpus_eval_dataset.py --config_only), saves the
+# md5 of the label files (the silver files the tokenizer reads), tokenizes them with
 # analysis/tokenization/create_tokenized_dataset.py and the config EVAL_TOKENIZER_CONFIG_FILE (as the corpus parts were
 # tokenized, with the campaign's pinned TERRA), records what the dataset was made from in corpus_eval_provenance.json
 # as its last file (if the label files still have the saved md5s; TERRA's record holds only settings), then checks the
@@ -60,7 +63,13 @@ for FILE_PATH in "${CONFIG_FILE_PATH}" "${REFERENCE_CONFIG_FILE_PATH}" "${TOKENI
     fi
 done
 if [ -z "${LABEL_FILE_PATHS// /}" ]; then
-    echo "ERROR: no silver files in ${DATA_DIRECTORY_PATH}/silver/${EVAL_NAME} (prepare_lung_data.py first)." >&2
+    echo "ERROR: no silver files in ${DATA_DIRECTORY_PATH}/silver/${EVAL_NAME} (prepare_lung_data.py or" \
+         "prepare_cervilla_data.py first)." >&2
+    exit 1
+fi
+if [ -n "${EVAL_PREP_DONE_FILE_PATH:-}" ] && [ ! -f "${EVAL_PREP_DONE_FILE_PATH}" ]; then
+    echo "ERROR: ${EVAL_PREP_DONE_FILE_PATH} does not exist: the data preparation did not finish (or its overlap" \
+         "check flagged a corpus file); see its log before tokenizing." >&2
     exit 1
 fi
 # The campaign's pinned TERRA (the corpus runs were trained with it; the dataset record stores only its version)
@@ -93,7 +102,8 @@ MINICORPUS_NORM_FACTOR_FILE_PATH="${DATA_DIRECTORY_PATH}/tokenizer/${MINICORPUS_
 CHECK_ARGS=(--eval_dataset_path "${EVAL_CORPUS_DATASET_PATH}" --corpus_dataset_path "${CORPUS_DATASET_PATH}"
     --label_file_paths ${LABEL_FILE_PATHS} --token_dictionary_file_path "${TOKEN_DICTIONARY_FILE_PATH}"
     --norm_factor_file_path "${NORM_FACTOR_FILE_PATH}" --artifact_folder_path "${ARTIFACT_FOLDER_PATH}"
-    --tokenizer_config_file_path "${CONFIG_FILE_PATH}" --reference_config_file_path "${REFERENCE_CONFIG_FILE_PATH}")
+    --tokenizer_config_file_path "${CONFIG_FILE_PATH}" --reference_config_file_path "${REFERENCE_CONFIG_FILE_PATH}"
+    --include_special_tokens "${EVAL_INCLUDE_SPECIAL_TOKENS:-false}")
 if [ -f "${MINICORPUS_PLAN_FILE_PATH}" ] && [ -f "${MINICORPUS_NORM_FACTOR_FILE_PATH}.done" ]; then
     CHECK_ARGS+=(--minicorpus_plan_file_path "${MINICORPUS_PLAN_FILE_PATH}"
                  --minicorpus_norm_factor_file_path "${MINICORPUS_NORM_FACTOR_FILE_PATH}")
