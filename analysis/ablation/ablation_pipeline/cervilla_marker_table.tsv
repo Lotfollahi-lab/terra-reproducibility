@@ -1,0 +1,92 @@
+class	gene	ensembl_id_10x	role	note
+epithelial	EPCAM	ENSG00000119888	marker	pan-epithelial
+epithelial	ERBB2	ENSG00000141736	marker	epithelial (high in HER2+ breast)
+epithelial	MET	ENSG00000105976	marker	epithelial (CRC, lung)
+epithelial	EGFR	ENSG00000146648	marker	epithelial (lung, CRC, basal breast); low in some stroma
+stromal	PDGFRA	ENSG00000134853	marker	
+stromal	PDGFRB	ENSG00000113721	marker	also pericyte / smooth muscle (SMC/pericyte merged into stromal)
+stromal	DPT	ENSG00000143196	marker	
+stromal	COL5A2	ENSG00000204262	marker	matrix fibroblast
+stromal	THBS2	ENSG00000186340	marker	CAF
+stromal	MFAP5	ENSG00000197614	marker	adventitial / universal fibroblast
+endothelial	PECAM1	ENSG00000261371	marker	
+endothelial	ADGRL4	ENSG00000162618	marker	
+endothelial	CLEC14A	ENSG00000176435	marker	
+endothelial	CD93	ENSG00000125810	marker	
+T_NK	CD3E	ENSG00000198851	marker	
+T_NK	CD2	ENSG00000116824	marker	
+T_NK	CD28	ENSG00000178562	marker	T cells (not NK)
+T_NK	CD8A	ENSG00000153563	marker	CD8 T
+T_NK	GZMA	ENSG00000145649	marker	cytotoxic T / NK
+T_NK	PRF1	ENSG00000180644	marker	cytotoxic T / NK
+B	MS4A1	ENSG00000156738	marker	
+B	CD19	ENSG00000177455	marker	
+B	CD79A	ENSG00000105369	marker	also plasma
+B	TCL1A	ENSG00000100721	marker	naive / GC B
+plasma	MZB1	ENSG00000170476	marker	also some B cells
+plasma	TNFRSF17	ENSG00000048462	marker	
+plasma	FKBP11	ENSG00000134285	marker	plasma (ER)
+myeloid	CD68	ENSG00000129226	marker	
+myeloid	CD163	ENSG00000177575	marker	
+myeloid	CD14	ENSG00000170458	marker	
+myeloid	MRC1	ENSG00000260314	marker	
+myeloid	CD86	ENSG00000114013	marker	macrophage / DC
+mast	KIT	ENSG00000157404	marker	mast (also ICC in colon)
+mast	HPGDS	ENSG00000163106	marker	
+mast	IL1RL1	ENSG00000115602	marker	mast (also Treg, some endothelium)
+mast	CTSG	ENSG00000100448	marker	mast (also neutrophil)
+(label gene, normalisation only)	ADIPOQ	ENSG00000181092	library size	
+(label gene, normalisation only)	ANGPT2	ENSG00000091879	library size	
+(label gene, normalisation only)	AR	ENSG00000169083	library size	
+(label gene, normalisation only)	CCL19	ENSG00000172724	library size	
+(label gene, normalisation only)	CCR2	ENSG00000121807	library size	
+(label gene, normalisation only)	CCR7	ENSG00000126353	library size	
+(label gene, normalisation only)	CD1C	ENSG00000158481	library size	
+(label gene, normalisation only)	CD27	ENSG00000139193	library size	
+(label gene, normalisation only)	CD274	ENSG00000120217	library size	
+(label gene, normalisation only)	CD34	ENSG00000174059	library size	
+(label gene, normalisation only)	CD4	ENSG00000010610	library size	
+(label gene, normalisation only)	CD5L	ENSG00000073754	library size	
+(label gene, normalisation only)	CD70	ENSG00000125726	library size	
+(label gene, normalisation only)	CD83	ENSG00000112149	library size	
+(label gene, normalisation only)	CENPF	ENSG00000117724	library size	
+(label gene, normalisation only)	CLEC10A	ENSG00000132514	library size	
+(label gene, normalisation only)	COL17A1	ENSG00000065618	library size	
+(label gene, normalisation only)	CSF2RA	ENSG00000198223	library size	
+(label gene, normalisation only)	CSF3	ENSG00000108342	library size	
+(label gene, normalisation only)	CTLA4	ENSG00000163599	library size	
+(label gene, normalisation only)	CXCL10	ENSG00000169245	library size	
+(label gene, normalisation only)	CXCL9	ENSG00000138755	library size	
+(label gene, normalisation only)	CXCR4	ENSG00000121966	library size	
+(label gene, normalisation only)	DST	ENSG00000151914	library size	
+(label gene, normalisation only)	ESR1	ENSG00000091831	library size	
+(label gene, normalisation only)	FAS	ENSG00000026103	library size	
+(label gene, normalisation only)	FOXP3	ENSG00000049768	library size	
+(label gene, normalisation only)	GDF15	ENSG00000130513	library size	
+(label gene, normalisation only)	GZMB	ENSG00000100453	library size	
+(label gene, normalisation only)	GZMK	ENSG00000113088	library size	
+(label gene, normalisation only)	HAVCR2	ENSG00000135077	library size	
+(label gene, normalisation only)	IGF1	ENSG00000017427	library size	
+(label gene, normalisation only)	IL2RA	ENSG00000134460	library size	
+(label gene, normalisation only)	IL3RA	ENSG00000185291	library size	
+(label gene, normalisation only)	KLRB1	ENSG00000111796	library size	
+(label gene, normalisation only)	KRT20	ENSG00000171431	library size	
+(label gene, normalisation only)	LAG3	ENSG00000089692	library size	
+(label gene, normalisation only)	LAMP3	ENSG00000078081	library size	
+(label gene, normalisation only)	LGR5	ENSG00000139292	library size	
+(label gene, normalisation only)	LIF	ENSG00000128342	library size	
+(label gene, normalisation only)	MARCO	ENSG00000019169	library size	
+(label gene, normalisation only)	MKI67	ENSG00000148773	library size	
+(label gene, normalisation only)	MYC	ENSG00000136997	library size	
+(label gene, normalisation only)	PCNA	ENSG00000132646	library size	
+(label gene, normalisation only)	PDCD1	ENSG00000188389	library size	
+(label gene, normalisation only)	PGR	ENSG00000082175	library size	
+(label gene, normalisation only)	PPARG	ENSG00000132170	library size	
+(label gene, normalisation only)	PROX1	ENSG00000117707	library size	
+(label gene, normalisation only)	SELL	ENSG00000188404	library size	
+(label gene, normalisation only)	SNAI1	ENSG00000124216	library size	
+(label gene, normalisation only)	SOX2	ENSG00000181449	library size	
+(label gene, normalisation only)	TNFRSF13B	ENSG00000240505	library size	
+(label gene, normalisation only)	TNFRSF9	ENSG00000049249	library size	
+(label gene, normalisation only)	TOP2A	ENSG00000131747	library size	
+(label gene, normalisation only)	UBE2C	ENSG00000175063	library size	
