@@ -73,9 +73,10 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && E=/nfs/team361
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 4 -M 16G -R "select[mem>16G] rusage[mem=16G] span[hosts=1]" -W 2:00 -o ../../logs/inference/metatoken_integration/test_B_%J.out -e ../../logs/inference/metatoken_integration/test_B_%J.err "/nfs/team361/sb75/.venvs/terra/bin/python test_metatoken_metrics.py && /nfs/team361/sb75/.venvs/terra/bin/python test_metatoken_decision.py"
 ```
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 4 -M 16G -R "select[mem>16G] rusage[mem=16G] span[hosts=1]" -W 2:00 -o ../../../logs/inference/metatoken_integration/test_C_%J.out -e ../../../logs/inference/metatoken_integration/test_C_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python ../../data_preparation/test_cervilla_platform_data.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_prepare_cervilla_data.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_corpus_eval.py"
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 4 -M 16G -R "select[mem>16G] rusage[mem=16G] span[hosts=1]" -W 2:00 -o ../../../logs/inference/metatoken_integration/test_C_%J.out -e ../../../logs/inference/metatoken_integration/test_C_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python ../../data_preparation/test_cervilla_platform_data.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_prepare_cervilla_data.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_corpus_eval.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml"
 ```
-**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`. The A
+**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 184;
+B 120, then 63; C 45, 66, then 140 (as run locally on Python 3.11; the counts can only differ by SKIP lines). The A
 test's farm-check part needs `config/bronze_to_silver` (added to the export by its line). Report a FAIL line.
 
 ## 3. Cervilla download (C2; farm22 head node, long queue, unattended)
@@ -94,8 +95,10 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```
 **Expected:** `inspect/inspect_report.{txt,json}` and `inspect/cosmx_fov_table.tsv` under the bronze folder: per Xenium
 section the panel design (hMulti_v1 x6, hAtlas_v1.1 x3), cells, genes, segmentation; per CosMx slide the px -> mm slope
-(0.00012028) and the FOV -> tumour table (40-58 FOVs per tumour, problems listed); the shared-area QC per tumour. The user
-reviews `cosmx_fov_table.tsv` and, if needed, writes the override TSV for step 5.
+(0.00012028; off by more than 1 % is listed as a px -> mm problem) and intercept, the FOV -> tumour table (40-58 FOVs per
+tumour, problems listed) and the FOVs to review (assigned to one rule but partly in the area of an overlapping one; not
+blocking); the shared-area QC per tumour. The user reviews `cosmx_fov_table.tsv` and, if needed, writes the override
+TSV for step 5.
 
 ## 5. Prep, labels, overlap check (C4; farm22 head node, 1-2 h, UNVERIFIED)
 
@@ -105,7 +108,15 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```
 **Expected:** the 12 silver files `silver/cervilla_xc_3p/cervilla_xc_3p_<section>.h5ad`, `cervilla_xc_3p_sections.json`,
 `cervilla_xc_3p_label_qc.tsv`, `cervilla_xc_3p_overlap_check.tsv` (no flags) and `cervilla_xc_3p.done` last. The user
-reviews the label QC and the overlap TSV. An overlap flag exits 1 without `.done`: report it.
+reviews the label QC and the overlap TSV. An overlap flag exits 1 without `.done`: report it. If step 4 needed an
+override TSV of the FOV -> tumour assignment, the prep line passes it instead:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/corpus_eval && bsub -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_cervilla_xc_3p.env,COSMX_FOV_OVERRIDES=/nfs/team361/sb75/DATASETS/bronze/cervilla_platforms/inspect/cosmx_fov_overrides.tsv" < prepare_cervilla_data.lsf
+```
+A prep job that ended during the overlap check (e.g. `TERM_RUNLIMIT`) resumes with the check only:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/corpus_eval && bsub -q long -W 48:00 -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_cervilla_xc_3p.env,PREP_EXTRA_ARGS=--overlap_only" < prepare_cervilla_data.lsf
+```
 
 ## 6. Tokenize and check (C5; farm22 head node, 3-6 h, 256 GB, UNVERIFIED)
 
@@ -113,8 +124,9 @@ The line submits only if bjobs on farm22 lists no unfinished tokenize_corpus_eva
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/corpus_eval && if { bjobs -o stat -noheader -J tokenize_corpus_eval_data 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a tokenize_corpus_eval_data job is unfinished (or bjobs failed): wait"; else bsub -M 256GB -R "select[mem>256GB] rusage[mem=256GB] span[hosts=1]" -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_cervilla_xc_3p.env" < tokenize_corpus_eval_data.lsf; fi
 ```
-**Expected:** `PASS (a)` ... `PASS (e)`, `Wrote .../corpus_eval_check.json.` and `Successfully completed.`. The Cervilla
-cell set (step 8) requires `corpus_eval_check.json` and `corpus_eval_provenance.json` in the dataset.
+**Expected:** `PASS (a)` ... `PASS (e)`, `PASS (f) special token values`, `Wrote .../corpus_eval_check.json.` and
+`Successfully completed.`. The Cervilla cell set (step 8) requires `corpus_eval_check.json` and
+`corpus_eval_provenance.json` in the dataset.
 
 ## 7. R1 (registration of the farm outcomes; before any embedding)
 
@@ -219,7 +231,10 @@ two primaries and the R2 text to commit. Report `calibration.tsv` and the gate.
 ## 11. R2, then the Phase 1a metrics and the verdict
 
 R2: I commit r2 (the calibration sha256, the seeds decision or the user's gate override) with `status: calibrated` and
-push it; re-export (step 0). Then (farm22 head node):
+push it; re-export (step 0). If the seed gate extends to seeds 4000/5000, the 4 extra no_metatk and metatoken_dropout
+runs need a separate plan and manifest (not on this branch yet; I add it then), and before the verdict their Phase 1a
+embeddings, for the dropout runs also Phase 1b (step 12), and their a0 / 1a / 1b metrics, so that every A2 contrast is
+scored on all 5 seeds. Then (farm22 head node):
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash submit_metatoken_metrics.sh metatoken_integration.env 1a
 ```
