@@ -122,6 +122,13 @@ def to_json(value):
     return value.item() if hasattr(value, "item") else value.tolist() if hasattr(value, "tolist") else str(value)
 
 
+def write_text_atomic(file_path: Path, text: str):
+    """`text` written to a temporary file in the same folder, then renamed (a killed job leaves no partial file)."""
+    temporary_path = file_path.with_name(f".{file_path.name}.tmp")
+    temporary_path.write_text(text)
+    temporary_path.replace(file_path)
+
+
 def file_md5(file_path: Path) -> str:
     hasher = hashlib.md5(usedforsecurity=False)
     with open(file_path, "rb") as f:
@@ -332,7 +339,7 @@ def process_zip(file: tuple,
         marker = {"zip": name, "md5": md5, "md5_verified": True, "extracted": extracted,
                   "skipped_members": skipped,
                   "extracted_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
-        zip_marker_path(output_directory_path, name).write_text(json.dumps(marker, indent=2))
+        write_text_atomic(zip_marker_path(output_directory_path, name), json.dumps(marker, indent=2))
         record["status"] = "downloaded and extracted"
     else:
         record["status"] = "already extracted"
@@ -388,9 +395,7 @@ def write_manifest(output_directory_path: Path,
         "incomplete_files": sorted(failed_names),
         "failed_files": failures,
     }
-    temporary_path = manifest_path.with_name(f".{manifest_path.name}.tmp")
-    temporary_path.write_text(json.dumps(manifest, indent=4, default=to_json))
-    temporary_path.replace(manifest_path)
+    write_text_atomic(manifest_path, json.dumps(manifest, indent=4, default=to_json))
     print(f"Saved the download manifest to {manifest_path}.", flush=True)
 
 
@@ -704,9 +709,9 @@ def inspect(args):
     report["corpus_cosmx_silver"] = corpus_cosmx_ranges(Path(args.corpus_silver_folder_path))
     if fov_tables:
         table = pd.concat(fov_tables, ignore_index=True)
-        table.to_csv(inspect_folder / "cosmx_fov_table.tsv", sep="\t", index=False)
-    (inspect_folder / "inspect_report.json").write_text(json.dumps(report, indent=2, default=to_json))
-    (inspect_folder / "inspect_report.txt").write_text(report_text(report))
+        write_text_atomic(inspect_folder / "cosmx_fov_table.tsv", table.to_csv(sep="\t", index=False))
+    write_text_atomic(inspect_folder / "inspect_report.txt", report_text(report))
+    write_text_atomic(inspect_folder / "inspect_report.json", json.dumps(report, indent=2, default=to_json))
     print(report_text(report), flush=True)
     print(f"Wrote {inspect_folder / 'inspect_report.json'}, inspect_report.txt and cosmx_fov_table.tsv.", flush=True)
 

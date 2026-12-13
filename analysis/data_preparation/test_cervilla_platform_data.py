@@ -510,8 +510,10 @@ def test_download(root: Path) -> dict:
         refused = False
     except ValueError:
         refused = True
+    # (--files names no pinned zip, so that even an accepted --max_parallel would download nothing from Zenodo)
     result = subprocess.run([sys.executable, str(HERE / "download_cervilla_platform_data.py"), "--output_directory_path",
-                             str(root / "never"), "--max_parallel", "3"], capture_output=True, text=True)
+                             str(root / "never"), "--max_parallel", "3", "--files", "nosuch.zip"],
+                            capture_output=True, text=True)
     check(refused and result.returncode == 2 and "invalid choice" in result.stderr and not (root / "never").exists(),
           "download: an unknown zip and --max_parallel 3 are refused (nothing downloaded)")
     server.shutdown()
