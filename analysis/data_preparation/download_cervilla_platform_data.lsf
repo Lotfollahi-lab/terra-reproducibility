@@ -1,0 +1,25 @@
+#!/bin/bash
+#BSUB -G team361
+#BSUB -J download_cervilla_platform_data                                                                      # Job name
+#BSUB -o ../../logs/data_preparation/download_cervilla_platform_data/download_cervilla_platform_data_%J.out   # Standard output (%J = job ID)
+#BSUB -e ../../logs/data_preparation/download_cervilla_platform_data/download_cervilla_platform_data_%J.err   # Standard error
+#BSUB -q long                                                                                                 # Queue name (34.45 GB from Zenodo)
+#BSUB -n 2                                                                                                    # Number of CPU cores (2 parallel downloads)
+#BSUB -M 8GB                                                                                                  # Memory
+#BSUB -R "select[mem>8GB] rusage[mem=8GB] span[hosts=1]"                                                      # Resource requirements
+#BSUB -W 24:00                                                                                                # Walltime (hh:mm)
+
+# Downloads the 11 Cervilla et al. zips (34.45 GB; Zenodo 17986017 and 18000256), checks their MD5 and extracts the
+# files the preparation reads to extracted/<zip stem>/. Resubmitting resumes interrupted downloads and skips checked
+# and extracted zips. If Zenodo refuses (HTTP 403 or 429), the job stops with "Zenodo refused (HTTP <code>): rerun
+# later": resubmit later. Submit from this directory (FARM_metatoken.md, Cervilla download):
+#   mkdir -p ../../logs/data_preparation/download_cervilla_platform_data
+#   bsub < download_cervilla_platform_data.lsf
+
+# Load your environment
+source /nfs/team361/sb75/.venvs/terra/bin/activate
+
+# Run the Python script (unbuffered so that download progress shows up in the log)
+python -u download_cervilla_platform_data.py \
+    --output_directory_path '/nfs/team361/sb75/DATASETS/bronze/cervilla_platforms' \
+    --max_parallel 2
