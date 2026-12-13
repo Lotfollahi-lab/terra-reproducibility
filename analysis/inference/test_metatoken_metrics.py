@@ -1,0 +1,1375 @@
+"""
+Offline tests of the metrics side of the metatoken integration test: metatoken_metrics_core.py (the 8 checks of the
+design's prototype tests on synthetic testbeds, adapted to the uint64 selection key), the cell selection (key test
+vectors, uint64 order, the nesting rule against rows in the schema of rows.parquet), and end to end on a synthetic
+MI_ROOT written in the on-disk schemas of the design's section 6 (cell sets, embedding folders and records, job records,
+a registry, section tables and a manifest of 9 runs: 3 arms x 3 seeds, planted batch effects):
+metatoken_integration_metrics.py (stages a0 / 1a / 1b, markers, blinding of the token runs, refusals, Harmony without
+harmonypy, the strata report), summarize_metatoken_integration.py (calibrate, verdict, its refusals, planted HELPS /
+NO_EFFECT / HURTS / OVER_MIXING / INVALID / UNTESTABLE scenarios, the guard margins, the verdicts.tsv columns),
+plot_metatoken_integration.py, submit_metatoken_metrics.sh with stand-ins for bsub and bjobs, and
+metatoken_integration_baselines.py on synthetic silver files. Needs numpy, pandas, pyarrow, pyyaml, scikit-learn,
+scib-metrics, scanpy, anndata and matplotlib (no TERRA, no GPU); about 7 minutes.
+
+Usage: python test_metatoken_metrics.py [--scratch DIR]
+(a new temporary folder is made inside DIR, default the system's; nothing is deleted)
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import copy
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import yaml
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import metatoken_decision as md  # noqa: E402
+import metatoken_metrics_core as mc  # noqa: E402
+
+N_PASS = 0
+
+
+def check(condition, message):
+    global N_PASS
+    if not condition:
+        raise AssertionError(f"FAIL {message}")
+    N_PASS += 1
+    print(f"PASS {message}", flush=True)
+
+
+def raises(function, exception=Exception, text=""):
+    try:
+        function()
+    except exception as error:
+        return text in str(error)
+    return False
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# 1. The prototype's checks of the metrics (synthetic testbeds), with the uint64 selection key
+# ----------------------------------------------------------------------------------------------------------------------
+def synthetic_testbed(n_units=3, n_labels=6, cells_per_section=3000, dim=768, offset=0.0, seed=0, comp_shift=0.0,
+                      label_sep=3.0, spatial=0.5, noise=1.0, batch_names=("cosmx", "xenium_mt")):
+    """Units x labels x batches, one section per unit x batch with xy in um, a smooth spatial field, label centroids
+    shared across batches, a per-(unit x batch) technical offset and label-composition differences; obs carries the
+    registered selection key (sel_key, uint64) like rows.parquet."""
+    rng = np.random.default_rng(seed)
+    rank = 32
+    basis = np.linalg.qr(rng.standard_normal((dim, rank)))[0]
+    mu = rng.standard_normal((n_units, n_labels, rank)) * label_sep
+    off_dir = rng.standard_normal((n_units, rank))
+    off_dir /= np.linalg.norm(off_dir, axis=1, keepdims=True)
+    rows, X = [], []
+    for u in range(n_units):
+        for j, b in enumerate(batch_names):
+            p = np.ones(n_labels)
+            p[: n_labels // 2] += comp_shift * (1 if j == 0 else -1)
+            p = np.clip(p, 0.05, None)
+            p /= p.sum()
+            lab = rng.choice(n_labels, cells_per_section, p=p)
+            xy = rng.uniform(0, 5000, (cells_per_section, 2))
+            field = np.stack([np.sin(xy[:, 0] / 700 + k) + np.cos(xy[:, 1] / 900 + 2 * k) for k in range(rank)], 1)
+            lat = mu[u, lab] + spatial * field + noise * rng.standard_normal((cells_per_section, rank))
+            lat += j * offset * off_dir[u] * label_sep
+            X.append(lat @ basis.T + 0.05 * rng.standard_normal((cells_per_section, dim)))
+            for i in range(cells_per_section):
+                rows.append((f"u{u}", f"L{lab[i]}", b, f"u{u}_{b}", f"u{u}_{b}_c{i}", xy[i, 0], xy[i, 1]))
+    obs = pd.DataFrame(rows, columns=["unit", "label", "batch", "section", "cell_id", "x", "y"])
+    obs["sel_key"] = mc.selection_keys(obs["cell_id"].to_numpy())
+    return obs, np.concatenate(X).astype(np.float32)
+
+
+def prepare(obs, X, batches=("cosmx", "xenium_mt")):
+    strata, scored = mc.balanced_strata(obs, "unit", "label", "batch", batches)
+    Z, ev = mc.pca_space(X, scored)
+    return strata, scored, Z, ev
+
+
+def test_lisi_shift_invariance():
+    rng = np.random.default_rng(0)
+    worst, bad = 0.0, 0
+    for scale, offset in ((1.0, 0.0), (1.0, 400.0)):
+        Zs = rng.standard_normal((600, 50)).astype(np.float32) * scale
+        Zs[:, 0] += offset * (np.arange(600) % 2)
+        Zs[:3] += 300.0
+        codes = np.repeat([0, 1], 300)
+        idx, dist = mc.knn_incl_self(Zs, mc.LISI_K)
+        raw, _ = mc.per_cell_lisi(idx, dist, codes, shift=False)
+        sh, bad_sh = mc.per_cell_lisi(idx, dist, codes, shift=True)
+        ok = np.isfinite(raw)
+        worst = max(worst, float(np.abs(raw[ok] - sh[ok]).max()))
+        bad += bad_sh
+    check(bad == 0 and worst < 1e-4,
+          f"LISI shift invariance: shifted distances give scib's LISI (max diff {worst:.1e}) and no invalid cell")
+
+
+def test_composition_shift_is_not_a_batch_effect():
+    obs, X = synthetic_testbed(offset=0.0, comp_shift=1.5, seed=1)
+    strata, scored, Z, _ = prepare(obs, X)
+    mix, _ = mc.endpoint_mixing(Z, strata)
+    check(0.9 < mix["B"] < 1.1 and 0.9 < mix["CBNR"] < 1.1,
+          f"a composition shift alone scores B about 1 stratified (B {mix['B']:.3f}, CBNR {mix['CBNR']:.3f})")
+
+
+def test_offset_monotone_and_mean_vs_median():
+    res = []
+    for off in (0.0, 0.5, 1.0, 1.5, 2.5):
+        obs, X = synthetic_testbed(offset=off, seed=2)
+        strata, scored, Z, _ = prepare(obs, X)
+        mix, _ = mc.endpoint_mixing(Z, strata)
+        res.append((off, mix["B"], mix["iLISI_median_rel"]))
+    B = [r[1] for r in res]
+    check(all(a > b for a, b in zip(B, B[1:])) and 0.9 < B[0] < 1.1,
+          "B falls monotonically with a batch offset (mixed > offset): " + ", ".join(f"{b:.3f}" for b in B))
+    check(res[-1][1] > res[-1][2], f"the mean-based B stays above the scib median near separation (B {res[-1][1]:.4f}"
+                                   f", median {res[-1][2]:.2e})")
+
+
+def test_multi_section_reference_group():
+    names = tuple(f"s{i}" for i in range(7))
+    out = {}
+    for off in (0.0, 1.0):
+        obs, X = synthetic_testbed(n_units=1, n_labels=5, cells_per_section=1500, offset=0.0, seed=7,
+                                   batch_names=names)
+        rng = np.random.default_rng(8)
+        shifts = {b: rng.standard_normal(X.shape[1]) * off * 0.25 for b in names}
+        X = X + np.stack([shifts[b] for b in obs["batch"]]).astype(np.float32)
+        strata, scored = mc.balanced_strata(obs, "unit", "label", "batch", names, require_all=False)
+        Z, _ = mc.pca_space(X, scored)
+        res = mc.score_embedding(Z, strata, secondary=False)[0]
+        out[off] = (res["B"], int(strata["batches"].map(len).max()))
+    check(0.9 < out[0.0][0] < 1.1 and out[1.0][0] < out[0.0][0] - 0.1 and out[0.0][1] == 7,
+          f"multi-section reference group (7 sections, require_all false): B {out[0.0][0]:.3f} mixed, "
+          f"{out[1.0][0]:.3f} with section offsets")
+
+
+def test_controls_and_correction():
+    batches = ("cosmx", "xenium_mt")
+    obs, X = synthetic_testbed(offset=1.0, seed=3)
+    strata, scored, Z, _ = prepare(obs, X)
+    batch = obs["batch"].to_numpy()
+    base = mc.score_embedding(Z, strata, batches, secondary=False)[0]
+    cen = mc.score_embedding(mc.center_space(Z, scored, obs["unit"].to_numpy(), batch), strata, batches,
+                             secondary=False)[0]
+    Zo, _ = mc.offset_control(Z, strata, batch)
+    off = mc.score_embedding(Zo, strata, batches, secondary=False)[0]
+    rel, drop = mc.calibrate_noise(Z, strata)
+    noi = mc.score_embedding(mc.noise_control(Z, rel), strata, batches, secondary=False)[0]
+    check(cen["B"] > base["B"] > off["B"] and noi["B"] > base["B"] and noi["F"] < base["F"],
+          f"controls: centring raises B ({base['B']:.3f} -> {cen['B']:.3f}), the offset lowers it ({off['B']:.3f}), "
+          f"noise raises B ({noi['B']:.3f}) and lowers F ({base['F']:.3f} -> {noi['F']:.3f})")
+
+
+def test_controls_through_the_registered_rule():
+    batches = ("cosmx", "xenium_mt")
+    vals = {k: {"B": [], "F": []} for k in ("A0", "offset", "noise", "centring")}
+    rel = None
+    for s in range(3):
+        obs, X = synthetic_testbed(offset=1.0, seed=10 + s)
+        strata, scored, Z, _ = prepare(obs, X)
+        batch = obs["batch"].to_numpy()
+        if rel is None:
+            rel, _ = mc.calibrate_noise(Z, strata)
+        for k, Zk in (("A0", Z), ("offset", mc.offset_control(Z, strata, batch)[0]),
+                      ("noise", mc.noise_control(Z, rel)),
+                      ("centring", mc.center_space(Z, scored, obs["unit"].to_numpy(), batch))):
+            r = mc.score_embedding(Zk, strata, batches, secondary=False)[0]
+            vals[k]["B"].append(r["B"])
+            vals[k]["F"].append(r["F"])
+    G = np.mean(vals["centring"]["B"]) - np.mean(vals["A0"]["B"])
+    ok_off, v_off = md.control_verdict("offset", vals["offset"]["B"], vals["A0"]["B"], vals["offset"]["F"],
+                                       vals["A0"]["F"], G)
+    ok_noi, v_noi = md.control_verdict("noise", vals["noise"]["B"], vals["A0"]["B"], vals["noise"]["F"],
+                                       vals["A0"]["F"], G)
+    check(ok_off and v_off == "HURTS_BATCH", f"the offset control reads {v_off} through the registered rule")
+    check(ok_noi and v_noi in ("OVER_MIXING", "HURTS_BIOLOGY", "HURTS_BOTH"),
+          f"the noise control reads {v_noi} through the registered rule (G {G:.3f})")
+
+
+def test_mechanism_readouts():
+    rng = np.random.default_rng(5)
+    n, dim = 2000, 64
+    own_batch = np.repeat([0, 1], n // 2)
+    label = np.tile(np.repeat([0, 1], n // 4), 2)
+    panel = np.where(own_batch[:, None] == 1, 4.0, 0.0) * np.eye(dim)[0]
+    E_base = rng.standard_normal((n, dim)) + panel + label[:, None] * 3.0 * np.eye(dim)[1]
+    token = np.stack([np.zeros(dim), np.eye(dim)[0] * 1.0, np.eye(dim)[2] * 1.0])
+    E_own, E_swap, E_ref = E_base + token[own_batch], E_base + token[1 - own_batch], E_base + token[2]
+    f_id = mc.following(E_own, E_ref, E_swap, own_batch, 1 - own_batch, label)
+    f_inert = mc.following(E_base, E_base, E_base, own_batch, 1 - own_batch, label)
+    lev_id = mc.leverage(E_own, E_swap)
+    lev_inert = mc.leverage(E_base + 1e-4, E_base)
+    check(lev_inert < md.LEVERAGE_INERT_MAX < lev_id and np.isnan(f_inert) and abs(f_id - 1.0) < 0.05,
+          f"mechanism readouts: following {f_id:.2f} of an identity code (panel effect 4x the token), NaN when inert; "
+          f"leverage {lev_id:.3f} vs {lev_inert:.1e}")
+
+
+def test_decision_rule_examples():
+    rec = md.contrast_verdict([0.46, 0.47, 0.45], [0.40, 0.41, 0.39], [0.71, 0.70, 0.72], [0.70, 0.71, 0.70],
+                              harmony_gap=0.2, seeds=md.REGISTERED_SEEDS)
+    rec2 = md.contrast_verdict([0.401, 0.409, 0.392], [0.40, 0.41, 0.39], [0.70, 0.71, 0.70], [0.70, 0.71, 0.70],
+                               harmony_gap=0.2, seeds=md.REGISTERED_SEEDS)
+    rec3 = md.contrast_verdict([0.50, 0.51, 0.49], [0.40, 0.41, 0.39], [0.60, 0.61, 0.60], [0.70, 0.71, 0.70],
+                               harmony_gap=0.2, seeds=md.REGISTERED_SEEDS)
+    rec4 = md.contrast_verdict([0.401, 0.409, 0.392], [0.40, 0.41, 0.39], [0.70, 0.71, 0.70], [0.70, 0.71, 0.70],
+                               harmony_gap=0.03, seeds=md.REGISTERED_SEEDS)
+    check([r["verdict"] for r in (rec, rec2, rec3, rec4)] == ["HELPS", "NO_EFFECT", "OVER_MIXING", "UNTESTABLE"]
+          and raises(lambda: md.contrast_verdict([0.4, 0.4], [0.4, 0.4], [0.7, 0.7], [0.7, 0.7], 0.2,
+                                                 seeds=(1000, 2000)), ValueError),
+          "decision-rule examples: HELPS, NO_EFFECT, OVER_MIXING, UNTESTABLE; a missing seed raises")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# 2. Selection: keys, uint64 order, nesting
+# ----------------------------------------------------------------------------------------------------------------------
+KEY_VECTORS = {"1000_batch0_0": 15538228964688331942, "1009_batch12_17": 17091275944649750019,
+               "1022_batch38_5": 6297170203581843338, "1022_batch0_123": 5795771312398867497}
+
+
+def test_selection_keys(root: Path):
+    keys = mc.selection_keys(list(KEY_VECTORS), 0)
+    check(keys.dtype == np.uint64 and [int(k) for k in keys] == list(KEY_VECTORS.values()),
+          "selection_keys gives the 4 registered test vectors (uint64)")
+    frame = pd.DataFrame({"cell_id": list(KEY_VECTORS), "sel_key": keys})
+    path = root / "keys.parquet"
+    frame.to_parquet(path, index=False)
+    back = pd.read_parquet(path)
+    order = back.sort_values("sel_key", kind="stable")["cell_id"].tolist()
+    check(back["sel_key"].dtype == np.uint64 and back["sel_key"].tolist() == [int(k) for k in keys]
+          and order == sorted(KEY_VECTORS, key=KEY_VECTORS.get),
+          "uint64 keys round-trip through parquet and sort as unsigned (keys >= 2^63 last)")
+    as_int64 = keys.view(np.int64)
+    check(sorted(KEY_VECTORS, key=KEY_VECTORS.get) != [list(KEY_VECTORS)[i] for i in np.argsort(as_int64)],
+          "an int64 view would sort the keys >= 2^63 first (the pitfall the uint64 storage avoids)")
+    check(mc.check_selection_keys(back) == 4, "check_selection_keys accepts the stored keys")
+    wrong = back.copy()
+    wrong.loc[2, "sel_key"] = np.uint64(5)
+    check(raises(lambda: mc.check_selection_keys(wrong), ValueError, "another sel_key"),
+          "check_selection_keys refuses a key that selection_keys does not give")
+    signed = back.copy()
+    signed["sel_key"] = signed["sel_key"].astype(np.int64)
+    check(raises(lambda: mc.check_selection_keys(signed), ValueError, "not uint64"),
+          "check_selection_keys refuses keys stored as int64")
+    # balanced_strata takes the m smallest uint64 keys (not the m smallest int64 views)
+    obs = pd.DataFrame({"unit": "u", "label": "L", "batch": ["a"] * 4 + ["b"] * 4,
+                        "cell_id": [f"a{i}" for i in range(4)] + [f"b{i}" for i in range(4)]})
+    obs["sel_key"] = np.array([2 ** 63 + 5, 3, 2 ** 64 - 1, 7, 1, 2 ** 63, 9, 2], dtype=np.uint64)
+    strata, scored = mc.balanced_strata(obs, "unit", "label", "batch", ("a", "b"), cap=2, min_cells=1)
+    check(strata.iloc[0]["idx"]["a"].tolist() == [1, 3] and strata.iloc[0]["idx"]["b"].tolist() == [4, 7]
+          and scored.tolist() == [1, 3, 4, 7],
+          "balanced_strata selects the m smallest keys in uint64 order")
+
+
+def population(seed=0, n_per=(1500, 1300, 400, 1200), labels=("N1", "N2", "N3"), extra_cols=None):
+    """Rows of all cells of 4 sections (2 donors x 2 panels) in the column layout of rows.parquet (no embedding cap)."""
+    rng = np.random.default_rng(seed)
+    secs = [("1000_batch0", "xenium_prime5k", "BK18"), ("1009_batch1", "xenium_skin256", "BK18"),
+            ("1000_batch2", "xenium_prime5k", "BK20"), ("1009_batch3", "xenium_skin256", "BK20")]
+    parts = []
+    for (section, panel, donor), n in zip(secs, n_per):
+        lab = rng.choice(list(labels), n * len(labels))
+        ids = [f"{section}_{i}" for i in range(len(lab))]
+        parts.append(pd.DataFrame({"cell_id": ids, "section": section, "batch_id": section, "panel": panel,
+                                   "donor": donor, "role": "primary", "niche_type": lab,
+                                   "cell_type": rng.choice(["T1", "T2"], len(lab)),
+                                   "x_um": rng.uniform(0, 3000, len(lab)), "y_um": rng.uniform(0, 3000, len(lab))}))
+    rows = pd.concat(parts, ignore_index=True)
+    rows["sel_key"] = mc.selection_keys(rows["cell_id"].to_numpy())
+    return rows
+
+
+def embed_cap(rows: pd.DataFrame, caps: dict, quota: str, eligibility=()) -> pd.DataFrame:
+    """The cell-set builder's selection (design section 7.2): per (section, quota label, eligibility group) the
+    embed_cap cells with the smallest keys, non-null quota label only; returned in row order with a new RangeIndex."""
+    keep = np.zeros(len(rows), dtype=bool)
+    group = ["section", quota] + list(eligibility)
+    for key, part in rows[rows[quota].notna()].groupby(group, sort=False, observed=True):
+        section = key[0]
+        take = part.sort_values("sel_key", kind="stable").index[:caps[section]]
+        keep[take] = True
+    return rows[keep].reset_index(drop=True)
+
+
+def test_nested_selection():
+    rows = population()
+    contrast = {"unit_key": "donor", "label_key": "niche_type", "batch_key": "panel",
+                "batches": ["xenium_prime5k", "xenium_skin256"], "filter": {"role": "primary"}}
+    caps = {s: 1000 for s in rows["section"].unique()}
+    embedded = embed_cap(rows, caps, "niche_type")
+    full_strata, full_scored = mc.balanced_strata(mc.apply_filter(rows, contrast["filter"]), "donor", "niche_type",
+                                                  "panel", tuple(contrast["batches"]))
+    emb_strata, emb_scored = mc.balanced_strata(mc.apply_filter(embedded, contrast["filter"]), "donor", "niche_type",
+                                                "panel", tuple(contrast["batches"]))
+    full_ids = rows.loc[full_scored, "cell_id"].tolist()
+    emb_ids = embedded.loc[emb_scored, "cell_id"].tolist()
+    check(len(embedded) < len(rows) and full_ids == emb_ids
+          and full_strata["m"].tolist() == emb_strata["m"].tolist(),
+          f"nested selection: the scored cells among the embedded cells (caps 1000, {len(embedded)} of {len(rows)} "
+          f"cells) are the scored cells among all cells ({len(full_ids)} cells, m per stratum "
+          f"{sorted(set(full_strata['m']))})")
+    rng = np.random.default_rng(1)
+    X_all = rng.standard_normal((len(rows), 32)).astype(np.float32)
+    X_all[rows["panel"].to_numpy() == "xenium_skin256"] += 0.7
+    position = pd.Series(np.arange(len(rows)), index=rows["cell_id"])
+    X_emb = X_all[position[embedded["cell_id"]].to_numpy()]
+    B_all = mc.endpoint_mixing(X_all, full_strata)[0]["B"]
+    B_emb = mc.endpoint_mixing(X_emb, emb_strata)[0]["B"]
+    check(abs(B_all - B_emb) < 1e-12, f"B on the embedded cells equals B on all cells ({B_emb:.4f})")
+    nested, details = mc.nested_in_cap(contrast, embedded, caps, "niche_type", [])
+    check(nested and details["cap_bound"] == 1000 and not details["problems"],
+          "nested_in_cap: caps >= 1000, quota label, section-level filter -> nested")
+    # The same through a rows.parquet file (pyarrow uint64 key, RangeIndex = row numbers), as the metric job reads it
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "rows.parquet"
+        embedded.to_parquet(path, index=False)
+        back = pd.read_parquet(path)
+    _, back_scored = mc.balanced_strata(mc.apply_filter(back, contrast["filter"]), "donor", "niche_type", "panel",
+                                        tuple(contrast["batches"]))
+    check(back["sel_key"].dtype == np.uint64 and mc.check_selection_keys(back) == min(len(back), mc.KEY_CHECK_ROWS)
+          and back.loc[back_scored, "cell_id"].tolist() == full_ids
+          and mc.nested_in_cap(contrast, back, caps, "niche_type", [])[0],
+          "rows.parquet round trip: uint64 keys checked against selection_keys, the same scored cells, still nested")
+    small = dict(caps, **{"1000_batch2": 250})
+    embedded_small = embed_cap(rows, small, "niche_type")
+    _, small_scored = mc.balanced_strata(mc.apply_filter(embedded_small, contrast["filter"]), "donor", "niche_type",
+                                         "panel", tuple(contrast["batches"]))
+    nested, details = mc.nested_in_cap(contrast, embedded_small, small, "niche_type", [])
+    check(not nested and any("embed_cap 250 < 1000" in p for p in details["problems"])
+          and embedded_small.loc[small_scored, "cell_id"].tolist() != full_ids,
+          "a section with embed_cap < 1000 breaks the nesting (and does change the selection)")
+    nested, details = mc.nested_in_cap(dict(contrast, label_key="cell_type"), embedded, caps, "niche_type", [])
+    check(not nested and any("quota label" in p for p in details["problems"]),
+          "nested_in_cap: another label than the set's quota label is not nested")
+    shuffled = embedded.copy()
+    shuffled["mixed"] = np.where(np.arange(len(shuffled)) % 2, "a", "b")
+    nested, details = mc.nested_in_cap(dict(contrast, filter={"mixed": "a"}), shuffled, caps, "niche_type", [])
+    check(not nested and any("varies within a section" in p for p in details["problems"]),
+          "nested_in_cap: a cell-level filter column is not nested")
+    nested, _ = mc.nested_in_cap(dict(contrast, filter={"mixed": "a"}), shuffled, caps, "niche_type", ["mixed"])
+    check(nested, "nested_in_cap: an eligibility column of the set may filter")
+    embedded_big = embed_cap(rows, {s: 1200 for s in caps}, "niche_type")
+    nested, details = mc.nested_in_cap(contrast, embedded_big, caps, "niche_type", [])
+    check(not nested and any("table changed" in p for p in details["problems"]),
+          "nested_in_cap: more embedded cells than a section's embed_cap (the table changed after the build) -> not "
+          "nested")
+    check(mc.filter_mask(rows, {"panel": ["xenium_prime5k"], "role": "primary"}).sum()
+          == (rows["panel"] == "xenium_prime5k").sum()
+          and mc.filter_mask(rows, {}).all() and raises(lambda: mc.filter_mask(rows, {"nope": 1}), KeyError),
+          "apply_filter: a column equals a value or is in a list; an unknown column is refused")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# 3. A synthetic MI_ROOT in the schemas of the design's section 6
+# ----------------------------------------------------------------------------------------------------------------------
+TERRA_COMMIT = "f025864ed030338767e6261f46f663baf6355010"
+GPU_NAME = "NVIDIA L40S"
+DIM, RANK = 64, 16
+ARMS = {"A0": "no_metatk", "A1": "base", "A2": "metatoken_dropout"}
+SEEDS = (1000, 2000, 3000)
+REF_LIST = ["1011_batch14", "1011_batch1", "1011_batch15"]
+# Planted batch-offset sizes (x the label separation) per (arm, mode kind): A2 PAD mixes much more than A0 NONE
+EFFECTS = {("A0", "NONE"): 1.0, ("A1", "PAD"): 0.85, ("A2", "PAD"): 0.55, ("A1", "REF"): 0.75, ("A2", "REF"): 0.7,
+           ("A1", "OWN"): 1.0, ("A2", "OWN"): 1.0, ("A1", "SWAP"): 1.1, ("A2", "SWAP"): 1.1, ("A1", "MATCH"): 0.65,
+           ("A2", "MATCH"): 0.6}
+# cell set -> (unit column of the generator, technical column the offset follows, labels of the quota label)
+GENERATOR = {"cervilla": ("tumour", "platform", ("Epithelial", "Tcell")), "h2": ("donor", "panel", ("N1", "N2")),
+             "town": ("donor", "panel", ("N1", "N2")), "xhs1022": ("tech_group", "tech_batch", ("N1", "N2"))}
+# Offset multiple of each technical batch: one offset between the two batches of every contrast (cosmx vs xmt1, xmt2
+# vs x5k, run_A vs run_B, 5K vs 256), half an offset between consecutive serial sections of the reference group
+TECH_STEP = {"cosmx": 0.0, "xmt1": 1.0, "xmt2": 0.0, "x5k": 1.0, "xenium_prime5k": 0.0, "xenium_skin256": 1.0,
+             "run_A": 0.0, "run_B": 1.0, "1022_batch22": 0.0, "1022_batch25": 0.5, "1022_batch28": 1.0}
+SECTIONS = {
+    "cervilla": [dict(section=f"{p}_{t.lower()}", k=k, platform=p, tumour=t, panel=panel, role=role, embed_cap=1000,
+                      in_contrasts=ic, match_token_section="1000_batch4")
+                 for k, (p, t, panel, role, ic) in enumerate(
+                     [("cosmx", "Breast", "cosmx_ucc1000", "primary", "cervilla_cosmx_vs_mt"),
+                      ("cosmx", "Lung", "cosmx_ucc1000", "primary", "cervilla_cosmx_vs_mt"),
+                      ("xmt1", "Breast", "xenium_mt377", "primary", "cervilla_cosmx_vs_mt"),
+                      ("xmt1", "Lung", "xenium_mt377", "primary", "cervilla_cosmx_vs_mt"),
+                      ("xmt2", "Breast", "xenium_mt377", "secondary", "cervilla_mt_vs_5k"),
+                      ("xmt2", "Lung", "xenium_mt377", "secondary", "cervilla_mt_vs_5k"),
+                      ("x5k", "Breast", "xenium_prime5k", "secondary", "cervilla_mt_vs_5k"),
+                      ("x5k", "Lung", "xenium_prime5k", "secondary", "cervilla_mt_vs_5k")])],
+    "h2": [dict(section=s, panel=p, donor=d, timepoint="D0", role="primary", embed_cap=1000,
+                in_contrasts="h2_5k_vs_256", match_token_section=m)
+           for s, p, d, m in [("1000_batch0", "xenium_prime5k", "BK18", "1011_batch1"),
+                              ("1000_batch2", "xenium_prime5k", "BK20", "1011_batch1"),
+                              ("1009_batch0", "xenium_skin256", "BK18", "1009_batch12"),
+                              ("1009_batch1", "xenium_skin256", "BK18", "1009_batch12"),
+                              ("1009_batch3", "xenium_skin256", "BK20", "1009_batch15"),
+                              ("1009_batch4", "xenium_skin256", "BK20", "1009_batch15")]],
+    "town": [dict(section=s, panel=p, donor=d, state="NL", pair_id=pair, role=role, embed_cap=cap,
+                  in_contrasts="town_pairs" if pair else "", swap_token_section=swap, in_published_object=True)
+             for s, p, d, pair, role, cap, swap in [
+                 ("1000_batch4", "xenium_prime5k", "BK18", "NL_BK18", "pair", 1000, "1009_batch12"),
+                 ("1009_batch12", "xenium_skin256", "BK18", "NL_BK18", "pair", 1000, "1000_batch4"),
+                 ("1000_batch8", "xenium_prime5k", "BK20", "NL_BK20", "pair", 1000, "1009_batch15"),
+                 ("1009_batch15", "xenium_skin256", "BK20", "NL_BK20", "pair", 1000, "1000_batch8"),
+                 ("1000_batch10", "xenium_prime5k", "BK21", "", "primary", 250, "1000_batch11"),
+                 ("1000_batch11", "xenium_prime5k", "BK27", "", "primary", 250, "1000_batch10")]],
+    "xhs1022": [dict(section=s, donor=d, disease="eczema", state="L", tech_group=g, tech_batch=b, role=role,
+                     embed_cap=cap, in_contrasts=ic)
+                for s, d, g, b, role, cap, ic in [
+                    ("1022_batch0", "BK1", "TG1", "run_A", "secondary", 1000, "xhs1022_tg1"),
+                    ("1022_batch2", "BK1", "TG1", "run_A", "secondary", 1000, "xhs1022_tg1"),
+                    ("1022_batch15", "BK1", "TG1", "run_B", "secondary", 1000, "xhs1022_tg1"),
+                    ("1022_batch1", "BK2", "TG2", "run_A", "secondary", 1000, "xhs1022_tg2"),
+                    ("1022_batch3", "BK2", "TG2", "run_A", "secondary", 1000, "xhs1022_tg2"),
+                    ("1022_batch14", "BK2", "TG2", "run_B", "secondary", 1000, "xhs1022_tg2"),
+                    ("1022_batch22", "BK22", "TG3", "1022_batch22", "reference", 250, "xhs1022_tg3"),
+                    ("1022_batch25", "BK22", "TG3", "1022_batch25", "reference", 250, "xhs1022_tg3"),
+                    ("1022_batch28", "BK22", "TG3", "1022_batch28", "reference", 250, "xhs1022_tg3")]],
+}
+CONTRASTS = {
+    "cervilla_cosmx_vs_mt": {"role": "primary", "claim": "X", "cell_set": "cervilla", "unit_key": "tumour",
+                             "label_key": "cell_class", "batch_key": "platform", "batches": ["cosmx", "xmt1"],
+                             "filter": {"in_shared_area": True}, "require_all": True},
+    "h2_5k_vs_256": {"role": "primary", "claim": "P", "cell_set": "h2", "unit_key": "donor", "label_key": "niche_type",
+                     "batch_key": "panel", "batches": ["xenium_prime5k", "xenium_skin256"],
+                     "filter": {"role": "primary"}, "require_all": True},
+    "cervilla_mt_vs_5k": {"role": "secondary", "claim": "X", "cell_set": "cervilla", "unit_key": "tumour",
+                          "label_key": "cell_class", "batch_key": "platform", "batches": ["xmt2", "x5k"], "filter": {},
+                          "require_all": True},
+    "xhs1022_tg1": {"role": "secondary", "claim": "P", "cell_set": "xhs1022", "unit_key": "tech_group",
+                    "label_key": "niche_type", "batch_key": "tech_batch", "batches": ["run_A", "run_B"],
+                    "filter": {"tech_group": "TG1"}, "require_all": True, "min_harmony_gap": 0.05},
+    "xhs1022_tg2": {"role": "secondary", "claim": "P", "cell_set": "xhs1022", "unit_key": "tech_group",
+                    "label_key": "niche_type", "batch_key": "tech_batch", "batches": ["run_A", "run_B"],
+                    "filter": {"tech_group": "TG2"}, "require_all": True, "min_harmony_gap": 0.05},
+    "xhs1022_tg3": {"role": "reference", "cell_set": "xhs1022", "unit_key": "tech_group", "label_key": "niche_type",
+                    "batch_key": "section", "batches": ["1022_batch22", "1022_batch25", "1022_batch28"],
+                    "filter": {"tech_group": "TG3"}, "require_all": False},
+    "town_pairs": {"role": "mechanism", "cell_set": "town", "unit_key": "pair_id", "label_key": "niche_type",
+                   "batch_key": "panel", "batches": ["xenium_prime5k", "xenium_skin256"], "filter": {"role": "pair"},
+                   "require_all": True},
+}
+ROW_COLUMNS = ["source_row", "cell_id", "dataset", "batch_id", "section", "spv_key", "batch_value", "role",
+               "niche_type", "cell_type", "cell_class", "niche_class", "donor", "state", "disease", "timepoint",
+               "panel", "platform", "tumour", "tech_group", "tech_batch", "pair_id", "swap_token_section",
+               "match_token_section", "fov_edge", "in_shared_area", "x_um", "y_um", "sel_key"]
+DATASETS = {"1000": "xhs1000-39b_1p", "1009": "xhs1009-17b_1p", "1022": "xhs1022-55b_1p"}
+
+
+def sha256_of(path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def write_json(path, obj):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(json.dumps(obj, indent=1, default=str) + "\n")
+
+
+def stable_seed(*parts) -> int:
+    return int.from_bytes(hashlib.sha256("|".join(map(str, parts)).encode()).digest()[:8], "little")
+
+
+class World:
+    """Registry, section tables, manifest (9 runs + 2 rows that are not runs of the test), run folders, cell sets
+    and the embeddings of every (run, cell set, mode) of Phases 1a and 1b, written as embed_metatoken_modes.py and
+    metatoken_cellsets.py write them (record.json and split.pkl.json last)."""
+
+    def __init__(self, root: Path, contrasts=None, status="registered", anchor="centring", effects=None,
+                 cells=130, ref_list=REF_LIST):
+        self.root = Path(root)
+        self.repo = self.root / "repo"
+        self.testbeds = self.repo / "metatoken_testbeds"
+        self.mi_root = self.root / "mi_root"
+        self.artifacts = self.root / "artifacts"
+        self.contrasts = {c: copy.deepcopy(CONTRASTS[c]) for c in (contrasts or CONTRASTS)}
+        self.sets = list(dict.fromkeys(e["cell_set"] for e in self.contrasts.values()))
+        self.effects = dict(EFFECTS, **(effects or {}))
+        self.cells = cells
+        self.ref_list = list(ref_list)
+        self.registry = self.make_registry(status, anchor)
+        self.write_registry()
+        self.write_tables()
+        self.runs = self.write_manifest()
+        self.rows = {s: self.write_cellset(s) for s in self.sets}
+        self.write_embeddings()
+
+    # -- registry, tables, manifest -----------------------------------------------------------------------------
+    def make_registry(self, status, anchor) -> dict:
+        cell_sets = {
+            "xhs1022": {"dataset": "corpus", "sections_table": "xhs1022_sections.tsv", "quota_label": "niche_type",
+                        "eligibility": []},
+            "h2": {"dataset": "corpus", "sections_table": "h2_sections.tsv", "quota_label": "niche_type",
+                   "eligibility": []},
+            "town": {"dataset": "corpus", "sections_table": "town_sections.tsv", "quota_label": "niche_type",
+                     "eligibility": [], "drop_index_rows": True},
+            "cervilla": {"dataset": "cervilla", "sections_table": "cervilla_sections.tsv",
+                         "quota_label": "cell_class", "eligibility": ["in_shared_area"], "exclude": {"fov_edge": True}}}
+        return {"format": "terra_metatoken_registry_v1", "status": status,
+                "claims": {"X": {"status": "active", "primary_contrast": "cervilla_cosmx_vs_mt"},
+                           "P": {"status": "active", "primary_contrast": "h2_5k_vs_256"}},
+                "runs": {"arms": dict(ARMS), "seeds": list(SEEDS), "base_seeds": list(SEEDS),
+                         "read_checkpoint": "terra-latest.pth.tar"},
+                "inference": {"terra_commit": TERRA_COMMIT, "batch_size": 128, "emb_layers": [3],
+                              "embeddings": ["neighborhood_emb_layer_3", "cell_emb_layer_3"], "training_genes": "auto",
+                              "gpu_model": "NVIDIAL40S", "check_rows": 2048},
+                "selection": {"key_seed": 0, "key_person": "terra-mtk-cells", "cap_scored": 1000, "cap_other": 250},
+                "cell_sets": {s: cell_sets[s] for s in self.sets},
+                "modes": {"1a": {"A0": {"all": ["NONE"]}, "A1": {"all": ["PAD"]}, "A2": {"all": ["PAD"]},
+                                 "check": {"MONCHECK": "h2"}},
+                          "1b": {arm: {"all": ["REF"], "town": ["OWN", "SWAP"], "h2": ["MATCH"],
+                                       "cervilla": ["MATCH"]} for arm in ("A1", "A2")}},
+                "contrasts": copy.deepcopy(self.contrasts),
+                "mechanism": {"cell_set": "town", "contrast": "town_pairs", "label_key": "niche_type",
+                              "group_key": "section", "token_group_key": "swap_token_section",
+                              "sections_roles": ["pair", "primary", "secondary"]},
+                "rules": {"R1-g_sesoi_anchor": "harmony unless amended"},
+                "r1": {"ref_list": list(self.ref_list), "sesoi_anchor": anchor},
+                "r2": {}}
+
+    @property
+    def registry_path(self) -> Path:
+        return self.testbeds / "registry.yaml"
+
+    def write_registry(self, path=None):
+        self.testbeds.mkdir(parents=True, exist_ok=True)
+        Path(path or self.registry_path).write_text(yaml.safe_dump(self.registry, sort_keys=False))
+
+    def set_registry(self, **changes) -> Path:
+        """Change the World's registry (keys 'a__b' for nested entries) and rewrite registry.yaml."""
+        self.registry = self.changed_registry(**changes)
+        self.write_registry()
+        return self.registry_path
+
+    def registry_variant(self, name: str, **changes) -> Path:
+        """A changed copy of the registry next to it (the World's registry is unchanged)."""
+        path = self.testbeds / name
+        path.write_text(yaml.safe_dump(self.changed_registry(**changes), sort_keys=False))
+        return path
+
+    def changed_registry(self, **changes) -> dict:
+        registry = copy.deepcopy(self.registry)
+        for key, value in changes.items():
+            target = registry
+            parts = key.split("__")
+            for part in parts[:-1]:
+                target = target.setdefault(part, {})
+            target[parts[-1]] = value
+        return registry
+
+    def write_tables(self):
+        for cell_set, sections in SECTIONS.items():
+            frame = pd.DataFrame(sections)
+            frame.to_csv(self.testbeds / f"{cell_set}_sections.tsv", sep="\t", index=False)
+
+    def write_manifest(self) -> dict:
+        rows, runs = [], {}
+        index = 0
+        for replicate, seed in enumerate(SEEDS, start=1):
+            for arm, variant in ARMS.items():
+                index += 1
+                run_id = f"{variant}_rep{replicate}_{stable_seed(variant, seed) % 16 ** 8:08x}"
+                folder = self.artifacts / "runs" / run_id
+                folder.mkdir(parents=True, exist_ok=True)
+                tokens = [] if arm == "A0" else ["batch"]
+                (folder / "params.yaml").write_text(yaml.safe_dump(
+                    {"seed": seed, "data": {"special_tokens": tokens,
+                                            "special_token_pad_ratio": 0.5 if arm == "A2" else 0.0}}))
+                row = {"index": index, "run_id": run_id, "run_name": f"{variant}_rep{replicate}", "variant": variant,
+                       "category": "metatoken", "label": variant, "replicate": replicate, "seed": seed,
+                       "code_version": "test", "config_file_path": str(folder / "params.yaml"),
+                       "run_folder_path": str(folder), "eval_folder_path": str(self.artifacts / "eval" / run_id),
+                       "source": "corpus"}
+                rows.append(row)
+                runs[(arm, seed)] = dict(row, arm=arm, job_index=index)
+        for extra in ({"variant": "08_mask", "source": "corpus"}, {"variant": "metatoken_dropout",
+                                                                  "source": "minicorpus"}):
+            index += 1
+            rows.append({"index": index, "run_id": f"{extra['variant']}_x_{index}", "run_name": f"x_{index}",
+                         "variant": extra["variant"], "category": "other", "label": "other", "replicate": 1,
+                         "seed": 1000, "code_version": "test", "config_file_path": "-", "run_folder_path": "-",
+                         "eval_folder_path": "-", "source": extra["source"]})
+        self.manifest = self.artifacts / "manifest.tsv"
+        pd.DataFrame(rows).to_csv(self.manifest, sep="\t", index=False)
+        return runs
+
+    # -- cell sets ------------------------------------------------------------------------------------------------
+    def write_cellset(self, cell_set: str) -> pd.DataFrame:
+        rng = np.random.default_rng(stable_seed("cells", cell_set))
+        unit_col, _, labels = GENERATOR[cell_set]
+        parts = []
+        source = 0
+        for i, sec in enumerate(SECTIONS[cell_set]):
+            n = self.cells if cell_set != "xhs1022" else self.cells - 20
+            lab = np.repeat(labels, n)
+            if cell_set == "cervilla":
+                batch_id = f"1022_batch{38 + sec['k']}"
+                dataset = "cervilla_xc_3p"
+            else:
+                batch_id = sec["section"]
+                dataset = DATASETS[sec["section"].split("_")[0]]
+            m = len(lab)
+            frame = pd.DataFrame({
+                "source_row": np.arange(source, source + m) * 3 + 7, "cell_id": [f"{batch_id}_{j}" for j in range(m)],
+                "dataset": dataset, "batch_id": batch_id, "section": sec["section"], "spv_key": f"spv_{batch_id}",
+                "batch_value": np.int32(300 + i), "role": sec["role"]})
+            source += m
+            if cell_set == "cervilla":
+                frame["cell_class"] = lab
+                frame["niche_class"] = np.where(rng.random(m) < 0.5, "tumour_core", "stroma")
+                frame["niche_type"], frame["cell_type"] = None, None
+                frame["platform"], frame["tumour"], frame["panel"] = sec["platform"], sec["tumour"], sec["panel"]
+                frame["in_shared_area"] = rng.random(m) < 0.92
+            else:
+                frame["niche_type"] = lab
+                frame["cell_type"] = np.where(rng.random(m) < 0.5, "T1", "T2")
+                frame["cell_class"], frame["niche_class"] = None, None
+                frame["platform"], frame["tumour"] = "xenium", None
+                frame["panel"] = sec.get("panel", "xenium_prime5k")
+                frame["in_shared_area"] = False
+            for column in ("donor", "state", "disease", "timepoint", "tech_group", "tech_batch", "pair_id",
+                           "swap_token_section", "match_token_section"):
+                frame[column] = sec.get(column)
+            frame["fov_edge"] = False
+            frame["x_um"] = rng.uniform(0, 2000, m)
+            frame["y_um"] = rng.uniform(0, 2000, m)
+            parts.append(frame)
+        rows = pd.concat(parts, ignore_index=True)
+        rows["sel_key"] = mc.selection_keys(rows["cell_id"].to_numpy())
+        rows = rows[ROW_COLUMNS]
+        folder = self.mi_root / "cellsets" / cell_set
+        folder.mkdir(parents=True, exist_ok=True)
+        rows.to_parquet(folder / "rows.parquet", index=False)
+        (folder / "split.pkl").write_bytes(b"split of " + cell_set.encode())
+        table = self.testbeds / f"{cell_set}_sections.tsv"
+        modes = self.modes_json(cell_set, rows)
+        write_json(folder / "modes.json", {"format": "terra_metatoken_modes_v1", "modes": modes})
+        record = {"format": "terra_metatoken_cellset_v1", "cell_set": cell_set, "created": "2026-12-13T00:00:00",
+                  "repro_commit": "test", "registry_sha256": sha256_of(self.registry_path),
+                  "sections_table_sha256": sha256_of(table),
+                  "dataset": {"kind": "cervilla" if cell_set == "cervilla" else "corpus", "path": "-",
+                              "n_rows": int(rows["source_row"].max()) + 1, "record_sha256": "x"},
+                  "token_dictionary": {"path": "-", "sha256": "y", "subtract": 2, "n_rows_table": 1450},
+                  "selection": {"key_seed": 0, "key_person": "terra-mtk-cells",
+                                "quota_label": self.registry["cell_sets"][cell_set]["quota_label"],
+                                "eligibility": self.registry["cell_sets"][cell_set]["eligibility"],
+                                "caps_by_role": {}},
+                  "sections": {s: {"n_selected": int(n)} for s, n in rows.groupby("section").size().items()},
+                  "n_rows": int(len(rows)),
+                  "batch_counts": {s: int(n) for s, n in rows.groupby("section").size().items()},
+                  "cell_ids_sha256": hashlib.sha256("\n".join(rows["cell_id"]).encode()).hexdigest(),
+                  "rows_sha256": sha256_of(folder / "rows.parquet"), "split_sha256": sha256_of(folder / "split.pkl")}
+        write_json(folder / "split.pkl.json", record)
+        return rows
+
+    def modes_json(self, cell_set, rows) -> dict:
+        sections = SECTIONS[cell_set]
+        value = {s["section"]: 300 + i for i, s in enumerate(sections)}
+
+        def lookup(target_of):
+            out = []
+            for s in sections:
+                batch_id = f"1022_batch{38 + s['k']}" if cell_set == "cervilla" else s["section"]
+                target = target_of(s)
+                out.append({"section": s["section"], "spv_key": f"spv_{batch_id}", "stored": value[s["section"]],
+                            "fed": 900 + stable_seed(target) % 400, "fed_key": f"spv_{target}"})
+            return out
+
+        modes = {f"REF-{r}": {"kind": "REF", "lookup": lookup(lambda s, r=r: r)} for r in self.ref_list}
+        if cell_set == "town":
+            modes["OWN"] = {"kind": "OWN", "lookup": lookup(lambda s: s["section"])}
+            modes["SWAP"] = {"kind": "SWAP", "lookup": lookup(lambda s: s["swap_token_section"])}
+        if cell_set in ("h2", "cervilla"):
+            modes["MATCH"] = {"kind": "MATCH", "lookup": lookup(lambda s: s["match_token_section"])}
+        return modes
+
+    # -- embeddings -----------------------------------------------------------------------------------------------
+    def set_modes(self, arm, phase, cell_set) -> list[str]:
+        spec = self.registry["modes"][phase].get(arm, {})
+        names = []
+        for kind in list(spec.get("all", [])) + list(spec.get(cell_set, [])):
+            names += [f"REF-{r}" for r in self.ref_list] if kind == "REF" else [kind]
+        return names
+
+    def embedding(self, arm, seed, cell_set, mode, stem) -> np.ndarray:
+        rows = self.rows[cell_set]
+        unit_col, tech_col, labels = GENERATOR[cell_set]
+        base = np.random.default_rng(stable_seed("latent", cell_set))
+        units = sorted(rows[unit_col].astype(str).unique())
+        mu = {u: base.standard_normal((len(labels), RANK)) * 3.0 for u in units}
+        techs = list(dict.fromkeys(rows[tech_col].astype(str)))
+        direction = {(u, t): v / np.linalg.norm(v) for u in units for t in techs
+                     for v in [base.standard_normal(RANK)]}
+        fixed = base.standard_normal((len(rows), RANK))
+        sections = list(dict.fromkeys(rows["section"]))
+        codes = {s: 0.4 * base.standard_normal(RANK) for s in sections + self.ref_list + ["1009_batch12",
+                                                                                       "1009_batch15", "1011_batch1",
+                                                                                       "1000_batch4"]}
+        basis = np.linalg.qr(base.standard_normal((DIM, RANK)))[0]
+        basis_cell = np.linalg.qr(base.standard_normal((DIM, RANK)))[0]
+        kind = "REF" if mode.startswith("REF-") else mode
+        rng = np.random.default_rng(stable_seed(arm, seed, cell_set, mode, stem))
+        size = self.effects[(arm, kind)] + rng.normal(0, 0.03)
+        if kind == "REF":
+            size += 0.02 * self.ref_list.index(mode[4:])
+        label_index = {lab: j for j, lab in enumerate(labels)}
+        u = rows[unit_col].astype(str).to_numpy()
+        t = rows[tech_col].astype(str).to_numpy()
+        lab = rows[GENERATOR[cell_set][2] and self.registry["cell_sets"][cell_set]["quota_label"]].to_numpy()
+        latent = np.stack([mu[uu][label_index[ll]] for uu, ll in zip(u, lab)]) + 0.8 * fixed
+        latent += np.stack([TECH_STEP[tt] * size * 3.0 * direction[(uu, tt)] for uu, tt in zip(u, t)])
+        if kind in ("OWN", "SWAP", "MATCH", "REF"):
+            if kind == "REF":
+                targets = [mode[4:]] * len(rows)
+            elif kind == "OWN":
+                targets = rows["section"].tolist()
+            elif kind == "SWAP":
+                targets = rows["swap_token_section"].tolist()
+            else:
+                targets = rows["match_token_section"].tolist()
+            latent += np.stack([codes[x] for x in targets])
+        latent += 0.3 * rng.standard_normal(latent.shape)
+        X = latent @ (basis if stem == "neighborhood" else basis_cell).T + 0.05 * rng.standard_normal((len(rows), DIM))
+        return X.astype(np.float16)
+
+    def write_embeddings(self):
+        for (arm, seed), run in self.runs.items():
+            phases = ("1a",) if arm == "A0" else ("1a", "1b")
+            for phase in phases:
+                job_id = str(7000 + 2 * run["job_index"] + (phase == "1b"))
+                check_name = "MONCHECK" if phase == "1a" else "IDCHECK"
+                write_json(self.mi_root / "embeddings" / run["run_id"] / f"job_{job_id}.json",
+                           {"phase": phase, "host": "test", check_name: {"rows": 2048, "plain_repeat_max_abs": 0.0,
+                                                                         "hooked_vs_plain_max_abs": 0.0,
+                                                                         "bitwise": True, "pass": True}})
+                for cell_set in self.sets:
+                    for mode in self.set_modes(arm, phase, cell_set):
+                        self.write_mode(run, arm, seed, cell_set, mode, job_id)
+
+    def write_mode(self, run, arm, seed, cell_set, mode, job_id):
+        folder = self.mi_root / "embeddings" / run["run_id"] / cell_set / mode
+        folder.mkdir(parents=True, exist_ok=True)
+        cellsets = self.mi_root / "cellsets" / cell_set
+        outputs = {}
+        for stem, key in (("neighborhood", "neighborhood_emb_layer_3"), ("cell", "cell_emb_layer_3")):
+            X = self.embedding(arm, seed, cell_set, mode, stem)
+            path = folder / f"{key}.f16.npy"
+            np.save(path, X)
+            outputs[path.name] = {"shape": list(X.shape), "dtype": "float16", "sha256": sha256_of(path),
+                                  "max_abs_fp32": float(np.abs(X).max()), "max_abs_fp16_error": 0.0}
+        shutil.copyfile(cellsets / "rows.parquet", folder / "obs.parquet")
+        outputs["obs.parquet"] = {"n_rows": len(self.rows[cell_set]), "sha256": sha256_of(folder / "obs.parquet")}
+        cs_record = json.loads((cellsets / "split.pkl.json").read_text())
+        modes = json.loads((cellsets / "modes.json").read_text())["modes"]
+        kind = "REF" if mode.startswith("REF-") else mode
+        record = {"format": "terra_metatoken_embedding_v1", "created": "2026-12-13T00:00:00", "host": "test-gpu",
+                  "lsf_job_id": job_id, "code": {"repro_commit": "embed-test"},
+                  "terra": {"path": "-", "commit": TERRA_COMMIT, "torch": "-", "cuda": "-", "gpu_name": GPU_NAME,
+                            "gpu_name_normalized": "nvidial40s", "expected_gpu": "NVIDIAL40S"},
+                  "run": {"run_id": run["run_id"], "manifest_index": run["index"], "variant": run["variant"],
+                          "arm": arm, "replicate": run["replicate"], "seed": seed, "loaded_epoch": 299},
+                  "cell_set": {"name": cell_set, "split_sha256": cs_record["split_sha256"],
+                               "rows_sha256": cs_record["rows_sha256"], "n_cells": len(self.rows[cell_set])},
+                  "mode": {"name": mode, "kind": kind, "keep_special_tokens": kind not in ("NONE", "PAD"),
+                           "lookup": [dict(e, stored_trained=False, fed_trained=True, n_cells=1)
+                                      for e in modes.get(mode, {}).get("lookup", [])]},
+                  "hook": {"loads": 1, "calls": 1, "cells": len(self.rows[cell_set]), "expected_output_ok": True},
+                  "inference": {"batch_size": 128, "emb_layers": [3]}, "outputs": outputs}
+        write_json(folder / "record.json", record)
+
+    # -- helpers for the tests ------------------------------------------------------------------------------------
+    def run(self, arm, seed) -> dict:
+        return self.runs[(arm, seed)]
+
+    def metric_argv(self, run, stage, *extra, registry=None) -> list[str]:
+        return ["--registry", str(registry or self.registry_path), "--mi_root", str(self.mi_root),
+                "--manifest_file_path", str(self.manifest), "--run_id", run["run_id"], "--stage", stage, *extra]
+
+    def summary_argv(self, stage, registry=None, *extra) -> list[str]:
+        return ["--registry", str(registry or self.registry_path), "--mi_root", str(self.mi_root),
+                "--manifest_file_path", str(self.manifest), "--stage", stage, *extra]
+
+
+def in_process(main, argv) -> tuple[int, str, str]:
+    """Run a script's main(argv) in this process (numba / jax compile once) and capture its output."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+VALUE_PATTERN = re.compile(r"\b(?:B|F|CBNR|NMI)\s+-?\d\.\d{3}")
+
+
+def logged_values(text: str, metric_files: list) -> list[str]:
+    """Endpoint values of the given metric files that appear in a log (3 or 4 decimals), and value-like patterns."""
+    found = VALUE_PATTERN.findall(text)
+    for path in metric_files:
+        data = json.loads(Path(path).read_text())
+        for key in ("B", "F", "CBNR", "iLISI_median_rel"):
+            value = (data.get("endpoints") or {}).get(key)
+            if isinstance(value, float) and np.isfinite(value) and value not in (0.0, 1.0):
+                for text_value in (f"{value:.3f}", f"{value:.4f}", repr(value)):
+                    if text_value in text:
+                        found.append(f"{key} {text_value} of {Path(path).name}")
+    return found
+
+
+def test_end_to_end(root: Path):
+    import metatoken_integration_metrics as mim
+    import plot_metatoken_integration as pmi
+    import summarize_metatoken_integration as smi
+
+    t0 = time.time()
+    w = World(root / "e2e")
+    # Strata report: the CLI, rows and registry only (run before any embedding)
+    proc = subprocess.run([sys.executable, str(HERE / "metatoken_integration_metrics.py"), "--registry",
+                           str(w.registry_path), "--mi_root", str(w.mi_root), "--strata_report"],
+                          capture_output=True, text=True)
+    check(proc.returncode == 0 and proc.stdout.count("-> testable") == 2 and "unit NL_BK20: 2 strata" in proc.stdout
+          and "nested_in_cap False (cap_bound 250)" in proc.stdout,
+          "--strata_report (CLI): qualifying strata per contrast and unit, both primaries testable, the 250-cap "
+          "reference group not nested")
+    # Refusals before scoring
+    draft = w.registry_variant("registry_draft.yaml", status="draft")
+    code, out, err = in_process(mim.main, w.metric_argv(w.run("A0", 1000), "a0", registry=draft))
+    check(code == 2 and "status 'draft'" in err, "the metric job refuses a draft registry")
+    code, out, err = in_process(mim.main, w.metric_argv(w.run("A2", 1000), "a0"))
+    check(code == 2 and "stage a0 is for the arms" in err, "stage a0 refuses a token run")
+    code, out, err = in_process(mim.main, w.metric_argv(w.run("A0", 1000), "1a"))
+    check(code == 2 and "stage 1a is for the arms" in err, "stage 1a refuses an A0 run")
+    harmony = w.registry_variant("registry_harmony.yaml", r1={"ref_list": REF_LIST, "sesoi_anchor": "harmony"})
+    if not mim.harmonypy_available():
+        code, out, err = in_process(mim.main, w.metric_argv(w.run("A0", 1000), "a0", registry=harmony))
+        check(code == 2 and "harmonypy is not installed" in err and "never a silent fallback" in err,
+              "stage a0 refuses when the registered anchor is harmony and harmonypy is missing (non-test run)")
+        code, out, err = in_process(mim.main, w.metric_argv(w.run("A0", 1000), "a0", "--test_without_harmonypy",
+                                                            registry=harmony))
+        controls = json.loads((w.mi_root / "metrics" / w.run("A0", 1000)["run_id"] / "h2_5k_vs_256" /
+                               "controls.json").read_text())
+        check(code == 0 and "TEST MODE" in out and controls["harmony"] is None
+              and "Harmony control skipped" in controls["harmony_skipped"],
+              "--test_without_harmonypy: Harmony skipped with a clear message (harmony null in controls.json)")
+    else:
+        print("NOTE harmonypy is installed here: the refusal without it is not exercised")
+    # Stage a0 for the 3 A0 runs (registered anchor: centring)
+    logs = {}
+    for seed in SEEDS:
+        code, out, err = in_process(mim.main, w.metric_argv(w.run("A0", seed), "a0"))
+        logs[("A0", seed)] = out + err
+        check(code == 0, f"stage a0 of {w.run('A0', seed)['run_id']} completes")
+    run_root = w.mi_root / "metrics" / w.run("A0", 1000)["run_id"]
+    marker = json.loads((run_root / "complete_a0.json").read_text())
+    metric = json.loads((run_root / "h2_5k_vs_256" / "NONE" / "neighborhood.pca50.json").read_text())
+    keys = {"run_id", "variant", "arm", "seed", "contrast", "contrast_definition_sha256", "cell_set", "mode",
+            "embedding", "space", "pca_explained_variance", "endpoints", "per_unit", "n_strata", "n_cells", "units",
+            "nested_in_cap", "cap_bound", "scored_cells_sha256", "strata_sha256", "embedding_statistics", "inputs",
+            "versions", "code", "seconds"}
+    check(keys <= set(metric) and metric["format"] == "terra_metatoken_metrics_v1"
+          and set(metric["endpoints"]) >= {"B", "CBNR", "iLISI_median_rel", "F", "lisi_invalid", "NMI_within",
+                                           "purity_within", "kBET", "graph_connectivity", "probe_balanced_accuracy"}
+          and set(metric["per_unit"]) >= {"B", "CBNR", "F"} and metric["nested_in_cap"] and metric["cap_bound"] == 1000
+          and metric["units"] == ["BK18", "BK20"]
+          and set(metric["inputs"]) == {"embedding_record_sha256", "embedding_file_sha256", "rows_sha256"},
+          "metric JSON (neighborhood x pca50): the keys of the design's schema 6.6, all endpoints, nesting recorded")
+    raw = json.loads((run_root / "h2_5k_vs_256" / "NONE" / "neighborhood.raw.json").read_text())
+    cell = json.loads((run_root / "h2_5k_vs_256" / "NONE" / "cell.pca50.json").read_text())
+    check(set(raw["endpoints"]) == {"B", "CBNR", "iLISI_median_rel", "F", "lisi_invalid"}
+          and raw["pca_explained_variance"] is None and cell["embedding"] == "cell_emb_layer_3"
+          and 0 < cell["pca_explained_variance"] <= 1,
+          "neighborhood x raw and cell x pca50: B and F (and twins) only; PCA variance recorded for pca50")
+    shas = {json.loads((w.mi_root / "metrics" / w.run("A0", s)["run_id"] / "h2_5k_vs_256" / "NONE" /
+                        f"{stem}.json").read_text())["strata_sha256"]
+            for s in SEEDS for stem in ("neighborhood.pca50", "neighborhood.raw", "cell.pca50")}
+    strata_tsv = pd.read_csv(run_root / "h2_5k_vs_256" / "NONE" / "neighborhood.pca50.strata.tsv", sep="\t")
+    check(len(shas) == 1 and list(strata_tsv.columns[:4]) == ["unit", "label", "m", "batches"]
+          and {"B", "CBNR", "n"} <= set(strata_tsv.columns) and len(strata_tsv) == metric["n_strata"],
+          "one strata_sha256 for every run and space; the strata TSV holds the definition and per-stratum values")
+    xk = json.loads((run_root / "xhs1022_tg1" / "NONE" / "neighborhood.pca50.json").read_text())
+    check(xk["descriptive"]["kmeans_global"]["k"] == 2 and xk["descriptive"]["kmeans_global"]["n_cells"] == 1980
+          and "asw_label" in xk["descriptive"],
+          "xhs1022: descriptive k-means of the whole set (NMI / ARI, k = labels) and the label-conditioned ASW")
+    controls = json.loads((run_root / "cervilla_cosmx_vs_mt" / "controls.json").read_text())
+    check({"harmony", "centring", "offset", "noise", "pseudo_batch", "nmi_random", "A0"} <= set(controls)
+          and controls["offset"]["B"] < controls["A0"]["B"] < controls["centring"]["B"]
+          and abs(controls["noise"]["nmi_drop"] - 0.05) < 0.02
+          and controls["nmi_random"] < controls["A0"]["NMI_within"],
+          "controls.json (schema 6.7): offset lowers B, centring raises it, noise calibrated to an NMI drop of ~0.05, "
+          "nmi_random below A0")
+    check(set(marker["contrasts"]) == set(w.contrasts) and marker["stage"] == "a0" and marker["files"]
+          and all(k.endswith("/NONE") for k in marker["inputs"]),
+          "complete_a0.json: contrasts, inputs (embedding records) and files")
+    check(VALUE_PATTERN.search(logs[("A0", 1000)]) is not None, "the A0 job prints its endpoint values")
+    code, out, err = in_process(mim.main, w.metric_argv(w.run("A0", 2000), "a0"))
+    check(code == 0 and "kept" in out and out.count("wrote ") == 1, "a rerun keeps the outputs whose inputs are "
+                                                                   "unchanged (only the marker is rewritten)")
+    # Refusals on changed inputs
+    rows_path = w.mi_root / "cellsets" / "h2" / "rows.parquet"
+    original = rows_path.read_bytes()
+    changed = pd.read_parquet(rows_path)
+    changed.loc[0, "donor"] = "BK99"
+    changed.to_parquet(rows_path, index=False)
+    code, out, err = in_process(mim.main, w.metric_argv(w.run("A0", 1000), "a0"))
+    check(code == 2 and "the rows changed after the record was written" in err,
+          "a rows.parquet whose sha256 is not the cell set's record is refused")
+    rows_path.write_bytes(original)
+    npy = w.mi_root / "embeddings" / w.run("A0", 1000)["run_id"] / "h2" / "NONE" / "neighborhood_emb_layer_3.f16.npy"
+    keep = npy.read_bytes()
+    npy.write_bytes(keep[:-2] + bytes([keep[-2] ^ 1, keep[-1]]))
+    code, out, err = in_process(mim.main, w.metric_argv(w.run("A0", 1000), "a0", "--overwrite"))
+    check(code == 2 and "its record" in err, "an embedding file whose sha256 is not its record's is refused")
+    npy.write_bytes(keep)
+    marker_a0 = w.mi_root / "metrics" / w.run("A0", 1000)["run_id"] / "complete_a0.json"
+    gone = not marker_a0.exists()
+    code, out, err = in_process(mim.main, w.metric_argv(w.run("A0", 1000), "a0"))
+    files = json.loads(marker_a0.read_text())["files"] if marker_a0.is_file() else {}
+    check(gone and code == 0 and out.count("wrote ") == 1 and "kept" in out
+          and {"h2_5k_vs_256/NONE/neighborhood.pca50.json", "h2_5k_vs_256/NONE/neighborhood.pca50.strata.tsv",
+               "h2_5k_vs_256/controls.json"} <= set(files),
+          "a refused job leaves its stage without a marker; with the inputs restored a rerun keeps the outputs and "
+          "marks the stage complete again (the kept files listed in the marker)")
+    # Token runs, stages 1a and 1b (blinded logs)
+    for stage in ("1a", "1b"):
+        for arm in ("A1", "A2"):
+            for seed in SEEDS:
+                run = w.run(arm, seed)
+                code, out, err = in_process(mim.main, w.metric_argv(run, stage))
+                files = [w.mi_root / "metrics" / run["run_id"] / rel for rel in
+                         json.loads((w.mi_root / "metrics" / run["run_id"] / f"complete_{stage}.json").read_text())[
+                             "files"] if rel.endswith(".json")] if code == 0 else []
+                leaked = logged_values(out + err, files)
+                check(code == 0 and files and not leaked,
+                      f"stage {stage} of {run['run_id']}: complete, no endpoint value in the log"
+                      + (f" (leaked: {leaked[:3]})" if leaked else ""))
+    mech = json.loads((w.mi_root / "metrics" / w.run("A2", 1000)["run_id"] / "mechanism.json").read_text())
+    check(set(mech["B_town_pairs"]) == {"PAD", "OWN", "SWAP", "REF_mean"} | {f"REF-{r}" for r in REF_LIST}
+          and set(mech["leverage"]) >= {"OWN_vs_REF", "SWAP_vs_OWN", "PAD_vs_REF_mean"} and mech["n_cells"] == 1560
+          and np.isfinite(mech["following"]) and mech["ref_spread"] >= 0,
+          f"mechanism.json (schema 6.8): B of town_pairs per mode, REF spread, leverage, following "
+          f"{mech['following']:.2f}")
+    registry = mim.load_registry(w.registry_path)
+    runs = mim.metatoken_runs(registry, mim.read_manifests([w.manifest]))
+    states = {(r["run_id"], stage): mim.stage_status(registry, w.mi_root, r, stage)[0] for r in runs
+              for stage in mim.STAGES if r["arm"] in mim.STAGE_ARMS[stage]}
+    check(len(runs) == 9 and len(states) == 15 and set(states.values()) == {"complete"},
+          "stage_status: the 9 runs of the manifest (other rows ignored) are complete in all their stages")
+    # Summary: calibrate
+    code, out, err = in_process(smi.main, w.summary_argv("calibrate", harmony))
+    check(code == 2 and "no harmony control" in err, "calibrate refuses a harmony anchor without the Harmony control")
+    run_a0 = w.mi_root / "metrics" / w.run("A0", 1000)["run_id"] / "h2_5k_vs_256" / "NONE" / "neighborhood.pca50.json"
+    saved = run_a0.read_bytes()
+    planted = json.loads(saved)
+    planted["arm"] = "A2"
+    run_a0.write_text(json.dumps(planted))
+    code, out, err = in_process(smi.main, w.summary_argv("calibrate"))
+    check(code == 2 and "holds arm 'A2'" in err, "calibrate refuses a token-arm metric file among its inputs")
+    run_a0.write_bytes(saved)
+    store = smi.Store(registry, w.mi_root, runs, allowed_arms=("A0",))
+    check(raises(lambda: store.metric("A2", 1000, "h2_5k_vs_256", "PAD", "neighborhood", "pca50"), mim.Refusal,
+                 "files only"), "calibrate's reader refuses to open any A1 / A2 metric file")
+    code, out, err = in_process(smi.main, w.summary_argv("calibrate"))
+    cal_path = w.mi_root / "summary" / "calibration.json"
+    sha1 = mim.sha256_file(cal_path) if cal_path.is_file() else None
+    cal = json.loads(cal_path.read_text()) if cal_path.is_file() else {}
+    cal_tsv = pd.read_csv(w.mi_root / "summary" / "calibration.tsv", sep="\t") if cal_path.is_file() else None
+    check(code == 0 and "r2:" in out and f"calibration_sha256: {sha1}" in out
+          and set(cal["contrasts"]) == set(w.contrasts) and cal["anchor"] == "centring"
+          and all(cal["contrasts"][c]["offset"]["ok"] for c in cal["contrasts"])
+          and cal["contrasts"]["xhs1022_tg1"]["included"] is True and list(cal_tsv.columns) == smi.CALIBRATION_COLUMNS,
+          "calibrate: calibration.json / .tsv for every contrast (G, dB, testability, controls through the registered "
+          "rule: offset passes), xhs1022 inclusion, the R2 block printed")
+    in_process(smi.main, w.summary_argv("calibrate"))
+    check(mim.sha256_file(cal_path) == sha1, "calibration.json is deterministic (a rerun gives the same sha256)")
+    # Summary: verdict refusals, then the verdict
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    check(code == 2 and "needs status calibrated" in err, "verdict refuses before the registry is calibrated (R2)")
+    w.set_registry(status="calibrated", r2={"calibration_sha256": "0" * 64})
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    check(code == 2 and "is not the sha256" in err, "verdict refuses a calibration sha256 mismatch")
+    w.set_registry(r2={"calibration_sha256": sha1})
+    if cal["gates"]["family"]["extend_to_5_seeds"]:
+        code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+        check(code == 2 and "gate_override" in err, "verdict refuses a fired family gate without an override")
+        w.set_registry(r2={"calibration_sha256": sha1, "gate_override": "test: synthetic data"})
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    summary = w.mi_root / "summary"
+    claims = json.loads((summary / "claims.json").read_text()) if code == 0 else {}
+    verdicts = pd.read_csv(summary / "verdicts.tsv", sep="\t", dtype=str, keep_default_na=False) if code == 0 else None
+    check(code == 0 and list(verdicts.columns) == smi.VERDICT_COLUMNS and claims["X"]["class"] == "YES"
+          and claims["P"]["class"] == "YES" and "increased within-label mixing across platforms" in out,
+          f"verdict on the metric job's outputs: planted A2 PAD mixing reads YES for X "
+          f"({claims.get('X', {}).get('verdict')}) and P ({claims.get('P', {}).get('verdict')}); the registered answer "
+          "text is printed")
+    comparisons = set(zip(verdicts["contrast"], verdicts["comparison"]))
+    check({("cervilla_cosmx_vs_mt", c) for c in ("C2", "C1", "C3", "PADcost", "A2REF", "MATCH_REF")} <= comparisons
+          and ("xhs1022_combined", "C2_combined") in comparisons and ("town_pairs", "C2") in comparisons
+          and ((verdicts["contrast"] == "h2_5k_vs_256") & (verdicts["comparison"] == "C2")).sum() == 3,
+          "verdicts.tsv: C2 / C1 / C3 / PADcost / A2REF / MATCH_REF, the combined xhs1022 contrast, and C2 in three "
+          "embedding x space combinations on the primaries")
+    primary = verdicts[(verdicts["contrast"] == "h2_5k_vs_256") & (verdicts["comparison"] == "C2")
+                       & (verdicts["space"] == "pca50") & (verdicts["embedding"] == "neighborhood_emb_layer_3")].iloc[0]
+    check(primary["interval"] == "pooled" and primary["seeds"] == "1000,2000,3000"
+          and len(primary["per_seed_dB"].split(",")) == 3 and primary["paired_verdict"] != "",
+          "the primary row: pooled interval, the registered seeds, per-seed differences and the paired verdict")
+    on_primary = verdicts[(verdicts["contrast"] == "h2_5k_vs_256") & (verdicts["comparison"].isin(["C2", "C1"]))]
+    check(len(on_primary) == 4 and set(on_primary["dF"]) == {primary["dF"]}
+          and set(on_primary.loc[on_primary["comparison"] == "C1", "interval"]) == {"paired"},
+          "secondary comparisons on a primary contrast (C1, C2 in the other embedding x space) use the primary dF")
+    check(set(claims["mechanism"]) == {"A1", "A2"} and all(m["call"] in ("CONDITIONING", "IDENTITY_CODE",
+                                                                         "IDENTITY_CODE_WEAK", "INERT", "UNCLASSIFIED")
+                                                           for m in claims["mechanism"].values())
+          and (summary / "mechanism.tsv").is_file() and (summary / "summary_record.json").is_file(),
+          "mechanism calls per token arm, mechanism.tsv and summary_record.json written")
+    code = pmi.main(["--mi_root", str(w.mi_root)])
+    png = summary / "figures" / "metatoken_integration.png"
+    check(code == 0 and png.is_file() and png.stat().st_size > 20_000
+          and (summary / "figures" / "metatoken_integration.pdf").is_file(),
+          f"the figure renders (pdf and png, {png.stat().st_size // 1000 if png.is_file() else 0} kB)")
+    print(f"     (end to end: {time.time() - t0:.0f} s)")
+    return w
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# 4. The summary on planted metric files (exact verdicts)
+# ----------------------------------------------------------------------------------------------------------------------
+B0, F0 = np.array([0.50, 0.51, 0.49]), np.array([0.80, 0.81, 0.79])
+JITTER = np.array([0.002, -0.003, 0.001])
+
+
+def plant(w: World, cid: str, sides: dict, controls: dict, units=("u1", "u2")):
+    """Metric JSONs (3 embedding x space files, same values) of the given (arm, mode) sides and the A0 controls."""
+    import metatoken_integration_metrics as mim
+
+    entry = w.registry["contrasts"][cid]
+    definition = mim.definition_sha256(entry)
+    hashes = {"scored_cells_sha256": hashlib.sha256(cid.encode()).hexdigest(),
+              "strata_sha256": hashlib.sha256(cid[::-1].encode()).hexdigest()}
+    for (arm, mode), (B, F) in sides.items():
+        for i, seed in enumerate(SEEDS):
+            run = w.run(arm, seed)
+            record = w.mi_root / "embeddings" / run["run_id"] / entry["cell_set"] / mode / "record.json"
+            for stem, space in (("neighborhood", "pca50"), ("neighborhood", "raw"), ("cell", "pca50")):
+                endpoints = {"B": float(B[i]), "F": float(F[i]), "CBNR": float(B[i]), "iLISI_median_rel": float(B[i]),
+                             "lisi_invalid": 0}
+                if (stem, space) == ("neighborhood", "pca50"):
+                    endpoints["NMI_within"] = 0.6
+                write_json(w.mi_root / "metrics" / run["run_id"] / cid / mode / f"{stem}.{space}.json",
+                           {"format": "terra_metatoken_metrics_v1", "run_id": run["run_id"], "variant": run["variant"],
+                            "arm": arm, "seed": seed, "contrast": cid, "contrast_definition_sha256": definition,
+                            "cell_set": entry["cell_set"], "mode": mode,
+                            "embedding": f"{stem}_emb_layer_3", "space": space, "endpoints": endpoints,
+                            "units": list(units), **hashes,
+                            "inputs": {"embedding_record_sha256": sha256_of(record)}})
+    for i, seed in enumerate(SEEDS):
+        run = w.run("A0", seed)
+        record = w.mi_root / "embeddings" / run["run_id"] / entry["cell_set"] / "NONE" / "record.json"
+        a0 = {"B": float(sides[("A0", "NONE")][0][i]), "F": float(sides[("A0", "NONE")][1][i]), "NMI_within": 0.6}
+        out = {"format": "terra_metatoken_controls_v1", "run_id": run["run_id"], "variant": run["variant"], "arm": "A0",
+               "seed": seed, "contrast": cid, "contrast_definition_sha256": definition, **hashes, "A0": a0,
+               "nmi_random": 0.05, "pseudo_batch": {"B_pseudo": 1.0, "B_pseudo_per_batch": {}},
+               "inputs": {"embedding_record_sha256": sha256_of(record)}}
+        for kind, (dB, dF) in controls.items():
+            out[kind] = {"B": a0["B"] + dB[i] if np.ndim(dB) else a0["B"] + dB,
+                         "F": a0["F"] + dF[i] if np.ndim(dF) else a0["F"] + dF, "rel_sd": 1.0, "nmi_drop": 0.05,
+                         "norm": 1.0}
+        write_json(w.mi_root / "metrics" / run["run_id"] / cid / "controls.json", out)
+
+
+GOOD_CONTROLS = {"centring": (0.4, 0.0), "harmony": (0.4, 0.0), "offset": (-0.3, 0.0),
+                 "noise": (0.3 + JITTER, -0.1 + JITTER)}
+
+
+def planted_claims(w: World, plan: dict, override=None, b0_overrides=None) -> tuple[int, dict, str]:
+    """Plant the primary contrasts' metrics, calibrate, register R2, run the verdict; returns (code, claims, err)."""
+    import summarize_metatoken_integration as smi
+
+    for folder in ("metrics", "summary"):
+        shutil.rmtree(w.mi_root / folder, ignore_errors=True)
+    w.set_registry(status="registered", r2={})
+    for cid, spec in plan.items():
+        if cid.startswith("_"):
+            continue
+        b0 = (b0_overrides or {}).get(cid, B0)
+        sides = {("A0", "NONE"): (b0, F0), ("A2", "PAD"): (b0 + spec["dB"], F0 + spec.get("dF", 0.0)),
+                 ("A1", "PAD"): (b0 + 0.02 + JITTER, F0)}
+        plant(w, cid, sides, spec.get("controls", GOOD_CONTROLS))
+    code, out, err = in_process(smi.main, w.summary_argv("calibrate"))
+    if code != 0:
+        return code, {}, err
+    sha = hashlib.sha256((w.mi_root / "summary" / "calibration.json").read_bytes()).hexdigest()
+    w.set_registry(status="calibrated", r2={"calibration_sha256": sha, "gate_override": override})
+    for hook in plan.get("_hooks", []):
+        hook(w)
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    claims = json.loads((w.mi_root / "summary" / "claims.json").read_text()) if code == 0 else {}
+    return code, claims, err + out
+
+
+def test_summary_scenarios(root: Path):
+    w = World(root / "planted", contrasts=["cervilla_cosmx_vs_mt", "h2_5k_vs_256"])
+    X, P = "cervilla_cosmx_vs_mt", "h2_5k_vs_256"
+    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER}, P: {"dB": JITTER}})
+    check(code == 0 and claims["X"]["verdict"] == "HELPS" and claims["X"]["class"] == "YES"
+          and claims["P"]["verdict"] == "NO_EFFECT"
+          and "Equivalent to the token-free model" in claims["P"]["answer_text"],
+          "planted: X B +0.10 (dB 0.08) -> HELPS / YES; P B +-0.003 -> NO_EFFECT (TOST)")
+    verdicts = pd.read_csv(w.mi_root / "summary" / "verdicts.tsv", sep="\t", dtype=str, keep_default_na=False)
+    c1 = verdicts[(verdicts["contrast"] == X) & (verdicts["comparison"] == "C1")].iloc[0]
+    check(list(verdicts.columns) == __import__("summarize_metatoken_integration").VERDICT_COLUMNS
+          and c1["interval"] == "paired" and c1["arm"] == "A1 PAD" and c1["reference"] == "A0 NONE"
+          and "C3 on" in " ".join(claims["not_scored"]),
+          "verdicts.tsv columns; C1 with the paired interval; the unscored Phase-1b comparisons are listed, not "
+          "dropped silently")
+    code, claims, log = planted_claims(w, {X: {"dB": -0.10 + JITTER}, P: {"dB": 0.10 + JITTER, "dF": -0.10 + JITTER}})
+    check(code == 0 and claims["X"]["verdict"] == "HURTS_BATCH" and claims["X"]["class"] == "NO"
+          and claims["P"]["verdict"] == "OVER_MIXING" and claims["P"]["class"] == "NO",
+          "planted: X B -0.10 -> HURTS_BATCH / NO; P B +0.10 with F -0.10 -> OVER_MIXING / NO")
+
+    job = sorted((w.mi_root / "embeddings" / w.run("A2", 2000)["run_id"]).glob("job_*.json"))[0]
+    job_bytes = job.read_bytes()      # the Phase-1a job record of A2 seed 2000 (restored after its scenario)
+
+    def fail_moncheck(world):
+        data = json.loads(job_bytes)
+        data["MONCHECK"]["pass"] = False
+        job.write_text(json.dumps(data))
+
+    deaf_noise = dict(GOOD_CONTROLS, noise=(0.3 + JITTER, 0.0))
+    # MONCHECK runs once per embedding job (on the h2 check rows) and vouches for every PAD / NONE output of the job:
+    # a failed one invalidates both claims, and INVALID takes precedence over the noise-control downgrade
+    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER}, P: {"dB": 0.10 + JITTER, "controls": deaf_noise},
+                                           "_hooks": [fail_moncheck]})
+    check(code == 0 and all(claims[c]["verdict"] == "INVALID" and claims[c]["class"] == "INVALID"
+                            and any(f.startswith("hook:") and "MONCHECK" in f for f in claims[c]["flags"])
+                            for c in ("X", "P")) and "precondition failed: ['hook']" in claims["P"]["answer_text"],
+          "planted: a failed MONCHECK of one token run's job makes every claim scored on its outputs INVALID (before "
+          "the noise-control downgrade)")
+    job.write_bytes(job_bytes)
+    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER}, P: {"dB": 0.10 + JITTER, "controls": deaf_noise}})
+    check(code == 0 and claims["X"]["verdict"] == "HELPS"
+          and claims["P"]["verdict"] == "HELPS_GUARD_INCONCLUSIVE" and "guard_insensitive" in claims["P"]["flags"]
+          and claims["P"]["class"] == "YES" and "(transfer not shown non-inferior)" in claims["P"]["answer_text"],
+          "planted: a noise control the guard misses downgrades P's HELPS to HELPS_GUARD_INCONCLUSIVE (still YES, with "
+          "the caveat); X keeps HELPS")
+    # G 0.03 puts dB at its 0.02 floor, below 2.5 x SD(B_A0) = 0.025: the registered gate fires for this primary too
+    weak = dict(GOOD_CONTROLS, centring=(0.03, 0.0), harmony=(0.03, 0.0))
+    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER, "controls": weak}, P: {"dB": JITTER}},
+                                       override="test: keep 3 seeds")
+    check(code == 0 and claims["X"]["verdict"] == "UNTESTABLE" and claims["X"]["class"] == "UNTESTABLE"
+          and claims["family"]["gate"]["per_claim"]["X"]["extend_to_5_seeds"] is True
+          and claims["X"]["answer_text"].startswith("No claim either way"),
+          "planted: Harmony gap G 0.03 -> X UNTESTABLE although B rose (no claim either way); its dB floor fires "
+          "the gate")
+    wide = np.array([0.40, 0.50, 0.60])
+    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER}, P: {"dB": JITTER}}, b0_overrides={P: wide})
+    check(code == 2 and "family seed gate fired" in log,
+          "verdict refuses when the family seed gate fired (P: dB 0.08 < 2.5 x SD 0.1) and seeds are still 3")
+    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER}, P: {"dB": JITTER}}, b0_overrides={P: wide},
+                                       override="user decision: keep 3 seeds (test)")
+    check(code == 0 and claims["family"]["gate_override"] == "user decision: keep 3 seeds (test)"
+          and claims["family"]["gate"]["family"]["extend_to_5_seeds"] is True,
+          "with r2.gate_override the verdict proceeds and records the override")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# 5. submit_metatoken_metrics.sh (stand-ins for bsub and bjobs) and the LSF files
+# ----------------------------------------------------------------------------------------------------------------------
+def fake_lsf(root: Path) -> dict:
+    """bsub (logs its arguments and the script's first line, queues '<job name> PEND' for bjobs) and bjobs (the
+    status of the jobs named -J; FAKE_BJOBS_FAIL makes it fail)."""
+    folder = root / "bin"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "bsub").write_text(
+        '#!/bin/bash\n'
+        'name=""; args="$*"; while [ $# -gt 0 ]; do case "$1" in -J) name="$2"; shift 2;; *) shift;; esac; done\n'
+        '{ echo "ARGS=$args"; echo "PWD=$(pwd)"; echo "STDIN=$(head -1)"; echo "--"; } >> "$FAKE_LSF_LOG"\n'
+        'echo "$name PEND" >> "$FAKE_BJOBS"\n'
+        'echo "Job <123> is submitted to queue <normal>."\n')
+    (folder / "bjobs").write_text(
+        '#!/bin/bash\n'
+        'if [ -n "$FAKE_BJOBS_FAIL" ]; then echo "LSF is down" >&2; exit 1; fi\n'
+        'name=""; while [ $# -gt 0 ]; do case "$1" in -J) name="$2"; shift 2;; *) shift;; esac; done\n'
+        'out=$(awk -v n="$name" \'$1 == n {print $2}\' "$FAKE_BJOBS" 2>/dev/null)\n'
+        'if [ -n "$out" ]; then echo "$out"; else echo "Job <$name> is not found" >&2; exit 255; fi\n')
+    for name in ("bsub", "bjobs"):
+        (folder / name).chmod(0o755)
+    return {**os.environ, "PATH": f"{folder}:{os.environ['PATH']}", "FAKE_LSF_LOG": str(root / "lsf.log"),
+            "FAKE_BJOBS": str(root / "bjobs.txt")}
+
+
+def test_submit(root: Path, w: World):
+    export = root / "export" / "analysis" / "inference"
+    export.mkdir(parents=True)
+    for name in ("submit_metatoken_metrics.sh", "metatoken_integration_metrics.lsf", "metatoken_integration_metrics.py",
+                 "eval_utils.py"):
+        shutil.copyfile(HERE / name, export / name)
+    env_file = root / "metatoken_integration.env"
+    env_file.write_text(f'MI_ROOT="{w.mi_root}"\nREGISTRY_FILE_PATH="{w.registry_path}"\n'
+                        f'MANIFEST_FILE_PATHS="{w.manifest}"\nENV_PATH="{sys.prefix}"\n'
+                        'CPU_QUEUE="normal"; CPU_GROUP="team361"\n')
+    env = fake_lsf(root)
+
+    def submit(stage, *extra, **variables):
+        return subprocess.run(["bash", str(export / "submit_metatoken_metrics.sh"), str(env_file), stage, *extra],
+                              capture_output=True, text=True, env={**env, **variables})
+
+    proc = submit("a0", DRY_RUN="1")
+    check(proc.returncode == 0 and proc.stdout.count(": complete (") == 3 and "0 job(s) to submit (DRY_RUN)"
+          in proc.stdout and (root / "export" / "logs" / "inference" / "metatoken_integration").is_dir(),
+          "submit a0 (DRY_RUN): the 3 complete A0 runs are skipped; the log folder is created")
+    target = w.run("A2", 2000)
+    (w.mi_root / "metrics" / target["run_id"] / "complete_1a.json").unlink()
+    proc = submit("1a", DRY_RUN="1")
+    check(proc.returncode == 0 and f"DRY_RUN: bsub -J mtk_metrics_{target['run_name']}_1a -q normal -G team361"
+          in proc.stdout and proc.stdout.count(": complete (") == 5 and "1 job(s) to submit" in proc.stdout,
+          "submit 1a (DRY_RUN): a run without its marker is listed with its bsub line; complete runs are skipped")
+    proc = submit("1a", FAKE_BJOBS_FAIL="1")
+    check(proc.returncode == 1 and "bjobs failed" in proc.stderr, "submit refuses when bjobs fails")
+    proc = submit("1a")
+    log = (root / "lsf.log").read_text() if (root / "lsf.log").is_file() else ""
+    check(proc.returncode == 0 and log.count("ARGS=") == 1 and f"-J mtk_metrics_{target['run_name']}_1a" in log
+          and f"RUN_ID={target['run_id']},STAGE=1a" in log and f"MI_ENV_FILE_PATH={env_file}" in log
+          and "STDIN=#!/bin/bash" in log and f"PWD={export}" in log,
+          "submit 1a: one bsub of the stale run with its job name, environment and the LSF script, from the export")
+    proc = submit("1a")
+    check(proc.returncode == 0 and "is unfinished: not submitted" in proc.stdout
+          and (root / "lsf.log").read_text().count("ARGS=") == 1,
+          "submit 1a again: the queued job (bjobs) is not submitted a second time")
+    record = w.mi_root / "embeddings" / w.run("A1", 1000)["run_id"] / "h2" / "PAD" / "record.json"
+    saved = record.read_bytes()
+    record.unlink()
+    proc = submit("1a", w.run("A1", 1000)["run_name"], DRY_RUN="1")
+    check(proc.returncode == 0 and ": waiting (" in proc.stdout and proc.stdout.count("\n") == 2,
+          "submit 1a <run name>: only that run; waiting while one of its embedding records is missing")
+    record.write_bytes(saved)
+    proc = submit("1a", "no_such_run", DRY_RUN="1")
+    check(proc.returncode != 0 and "are not runs of stage 1a" in proc.stderr, "an unknown run name is refused")
+    for script in ("submit_metatoken_metrics.sh", "metatoken_integration_metrics.lsf",
+                   "metatoken_integration_baselines.lsf"):
+        check(subprocess.run(["bash", "-n", str(HERE / script)]).returncode == 0, f"bash -n {script}")
+    bsub = {name: re.findall(r"^#BSUB (.+?)\s{2,}#", (HERE / name).read_text(), re.M)
+            for name in ("metatoken_integration_metrics.lsf", "metatoken_integration_baselines.lsf")}
+    check(bsub["metatoken_integration_metrics.lsf"] == [
+        "-G team361", "-J mtk_metrics", "-o ../../logs/inference/metatoken_integration/metrics_%J.out",
+        "-e ../../logs/inference/metatoken_integration/metrics_%J.err", "-q normal", "-n 8", "-M 16000",
+        '-R "select[mem>16000] rusage[mem=16000] span[hosts=1]"', "-W 4:00"],
+          "metatoken_integration_metrics.lsf: farm22 normal, team361, 8 cores, 16000 MB, 4 h, the design's log path")
+    check(bsub["metatoken_integration_baselines.lsf"][0] == "-G team361"
+          and {"-q normal", "-n 8", "-M 32000", '-R "select[mem>32000] rusage[mem=32000] span[hosts=1]"',
+               "-W 4:00"} <= set(bsub["metatoken_integration_baselines.lsf"]),
+          "metatoken_integration_baselines.lsf: farm22 normal, team361, 8 cores, 32000 MB, 4 h")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# 6. Descriptive baselines on synthetic silver files
+# ----------------------------------------------------------------------------------------------------------------------
+def write_silver(w: World, cell_set: str, folder: Path) -> dict:
+    """One silver h5ad per section: the section's cells plus 40 cells that were not embedded, integer counts over a
+    panel of the section's batch (60 genes shared by every panel, plus panel-specific genes), um coordinates."""
+    import anndata as ad
+    import scipy.sparse as sp
+
+    folder.mkdir(parents=True, exist_ok=True)
+    rows = w.rows[cell_set]
+    tech = GENERATOR[cell_set][1]
+    quota = w.registry["cell_sets"][cell_set]["quota_label"]
+    shared = [f"ENSG{i:011d}" for i in range(60)]
+    record_path = w.mi_root / "cellsets" / cell_set / "split.pkl.json"
+    record = json.loads(record_path.read_text())
+    paths = {}
+    for section, part in rows.groupby("section", sort=False):
+        rng = np.random.default_rng(stable_seed("silver", section))
+        panel = str(part[tech].iloc[0])
+        own = [f"ENSP{stable_seed(panel) % 1000:03d}{i:08d}" for i in range(8)]
+        genes = shared + own
+        labels = part[quota].astype(str).tolist() + ["unlabelled"] * 40
+        ids = part["cell_id"].astype(str).tolist() + [f"{section}_extra_{i}" for i in range(40)]
+        rates = {lab: rng.gamma(2.0, 2.0, len(genes)) for lab in sorted(set(labels))}
+        counts = np.stack([rng.poisson(rates[lab]) for lab in labels]).astype(np.float32)
+        xy = np.concatenate([part[["x_um", "y_um"]].to_numpy(), rng.uniform(0, 2000, (40, 2))])
+        key = "spatial_um" if cell_set == "cervilla" else "spatial"
+        adata = ad.AnnData(X=sp.csr_matrix(counts), obs=pd.DataFrame({"cell_id": ids}, index=ids),
+                           var=pd.DataFrame(index=genes), obsm={key: xy})
+        path = folder / f"{section}.h5ad"
+        adata.write_h5ad(path)
+        paths[section] = str(path)
+        record["sections"].setdefault(section, {})["silver_file"] = str(path)
+    record_path.write_text(json.dumps(record, indent=1) + "\n")
+    return paths
+
+
+def test_baselines(root: Path, w: World):
+    import metatoken_integration_baselines as mib
+
+    for cell_set in ("h2", "cervilla"):
+        write_silver(w, cell_set, root / "silver" / cell_set)
+    code, out, err = in_process(mib.main, ["--registry", str(w.registry_path), "--mi_root", str(w.mi_root)])
+    folder = w.mi_root / "baselines"
+    results = {(c, b): json.loads((folder / c / f"{b}.json").read_text()) for c in ("cervilla_cosmx_vs_mt",
+                                                                                 "h2_5k_vs_256")
+               for b in mib.BASELINES if (folder / c / f"{b}.json").is_file()}
+    metric = json.loads((w.mi_root / "metrics" / w.run("A0", 1000)["run_id"] / "h2_5k_vs_256" / "NONE" /
+                         "neighborhood.pca50.json").read_text())
+    pca = results.get(("h2_5k_vs_256", "pca_expr"), {})
+    check(code == 0 and len(results) == 6 and pca.get("genes", {}).get("n") == 60
+          and pca.get("scored_cells_sha256") == metric["scored_cells_sha256"]
+          and pca.get("strata_sha256") == metric["strata_sha256"]
+          and all(0 <= results[(c, b)]["endpoints"]["B"] <= 2 for c, b in results if b != "harmony_expr")
+          and results[("h2_5k_vs_256", "pca_expr_nn10")]["endpoints"]["F"] >= 0,
+          "baselines: pca_expr and its spatial 10-NN mean on the 60 genes shared by the panels, scored with B and F on "
+          "the metric job's cells and strata (default: the primary contrasts)")
+    harmony = results.get(("h2_5k_vs_256", "harmony_expr"), {})
+    import metatoken_integration_metrics as mim
+
+    if mim.harmonypy_available():
+        check(harmony.get("endpoints") is not None, "baselines: harmony_expr scored (harmonypy installed)")
+    else:
+        check(harmony.get("skipped") == "harmonypy is not installed" and harmony.get("endpoints") is None,
+              "baselines: harmony_expr skipped with a note without harmonypy (descriptive)")
+    silver = Path(json.loads((w.mi_root / "cellsets" / "h2" / "split.pkl.json").read_text())["sections"][
+        "1000_batch0"]["silver_file"])
+    import anndata as ad
+
+    adata = ad.read_h5ad(silver)
+    adata.obsm["spatial"] = adata.obsm["spatial"] + 5.0
+    adata.write_h5ad(silver)
+    code, out, err = in_process(mib.main, ["--registry", str(w.registry_path), "--mi_root", str(w.mi_root),
+                                           "--contrasts", "h2_5k_vs_256", "--overwrite"])
+    check(code == 2 and "silver coordinates differ" in err,
+          "baselines refuse silver files whose coordinates are not the rows' (another file than the cell set's)")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scratch", default=None,
+                        help="Folder in which a new temporary folder is made (default: the system temporary folder).")
+    cli = parser.parse_args()
+    if cli.scratch:
+        Path(cli.scratch).mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="test_metatoken_metrics_", dir=cli.scratch)).resolve()
+    t0 = time.time()
+    test_lisi_shift_invariance()
+    test_composition_shift_is_not_a_batch_effect()
+    test_offset_monotone_and_mean_vs_median()
+    test_multi_section_reference_group()
+    test_controls_and_correction()
+    test_controls_through_the_registered_rule()
+    test_mechanism_readouts()
+    test_decision_rule_examples()
+    test_selection_keys(root)
+    test_nested_selection()
+    world = test_end_to_end(root)
+    test_summary_scenarios(root)
+    test_submit(root / "submit", world)
+    test_baselines(root, world)
+    print(f"\nAll {N_PASS} checks passed. ({time.time() - t0:.0f} s; files in {root})")
+
+
+if __name__ == "__main__":
+    main()
