@@ -316,6 +316,25 @@ def embed_args(fx: dict, registry, mi_root, run_id, phase, extra=()):
             '--expected_terra_commit', COMMIT, *extra]
 
 
+def amended_testbeds(registry: Path, out: Path, table=None, section=None, column=None, value=None, ref_list=None,
+                     inference=None) -> Path:
+    """A copy of a testbeds folder with one R1 amendment: a section-table value, r1.ref_list or inference keys.
+    Returns the copy's registry path."""
+    import yaml
+    shutil.copytree(registry.parent, out)
+    if table:
+        path = out / table
+        frame = pd.read_csv(path, sep='\t', dtype=str, keep_default_na=False, quoting=csv.QUOTE_NONE)
+        frame.loc[frame['section'] == section, column] = value
+        frame.to_csv(path, sep='\t', index=False, quoting=csv.QUOTE_NONE)
+    data = yaml.safe_load((out / 'registry.yaml').read_text())
+    if ref_list is not None:
+        data['r1']['ref_list'] = list(ref_list)
+    data['inference'].update(inference or {})
+    (out / 'registry.yaml').write_text(yaml.safe_dump(data, sort_keys=False))
+    return out / 'registry.yaml'
+
+
 def corpus_scan(fx: dict) -> pd.DataFrame:
     from datasets import load_from_disk
     from terra.datasets.utils import _batch_ids_from_cell_ids
@@ -396,6 +415,13 @@ def test_builder(root: Path, fx: dict) -> dict:
                            'n_eligible', 'n_selected', 'label_counts_selected', 'silver_file', 'silver_size',
                            'silver_mtime', 'silver_md5'} and section['silver_md5'] is None,
           'record sections carry the counts and the silver file (size and mtime for corpus files)')
+    h2_record = json.loads((mi / 'cellsets' / 'h2' / 'split.pkl.json').read_text())
+    check(section['table_values'] == {'role': 'pair', 'embed_cap': 1000, 'donor': 'd1', 'state': 'NL',
+                                      'panel': 'xenium_prime5k', 'pair_id': 'NL_d1', 'swap_token_section': '900_batch1'}
+          and h2_record['sections']['901_batch0']['table_values']['match_token_section'] == '900_batch3'
+          and record['selection']['drop_index_rows'] is True and h2_record['selection']['drop_index_rows'] is False
+          and record['modes_json_sha256'] == sha256(mi / 'cellsets' / 'town' / 'modes.json'),
+          'record sections carry the table values their rows copy (aliases resolved); selection and modes.json sha256')
     scan = corpus_scan(fx)
     subset_rows = set(fx['record']['subset']['index_cells'])
     index_rows, _ = mc.read_index_rows(fx['dir'] / 'tokenizer' / SUBSET_SPLIT,
@@ -439,6 +465,20 @@ def test_builder(root: Path, fx: dict) -> dict:
           and set(record['full_value_check']) == set(record['sections']) | town_targets
           and cerv_record['full_value_check']['902_batch0']['key'] == 'spv_902_batch0',
           "value checks of a set's records: its sections (Cervilla: the borrowed slots) and its own token targets")
+    # A built set is stale once a value its rows were built from changes, e.g. a batch slot or the quota label
+    registry_data = mc.load_registry(registry)
+    cerv_table = mc.read_table(mc.table_path(registry, registry_data, 'cervilla'))
+    slot = cerv_table.loc['cosmx_lung1', 'batch_id']
+    moved = cerv_table.copy()
+    moved.loc['cosmx_lung1', 'batch_id'] = '902_batch5'
+    relabelled = copy.deepcopy(registry_data)
+    relabelled['cell_sets']['cervilla']['quota_label'] = 'niche_class'
+    check(mc.stale_set_problems(cerv_record, 'cervilla', cerv_table, registry_data) == []
+          and f"cosmx_lung1 batch_id '{slot}' -> '902_batch5'" in ' '.join(
+              mc.stale_set_problems(cerv_record, 'cervilla', moved, registry_data))
+          and "selection quota_label 'cell_class' -> 'niche_class'" in mc.stale_set_problems(
+              cerv_record, 'cervilla', cerv_table, relabelled),
+          'a built set is current for its registry and table, stale after a change of a batch slot or the quota label')
     # The selection: per (section, quota label, eligibility) the cap smallest keys among the eligible cells
     caps = fixture.write_fixture_testbeds(root / 'testbeds_caps', status='registered',
                                           caps={'901_batch1': 1000, '902_batch0': 1000, 'cosmx_lung1': 3,
@@ -488,7 +528,28 @@ def test_builder(root: Path, fx: dict) -> dict:
           and not (root / 'mi_fail' / 'cellsets' / 'h2' / 'split.pkl.json').exists(),
           'split.pkl.json is written last (a failure before it leaves no record)')
     code, out = call(mc.main, builder_args(fx, registry, mi, ['h2']))
-    check(code == 0 and 'exists' in out and 'kept' in out, 'an existing set is kept without --overwrite')
+    check(code == 0 and 'exists and is current' in out and 'kept' in out,
+          'an existing set that the registry and tables still give is kept without --overwrite')
+    # After an R1 amendment the kept set is refused, with the fix named (rows change: --overwrite; lookups: --modes_only)
+    before = snapshot(mi / 'cellsets')
+    panel = amended_testbeds(registry, root / 'testbeds_panel', 'h2_sections.tsv', '902_batch0', 'panel', 'xenium_x')
+    code, out = call(mc.main, builder_args(fx, panel, mi, ['h2']))
+    check(code == 2 and "902_batch0 panel 'xenium_skin256' -> 'xenium_x'" in out and '--overwrite' in out,
+          'a changed table column that rows.parquet copies (panel) refuses the kept set: rebuild with --overwrite')
+    cap = amended_testbeds(registry, root / 'testbeds_cap', 'h2_sections.tsv', '902_batch0', 'embed_cap', '4000')
+    code, out = call(mc.main, builder_args(fx, cap, mi, ['h2']))
+    check(code == 2 and '902_batch0 embed_cap 1000 -> 4000' in out and '--overwrite' in out,
+          'a raised embed_cap refuses the kept set')
+    ref_b = amended_testbeds(registry, root / 'testbeds_ref_b', ref_list=['900_batch2', '900_batch0', '900_batch3'])
+    code, out = call(mc.main, builder_args(fx, ref_b, mi, ['h2']))
+    check(code == 2 and "match_token_section '900_batch3' -> '900_batch0'" in out,
+          'a REF amendment that changes a resolved match_token_section (REF_b) refuses the kept set')
+    ref_a = amended_testbeds(registry, root / 'testbeds_ref_a', ref_list=['900_batch1', '900_batch3', '900_batch0'])
+    code, out = call(mc.main, builder_args(fx, ref_a, mi, ['h2']))
+    check(code == 2 and 'modes.json' in out and '--modes_only' in out and snapshot(mi / 'cellsets') == before,
+          'a REF amendment that changes only the lookups refuses the kept set: rewrite modes.json with --modes_only; '
+          'the refusals write nothing')
+    built_extra = {'panel_registry': panel, 'ref_a_registry': ref_a, 'ref_b_registry': ref_b}
     # Refusals: a held-out set with index rows, a held-out section not excluded, a wrong composition count
     from datasets import load_from_disk
     from terra.datasets.utils import save_precomputed_split
@@ -527,17 +588,53 @@ def test_builder(root: Path, fx: dict) -> dict:
     code, out = call(mc.main, builder_args(fx, registry, root / 'mi_bad', ['cervilla'],
                                            cervilla_dataset=fx['record']['corpus']))
     check(code == 2 and 'is the corpus' in out, 'a Cervilla set on the corpus dataset is refused')
-    # --modes_only rewrites modes.json alone
+    # --modes_only: an unchanged registry leaves modes.json as it is
     before = sha256(mi / 'cellsets' / 'h2' / 'modes.json')
     code, out = call(mc.main, builder_args(fx, registry, mi, ['h2'], ['--modes_only']))
-    check(code == 0 and sha256(mi / 'cellsets' / 'h2' / 'modes.json') == before,
-          '--modes_only rewrites modes.json (unchanged registry: same bytes)')
+    check(code == 0 and 'modes.json unchanged' in out and sha256(mi / 'cellsets' / 'h2' / 'modes.json') == before,
+          '--modes_only with an unchanged registry leaves modes.json as it is')
     modes = json.loads((mi / 'cellsets' / 'town' / 'modes.json').read_text())
     check(sorted(modes['modes']) == sorted(['REF-900_batch2', 'REF-900_batch3', 'REF-900_batch0', 'OWN', 'SWAP'])
           and modes['format'] == 'terra_metatoken_modes_v1'
           and all(set(m) == {'kind', 'lookup', 'sha256'} for m in modes['modes'].values()),
           'modes.json of town: REF x3, OWN, SWAP with their lookups and sha256')
-    return {'registry': registry, 'draft': draft, 'mi': mi, 'index_rows': index_rows}
+    # --modes_only after an R1 amendment of the REF rows (on copies of the h2 and xhs1022 sets)
+    amend = root / 'mi_amend'
+    for s in ('h2', 'xhs1022'):
+        shutil.copytree(mi / 'cellsets' / s, amend / 'cellsets' / s)
+    before = snapshot(amend)
+    code, out = call(mc.main, builder_args(fx, ref_a, amend, ['h2'], ['--modes_only', '--dry_run']))
+    check(code == 0 and 'would write modes.json' in out and snapshot(amend) == before,
+          '--modes_only --dry_run reports what it would write and writes nothing')
+    code, out = call(mc.main, builder_args(fx, ref_a, amend, ['xhs1022'], ['--modes_only']))
+    check(code == 2 and "['900_batch1'] were not value-checked" in out and snapshot(amend) == before,
+          '--modes_only refuses a new token target that the build did not value-check (rebuild with --overwrite)')
+    folder = amend / 'cellsets' / 'h2'
+    old_record = json.loads((folder / 'split.pkl.json').read_text())
+    code, out = call(mc.main, builder_args(fx, ref_a, amend, ['h2'], ['--modes_only']))
+    new_record = json.loads((folder / 'split.pkl.json').read_text())
+    new_modes = json.loads((folder / 'modes.json').read_text())['modes']
+    check(code == 0 and new_record['modes_json_sha256'] == sha256(folder / 'modes.json')
+          != old_record['modes_json_sha256'] and new_record['registry_sha256'] == sha256(ref_a)
+          and new_record['totals'] == old_record['totals']
+          and new_record['modes_only_updates'][0]['previous_modes_json_sha256'] == old_record['modes_json_sha256']
+          and set(new_record['token_targets']) == {'900_batch0', '900_batch1', '900_batch3'}
+          and 'REF-900_batch1' in new_modes and 'REF-900_batch2' not in new_modes,
+          '--modes_only after a REF amendment: modes.json, then split.pkl.json with its sha256, the amended registry and '
+          'the token targets (rows unchanged)')
+    h2_amended = mc.read_table(ref_a.parent / 'h2_sections.tsv')
+    loaded = em.load_cell_set(amend, 'h2', h2_amended, mc.load_registry(ref_a), new_record['token_dictionary']['sha256'])
+    check(loaded['modes_json_sha256'] == new_record['modes_json_sha256'],
+          'the embedding job accepts the set after --modes_only')
+    code, out = call(mc.main, builder_args(fx, ref_b, amend, ['h2'], ['--modes_only']))
+    check(code == 2 and 'changes the rows' in out and 'match_token_section' in out,
+          '--modes_only refuses an amendment that changes the rows (a resolved match_token_section)')
+    (folder / 'modes.json').write_text('{}\n')
+    check(raises(lambda: em.load_cell_set(amend, 'h2', h2_amended, mc.load_registry(ref_a),
+                                          new_record['token_dictionary']['sha256']), mc.Refusal,
+                 'modes.json is not the one its record names'),
+          'the embedding job refuses a modes.json that is not the one its record names (an unfinished --modes_only)')
+    return {'registry': registry, 'draft': draft, 'mi': mi, 'index_rows': index_rows, **built_extra}
 
 
 # ------------------------------------------------------------------------------------------------ the hook
@@ -804,6 +901,9 @@ def test_embed(root: Path, fx: dict, built: dict):
     (no_refs / 'registry.yaml').write_text(yaml.safe_dump(data, sort_keys=False))
     code, out = call(em.main, embed_args(fx, no_refs / 'registry.yaml', mi, run_id, '1b'))
     check(code == 2 and 'r1.ref_list' in out, 'phase 1b without the registered REF rows is refused')
+    code, out = call(em.main, embed_args(fx, built['panel_registry'], mi, run_id, '1a', ['--dry_run']))
+    check(code == 2 and "902_batch0 panel 'xenium_skin256' -> 'xenium_x'" in out and '--overwrite' in out,
+          'a cell set whose section table changed since the build is refused (rebuild it with --overwrite)')
     em.device_name = lambda: 'Tesla T4'
     code, out = call(em.main, embed_args(fx, registry, mi, run_id, '1a'))
     em.device_name = lambda: 'NVIDIA L40S'

@@ -357,47 +357,39 @@ def free_bytes(path: Path) -> int:
 # ------------------------------------------------------------------------------------------------- the cell sets
 
 def load_cell_set(mi_root: Path, cell_set: str, table: pd.DataFrame, registry: dict, token_dict_sha256: str) -> dict:
-    """A built cell set: its record (split.pkl.json), rows and modes.json, verified (rows and split sha256, the
-    token dictionary, the registry's selection and the table's embedded sections). None if not built."""
+    """A built cell set: its record (split.pkl.json), rows and modes.json, verified: rows, split and modes.json are
+    the ones the record names, the token dictionary is the run's, and the set is still the one the current section
+    table and registry give (metatoken_cellsets.stale_set_problems: embedded sections, the per-section table values
+    the rows copy, the selection settings). None if not built."""
     folder = Path(mi_root) / 'cellsets' / cell_set
     record_path = folder / 'split.pkl.json'
     if not record_path.is_file():
         return None
     record = json.loads(record_path.read_text())
     problems = []
-    if record.get('format') != mc.SPLIT_RECORD_FORMAT or record.get('cell_set') != cell_set:
-        problems.append('record of another format or set')
-    rows_path, split_path = folder / 'rows.parquet', folder / 'split.pkl'
+    rows_path, split_path, modes_path = folder / 'rows.parquet', folder / 'split.pkl', folder / 'modes.json'
     rows_sha256 = mc.file_sha256(rows_path) if rows_path.is_file() else None
     if rows_sha256 != (record.get('totals') or {}).get('rows_sha256'):
         problems.append('rows.parquet is not the one its record names')
     split_sha256 = mc.file_sha256(split_path) if split_path.is_file() else None
     if split_sha256 != (record.get('totals') or {}).get('split_sha256'):
         problems.append('split.pkl is not the one its record names')
+    modes_sha256 = mc.file_sha256(modes_path) if modes_path.is_file() else None
+    if modes_sha256 != record.get('modes_json_sha256'):
+        problems.append('modes.json is not the one its record names (an unfinished --modes_only? run it again)')
     if (record.get('token_dictionary') or {}).get('sha256') != token_dict_sha256:
         problems.append("the set was built with another token dictionary than the run's")
-    spec = registry['cell_sets'][cell_set]
-    selection = record.get('selection') or {}
-    if (selection.get('quota_label'), list(selection.get('eligibility') or [])) != (
-            spec['quota_label'], list(spec.get('eligibility') or [])):
-        problems.append('the registry changed the quota label or the eligibility since the set was built '
-                        '(rebuild it)')
-    sections = set(table['section'][table['embed_cap'] > 0])
-    if sections != set(record.get('sections') or {}):
-        problems.append(f'the section table embeds other sections than the set holds (rebuild it): '
-                        f'{sorted(sections ^ set(record.get("sections") or {}))}')
+    stale = mc.stale_set_problems(record, cell_set, table, registry)
+    if stale:
+        problems.append('the current registry and section table give another set ('
+                        + '; '.join(stale) + f'): {mc.OVERWRITE_HINT}')
     if problems:
         raise mc.Refusal(f'{cell_set}: ' + '; '.join(problems))
     rows = pd.read_parquet(rows_path)
-    roles = rows.groupby('section')['role'].first().to_dict()
-    changed = sorted(s for s, role in roles.items() if table.loc[s, 'role'] != role)
-    if changed:
-        raise mc.Refusal(f'{cell_set}: the section table gives other roles than the rows for {changed} (rebuild it).')
-    modes_path = folder / 'modes.json'
-    modes = json.loads(modes_path.read_text()) if modes_path.is_file() else None
     return {'name': cell_set, 'folder': folder, 'record': record, 'rows': rows, 'rows_path': rows_path,
             'rows_sha256': rows_sha256, 'split_path': split_path, 'split_sha256': split_sha256,
-            'modes_json': modes, 'modes_json_sha256': mc.file_sha256(modes_path) if modes_path.is_file() else None,
+            'modes_json': json.loads(modes_path.read_text()) if modes_sha256 else None,
+            'modes_json_sha256': modes_sha256,
             'meta_folder': folder / 'meta', 'dataset_path': record['dataset']['path'],
             'kind': record['dataset']['kind']}
 

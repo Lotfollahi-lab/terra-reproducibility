@@ -24,9 +24,13 @@ For each cell set of registry.yaml (xhs1022, h2, town on the corpus; cervilla on
 
 Every run except --dry_run refuses a registry whose status is not registered or calibrated: the R1 outcomes (H2
 label, town labels, REF list, MATCH) shape the sets. --dry_run prints the sections, their counts and the storage
-estimate and writes nothing (any status). --modes_only rewrites modes.json alone (after an R1 amendment of REF / MATCH
-that leaves the rows unchanged) and refuses if a keep-mode embedding of the set used another modes.json. An existing
-set is kept unless --overwrite is given.
+estimate and writes nothing (any status). An existing set is kept unless --overwrite is given, and only if it is still
+the set the current registry and section tables give (split.pkl.json records, per section, the table values its rows
+were built from): after an R1 amendment the run refuses and names the fix, --overwrite (the rows change) or
+--modes_only. --modes_only rewrites modes.json (after an R1 amendment of REF / MATCH that leaves the rows unchanged),
+then split.pkl.json with its new sha256; it refuses if the rows would change, if a new token target was not
+value-checked at the build, or if a keep-mode embedding of the set used another modes.json (with --dry_run it only
+reports).
 
 Usage (TERRA f025864e on PYTHONPATH; the runbook's line passes the env file's values):
     python metatoken_cellsets.py --registry metatoken_testbeds/registry.yaml --mi_root $MI_ROOT \
@@ -88,6 +92,9 @@ ROW_COLUMN_ORDER = ('source_row', 'cell_id', 'dataset', 'batch_id', 'section', '
 EMBEDDING_BYTES_PER_CELL = 2 * 768 * 2
 CORPUS_EVAL_CHECK_FILE = 'corpus_eval_check.json'
 TOKENIZER_RECORD_FILE = 'terra_tokenizer_params.json'
+# What to do about a built set that the current registry / section tables no longer give
+OVERWRITE_HINT = 'rebuild it with --overwrite (EXTRA_ARGS=--overwrite for build_metatoken_cellsets.lsf)'
+MODES_ONLY_HINT = 'rewrite its modes.json with --modes_only (EXTRA_ARGS=--modes_only for build_metatoken_cellsets.lsf)'
 
 
 # ----------------------------------------------------------------------------------------------------- utilities
@@ -306,6 +313,69 @@ def target_sections(registry: dict, tables: dict, resolve: bool) -> dict:
     return dict(targets)
 
 
+def table_values(cell_set: str, table: pd.DataFrame, registry: dict, section: str, resolve: bool = True) -> dict:
+    """The section-table values that the rows of `section` are built from and that rows.parquet copies: role,
+    embed_cap, the batch slot of a table with a batch_id column (Cervilla) and the set's TABLE_COLUMNS,
+    match_token_section with its R1 alias resolved (as rows.parquet holds it; an alias that cannot be resolved yet is
+    kept unless `resolve`)."""
+    row = table.loc[section]
+    values = {'role': str(row['role']), 'embed_cap': int(row['embed_cap'])}
+    if 'batch_id' in row.index:
+        values['batch_id'] = str(row['batch_id'])
+    for column in TABLE_COLUMNS[cell_set]:
+        value = str(row[column]) if column in row.index else ''
+        if column == 'match_token_section' and value:
+            try:
+                value = mm.resolve_token_section(value, registry)
+            except ValueError:
+                if resolve:
+                    raise
+        values[column] = value
+    return values
+
+
+def selection_spec(registry: dict, cell_set: str) -> dict:
+    """The registry settings that shape a set's selection (recorded in split.pkl.json selection): the key seed, the
+    quota label, the eligibility columns, the excluded cells and the index-row rule."""
+    spec = registry['cell_sets'][cell_set]
+    return {'key_seed': int((registry.get('selection') or {}).get('key_seed', KEY_SEED)),
+            'quota_label': spec['quota_label'], 'eligibility': list(spec.get('eligibility') or []),
+            'exclude': dict(spec.get('exclude') or {}), 'drop_index_rows': bool(spec.get('drop_index_rows'))}
+
+
+def stale_set_problems(record: dict, cell_set: str, table: pd.DataFrame, registry: dict) -> list:
+    """Why a built set (its split.pkl.json) is not the set that the current section table and registry give, e.g.
+    after an R1 amendment: other embedded sections, other table values of a section (role, embed_cap, a column that
+    rows.parquet copies, a resolved match_token_section) or other selection settings. [] if it is current; otherwise
+    the rows would change and the set must be rebuilt (--overwrite)."""
+    if record.get('format') != SPLIT_RECORD_FORMAT or record.get('cell_set') != cell_set:
+        return ['the record is of another format or cell set']
+    problems, changed = [], []
+    built = record.get('sections') or {}
+    sections = [s for s in table['section'] if table.loc[s, 'embed_cap'] > 0]
+    if set(sections) != set(built):
+        problems.append(f'embedded sections {sorted(set(sections) ^ set(built), key=section_sort_key)} differ')
+    for section in sorted(set(sections) & set(built), key=section_sort_key):
+        recorded = built[section].get('table_values')
+        try:
+            now = table_values(cell_set, table, registry, section)
+        except ValueError as error:
+            problems.append(f'{section}: {error}')
+            continue
+        if recorded is None:
+            problems.append(f'{section}: the record holds no table values (an older builder)')
+        elif recorded != now:
+            keys = sorted(k for k in set(now) | set(recorded) if now.get(k) != recorded.get(k))
+            changed.append(f"{section} {', '.join(f'{k} {recorded.get(k)!r} -> {now.get(k)!r}' for k in keys)}")
+    if changed:
+        problems.append('section table values changed: ' + '; '.join(changed))
+    selection = record.get('selection') or {}
+    for key, value in selection_spec(registry, cell_set).items():
+        if selection.get(key) != value:
+            problems.append(f'selection {key} {selection.get(key)!r} -> {value!r}')
+    return problems
+
+
 # ------------------------------------------------------------------------------------------- rows of the datasets
 
 def rows_of_sections(dataset, id_sets: list) -> list:
@@ -506,20 +576,13 @@ def build_set_frame(cell_set: str, kind: str, base: pd.DataFrame, table: pd.Data
         obs = silver[section]['obs'].loc[part['cell_id'].to_numpy()]
         # Positions of the cells in the silver file (its obsm rows)
         positions = silver[section]['position'].loc[part['cell_id'].to_numpy()].to_numpy(dtype=np.int64)
-        row = table.loc[section]
+        values = table_values(cell_set, table, registry, section, resolve)
         frame = part.copy()
         frame['dataset'] = (dataset_name if kind == 'cervilla'
                             else names.get(str(part['batch_id'].iloc[0]).split('_')[0], ''))
-        frame['role'] = row['role']
+        frame['role'] = values['role']
         for column in TABLE_COLUMNS[cell_set]:
-            value = row[column] if column in row.index else ''
-            if column == 'match_token_section' and value:
-                try:
-                    value = mm.resolve_token_section(value, registry)
-                except ValueError:
-                    if resolve:
-                        raise
-            frame[column] = value
+            frame[column] = values[column]
         if kind == 'cervilla':
             for column in CERVILLA_LABELS:
                 frame[column] = label_values(obs[column].to_numpy() if column in obs else [None] * len(obs),
@@ -661,9 +724,13 @@ def parse_args(argv=None):
     parser.add_argument('--cervilla_sections_json', default=None,
                         help='cervilla_xc_3p_sections.json of the Cervilla prep (shared_area_applied, alignment_qc).')
     parser.add_argument('--modes_only', action='store_true',
-                        help='Rewrite modes.json of existing sets only (rows unchanged).')
-    parser.add_argument('--dry_run', action='store_true', help='Print the counts and the storage estimate only.')
-    parser.add_argument('--overwrite', action='store_true', help='Rebuild sets that exist already.')
+                        help='Rewrite modes.json of existing sets (after an R1 amendment of REF / MATCH that leaves '
+                             'the rows unchanged), then their split.pkl.json.')
+    parser.add_argument('--dry_run', action='store_true',
+                        help='Write nothing: print the counts and the storage estimate (any registry status); with '
+                             '--modes_only, what it would rewrite.')
+    parser.add_argument('--overwrite', action='store_true',
+                        help='Rebuild sets that exist already (needed after an R1 amendment that changes the rows).')
     return parser.parse_args(argv)
 
 
@@ -674,7 +741,47 @@ def load_token_dictionary(path) -> dict:
         return pickle.load(f)
 
 
+def derived_modes(folder: Path, record: dict, cell_set: str, registry_path, registry: dict, tables: dict) -> tuple:
+    """The keep-mode lookups of a built set re-derived from its rows and the current registry and tables: (modes,
+    the modes.json bytes they give). Refuses a rows.parquet or token dictionary other than the record's."""
+    rows_path = folder / 'rows.parquet'
+    rows_sha256 = (record.get('totals') or {}).get('rows_sha256')
+    if not rows_path.is_file() or file_sha256(rows_path) != rows_sha256:
+        raise Refusal(f'{cell_set}: rows.parquet is not the one its record names.')
+    dictionary = record.get('token_dictionary') or {}
+    if not dictionary.get('path') or not Path(dictionary['path']).is_file() or file_sha256(
+            dictionary['path']) != dictionary.get('sha256'):
+        raise Refusal(f"{cell_set}: the token dictionary {dictionary.get('path')} changed since the set was built.")
+    modes = refusing(mm.build_lookups, pd.read_parquet(rows_path), tables, registry,
+                     load_token_dictionary(dictionary['path']), cell_set)
+    return modes, modes_json_bytes(cell_set, modes, registry_path, rows_sha256, dictionary['sha256'])
+
+
+def built_set_problems(folder: Path, cell_set: str, registry_path, registry: dict, tables: dict) -> tuple:
+    """(problems, what to do) of an existing set against the current registry and section tables: its rows, the
+    table values and selection they were built from (stale_set_problems; rebuild with --overwrite), then modes.json
+    and its sha256 in the record against the lookups the registry gives (rewrite with --modes_only)."""
+    record = json.loads((folder / 'split.pkl.json').read_text())
+    stale = stale_set_problems(record, cell_set, tables[cell_set], registry)
+    if stale:
+        return stale, OVERWRITE_HINT
+    try:
+        _, data = derived_modes(folder, record, cell_set, registry_path, registry, tables)
+    except Refusal as error:
+        return [str(error)], OVERWRITE_HINT
+    current = (folder / 'modes.json').read_bytes() if (folder / 'modes.json').is_file() else None
+    if current != data or record.get('modes_json_sha256') != hashlib.sha256(data).hexdigest():
+        return ['modes.json (or its sha256 in the record) is not the one the registry gives (REF / MATCH '
+                'amended?)'], MODES_ONLY_HINT
+    return [], ''
+
+
 def modes_only(args, registry_path, registry, tables, cell_sets) -> int:
+    """--modes_only: modes.json of built sets re-derived from the current registry and tables (after an R1
+    amendment of REF / MATCH that leaves the rows unchanged), then split.pkl.json rewritten last with the new
+    modes_json_sha256, the amended registry and the set's token targets. Refused if the amendment changes the rows
+    (stale_set_problems, e.g. a resolved match_token_section), if a new token target was not value-checked at the
+    build, or if keep-mode embeddings of the set used another modes.json. --dry_run reports and writes nothing."""
     mi_root = Path(args.mi_root)
     for cell_set in cell_sets:
         folder = mi_root / 'cellsets' / cell_set
@@ -682,23 +789,49 @@ def modes_only(args, registry_path, registry, tables, cell_sets) -> int:
         if not record_path.is_file():
             raise Refusal(f'{cell_set}: no {record_path} (build the set first).')
         record = json.loads(record_path.read_text())
-        rows_path = folder / 'rows.parquet'
-        if file_sha256(rows_path) != record['totals']['rows_sha256']:
-            raise Refusal(f'{cell_set}: rows.parquet is not the one its record names.')
-        dictionary = record['token_dictionary']
-        if file_sha256(dictionary['path']) != dictionary['sha256']:
-            raise Refusal(f"{cell_set}: the token dictionary {dictionary['path']} changed since the set was built.")
-        rows = pd.read_parquet(rows_path)
-        modes = refusing(mm.build_lookups, rows, tables, registry, load_token_dictionary(dictionary['path']),
-                         cell_set)
-        data = modes_json_bytes(cell_set, modes, registry_path, record['totals']['rows_sha256'], dictionary['sha256'])
+        stale = stale_set_problems(record, cell_set, tables[cell_set], registry)
+        if stale:
+            raise Refusal(f'{cell_set}: the amendment changes the rows, not only modes.json ({"; ".join(stale)}): '
+                          f'{OVERWRITE_HINT}.')
+        modes, data = derived_modes(folder, record, cell_set, registry_path, registry, tables)
+        targets = target_sections(registry, {cell_set: tables[cell_set]}, True)
+        checked = record.get('full_value_check') or {}
+        unchecked = sorted(set(targets) - set(checked), key=section_sort_key)
+        if unchecked:
+            raise Refusal(f'{cell_set}: the token target sections {unchecked} were not value-checked when the set was '
+                          f'built (check_section_values on all their rows): {OVERWRITE_HINT}.')
         sha = hashlib.sha256(data).hexdigest()
+        current = (folder / 'modes.json').read_bytes() if (folder / 'modes.json').is_file() else None
+        if current == data and record.get('modes_json_sha256') == sha:
+            print(f'{cell_set}: modes.json unchanged ({", ".join(modes) or "no keep modes"}; sha256 {sha[:12]})')
+            continue
         others = embeddings_with_other_modes(mi_root, cell_set, sha)
         if others:
             raise Refusal(f'{cell_set}: {len(others)} keep-mode embeddings used another modes.json (e.g. {others[0]}); '
                           'refusing to change it.')
+        if args.dry_run:
+            print(f'{cell_set}: would write modes.json ({", ".join(modes) or "no keep modes"}; sha256 {sha[:12]}) and '
+                  'update split.pkl.json (dry run: nothing written)')
+            continue
         write_bytes_atomic(folder / 'modes.json', data)
-        print(f'{cell_set}: wrote modes.json ({", ".join(modes) or "no keep modes"}; sha256 {sha[:12]})')
+        table_file = table_path(registry_path, registry, cell_set)
+        batch_ids = [entry['batch_id'] for entry in (record.get('sections') or {}).values()]
+        update = {'updated': datetime.now().isoformat(timespec='seconds'), 'host': socket.gethostname(),
+                  'repro_commit': repro_commit(), 'previous_modes_json_sha256': record.get('modes_json_sha256'),
+                  'previous_registry_sha256': record.get('registry_sha256'),
+                  'previous_registry_status': record.get('registry_status'),
+                  'previous_sections_table_sha256': record.get('sections_table_sha256')}
+        record.update({
+            'registry_path': str(registry_path), 'registry_sha256': file_sha256(registry_path),
+            'registry_status': registry.get('status'), 'sections_table': str(table_file),
+            'sections_table_sha256': file_sha256(table_file), 'modes_json_sha256': sha,
+            'full_value_check': {s: checked[s] for s in sorted(set(batch_ids) | set(targets), key=section_sort_key)
+                                 if s in checked},
+            'token_targets': {s: targets[s] for s in sorted(targets, key=section_sort_key)},
+            'modes_only_updates': list(record.get('modes_only_updates') or []) + [update]})
+        write_json_atomic(record_path, record)
+        print(f'{cell_set}: wrote modes.json ({", ".join(modes) or "no keep modes"}; sha256 {sha[:12]}) and '
+              'split.pkl.json')
     return 0
 
 
@@ -718,8 +851,14 @@ def build(args) -> int:
     mi_root = Path(args.mi_root)
     todo = []
     for cell_set in cell_sets:
-        if (mi_root / 'cellsets' / cell_set / 'split.pkl.json').is_file() and not args.overwrite and not args.dry_run:
-            print(f'{cell_set}: exists ({mi_root / "cellsets" / cell_set}); kept (--overwrite rebuilds it).')
+        folder = mi_root / 'cellsets' / cell_set
+        if (folder / 'split.pkl.json').is_file() and not args.overwrite and not args.dry_run:
+            # Kept only if the current registry and section table still give it (an R1 amendment may have changed it)
+            problems, hint = built_set_problems(folder, cell_set, registry_path, registry, tables)
+            if problems:
+                raise Refusal(f'{cell_set}: the built set {folder} is not the one the current registry and section '
+                              f'table give ({"; ".join(problems)}): {hint}.')
+            print(f'{cell_set}: exists and is current ({folder}); kept (--overwrite rebuilds it).')
             continue
         todo.append(cell_set)
     if not todo:
@@ -859,6 +998,9 @@ def finish_set(args, cell_set, kind, registry_path, registry, table, dataset, da
     """Print the set, then (unless --dry_run) write its files and record."""
     extra_record = dict(extra_record)
     dataset_extra = extra_record.pop('dataset_extra', {})
+    # The table values each section's rows are built from (stale_set_problems compares them after an amendment)
+    for section in sections_report:
+        sections_report[section]['table_values'] = table_values(cell_set, table, registry, section, resolve)
     print_sections(cell_set, sections_report, quota)
     n_modes = mode_count(registry, cell_set, runs)
     storage = int(len(selected)) * EMBEDDING_BYTES_PER_CELL * n_modes
@@ -907,9 +1049,7 @@ def finish_set(args, cell_set, kind, registry_path, registry, table, dataset, da
                     'record_sha256': file_sha256(Path(dataset_path) / TOKENIZER_RECORD_FILE), **dataset_extra},
         'token_dictionary': {'path': str(token_dict_path), 'sha256': token_dict_sha256, 'subtract': int(subtract),
                              'n_rows_table': mm.N_TABLE_ROWS},
-        'selection': {'key_seed': int(registry.get('selection', {}).get('key_seed', KEY_SEED)),
-                      'key_person': KEY_PERSON.decode(), 'quota_label': quota, 'eligibility': eligibility,
-                      'exclude': registry['cell_sets'][cell_set].get('exclude') or {},
+        'selection': {**selection_spec(registry, cell_set), 'key_person': KEY_PERSON.decode(),
                       'caps_by_role': caps_by_role(table)},
         'sections': sections_report,
         'meta_stub': str(stub),

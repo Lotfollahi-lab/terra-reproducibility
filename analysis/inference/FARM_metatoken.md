@@ -156,6 +156,23 @@ contrast with fewer than 2 qualifying units is UNTESTABLE (registered). Report t
 amendment, since nothing has been embedded yet. After step 6 has passed, the same build line with
 `CELL_SETS=cervilla`.
 
+After an R1 amendment (and the re-export of step 0) the build line refuses a set that the amended registry or section
+table no longer gives (`REFUSED: <set>: the built set ... is not the one the current registry and section table give
+(...): <fix>`), and so do the embedding jobs and their submit script. The message names the fix. If the rows change (a
+section, its role, embed_cap or a column that rows.parquet copies, a resolved match_token_section, the quota label), the
+fix is `--overwrite`: rebuild the refused sets (`CELL_SETS`, here h2):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && if { bjobs -o stat -noheader -J build_metatoken_cellsets 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a build_metatoken_cellsets job is unfinished (or bjobs failed): wait"; else CELL_SETS="h2" EXTRA_ARGS=--overwrite bsub -env all < build_metatoken_cellsets.lsf; fi
+```
+If only the REF / MATCH lookups of modes.json change, the fix is `--modes_only` (it rewrites modes.json, then
+split.pkl.json; it refuses when the rows would change, when a new token target was not value-checked at the build, or
+when keep modes were already embedded with the old modes.json):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && if { bjobs -o stat -noheader -J build_metatoken_cellsets 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a build_metatoken_cellsets job is unfinished (or bjobs failed): wait"; else CELL_SETS="h2" EXTRA_ARGS=--modes_only bsub -env all < build_metatoken_cellsets.lsf; fi
+```
+**Expected:** `<set>: wrote ...` (rebuild) or `<set>: wrote modes.json (...) and split.pkl.json` (`--modes_only`), then
+`Successfully completed.`.
+
 ## 9. Phase 1a embeddings (tiger head node; 9 jobs, one GPU each)
 
 The submit script submits one job per run with an incomplete (cell set, mode) (`embed_metatoken_modes.py --dry_run`),
