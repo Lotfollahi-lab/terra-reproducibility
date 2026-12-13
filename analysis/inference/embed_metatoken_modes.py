@@ -30,7 +30,8 @@ Flow:
    the hook record checked (cells n, calls ceil(n / 128), the expected histograms), and written:
    MI_ROOT/embeddings/<run_id>/<set>/<MODE>/{neighborhood_emb_layer_3,cell_emb_layer_3}.f16.npy, obs.parquet (a copy
    of rows.parquet), record.json (written last).
-6. Free space (twice the expected output) before the first write; the job record job_<LSB_JOBID>.json last.
+6. Free space (twice the expected output) before the first write; the job record job_<LSB_JOBID>.json last (its
+   MONCHECK / IDCHECK result under that name; each record.json names its job in lsf_job_id).
 
 --dry_run lists the incomplete (set, mode) pairs and exits 0, writing nothing (no GPU needed; TERRA is imported only
 when a record exists to compare with). Exit codes: 0 done, 2 refused, 3 check failed.
@@ -88,6 +89,8 @@ FP16_MAX_RELATIVE_ERROR = 1e-3
 # Inference keys of a record that the completeness rule compares (training genes: the restriction, not the counts)
 TRAINING_GENES_KEYS = ('choice', 'applied', 'list_sha256')
 CODE_FILES = ('embed_metatoken_modes.py', 'metatoken_modes.py', 'metatoken_cellsets.py', 'eval_utils.py')
+# Outside LSF (tests, interactive runs) the job record and record.json lsf_job_id use this id
+LOCAL_JOB_ID = 'local'
 
 
 class CheckFailed(Exception):
@@ -595,6 +598,7 @@ def run(args) -> int:
     gpu = {'gpu_name': gpu_name, 'gpu_name_normalized': mm.normalize_gpu_name(gpu_name),
            'expected_gpu': args.expected_gpu}
     code = {'repro_commit': mc.repro_commit(), **{f'{f}_sha1': file_sha1(HERE / f) for f in CODE_FILES}}
+    job_id = os.environ.get('LSB_JOBID') or LOCAL_JOB_ID
     timings, written = [], []
     stored_trained = (lambda v: None if trained is None else bool(trained[int(v)]))
     for name in sets:
@@ -624,7 +628,7 @@ def run(args) -> int:
             distribution = ('IN' if arm == 'A2' else 'OUT') if mode.kind == 'PAD' else DISTRIBUTION[mode.kind]
             record = {
                 'created': datetime.now().isoformat(timespec='seconds'), 'host': socket.gethostname(),
-                'lsf_job_id': os.environ.get('LSB_JOBID'),
+                'lsf_job_id': job_id,
                 'code': {**code, 'modes_json_sha256': cell_set['modes_json_sha256']},
                 'terra': {'path': terra_info['path'], 'commit': terra_info['commit'], 'torch': torch.__version__,
                           'cuda': torch.version.cuda, **gpu},
@@ -667,18 +671,18 @@ def run(args) -> int:
     used = sorted({e['stored'] for _, m, _ in todo for e in m.lookup_record()} | {
         e['fed'] for _, m, _ in todo for e in m.lookup_record()})
     job = {'format': JOB_RECORD_FORMAT, 'phase': args.phase, 'created': datetime.now().isoformat(timespec='seconds'),
-           'host': socket.gethostname(), 'lsf_job_id': os.environ.get('LSB_JOBID'), 'run_id': args.run_id,
+           'host': socket.gethostname(), 'lsf_job_id': job_id, 'run_id': args.run_id,
            'variant': variant, 'arm': arm, 'seed': seed, **gpu,
            'terra': {**terra_info, 'torch': torch.__version__, 'cuda': torch.version.cuda},
            'code': code,
            'trained_rows': (None if trained is None else
                             {'n_trained': int(np.sum(trained)),
                              'rows_used': {str(v): bool(trained[v]) for v in used}}),
-           'check': check, 'timings': timings, 'written': written,
+           check['check']: check, 'timings': timings, 'written': written,
            'skipped': [f'{name}/{mode.name}' for name, mode, _ in skipped],
            'seconds': round(time.time() - t_job, 1)}
     out_root.mkdir(parents=True, exist_ok=True)
-    mc.write_json_atomic(out_root / f"job_{os.environ.get('LSB_JOBID') or 'local'}.json", job)
+    mc.write_json_atomic(out_root / f'job_{job_id}.json', job)
     print(f'{args.run_id} phase {args.phase}: wrote {len(written)} modes, skipped {len(skipped)} complete; '
           f'{time.time() - t_job:.0f} s')
     return 0

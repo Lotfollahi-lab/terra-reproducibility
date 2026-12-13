@@ -753,10 +753,15 @@ def test_embed(root: Path, fx: dict, built: dict):
     for run in runs.values():
         for path in (mi / 'embeddings' / run['run_id']).glob('job_*.json'):
             jobs[run['run_name']] = json.loads(path.read_text())
-    check(len(jobs) == 9 and all(j['check']['pass'] and j['check']['bitwise'] for j in jobs.values())
-          and jobs['base_rep2']['check']['check'] == 'IDCHECK' and jobs['no_metatk_rep2']['check']['check']
-          == 'MONCHECK' and jobs['base_rep2']['trained_rows']['n_trained'] == 4,
+    checks = {name: job.get('IDCHECK' if job['phase'] == '1b' else 'MONCHECK') or {} for name, job in jobs.items()}
+    check(len(jobs) == 9 and all(c.get('pass') and c.get('bitwise') and c.get('rows') == 16 for c in checks.values())
+          and jobs['base_rep2']['phase'] == '1b' and jobs['no_metatk_rep2']['phase'] == '1a'
+          and set(checks['base_rep2']) >= {'rows', 'plain_repeat_max_abs', 'hooked_vs_plain_max_abs', 'bitwise', 'pass'}
+          and jobs['base_rep2']['trained_rows']['n_trained'] == 4,
           'job records: MONCHECK (phase 1a) and IDCHECK (phase 1b) passed bitwise; trained-row summary')
+    check(all(json.loads(p.read_text())['lsf_job_id'] == 'local' for p in (mi / 'embeddings').glob('*/*/*/record.json'))
+          and all(p.name == 'job_local.json' for p in (mi / 'embeddings').glob('*/job_*.json')),
+          "record.json lsf_job_id names the job record (job_<lsf_job_id>.json; 'local' outside LSF)")
     # A complete run is skipped; --dry_run writes nothing; a missing record or a changed input re-embeds
     run_id = runs['base_rep3']['run_id']
     before = snapshot(mi)
