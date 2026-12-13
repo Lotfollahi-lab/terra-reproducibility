@@ -1573,22 +1573,28 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     here = Path(__file__).resolve().parent
     default_tables = here / 'metatoken_testbeds' if (here / 'metatoken_testbeds').is_dir() else here
-    p.add_argument('--artifact_folder_path', default=ARTIFACT_FOLDER)
+    p.add_argument('--artifact_folder_path', default=ARTIFACT_FOLDER,
+                   help='The corpus0p1 campaign folder (manifest.tsv, campaign.env, runs/).')
     p.add_argument('--manifest', default='', help='default <artifact>/manifest.tsv')
     p.add_argument('--campaign_env', default='', help='default <artifact>/campaign.env')
     p.add_argument('--token_dictionary', default='', help="default campaign.env's TOKEN_DICTIONARY_FILE_PATH")
-    p.add_argument('--eval_token_dictionary', default=EVAL_TOKEN_DICTIONARY)
+    p.add_argument('--eval_token_dictionary', default=EVAL_TOKEN_DICTIONARY,
+                   help='The dictionary test_model_checkpoint.py hard-codes (the /nfs copy; I-3 compares it).')
     p.add_argument('--composition', default='', help='default from campaign.env SUBSET_SPLIT_FILE_PATH')
     p.add_argument('--corpus', default='', help="default the runs' data.tokenized_data_folder_path")
-    p.add_argument('--silver_roots', nargs='+', default=list(SILVER_ROOTS))
+    p.add_argument('--silver_roots', nargs='+', default=list(SILVER_ROOTS),
+                   help='Folders searched (recursively, links followed) for the silver h5ad files.')
     p.add_argument('--runs_tsv', default='', help='default <artifact>/eval_xhs1022/runs.tsv')
-    p.add_argument('--tables_dir', default=str(default_tables))
+    p.add_argument('--tables_dir', default=str(default_tables),
+                   help='The section tables and registry (default: metatoken_testbeds next to this script).')
     p.add_argument('--replicates', default='1,2,3', help='registered replicates (seed 1000 r)')
-    p.add_argument('--epoch', type=int, default=299)
-    p.add_argument('--min_cells', type=int, default=100)
-    p.add_argument('--checks', default=','.join(c for c in ALL_CHECKS if c not in DEFAULT_SKIP))
-    p.add_argument('--skip', default='')
-    p.add_argument('--scan_workers', type=int, default=8)
+    p.add_argument('--epoch', type=int, default=299, help='The epoch of terra-latest.pth.tar every run must hold.')
+    p.add_argument('--min_cells', type=int, default=100,
+                   help='labels / R1-a: cells per label and panel for a shared H2 label.')
+    p.add_argument('--checks', default=','.join(c for c in ALL_CHECKS if c not in DEFAULT_SKIP),
+                   help='Comma-separated checks to run (default: all; see the list above).')
+    p.add_argument('--skip', default='', help='Comma-separated checks to leave out.')
+    p.add_argument('--scan_workers', type=int, default=8, help='rows: processes scanning the arrow files.')
     p.add_argument('--no_import', action='store_true', help='packages: versions only, no imports')
     p.add_argument('--bronze_xhs1022', default='/nfs/team361/sb75/DATASETS/bronze/xhs1022-55b_1p/'
                                                 'adata_psoriasis_validation_3d.h5ad',

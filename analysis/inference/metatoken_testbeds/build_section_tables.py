@@ -530,8 +530,10 @@ def write_tsv(path, rows):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    parser.add_argument('--repo_root', required=True)
-    parser.add_argument('--output_folder_path', required=True)
+    parser.add_argument('--repo_root', required=True,
+                        help='terra-reproducibility checkout (config/bronze_to_silver, analysis/data_preparation).')
+    parser.add_argument('--output_folder_path', required=True,
+                        help='Folder the five tables are written to (metatoken_testbeds).')
     args = parser.parse_args(argv)
     root = Path(args.repo_root)
     out = Path(args.output_folder_path)

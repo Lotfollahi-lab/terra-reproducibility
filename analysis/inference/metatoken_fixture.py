@@ -1178,8 +1178,9 @@ def main(argv=None):
                         help="Optimizer schedule in params.yaml: 'campaign' (default without --train_epochs) or "
                              "'fast' (default with --train_epochs: lr 1e-3, EMA [0.9, 1.0], so the arms diverge).")
     parser.add_argument('--seeds', default='1000,2000,3000', help='Replicate r has seed 1000 * r.')
-    parser.add_argument('--variants', default=','.join(VARIANTS))
-    parser.add_argument('--base_config', default=str(DEFAULT_BASE_CONFIG))
+    parser.add_argument('--variants', default=','.join(VARIANTS), help='Comma-separated variants of the runs.')
+    parser.add_argument('--base_config', default=str(DEFAULT_BASE_CONFIG),
+                        help="The campaign's base_config.yaml the run configs start from.")
     parser.add_argument('--cervilla_like', action='store_true', help='Also build the Cervilla-like dataset.')
     parser.add_argument('--testbeds', default=None,
                         help='Also write the fixture\'s section tables and registry into this folder.')
