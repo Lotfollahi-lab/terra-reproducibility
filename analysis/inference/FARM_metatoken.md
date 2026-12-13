@@ -1,0 +1,235 @@
+# Pre-registered metatoken integration test (farm)
+
+Does training TERRA with the batch metatoken make the embeddings of new sections integrate better? The test embeds
+fixed cell sets with the 9 corpus0p1 checkpoints of the metatoken category (no_metatk = A0, base = A1,
+metatoken_dropout = A2; seeds 1000/2000/3000) under registered inference modes, scores them with registered metrics and
+answers two claims with one primary test each: X (cross-assay: Cervilla et al. CosMx 1K vs Xenium Multi-Tissue, contrast
+`cervilla_cosmx_vs_mt`) and P (within Xenium, cross-panel: held-out xhs1000 Prime 5K vs xhs1009 256-gene sections,
+`h2_5k_vs_256`). The design, the rules and every interface are in `metatoken_testbeds/registry.yaml` (and the
+pre-registration commits R0, R1, R2 that set its status); this file is the order of the farm steps.
+
+- **Branch:** terra-reproducibility `review/metatoken-integration`. Jobs run from its export
+  `/nfs/team361/sb75/review_exports/metatoken_integration` (`E` below); the shared checkout is only fetched, never pulled.
+- **Clusters:** GPU jobs on tiger (`-q inference -G s10396`), CPU jobs on farm22 (`-q normal -G team361`). LSF cannot
+  chain jobs across the two clusters: completeness files (`record.json`, `complete_<stage>.json`) and submit scripts
+  that submit only what is ready replace job dependencies.
+- **Reading rule:** no A1/A2 metric value is looked at before R2. The metric logs of token runs print no values, and
+  the verdict stage refuses before `status: calibrated`.
+- **Values:** every shell step reads `analysis/inference/metatoken_integration.env` (MI_ROOT, REGISTRY_FILE_PATH,
+  MANIFEST_FILE_PATHS, the corpus and Cervilla paths, TERRA_EVAL_SRC, EXPECTED_TERRA_COMMIT, GPU_MODEL; it sources
+  `datasets/corpus_sub0p1pct.env`).
+- Every command is one line with single spaces. Not run on the farm yet: runtimes, memory and storage are estimates
+  (UNVERIFIED); read `Run time` and `Max Memory` in the first logs. On `TERM_MEMLIMIT`, resubmit with double memory.
+
+## 0. Export the branch (head node, seconds)
+
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && E=/nfs/team361/sb75/review_exports/metatoken_integration && mkdir -p $E && git archive origin/review/metatoken-integration analysis/inference analysis/ablation/ablation_pipeline analysis/data_preparation analysis/tokenization/create_tokenized_dataset.py config/cell-graph-tokenizer | tar -x -C $E && git rev-parse origin/review/metatoken-integration > $E/REPRO_COMMIT && echo "exported $(cat $E/REPRO_COMMIT)"
+```
+**Expected:** `exported <commit>` (the head of `origin/review/metatoken-integration`). Rerun this line after every
+registration commit (R0, R1, R2) before the next step: the jobs record `REPRO_COMMIT`.
+
+## 1. Phase-0 checks (read-only; before R1)
+
+**Farm checks** (farm22, interactive, 8 cores, 32 GB; the corpus scan takes minutes with 8 workers, UNVERIFIED):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && E=/nfs/team361/sb75/review_exports/metatoken_integration && bsub -Is -G team361 -q normal -n 8 -M 32000 -R "select[mem>32000] rusage[mem=32000] span[hosts=1]" /nfs/team361/sb75/.venvs/terra/bin/python -B $E/analysis/inference/metatoken_farm_checks.py --scan_workers 8 --report_json $E/farm_checks_report.json
+```
+**Expected:** per check a block of facts, then the R1 proposal block (`r1:` with `h2_label_key`, `town_labelled_sections`,
+`town_embed_cap_zero`, `ref_list`, `h2_match`, ...), the SUMMARY and `Report: .../farm_checks_report.json (sha256 ...)`:
+- `GO terra` (the f025864e export with `inference/infer.py`, I-1);
+- `GO runs` (9 runs with the expected tokens, pad ratios, seeds, epochs; I-2: gt_type combined, count_encoding mlp,
+  nz_spc, n_special_values 1448; the I-2 settings line and `training_genes.json in the run folder: none`);
+- `GO dictionaries` twice (the runs' dictionary is the corpus record's; I-3 prints the three sha256, the corpus record's
+  include_special_tokens True, special_tokens, storage_format compact, n_neighs 16, model_input_size 8704, spt_batch 106,
+  subtract and the value range); a `WARN dictionaries` about the /nfs copy is informative (the new jobs use the runs'
+  dictionary);
+- `GO composition`, `GO tokens` (P0-1: T-own / REF / MATCH rows trained, H1 / H2 / borrowed rows untrained), `GO borrow`
+  (C0: the 12 Cervilla slots `spv_1022_batch38..49` untrained in all 6 token runs), `GO labels` (P0-3, P0-6),
+  `GO slides` (P0-5), `GO corpus` (P0-10: batch_value `List(int32)`), `GO rows`;
+- WARN lines are decisions (e.g. P0-7 duplication `CONFIRMED`, unlabelled T-own D3/D14 sections, `pending: R1-f
+  Cervilla` until the Cervilla data exist); `FAIL packages` if harmonypy is missing (open question U1).
+
+**I-4** (tiger head node): the GPU models of the inference queue (pick one for all 15 jobs) and the free space for
+about 60 GB of fp16 embeddings (UNVERIFIED):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && bqueues -l inference | grep -A2 -E "^HOSTS|^ *HOSTS"; lshosts -gpu -w 2>/dev/null | awk 'NR==1 || /NVIDIA/' | head -60; df -h /nfs/team361 | tail -1
+```
+**P0-9** (any head node): the package versions of the farm venv, and a harmonypy smoke test if it is installed:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && /nfs/team361/sb75/.venvs/terra/bin/python -c "import importlib.metadata as m; names = {d.metadata['Name'].lower().replace('_', '-') for d in m.distributions()}; print({d: (m.version(d) if d in names else 'MISSING') for d in ('scib-metrics', 'harmonypy', 'scvi-tools', 'jax', 'jaxlib', 'pynndescent', 'scanpy', 'anndata', 'torch', 'datasets', 'numpy')})" && /nfs/team361/sb75/.venvs/terra/bin/python -c "import numpy as np, pandas as pd, harmonypy as hp; x = np.random.default_rng(0).normal(size=(200, 10)); x[100:] += 3; h = hp.run_harmony(x, pd.DataFrame({'b': ['a'] * 100 + ['c'] * 100}), ['b'], random_state=0); print('harmonypy ok', np.asarray(h.Z_corr).shape)"
+```
+**Expected:** the versions (scib-metrics at most 0.5.6 on Python 3.10), then `harmonypy ok (10, 200)` or `(200, 10)`; a
+`ModuleNotFoundError: harmonypy` instead is open question U1. Report all four outputs for R1.
+
+## 2. Tests (optional, farm22, about 10 min each, UNVERIFIED)
+
+The offline tests with the farm venv (Python 3.10). A: TERRA f025864e on PYTHONPATH (end to end on a tiny fixture it
+builds); B: no TERRA; C: the campaign's TERRA 3a620d7 for the tokenization part:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && E=/nfs/team361/sb75/review_exports/metatoken_integration && git archive $(cat $E/REPRO_COMMIT) config/bronze_to_silver | tar -x -C $E && cd $E/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 4 -M 16G -R "select[mem>16G] rusage[mem=16G] span[hosts=1]" -W 2:00 -o ../../logs/inference/metatoken_integration/test_A_%J.out -e ../../logs/inference/metatoken_integration/test_A_%J.err "PYTHONPATH=/nfs/team361/sb75/retok_checks/review_panel_subsampling/terra_f025864e/src /nfs/team361/sb75/.venvs/terra/bin/python test_metatoken_inference.py"
+```
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 4 -M 16G -R "select[mem>16G] rusage[mem=16G] span[hosts=1]" -W 2:00 -o ../../logs/inference/metatoken_integration/test_B_%J.out -e ../../logs/inference/metatoken_integration/test_B_%J.err "/nfs/team361/sb75/.venvs/terra/bin/python test_metatoken_metrics.py && /nfs/team361/sb75/.venvs/terra/bin/python test_metatoken_decision.py"
+```
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 4 -M 16G -R "select[mem>16G] rusage[mem=16G] span[hosts=1]" -W 2:00 -o ../../../logs/inference/metatoken_integration/test_C_%J.out -e ../../../logs/inference/metatoken_integration/test_C_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python ../../data_preparation/test_cervilla_platform_data.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_prepare_cervilla_data.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_corpus_eval.py"
+```
+**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`. The A
+test's farm-check part needs `config/bronze_to_silver` (added to the export by its line). Report a FAIL line.
+
+## 3. Cervilla download (C2; farm22 head node, long queue, unattended)
+
+It downloads 34.45 GB from Zenodo (11 zips, md5-checked, resumable; HTTP 403/429 stop the run: rerun later):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && E=/nfs/team361/sb75/review_exports/metatoken_integration && cd $E/analysis/data_preparation && mkdir -p ../../logs/data_preparation/download_cervilla_platform_data && bsub < download_cervilla_platform_data.lsf
+```
+**Expected:** `Job <ID> is submitted to queue <long>.`; the log ends with the md5 of each zip OK, the extracted members
+and `Successfully completed.` (UNVERIFIED: hours). Report `Zenodo refused (HTTP ...)` or an md5 mismatch.
+
+## 4. Inspect (C3; farm22 head node, about 15 min, UNVERIFIED)
+
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/data_preparation && bsub -G team361 -q normal -n 2 -M 32G -R "select[mem>32G] rusage[mem=32G] span[hosts=1]" -W 2:00 -o ../../logs/data_preparation/download_cervilla_platform_data/inspect_%J.out -e ../../logs/data_preparation/download_cervilla_platform_data/inspect_%J.err "/nfs/team361/sb75/.venvs/terra/bin/python -u download_cervilla_platform_data.py --output_directory_path /nfs/team361/sb75/DATASETS/bronze/cervilla_platforms --inspect"
+```
+**Expected:** `inspect/inspect_report.{txt,json}` and `inspect/cosmx_fov_table.tsv` under the bronze folder: per Xenium
+section the panel design (hMulti_v1 x6, hAtlas_v1.1 x3), cells, genes, segmentation; per CosMx slide the px -> mm slope
+(0.00012028) and the FOV -> tumour table (40-58 FOVs per tumour, problems listed); the shared-area QC per tumour. The user
+reviews `cosmx_fov_table.tsv` and, if needed, writes the override TSV for step 5.
+
+## 5. Prep, labels, overlap check (C4; farm22 head node, 1-2 h, UNVERIFIED)
+
+The labels are fixed here, before any model output is read:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/corpus_eval && bsub -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_cervilla_xc_3p.env" < prepare_cervilla_data.lsf
+```
+**Expected:** the 12 silver files `silver/cervilla_xc_3p/cervilla_xc_3p_<section>.h5ad`, `cervilla_xc_3p_sections.json`,
+`cervilla_xc_3p_label_qc.tsv`, `cervilla_xc_3p_overlap_check.tsv` (no flags) and `cervilla_xc_3p.done` last. The user
+reviews the label QC and the overlap TSV. An overlap flag exits 1 without `.done`: report it.
+
+## 6. Tokenize and check (C5; farm22 head node, 3-6 h, 256 GB, UNVERIFIED)
+
+The line submits only if bjobs on farm22 lists no unfinished tokenize_corpus_eval_data job and refuses if bjobs fails:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && if { bjobs -o stat -noheader -J tokenize_corpus_eval_data 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a tokenize_corpus_eval_data job is unfinished (or bjobs failed): wait"; else bsub -M 256GB -R "select[mem>256GB] rusage[mem=256GB] span[hosts=1]" -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_cervilla_xc_3p.env" < tokenize_corpus_eval_data.lsf; fi
+```
+**Expected:** `PASS (a)` ... `PASS (e)`, `Wrote .../corpus_eval_check.json.` and `Successfully completed.`. The Cervilla
+cell set (step 8) requires `corpus_eval_check.json` and `corpus_eval_provenance.json` in the dataset.
+
+## 7. R1 (registration of the farm outcomes; before any embedding)
+
+First the builder's dry run with the draft registry (farm22 head node; counts per section and the storage estimate,
+nothing written; UNVERIFIED: up to an hour for the corpus pass):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && bsub -env "all,CELL_SETS=xhs1022 h2 town,EXTRA_ARGS=--dry_run" < build_metatoken_cellsets.lsf
+```
+Read its log once it has ended:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && L=$(ls -t /nfs/team361/sb75/review_exports/metatoken_integration/logs/inference/metatoken_integration/cellsets_*.out | head -n 1) && echo "$L" && grep -a -E "^TERRA|registered runs|Corpus rows|Stored batch values|cells of|TOTAL|REFUSED|Error|ERROR|Successfully completed|Exited with|Max Memory|Run time" "$L" "${L%.out}.err" | cut -c1-300
+```
+**Expected:** `TERRA commit: f025864ed030338767e6261f46f663baf6355010 ...`, `9 registered runs; token dictionary ...`,
+`Stored batch values checked on N rows of M sections`, per cell set the section table (rows, index rows dropped,
+eligible, selected, label counts), `TOTAL ... cells in 3 cell sets; embeddings about ... GB` and
+`Successfully completed.`. Report the totals.
+
+Inputs of R1: the farm check report (its sha256), the I-4 output, P0-9, the dry-run totals and the user's answers to
+the open questions. I make the registry commit (r1 filled, the rule outcomes applied to `contrasts`, `cell_sets` and the
+section tables, `GPU_MODEL` in metatoken_integration.env equal to `inference.gpu_model`, `status: registered`) and push
+it; then re-export (step 0).
+
+## 8. Cell sets (farm22 head node; after R1)
+
+The line submits only if no build_metatoken_cellsets job is unfinished (and refuses if bjobs fails); it writes
+`MI_ROOT/cellsets/<set>/` with `modes.json` and the record `split.pkl.json` last (UNVERIFIED: under 2 h):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && if { bjobs -o stat -noheader -J build_metatoken_cellsets 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a build_metatoken_cellsets job is unfinished (or bjobs failed): wait"; else bsub -env "all,CELL_SETS=xhs1022 h2 town" < build_metatoken_cellsets.lsf; fi
+```
+**Expected** (log line of step 7): `xhs1022: wrote .../cellsets/xhs1022 (rows sha256 ..., modes [...])`, the same for h2
+and town, `TOTAL ...` and `Successfully completed.`. A `REFUSED: ...` line names the input that failed a check (e.g. a
+section's index rows differ from the composition table, a held-out section with index rows, a stored value that is not
+the dictionary's): report it. Then the strata report (farm22, interactive; reads only the rows and the registry):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 2 -M 8000 -R "select[mem>8000] rusage[mem=8000]" bash -c 'source metatoken_integration.env && "$ENV_PATH/bin/python" metatoken_integration_metrics.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" --manifest_file_path $MANIFEST_FILE_PATHS --run_id none --stage a0 --strata_report'
+```
+**Expected:** per contrast and unit the qualifying strata (at least 100 cells per batch), m and the cells. A primary
+contrast with fewer than 2 qualifying units is UNTESTABLE (registered). Report the numbers: they may still prompt an R1
+amendment, since nothing has been embedded yet. After step 6 has passed, the same build line with `CELL_SETS=cervilla`.
+
+## 9. Phase 1a embeddings (tiger head node; 9 jobs, one GPU each)
+
+The submit script submits one job per run with an incomplete (cell set, mode) (`embed_metatoken_modes.py --dry_run`),
+pinned to `GPU_MODEL`, and refuses a run whose `mtk_embed_<run_name>_1a` job is unfinished (or if bjobs fails). First
+the dry run (it prints the bsub lines; it imports TERRA once per run that has records, about 15 s each):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && DRY_RUN=1 bash submit_metatoken_embeddings.sh metatoken_integration.env 1a
+```
+**Expected:** per run `<run name>: 3 incomplete (cell set, mode) pairs` (4 once the Cervilla set exists) and a
+`DRY_RUN: bsub -J mtk_embed_<run name>_1a -gpu num=1:gmodel=<GPU_MODEL>:mode=exclusive_process:block=yes -env ...` line,
+then `Phase 1a: submitted 9 (DRY_RUN: printed only), complete 0, refused 0`. Then the same line without `DRY_RUN=1`:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash submit_metatoken_embeddings.sh metatoken_integration.env 1a
+```
+**Expected:** 9 times `Job <ID> is submitted to queue <inference>.` (UNVERIFIED: 10-30 min per job). Read a job's log:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && L=$(ls -t /nfs/team361/sb75/review_exports/metatoken_integration/logs/inference/metatoken_integration/embed_*.out | head -n 1) && echo "$L" && grep -a -E "^Embedding|^TERRA|MONCHECK|IDCHECK|cells embedded|incomplete:|complete:|wrote|REFUSED|CHECK FAILED|Error|ERROR|Successfully completed|Exited with|Max Memory|Run time" "$L" "${L%.out}.err" | cut -c1-300
+```
+**Expected:** `TERRA commit: f025864e...`, `MONCHECK pass (bitwise; 2048 rows of h2; ...)`, one
+`<set> PAD: N cells embedded ...` (`NONE` for no_metatk) line per cell set, `<run id> phase 1a: wrote ... modes` and
+`Successfully completed.`. `MONCHECK pass (not bitwise; ...)` is allowed only when the plain repeat is not bitwise
+itself (U10). Exit 3 (`CHECK FAILED`) wrote nothing: report it. Once the Cervilla set exists, rerun the submit line:
+only the missing cervilla modes are embedded.
+
+## 10. A0 metrics and calibration (farm22 head node)
+
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash submit_metatoken_metrics.sh metatoken_integration.env a0
+```
+Once the 3 A0 jobs have ended (`complete_a0.json` in `MI_ROOT/metrics/<run id>/`), the calibration (interactive):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source metatoken_integration.env && "$ENV_PATH/bin/python" summarize_metatoken_integration.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" --manifest_file_path $MANIFEST_FILE_PATHS --stage calibrate'
+```
+**Expected:** `calibration.json` / `calibration.tsv` under `MI_ROOT/summary` with, per contrast, G per seed and its mean,
+dB, testable, the offset and noise control verdicts, the pseudo-batch reference and nmi_random; the gate result of the
+two primaries and the R2 text to commit. Report `calibration.tsv` and the gate.
+
+## 11. R2, then the Phase 1a metrics and the verdict
+
+R2: I commit r2 (the calibration sha256, the seeds decision or the user's gate override) with `status: calibrated` and
+push it; re-export (step 0). Then (farm22 head node):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash submit_metatoken_metrics.sh metatoken_integration.env 1a
+```
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source metatoken_integration.env && "$ENV_PATH/bin/python" summarize_metatoken_integration.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" --manifest_file_path $MANIFEST_FILE_PATHS --stage verdict'
+```
+**Expected:** `verdicts.tsv`, `claims.json`, `summary_record.json` and the registered answer text of claims X and P
+(primary C2 = A2 PAD - A0 NONE) and C1.
+
+## 12. Phase 1b (keep modes), its metrics, the verdict again, the figure
+
+Phase 1b may run any time after R1 (tiger head node; the 6 token runs: IDCHECK, REF x3, OWN and SWAP on town, MATCH on
+h2 and cervilla; UNVERIFIED: 0.5-1.5 h per job):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && DRY_RUN=1 bash submit_metatoken_embeddings.sh metatoken_integration.env 1b
+```
+then the same line without `DRY_RUN=1`. **Expected** per job: `IDCHECK pass (bitwise; 2048 rows of town; ...)`, one
+line per (set, mode) and `Successfully completed.`. A `REFUSED: ... target ... is untrained` or `... held-out section
+... is trained` line means a lookup breaks the registered trainedness rules: report it. Then (farm22 head node)
+`bash submit_metatoken_metrics.sh metatoken_integration.env 1b`, the verdict line of step 11 again, the figure and,
+optionally, the descriptive baselines:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source metatoken_integration.env && "$ENV_PATH/bin/python" plot_metatoken_integration.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT"'
+```
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && bsub < metatoken_integration_baselines.lsf
+```
+**Expected:** `MI_ROOT/summary/figures/metatoken_integration.{pdf,png}` and `MI_ROOT/baselines/<contrast>/*.json`.
+
+## 13. Disk and cleanup
+
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && bash -c 'source "$1" && du -sh "$MI_ROOT" "$MI_ROOT"/*' _ /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference/metatoken_integration.env
+```
+**Expected:** about 60 GB in all (UNVERIFIED: 8.9 GB per token run, 1.8 GB per A0 run). The Cervilla zips (34.45 GB)
+may be deleted after the label freeze (user decision U6). Never delete a run folder or anything outside `MI_ROOT`;
+`infer()` creates an empty `extracted_features/` folder in each run folder, which is expected.
