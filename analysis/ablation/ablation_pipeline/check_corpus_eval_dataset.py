@@ -14,8 +14,9 @@ file, and the TERRA code version). tokenize_corpus_eval_data.lsf counts a datase
 Before tokenization (`--config_only`; also part of the full check when `--tokenizer_config_file_path` is given):
 - config: the tokenizer config of the evaluation data equals a corpus tokenizer config (`--reference_config_file_path`,
   e.g. cell-graph-tokenizer_xhl1020-1-16b_1p.yaml; all 158 corpus configs have the same tokenization, paths and wandb
-  sections) except the experiment name and description (CONFIG_DIFFERENCES) and `include_special_tokens: false`
-  (EXPECTED_CONFIG); its factor file and token dictionary are the given ones; create_tokenized_dataset.py writes it to
+  sections) except the experiment name and description (CONFIG_DIFFERENCES) and `include_special_tokens`, which must
+  be the value of `--include_special_tokens` (expected_config; default false); its factor file and token dictionary are
+  the given ones; create_tokenized_dataset.py writes it to
   `--eval_dataset_path` and reads exactly the label files (every h5ad file below its silver folder);
 - every vocabulary gene of the label files has a finite `tie_break_mean` in the corpus factor file (otherwise TERRA's
   tokenizer stops on it);
@@ -29,9 +30,13 @@ Before tokenization (`--config_only`; also part of the full check when `--tokeni
 After tokenization:
 - (a) the dataset's tokenizer record (terra_tokenizer_params.json) equals the corpus record (`--corpus_dataset_path`) in
   every key except RECORD_DIFFERENCES (the TERRA version string and file paths, whose sha256 are compared) and
-  `include_special_tokens` (EXPECTED_RECORD: false, so that keeping the metatoken fails instead of using the batch slots
-  that the label files borrow from a corpus training dataset), including norm_factor_sha256 and
-  token_dictionary_sha256, which must also be the sha256 of the given factor file and token dictionary;
+  `include_special_tokens`, which must be the value of `--include_special_tokens` (expected_record): false by default
+  (the lung data), so that keeping the metatoken fails instead of using the batch slots that the label files borrow
+  from a corpus training dataset; true for data whose silver files carry borrowed untrained held-out slots that only the
+  hook of analysis/inference/embed_metatoken_modes.py may keep (the Cervilla data, datasets/
+  corpus_eval_cervilla_xc_3p.env; evaluate_ablation_run.py still refuses keep without --allow_keep_metatoken). The
+  check includes norm_factor_sha256 and token_dictionary_sha256, which must also be the sha256 of the given factor file
+  and token dictionary;
 - (b) TERRA's reconcile_tokenizer_params (evaluate_ablation_run.reconcile_with_run, the check of the evaluation) passes
   for packaged corpus runs: `--run_folder_path`, or with `--artifact_folder_path` every trained corpus row of the
   manifest (training_complete), at least the first; the run's data config pointed at the dataset, with its packaged
@@ -40,7 +45,12 @@ After tokenization:
 - (d) as above;
 - (e) the dataset has its record of the input files, and the silver files it records are the label files as they are
   now (same file names and md5s); otherwise it was tokenized from other silver files (e.g. before prepare_lung_data.py
-  was rerun) and must be removed and tokenized again.
+  was rerun) and must be removed and tokenized again;
+- (f) only with `--include_special_tokens true`: the dataset has the assay/species/tissue/gene_panel/batch value columns
+  (SPECIAL_TOKEN_COLUMNS); every row has one batch value, and the rows of each section (the batch id of their cell ids)
+  have batch_value = token_dictionary['spv_<batch id>'] - subtract (subtract = smallest spv_ token - 2 - the number of
+  keys containing 'cls', the tokenizer's offset); the slots of the label files (uns dataset_id and batch) are distinct
+  and held out (analysis/data_preparation/heldout_batch_ids.py), and they are the batch ids of the rows.
 The full check writes `corpus_eval_check.json` into the dataset folder
 (corpus_ablation_utils.CORPUS_EVAL_CHECK_FILE_NAME) only if every check passed, with the md5 of the TERRA record and of
 the input record it checked, the md5 of the label files and their size and modification time (`label_files_identity`,
@@ -58,7 +68,7 @@ python check_corpus_eval_dataset.py --eval_dataset_path ... --corpus_dataset_pat
     --token_dictionary_file_path ... --norm_factor_file_path ... (--artifact_folder_path ... | --run_folder_path ...) \
     [--tokenizer_config_file_path ... --reference_config_file_path ...] \
     [--config_only | --save_input_md5s FILE | --write_provenance FILE] \
-    [--minicorpus_plan_file_path ... --minicorpus_norm_factor_file_path ...]
+    [--minicorpus_plan_file_path ... --minicorpus_norm_factor_file_path ...] [--include_special_tokens false|true]
 ```
 """
 
@@ -85,12 +95,26 @@ from corpus_ablation_utils import (CORPUS_EVAL_CHECK_FILE_NAME, CORPUS_EVAL_PROV
 # commit with the same tokenizer; concatenate_datasets.py does not compare it either) and file paths (their contents are
 # compared by sha256)
 RECORD_DIFFERENCES = ("terra_version", "norm_factor_file_path", "pf_targets_file_path")
-# Record keys that differ from the corpus record by design, with the value the evaluation data must have
+# Record keys that differ from the corpus record by design, with the value the evaluation data must have (the default,
+# --include_special_tokens false; expected_record gives the value of the option)
 EXPECTED_RECORD = {"include_special_tokens": False}
-# Config keys (section, key) that may differ from the corpus tokenizer config, and those with a required value
+# Config keys (section, key) that may differ from the corpus tokenizer config, and those with a required value (the
+# default; expected_config)
 CONFIG_DIFFERENCES = (("experiment", "experiment_name"), ("experiment", "experiment_description"))
 EXPECTED_CONFIG = {("tokenization", "include_special_tokens"): False}
 TIE_BREAK_COLUMN = "tie_break_mean"
+# Check (f), with --include_special_tokens true: the special token columns the tokenizer writes
+SPECIAL_TOKEN_COLUMNS = ("assay_value", "species_value", "tissue_value", "gene_panel_value", "batch_value")
+
+
+def expected_record(include_special_tokens: bool = False) -> dict:
+    """EXPECTED_RECORD with include_special_tokens as given (--include_special_tokens)."""
+    return {**EXPECTED_RECORD, "include_special_tokens": bool(include_special_tokens)}
+
+
+def expected_config(include_special_tokens: bool = False) -> dict:
+    """EXPECTED_CONFIG with include_special_tokens as given (--include_special_tokens)."""
+    return {**EXPECTED_CONFIG, ("tokenization", "include_special_tokens"): bool(include_special_tokens)}
 
 
 class Checks:
@@ -121,20 +145,21 @@ def flat_sections(config: dict) -> dict:
 
 
 def config_problems(config_file_path: Path, reference_config_file_path: Path, eval_dataset_path: Path,
-                    norm_factor_file_path: Path, token_dictionary_file_path: Path, label_file_paths: list) -> list:
+                    norm_factor_file_path: Path, token_dictionary_file_path: Path, label_file_paths: list,
+                    include_special_tokens: bool = False) -> list:
     """Differences of the evaluation data's tokenizer config from the corpus config and the given paths; the files the
     tokenizer would read (every h5ad file below <data directory>/silver/<experiment name>) must be the label files."""
     config = yaml.safe_load(open(config_file_path))
     reference = yaml.safe_load(open(reference_config_file_path))
     values, reference_values = flat_sections(config), flat_sections(reference)
+    expected = expected_config(include_special_tokens)
     problems = []
     for key in sorted(set(values) | set(reference_values)):
         if key in CONFIG_DIFFERENCES:
             continue
-        if key in EXPECTED_CONFIG:
-            if values.get(key, "<absent>") != EXPECTED_CONFIG[key]:
-                problems.append(f"{key[0]}.{key[1]} is {values.get(key, '<absent>')!r}, must be "
-                                f"{EXPECTED_CONFIG[key]!r}")
+        if key in expected:
+            if values.get(key, "<absent>") != expected[key]:
+                problems.append(f"{key[0]}.{key[1]} is {values.get(key, '<absent>')!r}, must be {expected[key]!r}")
             continue
         if values.get(key, "<absent>") != reference_values.get(key, "<absent>"):
             problems.append(f"{key[0]}.{key[1]} is {values.get(key, '<absent>')!r}, the corpus config "
@@ -170,7 +195,9 @@ def read_label_files(label_file_paths: list) -> list:
         files.append({"file": str(file_path), "cell_ids": adata.obs["cell_id"].astype(str).to_numpy(),
                       "genes": pd.DataFrame({"ensembl_id": adata.var["ensembl_id"].astype(str).to_numpy(),
                                              "symbol": adata.var_names.astype(str),
-                                             "n_detected": np.asarray((X > 0).sum(axis=0)).ravel()})})
+                                             "n_detected": np.asarray((X > 0).sum(axis=0)).ravel()}),
+                      "batch_id": (f"{adata.uns['dataset_id']}_{adata.uns['batch']}"
+                                   if "dataset_id" in adata.uns and "batch" in adata.uns else None)})
         print(f"{file_path}: {adata.n_obs} cells, {adata.n_vars} genes.", flush=True)
     return files
 
@@ -240,15 +267,16 @@ def minicorpus_factor_report(genes: pd.DataFrame, plan_file_path: Path, norm_fac
 
 
 def record_problems(eval_record: dict, corpus_record: dict, norm_factor_file_path: Path,
-                    token_dictionary_file_path: Path) -> list:
+                    token_dictionary_file_path: Path, include_special_tokens: bool = False) -> list:
     """(a): differences of the evaluation data's record from the corpus record and the given files."""
+    expected = expected_record(include_special_tokens)
     problems = []
     for key in sorted(set(eval_record) | set(corpus_record)):
         if key in RECORD_DIFFERENCES:
             continue
-        if key in EXPECTED_RECORD:
-            if eval_record.get(key, "<absent>") != EXPECTED_RECORD[key]:
-                problems.append(f"{key} is {eval_record.get(key, '<absent>')!r}, must be {EXPECTED_RECORD[key]!r}")
+        if key in expected:
+            if eval_record.get(key, "<absent>") != expected[key]:
+                problems.append(f"{key} is {eval_record.get(key, '<absent>')!r}, must be {expected[key]!r}")
             continue
         if eval_record.get(key, "<absent>") != corpus_record.get(key, "<absent>"):
             problems.append(f"{key}: evaluation data {eval_record.get(key, '<absent>')!r}, corpus "
@@ -310,6 +338,70 @@ def cell_problems(eval_dataset_path: Path, files: list) -> tuple[list, int]:
         problems.append(f"{len(only_labels)} cells of the label files are not rows of the dataset (e.g. removed by the "
                         f"tokenizer's filter_pass), e.g. {only_labels[:5]}")
     return problems, len(dataset_ids)
+
+
+def special_value_subtract(token_dict: dict) -> int:
+    """The tokenizer's offset of the special values (CellBaseTokenizer._special_token_values): the smallest spv_ token
+    - 2 (<pad> and the zero count embedding) - the number of keys containing 'cls'."""
+    spv_ids = [token_id for key, token_id in token_dict.items() if str(key).startswith("spv_")]
+    return min(spv_ids) - 2 - sum(1 for key in token_dict if "cls" in str(key))
+
+
+def held_out_batch_ids() -> set:
+    """The validation and test batch ids of the corpus (analysis/data_preparation/heldout_batch_ids.py)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "data_preparation"))
+    from heldout_batch_ids import TEST_BATCH_IDS, VAL_BATCH_IDS
+
+    return set(VAL_BATCH_IDS) | set(TEST_BATCH_IDS)
+
+
+def special_token_problems(eval_dataset_path: Path, files: list, token_dict: dict) -> tuple[list, dict]:
+    """(f), with --include_special_tokens true: the special token columns, the batch value of each section's rows
+    against the token dictionary, and the slots of the label files (distinct, held out, the batch ids of the rows).
+    Returns the problems and the batch values found per batch id."""
+    import pyarrow.compute as pc
+    from datasets import load_from_disk
+
+    features = json.loads((eval_dataset_path / "dataset_info.json").read_text())["features"]
+    missing = [column for column in SPECIAL_TOKEN_COLUMNS if column not in features]
+    if missing:
+        return [f"the dataset lacks the special token columns {missing}"], {}
+    table = load_from_disk(str(eval_dataset_path)).data
+    column = table.column("batch_value")
+    lengths = np.asarray(pc.list_value_length(column).to_numpy(zero_copy_only=False))
+    if (lengths != 1).any():
+        return [f"{int((lengths != 1).sum())} rows do not hold exactly one batch value"], {}
+    values = np.asarray(pc.list_flatten(column).to_numpy(zero_copy_only=False))
+    batch_ids = np.array([str(cell_id).rsplit("_", 1)[0] for cell_id in table.column("cell_id").to_pylist()])
+    subtract = special_value_subtract(token_dict)
+    problems, found = [], {}
+    for batch_id in np.unique(batch_ids):
+        stored = sorted(int(value) for value in np.unique(values[batch_ids == batch_id]))
+        found[str(batch_id)] = stored
+        key = f"spv_{batch_id}"
+        if key not in token_dict:
+            problems.append(f"{batch_id}: {key} is not in the token dictionary")
+        elif stored != [token_dict[key] - subtract]:
+            problems.append(f"{batch_id}: batch_value {stored}, expected {key} - {subtract} = "
+                            f"{token_dict[key] - subtract}")
+    slots = [file["batch_id"] for file in files]
+    if None in slots:
+        problems.append(f"label files without uns dataset_id/batch: "
+                        f"{[file['file'] for file in files if file['batch_id'] is None]}")
+    duplicated = sorted({slot for slot in slots if slots.count(slot) > 1})
+    if duplicated:
+        problems.append(f"label files share batch slots: {duplicated}")
+    try:
+        held_out = held_out_batch_ids()
+        not_held_out = sorted(slot for slot in set(slots) - {None} if slot not in held_out)
+        if not_held_out:
+            problems.append(f"slots of corpus training sections (not in heldout_batch_ids.py): {not_held_out}")
+    except ImportError as error:
+        problems.append(f"heldout_batch_ids.py cannot be imported (export analysis/data_preparation): {error}")
+    if set(found) != set(slots) - {None}:
+        problems.append(f"the batch ids of the rows {sorted(found)} are not the slots of the label files "
+                        f"{sorted(set(slots) - {None})}")
+    return problems, found
 
 
 def write_json(file_path: Path, values: dict):
@@ -378,10 +470,11 @@ def input_problems(eval_dataset_path: Path, label_md5s: dict) -> list:
 
 
 def write_check_file(eval_dataset_path: Path, corpus_record_file_path: Path, files: list, n_rows: int,
-                     run_folder_paths: list, label_md5s: dict, label_identity: dict):
+                     run_folder_paths: list, label_md5s: dict, label_identity: dict,
+                     include_special_tokens: bool = False):
     """CORPUS_EVAL_CHECK_FILE_NAME in the dataset folder, replaced atomically: what passed the checks (the md5 of the
     TERRA record and of the input record it checked, the label files' md5s and their size and modification time as
-    taken before the md5s, `label_identity`)."""
+    taken before the md5s, `label_identity`, and the --include_special_tokens setting the data passed with)."""
     label_file_paths = [file["file"] for file in files]
     check = {"record_md5": hashlib.md5((eval_dataset_path / TOKENIZER_RECORD_FILE_NAME).read_bytes()).hexdigest(),
              "provenance_md5": hashlib.md5((eval_dataset_path / CORPUS_EVAL_PROVENANCE_FILE_NAME).read_bytes())
@@ -393,6 +486,7 @@ def write_check_file(eval_dataset_path: Path, corpus_record_file_path: Path, fil
              "label_files": label_identity,
              "n_rows": n_rows,
              "runs_checked": [str(path) for path in run_folder_paths],
+             "include_special_tokens": bool(include_special_tokens),
              "checked_at": datetime.datetime.now().isoformat(timespec="seconds")}
     check_file_path = eval_dataset_path / CORPUS_EVAL_CHECK_FILE_NAME
     write_json(check_file_path, check)
@@ -434,6 +528,11 @@ def main(args):
     print(f"PASS: {eval_dataset_path} checked.", flush=True)
 
 
+def special_tokens_flag(args) -> bool:
+    """--include_special_tokens as a bool (false when absent, e.g. a Namespace built by a test)."""
+    return str(getattr(args, "include_special_tokens", "false")).lower() == "true"
+
+
 def run_checks(args) -> dict | None:
     """
     The checks of the module docstring in its order (with --config_only those before tokenization), with their PASS,
@@ -442,15 +541,17 @@ def run_checks(args) -> dict | None:
     eval_dataset_path = Path(args.eval_dataset_path)
     norm_factor_file_path = Path(args.norm_factor_file_path)
     token_dictionary_file_path = Path(args.token_dictionary_file_path)
+    include_special_tokens = special_tokens_flag(args)
+    special = str(include_special_tokens).lower()
     checks = Checks()
     if args.tokenizer_config_file_path:
         checks.result("config", config_problems(Path(args.tokenizer_config_file_path),
                                                 Path(args.reference_config_file_path), eval_dataset_path,
                                                 norm_factor_file_path, token_dictionary_file_path,
-                                                args.label_file_paths),
+                                                args.label_file_paths, include_special_tokens),
                       f"{args.tokenizer_config_file_path} has the tokenization of the corpus config "
                       f"{Path(args.reference_config_file_path).name} (experiment name and description differ, "
-                      f"include_special_tokens false) and writes {eval_dataset_path}")
+                      f"include_special_tokens {special}) and writes {eval_dataset_path}")
     files = read_label_files(args.label_file_paths)
     with open(token_dictionary_file_path, "rb") as file:
         token_dict = pickle.load(file)
@@ -475,9 +576,9 @@ def run_checks(args) -> dict | None:
         eval_record = json.loads(record_file_path.read_text())
         checks.result("(a) tokenizer record",
                       record_problems(eval_record, json.loads(corpus_record_file_path.read_text()),
-                                      norm_factor_file_path, token_dictionary_file_path),
+                                      norm_factor_file_path, token_dictionary_file_path, include_special_tokens),
                       f"equal to the corpus record {corpus_record_file_path} except "
-                      f"{', '.join(RECORD_DIFFERENCES)} and include_special_tokens false (norm factors and "
+                      f"{', '.join(RECORD_DIFFERENCES)} and include_special_tokens {special} (norm factors and "
                       f"token dictionary by sha256)")
         if args.run_folder_path:
             run_folder_paths = [Path(args.run_folder_path)]
@@ -504,10 +605,20 @@ def run_checks(args) -> dict | None:
     label_md5s = file_md5s_by_name(args.label_file_paths)
     checks.result("(e) input files", input_problems(eval_dataset_path, label_md5s),
                   f"{CORPUS_EVAL_PROVENANCE_FILE_NAME} records the {len(label_md5s)} label files as they are now (md5)")
+    if include_special_tokens:
+        if (eval_dataset_path / "dataset_info.json").exists():
+            problems, found = special_token_problems(eval_dataset_path, files, token_dict)
+        else:
+            problems, found = [f"{eval_dataset_path} is not a saved dataset (no dataset_info.json)"], {}
+        checks.result("(f) special token values", problems,
+                      f"the {len(SPECIAL_TOKEN_COLUMNS)} special token columns; batch values "
+                      f"{ {batch_id: values[0] for batch_id, values in found.items()} } = the token dictionary's "
+                      f"(subtract {special_value_subtract(token_dict)}); the {len(found)} slots held out and distinct")
     if checks.failed:
         return None
     return {"corpus_record_file_path": corpus_record_file_path, "files": files, "n_rows": n_rows,
-            "run_folder_paths": run_folder_paths, "label_md5s": label_md5s, "label_identity": label_identity}
+            "run_folder_paths": run_folder_paths, "label_md5s": label_md5s, "label_identity": label_identity,
+            "include_special_tokens": include_special_tokens}
 
 
 if __name__ == '__main__':
@@ -542,6 +653,9 @@ if __name__ == '__main__':
                         help='Optional report: the mini-corpus plan (factor columns of its tokenizations).')
     parser.add_argument('--minicorpus_norm_factor_file_path', type=str, default=None,
                         help='Optional report: the mini-corpus factor copy.')
+    parser.add_argument('--include_special_tokens', type=str, choices=["false", "true"], default="false",
+                        help='The include_special_tokens the config and record must have (EVAL_INCLUDE_SPECIAL_TOKENS); '
+                             'true adds check (f) of the special token values (the Cervilla data).')
     args = parser.parse_args()
     if bool(args.tokenizer_config_file_path) != bool(args.reference_config_file_path):
         parser.error('--tokenizer_config_file_path and --reference_config_file_path go together.')
