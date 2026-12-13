@@ -1,0 +1,1703 @@
+#!/usr/bin/env python
+"""
+Phase-0 farm checks of the metatoken integration test (FARM_metatoken.md, section 1; read-only).
+
+One script for the P0 checks of the design (synthesis/phase0_farm_checks.txt, the critique) and the inference checks
+I-1 to I-3, run in the farm venv on an interactive CPU node. It reads, never writes (except the --report_json file):
+checkpoints (torch.load, mmap), token dictionaries, the 0.1 % subset's composition table, silver h5ad files
+(obs/var/uns/obsm through h5py), the corpus's arrow files (pyarrow memory map), runs.tsv. Python byte-code writing is
+switched off. Prints a compact report, the R1 proposal block and a GO / WARN / FAIL summary; the exit status is 1 if
+any FAIL. Each check is guarded: a crash is a FAIL line and the other checks still run.
+
+Checks (--checks / --skip; default: all; `rows` scans the corpus's cell ids, a few minutes with 8 workers):
+  packages      scib_metrics, harmonypy, scvi, jax, pynndescent, ... in this interpreter (versions; imported)
+  terra         I-1: the eval TERRA export (--terra_src): TERRA_COMMIT is f025864e, inference/infer.py present
+  runs          the 9 ep299 checkpoints of base / no_metatk / metatoken_dropout x the registered replicates: manifest
+                row, run folder, training_complete, params (special_tokens, pad ratio, seed, epochs, split, dictionary;
+                I-2: gt_type combined, count_encoding mlp, data.nz_spc, n_special_values 1448, the raw data folder,
+                training_genes.json), checkpoint epoch; scoring records of xhs1022 (seconds, cached adata)
+  dictionaries  the campaign's token dictionary vs test_model_checkpoint.py's hard-coded one (md5, spv_ values,
+                value offset spv_idx_subtract, spt_batch = 106 as cell_datasets.py hard-codes); I-3: sha256 of the
+                runs' dictionary, the /nfs copy and the corpus record's token_dictionary_sha256, the corpus record's
+                include_special_tokens, special_tokens, storage_format, n_neighs, model_input_size, the value range
+  composition   index cells per section of the 0.1 % subset (T-own, REF, MATCH rows), batch_value_ok, held-out
+                sections absent, Cervilla MATCH candidates (assay x panel x tissue)
+  tokens        special_value_embed tables of every run: trained rows (Adam exp_avg_sq > 0), norms (target encoder),
+                trained set == the composition's sections, T-own / REF / MATCH rows trained, H1 / H2 / borrow-slot rows
+                untrained; REF proposal
+  labels        T-own / H2 / H1 silver files: sample names against the tables, niche_type / cell_type coverage, label
+                sets and overlaps (H2 shared labels and donor x label strata with >= --min_cells per panel, T-own
+                pairs, niche12 / niche19 vs NICHE_NAMES), shared genes 5K vs 256
+  slides        xhs1022 (and xhs1011 siblings) Xenium instrument:slide from obs_names (XETG<n>__<slide>__)
+  duplication   xhs1022 batch0-3 vs the training sections xhs1011 batch12/13 (obs_names, slide+cell id, xy)
+  corpus        the corpus's features (batch_value present, type) without opening its arrow files
+  rows          scan of the corpus's cell_id and *_value columns (--scan_workers processes): stored batch_value ==
+                spv_<section> - spv_idx_subtract for every row of the five skin datasets (heavy: minutes)
+  seeds         seed SD of the xhs1022 NMI / ARI from <artifact>/eval_xhs1022/runs.tsv (pooled within variants)
+  cost          free space
+  (with tokens) borrow: C0, the 12 borrowed Cervilla slots (cervilla_sections.tsv borrowed_slot, else
+                spv_1022_batch38..49) have keys, are held out and untrained in every token run
+  proposals     the rules of registry.yaml applied to these facts (R1-a H2 label, R1-b town labels, R1-e REF list,
+                R1-f MATCH: the h2 part, the Cervilla part with match_candidates.tsv once the Cervilla data exist):
+                the R1 proposal block; --report_json writes every line and the proposals (its sha256 goes into r1)
+
+usage (farm, interactive CPU job, e.g. bsub -Is -q normal -n 8 -M 32000 -R "select[mem>32000] rusage[mem=32000]" bash):
+  /nfs/team361/sb75/.venvs/terra/bin/python -B metatoken_farm_checks.py [--checks rows,...] [--scan_workers 8] \
+      [--report_json <path>]
+"""
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse  # noqa: E402
+import csv  # noqa: E402
+import glob  # noqa: E402
+import hashlib  # noqa: E402
+import json  # noqa: E402
+import math  # noqa: E402
+import os  # noqa: E402
+import pickle  # noqa: E402
+import re  # noqa: E402
+import shlex  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import time  # noqa: E402
+from collections import Counter, OrderedDict, defaultdict  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+ARTIFACT_FOLDER = '/nfs/team361/sb75/terra-reproducibility/artifacts/corpus0p1_ablation'
+DATA_DIRECTORY = '/lustre/scratch126/cellgen/lotfollahi/DATASETS'
+# test_model_checkpoint.py:153-154 reads this dictionary (the campaign trained with campaign.env's)
+EVAL_TOKEN_DICTIONARY = '/nfs/team361/sb75/DATASETS/tokenizer/token_dictionary_homo_sapiens.pkl'
+SILVER_ROOTS = (f'{DATA_DIRECTORY}/silver', '/nfs/team361/sb75/DATASETS/silver',
+                '/lustre/scratch126/cellgen/team361/DATASETS/silver')
+CORPUS_COHORT = 'hst_corpus_110m'
+ARMS = OrderedDict([('base', (['batch'], 0.0)), ('no_metatk', ([], None)), ('metatoken_dropout', (['batch'], 0.5))])
+DATASET_IDS = ('1000', '1009', '1010', '1011', '1022')
+SPT_BATCH_HARDCODED = 106          # TERRA datasets/cell_datasets.py:608 item['batch_token'] = 106
+XENIUM_SLIDE = re.compile(r'(XETG\d+)__(\d+)__')
+LABEL_COLUMNS = ('niche_type', 'cell_type', 'NICHE_NAMES', 'Annotation', 'niche12', 'lvl5_annotation', 'niche19',
+                 'lvl5_annotation_all', 'disease_overall', 'Site_status', 'Timepoint')
+SAMPLE_COLUMNS = ('sample', 'sample_id')
+SLIDE_COLUMN_HINTS = ('slide', 'xenium_id', 'region', 'run')
+ID_COLUMNS = ('cell_id', 'original_cell_id')
+# Xenium cell metadata kept by the silver files of the 5K skin data (a fingerprint of a cell that survives renaming and
+# coordinate transforms: raw centroid, transcript count, cell area)
+FINGERPRINT_COLUMNS = ('x_centroid', 'y_centroid', 'transcript_counts', 'cell_area')
+CERVILLA_TISSUE = re.compile(r'breast|lung|colon|colorectal|intestin|bowel|rect', re.I)
+CERVILLA_PLATFORMS = OrderedDict([('cosmx_1k', ('cosmx', 900, 1100)), ('xenium_mt377', ('xenium', 350, 420)),
+                                  ('xenium_prime5k', ('xenium', 4500, 10 ** 6))])
+ALL_CHECKS = ('packages', 'terra', 'runs', 'dictionaries', 'composition', 'tokens', 'labels', 'slides', 'duplication',
+              'corpus', 'rows', 'seeds', 'cost', 'proposals')
+DEFAULT_SKIP = ()
+# I-1: the eval TERRA export of the xhs1022 scoring (submit_xhs1022_ablation_eval.py), the embedding jobs' TERRA
+TERRA_EVAL_SRC = '/nfs/team361/sb75/retok_checks/review_panel_subsampling/terra_f025864e/src'
+EXPECTED_TERRA_COMMIT = 'f025864ed030338767e6261f46f663baf6355010'
+# I-2: the run settings the embedding job requires (embed_metatoken_modes.check_params)
+N_SPECIAL_VALUES = 1448
+# C0: the borrowed Cervilla slots when cervilla_sections.tsv is not in the tables folder
+DEFAULT_BORROWED_SLOTS = tuple(f'1022_batch{b}' for b in range(38, 50))
+# The registered rules (registry.yaml rules R1-a, R1-b, R1-e) and the H2 MATCH alias
+H2_MIN_LABELS, H2_MIN_CELLS = 5, 100
+TOWN_MIN_LABELLED = 0.5
+REF_RANGE = (0.5, 2.0)
+REF_K = 3
+REPORT_FORMAT = 'terra_metatoken_farm_checks_v1'
+
+
+# ------------------------------------------------------------------------------------------------------------ report
+class Report:
+    def __init__(self):
+        self.items = []   # (status, check, text)
+
+    @staticmethod
+    def line(text=''):
+        print(text, flush=True)
+
+    def head(self, title):
+        print(f'\n=== {title}', flush=True)
+
+    def add(self, status, check, text):
+        self.items.append((status, check, text))
+        print(f'  [{status}] {text}', flush=True)
+
+    def to_json(self):
+        return [{'status': s, 'check': c, 'text': t} for s, c, t in self.items]
+
+    def summary(self):
+        print('\n=== SUMMARY (GO = as expected; WARN = decide; FAIL = fix before Phase 1)', flush=True)
+        for status in ('FAIL', 'WARN', 'GO'):
+            for s, check, text in self.items:
+                if s == status:
+                    print(f'  {s:<4} {check:<12} {text}', flush=True)
+        return any(s == 'FAIL' for s, _, _ in self.items)
+
+
+def fmt(x, digits=3):
+    if x is None or (isinstance(x, float) and math.isnan(x)):
+        return 'NA'
+    if isinstance(x, float):
+        return f'{x:.{digits}f}'
+    return str(x)
+
+
+def short(items, n=8):
+    items = list(items)
+    return ', '.join(map(str, items[:n])) + (f' ... (+{len(items) - n})' if len(items) > n else '')
+
+
+def section_key(section):
+    d, b = section.split('_batch')
+    return int(d), int(b)
+
+
+# ------------------------------------------------------------------------------------------------------------ inputs
+def read_env(path):
+    """KEY=value lines (shell-quoted) of campaign.env."""
+    values = {}
+    if not path or not os.path.isfile(path):
+        return values
+    for line in open(path):
+        m = re.match(r'^([A-Z_][A-Z0-9_]*)=(.*)$', line.strip())
+        if m:
+            parts = shlex.split(m.group(2)) if m.group(2) else ['']
+            values[m.group(1)] = parts[0] if parts else ''
+    return values
+
+
+def read_tsv(path):
+    with open(path, newline='') as fh:
+        return list(csv.DictReader(fh, delimiter='\t'))
+
+
+def load_tables(folder):
+    folder = Path(folder)
+    names = ('xhs1022_sections', 'h2_sections', 'town_sections', 'ref_candidates', 'dataset_label_keys')
+    missing = [n for n in names if not (folder / f'{n}.tsv').is_file()]
+    if missing:
+        raise SystemExit(f'ERROR: {folder} lacks {missing} (--tables_dir: the folder of the section tables)')
+    t = {n: read_tsv(folder / f'{n}.tsv') for n in names}
+    x22 = t['xhs1022_sections']
+    sets = {
+        'H1': [r['section'] for r in x22 if r['tech_group'] or r['h1_role'].startswith('descriptive')],
+        'H1_TG': {g: [r['section'] for r in x22 if r['tech_group'] == g] for g in ('TG1', 'TG2', 'TG3', 'TG4')},
+        'BORROW': [r['section'] for r in x22 if r['section_kind'] == 'validation'],
+        'H2': [r['section'] for r in t['h2_sections']],
+        'H2_PRIMARY': [r['section'] for r in t['h2_sections'] if r['h2_role'].startswith('primary')],
+        'TOWN': [r['section'] for r in t['town_sections']],
+        'TOWN_PRIMARY': [r['section'] for r in t['town_sections'] if r['town_role'] == 'primary'],
+        'REF': [r['section'] for r in sorted((r for r in t['ref_candidates'] if r['ref_preference']),
+                                             key=lambda r: int(r['ref_preference']))],
+        'REF_ALL': [r['section'] for r in t['ref_candidates']],
+        'MATCH256': [r['section'] for r in t['ref_candidates'] if r['match_role']],
+    }
+    pairs = defaultdict(list)
+    for r in t['town_sections']:
+        if r['pair_id']:
+            pairs[r['pair_id']].append(r['section'])
+    sets['PAIRS'] = dict(pairs)
+    # The borrowed Cervilla slots (C0): cervilla_sections.tsv (the Cervilla data side) if present, else the default
+    cervilla_table = folder / 'cervilla_sections.tsv'
+    if cervilla_table.is_file():
+        t['cervilla_sections'] = read_tsv(cervilla_table)
+        sets['CERVILLA_SLOTS'] = [r.get('batch_id') or r['borrowed_slot'].replace('spv_', '', 1)
+                                  for r in t['cervilla_sections']]
+    else:
+        sets['CERVILLA_SLOTS'] = list(DEFAULT_BORROWED_SLOTS)
+    rows = {}
+    for name in ('xhs1022_sections', 'h2_sections', 'town_sections', 'ref_candidates'):
+        for r in t[name]:
+            rows.setdefault(r['section'], {}).update({k: v for k, v in r.items() if v != ''})
+    return t, sets, rows
+
+
+def md5(path):
+    h = hashlib.md5()
+    with open(path, 'rb') as fh:
+        for chunk in iter(lambda: fh.read(1 << 24), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as fh:
+        for chunk in iter(lambda: fh.read(1 << 24), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def spv_offset(td):
+    """spv_idx_subtract of the tokenizers: min(spv id) - 2 - number of keys containing 'cls'."""
+    spv = [int(i) for k, i in td.items() if str(k).startswith('spv_')]
+    return min(spv) - 2 - sum('cls' in str(k) for k in td)
+
+
+# ------------------------------------------------------------------------------------------------------------ silver
+def _read_elem():
+    try:
+        from anndata.io import read_elem
+    except ImportError:
+        from anndata.experimental import read_elem
+    return read_elem
+
+
+def silver_index(roots):
+    """(dataset_id, batch) -> [h5ad paths] of the five skin datasets' silver folders (first root first)."""
+    index, seen = defaultdict(list), set()
+    for root in roots:
+        for base in (root, os.path.join(root, CORPUS_COHORT)):
+            for folder in sorted(glob.glob(os.path.join(base, 'xhs10[0-2][0-9]-*'))):
+                m = re.match(r'^xhs(\d+)-', os.path.basename(folder))
+                if not m or m.group(1) not in DATASET_IDS or not os.path.isdir(folder):
+                    continue
+                files = sorted(glob.glob(os.path.join(folder, '*.h5ad'))) or sorted(
+                    glob.glob(os.path.join(folder, '**', '*.h5ad'), recursive=True))
+                for f in files:
+                    real = os.path.realpath(f)
+                    if real in seen:
+                        continue
+                    seen.add(real)
+                    mb = re.search(r'batch(\d+)\.h5ad$', os.path.basename(f))
+                    if mb:
+                        index[(int(m.group(1)), int(mb.group(1)))].append(real)
+    return index
+
+
+def read_silver(path, columns=LABEL_COLUMNS + SAMPLE_COLUMNS + ID_COLUMNS, spatial=False, var=True):
+    """obs (selected columns + names), all obs column names, var ids, uns scalars, optional obsm spatial."""
+    import h5py
+    import numpy as np
+    import pandas as pd
+    out = {'path': path}
+    try:
+        read_elem = _read_elem()
+        with h5py.File(path, 'r') as f:
+            g = f['obs']
+            names = read_elem(g[g.attrs.get('_index', '_index')])
+            all_columns = [str(c) for c in g.attrs.get('column-order', [])] or [k for k in g.keys() if k != '_index']
+            hints = [c for c in all_columns if any(h in c.lower() for h in SLIDE_COLUMN_HINTS)]
+            data = {c: read_elem(g[c]) for c in list(columns) + hints if c in g}
+            out['obs'] = pd.DataFrame(data, index=pd.Index(np.asarray(names).astype(str)))
+            out['obs_columns'] = all_columns
+            out['slide_columns'] = hints
+            if var:
+                v = f['var']
+                ids = read_elem(v['ensembl_id']) if 'ensembl_id' in v else read_elem(v[v.attrs.get('_index', '_index')])
+                out['var_ids'] = set(np.asarray(ids).astype(str))
+            out['uns'] = {}
+            for key in ('dataset_id', 'batch', 'condition', 'assay', 'tissue'):
+                if 'uns' in f and key in f['uns']:
+                    value = read_elem(f['uns'][key])
+                    out['uns'][key] = value.item() if hasattr(value, 'item') else value
+            if spatial and 'obsm' in f and 'spatial' in f['obsm']:
+                out['spatial'] = np.asarray(read_elem(f['obsm']['spatial']))
+    except Exception as error:  # old encodings: anndata's own reader
+        import anndata as ad
+        a = ad.read_h5ad(path, backed='r')
+        out['obs'] = a.obs[[c for c in a.obs.columns if c in columns or any(
+            h in c.lower() for h in SLIDE_COLUMN_HINTS)]].copy()
+        out['obs'].index = a.obs_names.astype(str)
+        out['obs_columns'] = list(a.obs.columns)
+        out['slide_columns'] = [c for c in a.obs.columns if any(h in c.lower() for h in SLIDE_COLUMN_HINTS)]
+        out['var_ids'] = set(a.var['ensembl_id'].astype(str)) if 'ensembl_id' in a.var else set(a.var_names)
+        out['uns'] = {k: a.uns[k] for k in ('dataset_id', 'batch', 'condition', 'assay', 'tissue') if k in a.uns}
+        if spatial and 'spatial' in a.obsm:
+            out['spatial'] = np.asarray(a.obsm['spatial'])
+        out['note'] = f'read with anndata ({type(error).__name__}: {error})'
+        a.file.close()
+    return out
+
+
+class Silver:
+    def __init__(self, roots):
+        self.roots = roots
+        self.index = silver_index(roots)
+        self.cache = {}
+
+    def paths(self, section):
+        return self.index.get(section_key(section), [])
+
+    def get(self, section, spatial=False):
+        key = (section, spatial)
+        if key not in self.cache:
+            paths = self.paths(section)
+            columns = LABEL_COLUMNS + SAMPLE_COLUMNS + ID_COLUMNS + (FINGERPRINT_COLUMNS if spatial else ())
+            self.cache[key] = read_silver(paths[0], columns=columns, spatial=spatial) if paths else None
+        return self.cache[key]
+
+
+# ------------------------------------------------------------------------------------------------------------ checks
+def check_packages(rep, args, ctx):
+    rep.head('packages (P0-9): this interpreter')
+    import importlib
+    import importlib.metadata as md
+    import importlib.util as util
+    rep.line(f'  python {sys.version.split()[0]} at {sys.executable}')
+    dists = ('scib-metrics', 'harmonypy', 'scvi-tools', 'jax', 'jaxlib', 'pynndescent', 'scikit-learn', 'scanpy',
+             'anndata', 'datasets', 'pyarrow', 'torch', 'numba', 'numpy', 'pandas', 'scipy', 'h5py', 'PyYAML',
+             'igraph', 'leidenalg')
+    versions = {}
+    for d in dists:
+        for name in (d, 'python-igraph') if d == 'igraph' else (d,):
+            try:
+                versions[d] = md.version(name)
+                break
+            except md.PackageNotFoundError:
+                versions[d] = None
+    rep.line('  ' + ', '.join(f'{d} {v or "MISSING"}' for d, v in versions.items()))
+    ctx['harmonypy_version'], ctx['scib_metrics_version'] = versions['harmonypy'], versions['scib-metrics']
+    missing = [m for m, d in (('scib_metrics', 'scib-metrics'), ('harmonypy', 'harmonypy'), ('scvi', 'scvi-tools'),
+                              ('jax', 'jax'), ('pynndescent', 'pynndescent')) if versions[d] is None]
+    imported = {}
+    if not args.no_import:
+        for m in ('scib_metrics', 'harmonypy', 'pynndescent', 'jax', 'scvi'):
+            if util.find_spec(m) is None:
+                continue
+            t0 = time.time()
+            try:
+                importlib.import_module(m)
+                imported[m] = f'ok {time.time() - t0:.1f} s'
+            except Exception as error:
+                imported[m] = f'IMPORT ERROR {type(error).__name__}: {str(error)[:120]}'
+        rep.line('  imports: ' + ', '.join(f'{m} {s}' for m, s in imported.items()))
+        if 'jax' in imported and imported['jax'].startswith('ok'):
+            try:
+                import jax
+                rep.line(f'  jax devices: {jax.devices()}')
+            except Exception as error:
+                rep.line(f'  jax devices: {type(error).__name__}: {error}')
+    spec = util.find_spec('terra')
+    if spec and spec.origin:
+        folder = Path(spec.origin).resolve().parent
+        commit = ''
+        try:
+            commit = subprocess.run(['git', '-C', str(folder), 'rev-parse', '--short', 'HEAD'], capture_output=True,
+                                    text=True, timeout=20).stdout.strip()
+        except Exception:
+            pass
+        rep.line(f'  terra importable from {folder} (git {commit or "?"}; the eval code is f025864e, set by the '
+                 'job, not by the venv)')
+    broken = [m for m, s in imported.items() if not s.startswith('ok')]
+    # scib_metrics / pynndescent / jax: the endpoint B and the graphs; harmonypy: the registered SESOI (G = B(Harmony on
+    # PCA_k of no_metatk) - B(PCA_k)); scvi: a descriptive baseline only
+    required = ('scib_metrics', 'pynndescent', 'jax', 'harmonypy')
+    if missing or broken:
+        status = 'FAIL' if any(m in missing + broken for m in required) else 'WARN'
+        rep.add(status, 'packages', f'missing {missing or "-"}; import errors {broken or "-"} (required: '
+                                    f'{", ".join(required)}; scvi is a baseline only)')
+    else:
+        rep.add('GO', 'packages', 'scib_metrics, harmonypy, scvi, jax, pynndescent present and importable')
+
+
+def check_terra(rep, args, ctx):
+    rep.head('terra (I-1): the eval TERRA export the embedding jobs use')
+    src = Path(args.terra_src)
+    commit_path = src.parent / 'TERRA_COMMIT'
+    commit = commit_path.read_text().strip() if commit_path.is_file() else ''
+    infer_path = src / 'terra' / 'inference' / 'infer.py'
+    rep.line(f'  {src}: TERRA_COMMIT {commit or "MISSING"}; {infer_path.name} '
+             f'{"present" if infer_path.is_file() else "MISSING"}')
+    ctx['terra_commit'] = commit
+    problems = []
+    if commit != EXPECTED_TERRA_COMMIT:
+        problems.append(f'TERRA_COMMIT {commit or "missing"} (expected {EXPECTED_TERRA_COMMIT})')
+    if not infer_path.is_file():
+        problems.append(f'no {infer_path}')
+    if problems:
+        rep.add('FAIL', 'terra', f'{src}: ' + '; '.join(problems))
+    else:
+        rep.add('GO', 'terra', f'{src} is the f025864e export with inference/infer.py')
+
+
+def manifest_rows(args):
+    path = args.manifest or os.path.join(args.artifact_folder_path, 'manifest.tsv')
+    if not os.path.isfile(path):
+        return None, path
+    return read_tsv(path), path
+
+
+def check_runs(rep, args, ctx):
+    rep.head('runs (P0-4): checkpoints of the metatoken arms')
+    rows, path = manifest_rows(args)
+    env = ctx['env']
+    if rows is None:
+        rep.add('FAIL', 'runs', f'no manifest at {path}')
+        ctx['runs'] = []
+        return
+    import yaml
+    runs, problems = [], []
+    for variant, (tokens, ratio) in ARMS.items():
+        for r in args.replicates:
+            hits = [row for row in rows if row.get('variant') == variant and str(row.get('replicate')) == str(r)
+                    and row.get('source', 'corpus') == 'corpus']
+            if len(hits) != 1:
+                problems.append(f'{variant} rep{r}: {len(hits)} manifest rows')
+                continue
+            row = hits[0]
+            folder = Path(row['run_folder_path'])
+            run = {'variant': variant, 'replicate': r, 'index': row.get('index'), 'run_id': row['run_id'],
+                   'folder': folder, 'tokens': tokens, 'ok': True}
+            params = {}
+            if (folder / 'params.yaml').is_file():
+                params = yaml.safe_load(open(folder / 'params.yaml')) or {}
+            run['params'] = params
+            meta, data, mask = params.get('meta') or {}, params.get('data') or {}, params.get('mask') or {}
+            opt = params.get('optimization') or {}
+            write_tag = (params.get('state') or {}).get('write_tag') or 'terra'
+            ckpt = folder / f'{write_tag}-latest.pth.tar'
+            run['ckpt'] = ckpt
+            issues = []
+            if not params:
+                issues.append('no params.yaml')
+            if not ckpt.is_file():
+                issues.append(f'no {ckpt.name}')
+            if not (folder / 'training_complete').is_file():
+                issues.append('no training_complete')
+            got_tokens = list(meta.get('special_tokens') or [])
+            if got_tokens != tokens:
+                issues.append(f'special_tokens {got_tokens} (expected {tokens})')
+            got_ratio = mask.get('special_token_pad_ratio')
+            if ratio is not None and (got_ratio is None or abs(float(got_ratio) - ratio) > 1e-9):
+                issues.append(f'special_token_pad_ratio {got_ratio} (expected {ratio})')
+            if params and int(params.get('seed', -1)) != 1000 * int(r):
+                issues.append(f"seed {params.get('seed')} (expected {1000 * int(r)})")
+            if params and int(opt.get('epochs', -1)) != args.epoch + 1:
+                issues.append(f"epochs {opt.get('epochs')} (expected {args.epoch + 1})")
+            split = data.get('precomputed_split')
+            if env.get('SUBSET_SPLIT_FILE_PATH') and split and os.path.realpath(split) != os.path.realpath(
+                    env['SUBSET_SPLIT_FILE_PATH']):
+                issues.append(f'precomputed_split {split} is not campaign.env SUBSET_SPLIT_FILE_PATH')
+            # I-2: the settings the embedding job requires (embed_metatoken_modes.check_params)
+            if params:
+                for key, got, want in (('meta.gt_type', meta.get('gt_type'), 'combined'),
+                                       ('meta.count_encoding', meta.get('count_encoding'), 'mlp'),
+                                       ('data.nz_spc', data.get('nz_spc'), True),
+                                       ('data.n_special_values', data.get('n_special_values'), N_SPECIAL_VALUES)):
+                    if got != want:
+                        issues.append(f'{key} {got!r} (expected {want!r})')
+            raw = data.get('raw_data_folder_path')
+            run['raw'] = raw
+            run['training_genes_json'] = (folder / 'training_genes.json').is_file()
+            run['settings'] = {k: (meta.get(k) if k in meta else data.get(k)) for k in (
+                'api_version', 'use_bfloat16', 'attention_backend', 'enc_depth', 'num_workers', 'seq_len_cell',
+                'n_segments', 'tokenized_seq_len_cell', 'truncate_neighbors')}
+            if params and (not raw or not os.path.isdir(str(raw))):
+                issues.append(f'data.raw_data_folder_path {raw!r} is not a folder')
+            run['token_dict_path'] = data.get('token_dict_folder_path')
+            run['nz_spc'], run['gt_type'] = data.get('nz_spc'), meta.get('gt_type')
+            run['n_special_values'] = data.get('n_special_values')
+            run['tokenized'] = data.get('tokenized_data_folder_path')
+            stat = ckpt.stat() if ckpt.is_file() else None
+            ckpt_text = 'MISSING'
+            if stat:
+                ckpt_text = f"{stat.st_size / 1e9:.2f} GB {time.strftime('%d %b %H:%M', time.localtime(stat.st_mtime))}"
+            test_set = folder / f'ep{args.epoch}_xhs1022-55b_1p_test_set.json'
+            ts = json.load(open(test_set)) if test_set.is_file() else {}
+            cached = sorted(p.name for p in folder.glob(f'adata_ep{args.epoch}_xhs1022-55b_1p*.h5ad'))
+            rep.line(f"  {variant:<18} rep{r} row {row.get('index'):>3} {row['run_id']:<34} ckpt {ckpt_text:<22} "
+                     f"tokens {got_tokens} pad {got_ratio} seed {params.get('seed')} nz_spc {data.get('nz_spc')} "
+                     f"n_special_values {data.get('n_special_values')} | xhs1022 scoring: selection "
+                     f"{ts.get('seconds_selection')} s, infer {ts.get('seconds_inference')} s, {ts.get('n_cells')} "
+                     f"cells ({ts.get('path', '-')}); cached adata {cached or '-'}")
+            if issues:
+                run['ok'] = False
+                problems.append(f"{variant} rep{r}: {'; '.join(issues)}")
+            runs.append(run)
+    ctx['runs'] = runs
+    paths = sorted({str(r['token_dict_path']) for r in runs if r.get('token_dict_path')})
+    rep.line(f'  dictionaries named by the runs: {paths}')
+    ctx['run_dict_paths'] = paths
+    settings = sorted({json.dumps(r.get('settings', {}), sort_keys=True) for r in runs})
+    rep.line(f'  I-2 settings of the runs ({len(settings)} distinct): ' + ' | '.join(settings))
+    raws = sorted({str(r.get('raw')) for r in runs})
+    rep.line(f'  raw data folders: {raws}')
+    with_genes = [f"{r['variant']}_rep{r['replicate']}" for r in runs if r.get('training_genes_json')]
+    rep.line(f"  training_genes.json in the run folder: {with_genes or 'none (all genes are used)'}")
+    if problems:
+        rep.add('FAIL', 'runs', f'{len(problems)} problem(s): ' + ' | '.join(problems))
+    else:
+        rep.add('GO', 'runs', f'{len(runs)} runs (3 arms x replicates {args.replicates}) complete with the expected '
+                              'tokens, pad ratios, seeds, epochs and the settings the embedding job requires')
+    if with_genes:
+        rep.add('WARN', 'runs', f'training_genes.json in {with_genes}: the embeddings use it (registry '
+                                'training_genes auto); the campaign runs were expected to have none')
+    if len(raws) > 1:
+        rep.add('WARN', 'runs', f'the runs name {len(raws)} raw data folders: {raws}')
+
+
+def check_dictionaries(rep, args, ctx):
+    rep.head('dictionaries: campaign vs evaluation (test_model_checkpoint.py:153-154)')
+    env = ctx['env']
+    campaign = args.token_dictionary or env.get('TOKEN_DICTIONARY_FILE_PATH') or (
+        f'{DATA_DIRECTORY}/tokenizer/token_dictionary_homo_sapiens.pkl')
+    paths = OrderedDict([('campaign', campaign), ('eval_script', args.eval_token_dictionary)])
+    for i, p in enumerate(ctx.get('run_dict_paths') or []):
+        if os.path.realpath(p) not in {os.path.realpath(q) for q in paths.values()}:
+            paths[f'run_params_{i}'] = p
+    loaded = OrderedDict()
+    for name, p in paths.items():
+        if not p or not os.path.isfile(p):
+            rep.line(f'  {name}: {p} MISSING')
+            continue
+        td = pickle.load(open(p, 'rb'))
+        loaded[name] = td
+        spv = {k: v for k, v in td.items() if str(k).startswith('spv_')}
+        rep.line(f'  {name}: {p} md5 {md5(p)} | {len(td):,} keys, {len(spv):,} spv_, offset {spv_offset(td)}, '
+                 f"spt_batch {td.get('spt_batch')}, largest batch value "
+                 f"{max(v for k, v in spv.items() if '_batch' in str(k)) - spv_offset(td)}")
+    if 'campaign' not in loaded:
+        rep.add('FAIL', 'dictionaries', f'campaign dictionary {campaign} not readable')
+        return
+    td = loaded['campaign']
+    ctx['td'], ctx['offset'] = td, spv_offset(td)
+    ctx['value_of'] = lambda section: (td[f'spv_{section}'] - ctx['offset']) if f'spv_{section}' in td else None
+    differ = []
+    for name, other in loaded.items():
+        if name == 'campaign':
+            continue
+        a = {k: v - ctx['offset'] for k, v in td.items() if str(k).startswith('spv_')}
+        b = {k: v - spv_offset(other) for k, v in other.items() if str(k).startswith('spv_')}
+        if a != b or td.get('spt_batch') != other.get('spt_batch'):
+            changed = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+            differ.append(f"{name}: {len(changed)} spv_ values differ (e.g. {short(changed, 4)}), spt_batch "
+                          f"{other.get('spt_batch')}")
+    # I-3: the dictionaries by sha256, against the corpus record (the embedding jobs use the runs' dictionary and
+    # require its sha256 to be the record's)
+    shas = OrderedDict((name, sha256(p)) for name, p in paths.items() if p and os.path.isfile(p))
+    rep.line('  sha256: ' + ', '.join(f'{name} {s[:16]}' for name, s in shas.items()))
+    corpus = ctx.get('corpus') or ''
+    record_path = os.path.join(corpus, 'terra_tokenizer_params.json')
+    record = json.load(open(record_path)) if os.path.isfile(record_path) else None
+    spv_values = [v - ctx['offset'] for k, v in td.items() if str(k).startswith('spv_')]
+    rep.line(f"  spt_batch {td.get('spt_batch')}, subtract {ctx['offset']}, spv value range {min(spv_values)}-"
+             f'{max(spv_values)} (table rows {max(spv_values) + 1})')
+    if record is None:
+        rep.add('FAIL', 'dictionaries', f'no corpus record {record_path} (I-3)')
+    else:
+        keys = ('include_special_tokens', 'special_tokens', 'storage_format', 'n_neighs', 'model_input_size',
+                'token_dictionary_sha256')
+        rep.line('  corpus record: ' + ', '.join(f'{k} {record.get(k)!r}' for k in keys))
+        ctx['corpus_record'] = record
+        recorded = record.get('token_dictionary_sha256')
+        run_shas = {p: sha256(p) for p in (ctx.get('run_dict_paths') or []) if os.path.isfile(p)}
+        bad = [p for p, s in run_shas.items() if s != recorded]
+        if bad or not run_shas:
+            rep.add('FAIL', 'dictionaries', f"the runs' dictionaries {bad or '(none readable)'} are not the corpus "
+                                            f'record\'s (token_dictionary_sha256 {str(recorded)[:16]})')
+        else:
+            rep.add('GO', 'dictionaries', f"the runs' dictionary is the corpus record's (sha256 {recorded[:16]}); "
+                                          f"include_special_tokens {record.get('include_special_tokens')}, "
+                                          f"special_tokens {record.get('special_tokens')}")
+        if 'eval_script' in shas and shas['eval_script'] != recorded:
+            rep.add('WARN', 'dictionaries', f"the /nfs copy {paths['eval_script']} differs from the corpus record's "
+                                            'dictionary by sha256 (test_model_checkpoint.py reads it; the embedding '
+                                            "jobs use the runs' dictionary)")
+        if record.get('include_special_tokens') is not True:
+            rep.add('FAIL', 'dictionaries', 'the corpus record has include_special_tokens '
+                                            f"{record.get('include_special_tokens')!r}: no batch_value column")
+    if td.get('spt_batch') != SPT_BATCH_HARDCODED:
+        rep.add('FAIL', 'dictionaries', f"spt_batch is {td.get('spt_batch')}, but cell_datasets.py hard-codes "
+                                        f'{SPT_BATCH_HARDCODED}')
+    if differ:
+        rep.add('FAIL', 'dictionaries', 'metatoken values differ between dictionaries: ' + ' | '.join(differ)
+                + ' (the hook must compute row ids with the campaign dictionary)')
+    elif len(loaded) < len(paths):
+        rep.add('WARN', 'dictionaries', 'a dictionary is missing (see above)')
+    else:
+        rep.add('GO', 'dictionaries', f'{len(loaded)} dictionaries give the same spv_ values (offset {ctx["offset"]}, '
+                                      f"spt_batch {td.get('spt_batch')})")
+
+
+def composition_path(args, env):
+    if args.composition:
+        return args.composition
+    split = env.get('SUBSET_SPLIT_FILE_PATH', '')
+    if split:
+        candidate = split.replace('_precomputed_split_', '_subsample_').replace('.pkl', '_composition.tsv')
+        if os.path.isfile(candidate):
+            return candidate
+    hits = sorted(glob.glob(f'{DATA_DIRECTORY}/tokenizer/*_subsample_train_sub0p1pct_composition.tsv'))
+    return hits[0] if hits else ''
+
+
+def numeric_panel(text):
+    try:
+        return int(str(text))
+    except ValueError:
+        return None
+
+
+def check_composition(rep, args, ctx):
+    rep.head('composition (P0-2): index cells per section in the 0.1 % subset')
+    import pandas as pd
+    path = composition_path(args, ctx['env'])
+    if not path or not os.path.isfile(path):
+        rep.add('FAIL', 'composition', f'no composition table ({path or "not found"})')
+        return
+    ctx['composition_path'] = path
+    comp = pd.read_csv(path, sep='\t', skiprows=1, quoting=3, dtype=str, keep_default_na=False)
+    comp['n'] = comp['n'].astype(int)
+    comp['N_parent'] = comp['N_parent'].astype(int)
+    comp = comp.set_index('section')
+    ctx['comp'] = comp
+    sets = ctx['sets']
+    rep.line(f'  {path}: {len(comp)} sections, {comp.n.sum():,} index cells; n per section: '
+             f"min {comp.n.min()}, median {comp.n.median():.0f}, max {comp.n.max()}")
+    skin5k = comp[comp.index.str.match(r'^(1000|1009|1010|1011|1022)_')]
+    if 'tissue' in comp:
+        skin5k = skin5k[skin5k['tissue'] == 'skin']
+    rep.line(f'  skin sections of the 5 datasets: {len(skin5k)}, n median {skin5k.n.median():.0f} '
+             f'(range {skin5k.n.min()}-{skin5k.n.max()})' if len(skin5k) else '  no skin rows found')
+
+    def show(label, sections):
+        rows = []
+        for s in sections:
+            if s in comp.index:
+                c = comp.loc[s]
+                rows.append(f"{s}:{c['n']}/{c['N_parent']}" + ('' if c.get('batch_value_ok', 'true') == 'true'
+                                                               else f"(batch_value_ok {c.get('batch_value_ok')})"))
+            else:
+                rows.append(f'{s}:ABSENT')
+        rep.line(f'  {label} (n/N_parent): ' + ', '.join(rows))
+    show('T-own', sets['TOWN'])
+    show('REF candidates', sets['REF_ALL'])
+    bad = comp[comp['batch_value_ok'].astype(str).str.lower() == 'false'] if 'batch_value_ok' in comp else comp.iloc[:0]
+    held_in = [s for s in sets['H1'] + sets['H2'] + sets['BORROW'] if s in comp.index]
+    town_absent = [s for s in sets['TOWN'] if s not in comp.index]
+    ref_absent = [s for s in sets['REF_ALL'] if s not in comp.index]
+    town_n = comp.loc[[s for s in sets['TOWN_PRIMARY'] if s in comp.index], 'n']
+    ctx['town_n'] = town_n
+    if len(town_n):
+        rep.line(f'  T-own primary: {len(town_n)} sections, index cells median {town_n.median():.0f} '
+                 f'(range {town_n.min()}-{town_n.max()}): each token was trained on about this many neighbourhoods')
+    # Cervilla MATCH candidates
+    if {'assay', 'tissue', 'panel_size'} <= set(comp.columns):
+        comp_num = comp.assign(panel=comp['panel_size'].map(numeric_panel))
+        groups = comp_num.groupby(['assay', 'tissue', 'panel_size']).agg(sections=('n', 'size'), n=('n', 'sum'))
+        rep.line(f'  assay x tissue x panel groups: {len(groups)}; Cervilla MATCH candidates (training sections):')
+        found = {}
+        for platform, (assay, lo, hi) in CERVILLA_PLATFORMS.items():
+            sel = comp_num[(comp_num['assay'] == assay) & comp_num['panel'].between(lo, hi)]
+            tissue_hit = sel[sel['tissue'].str.contains(CERVILLA_TISSUE)]
+            found[platform] = list(tissue_hit.sort_values('n', ascending=False).index)
+            g = sel.groupby(['tissue', 'panel_size'])['n'].agg(['size', 'sum'])
+            listing = '; '.join(f'{t}/{p}: {a} sec, {b} idx' for (t, p), (a, b) in g.iterrows()) or 'none'
+            rep.line(f'    {platform:<15} {len(sel)} sections ({listing})')
+            if len(tissue_hit):
+                named = [f"{s}({tissue_hit.loc[s, 'tissue']},{tissue_hit.loc[s, 'n']})" for s in found[platform]]
+                rep.line(f'      tissue-matched: {short(named, 10)}')
+        ctx['cervilla_match'] = found
+        ctx['comp_num'] = comp_num
+        if not all(found.values()):
+            rep.add('WARN', 'composition', 'no tissue-matched trained section for Cervilla MATCH on '
+                    + ', '.join(p for p, v in found.items() if not v) + ' (MATCH falls back to any tissue)')
+    if len(bad):
+        rep.add('FAIL', 'composition', f'batch_value_ok false for {len(bad)} sections: {short(bad.index)}')
+    if held_in:
+        rep.add('FAIL', 'composition', f'held-out testbed sections in the training subset: {short(held_in)}')
+    if town_absent or ref_absent:
+        rep.add('FAIL', 'composition', f'training sections absent from the subset: T-own {town_absent or "-"}, '
+                                       f'REF/MATCH {ref_absent or "-"}')
+    if not len(bad) and not held_in and not town_absent and not ref_absent:
+        span = f'{town_n.min()}-{town_n.max()}' if len(town_n) else 'NA'
+        rep.add('GO', 'composition', f'T-own / REF / MATCH sections all in the subset (T-own primary index cells '
+                                     f'{span}); no held-out testbed section in it; batch_value_ok everywhere')
+
+
+def load_checkpoint(path):
+    import torch
+    try:
+        return torch.load(path, map_location='cpu', weights_only=False, mmap=True)
+    except Exception:
+        return torch.load(path, map_location='cpu', weights_only=False)
+
+
+def special_tables(ck):
+    out = OrderedDict()
+    for part in ('encoder', 'target_encoder', 'predictor'):
+        sd = ck.get(part) or {}
+        for k, v in sd.items():
+            if str(k).endswith('special_value_embed.weight'):
+                out[f'{part}.{k}'] = v
+    return out
+
+
+def check_tokens(rep, args, ctx):
+    rep.head('tokens (P0-1): special_value_embed rows per run')
+    import torch
+    runs = ctx.get('runs') or []
+    value_of = ctx.get('value_of')
+    if not runs or value_of is None:
+        rep.add('FAIL', 'tokens', 'needs the runs and dictionaries checks')
+        return
+    sets, comp = ctx['sets'], ctx.get('comp')
+    groups = OrderedDict([('T-own', sets['TOWN']), ('T-own primary', sets['TOWN_PRIMARY']),
+                          ('REF', sets['REF']), ('MATCH256', sets['MATCH256']), ('H1', sets['H1']),
+                          ('H2', sets['H2']), ('borrow', sets['BORROW'])])
+    rows_of = {g: [value_of(s) for s in secs] for g, secs in groups.items()}
+    no_key = sorted({s for secs in groups.values() for s in secs if value_of(s) is None})
+    if no_key:
+        rep.add('FAIL', 'tokens', f'no spv_ key in the dictionary for {short(no_key)}')
+    expected = None
+    if comp is not None:
+        expected = {value_of(s) for s in comp.index if value_of(s) is not None}
+    trained_by_run, problems = OrderedDict(), []
+    for run in runs:
+        name = f"{run['variant']}_rep{run['replicate']}"
+        if not Path(run['ckpt']).is_file():
+            problems.append(f'{name}: no checkpoint')
+            continue
+        ck = load_checkpoint(run['ckpt'])
+        epoch = ck.get('epoch')
+        tables = special_tables(ck)
+        if not tables:
+            rep.line(f'  {name}: no special_value_embed table (epoch {epoch})')
+            if run['tokens']:
+                problems.append(f'{name}: no table')
+            continue
+        target_key = [k for k in tables if k.startswith('target_encoder.')]
+        W = tables[target_key[0] if target_key else list(tables)[0]].float()
+        states = [s for s in (ck.get('opt') or {}).get('state', {}).values()
+                  if isinstance(s, dict) and 'exp_avg_sq' in s and tuple(s['exp_avg_sq'].shape) == tuple(W.shape)]
+        outside = sorted({s for g, secs in groups.items() for s in secs
+                          if value_of(s) is not None and value_of(s) >= W.shape[0]})
+        if outside:
+            problems.append(f'{name}: values outside the {W.shape[0]}-row table for {short(outside, 5)}')
+        if run['tokens'] and not states:
+            rep.line(f'  {name}: epoch {epoch}, tables {list(tables)} {tuple(W.shape)}: NO optimizer state of this '
+                     'shape, trained rows unknown')
+            problems.append(f'{name}: no optimizer state for special_value_embed')
+            del ck
+            continue
+        trained = torch.zeros(W.shape[0], dtype=torch.bool)
+        for s in states:
+            trained |= s['exp_avg_sq'].float().sum(1) > 0
+        norms = W.norm(dim=1)
+        enc_key = [k for k in tables if k.startswith('encoder.')]
+        enc_norms = tables[enc_key[0]].float().norm(dim=1) if enc_key else None
+        t_set = set(torch.nonzero(trained).flatten().tolist())
+        trained_by_run[name] = t_set
+        untrained_rows = [i for i in range(2, W.shape[0]) if i not in t_set]
+        line = (f"  {name:<22} epoch {epoch} | tables {list(tables)} {tuple(W.shape)} | opt states of this shape "
+                f"{len(states)} | trained rows {len(t_set)} (row0 {0 in t_set}, row1 {1 in t_set}) | norm trained "
+                f"{fmt(norms[list(t_set)].mean().item() if t_set else float('nan'), 2)}, untrained rows>=2 "
+                f"{fmt(norms[untrained_rows].mean().item() if untrained_rows else float('nan'), 2)}")
+        if enc_norms is not None and t_set:
+            line += f" (encoder table: trained {fmt(enc_norms[list(t_set)].mean().item(), 2)})"
+        rep.line(line)
+        detail = []
+        for g, rows in rows_of.items():
+            rows = [r for r in rows if r is not None and r < W.shape[0]]
+            if not rows:
+                continue
+            n_tr = sum(r in t_set for r in rows)
+            detail.append(f'{g} {n_tr}/{len(rows)} trained, norm {fmt(norms[rows].mean().item(), 2)}')
+        rep.line('      ' + ' | '.join(detail))
+        if run['tokens']:
+            prim = [r for r in rows_of['T-own primary'] if r is not None]
+            if len(prim) > 1:
+                X = torch.nn.functional.normalize(W[prim], dim=1)
+                C = (X @ X.T).abs()
+                mean_cos = ((C.sum() - len(prim)) / (len(prim) * (len(prim) - 1))).item()
+                rep.line(f'      T-own primary rows: mean |cos| {fmt(mean_cos)} (random 768-d codes: about 0.029)')
+            ref_detail = [(s, value_of(s), value_of(s) in t_set, fmt(norms[value_of(s)].item(), 1))
+                          for s in sets['REF'] if value_of(s) is not None and value_of(s) < W.shape[0]]
+            rep.line(f'      REF rows (section, row, trained, norm): {ref_detail}')
+            if expected is not None:
+                miss, extra = sorted(expected - t_set), sorted(t_set - expected)
+                rep.line(f'      trained rows vs the subset composition ({len(expected)} sections): '
+                         f'missing {len(miss)} {short(miss, 5) if miss else ""}, extra {len(extra)} '
+                         f'{short(extra, 5) if extra else ""}')
+                if miss or extra:
+                    problems.append(f'{name}: trained rows != composition sections (missing {len(miss)}, extra '
+                                    f'{len(extra)})')
+            for g, must in (('T-own', True), ('REF', True), ('MATCH256', True), ('H1', False), ('H2', False),
+                            ('borrow', False)):
+                bad = [s for s, r in zip(groups[g], rows_of[g]) if r is not None and (r in t_set) != must]
+                if bad:
+                    problems.append(f"{name}: {g} rows {'untrained' if must else 'TRAINED'}: {short(bad, 5)}")
+            if epoch is not None and int(epoch) != args.epoch:
+                problems.append(f'{name}: checkpoint epoch {epoch} (expected {args.epoch})')
+        elif t_set:
+            problems.append(f'{name}: no_metatk run with {len(t_set)} trained rows')
+        del ck
+    ctx['trained'] = trained_by_run
+    token_runs = [n for n in trained_by_run if not n.startswith('no_metatk')]
+    if token_runs:
+        same = all(trained_by_run[n] == trained_by_run[token_runs[0]] for n in token_runs)
+        rep.line(f'  the {len(token_runs)} token runs train the same rows: {same}')
+    if problems:
+        rep.add('FAIL', 'tokens', ' | '.join(problems))
+    else:
+        rep.add('GO', 'tokens', 'T-own / REF / MATCH rows trained in every token run; H1 / H2 / borrow-slot rows '
+                                'untrained; trained rows = the subset\'s sections')
+
+
+def propose_refs(ctx) -> dict:
+    """Rule R1-e: the first REF_K sections of ref_candidates.tsv in ref_preference order that are trained in every
+    token run, store batch_value == dictionary value on every row (the rows check; batch_value_ok of the composition
+    table) and have index cells within REF_RANGE x the median over the T-own primary sections."""
+    comp, trained, sets = ctx.get('comp'), ctx.get('trained'), ctx['sets']
+    if comp is None:
+        return {'chosen': [], 'rejected': ['no composition table'], 'median': None, 'complete': False}
+    value_of = ctx.get('value_of')
+    token_runs = [n for n in (trained or {}) if not n.startswith('no_metatk')]
+    town_n = ctx.get('town_n')
+    median = float(town_n.median()) if town_n is not None and len(town_n) else float(comp.n.median())
+    lo, hi = REF_RANGE[0] * median, REF_RANGE[1] * median
+    rows_ok = ctx.get('rows_ok')
+    chosen, reasons, complete = [], [], bool(token_runs) and rows_ok is not None
+    for s in sets['REF']:
+        why = []
+        if s not in comp.index:
+            why.append('not in subset')
+        else:
+            if str(comp.loc[s].get('batch_value_ok', 'true')).lower() != 'true':
+                why.append('batch_value_ok false')
+            if not lo <= comp.loc[s, 'n'] <= hi:
+                why.append(f"{comp.loc[s, 'n']} index cells outside [{lo:.0f}, {hi:.0f}]")
+        if token_runs and value_of is not None:
+            untrained = [n for n in token_runs if value_of(s) not in trained[n]]
+            if untrained:
+                why.append(f'untrained in {untrained}')
+        if rows_ok is not None and s not in rows_ok:
+            why.append('rows store another batch_value')
+        (reasons.append(f'{s}: {"; ".join(why)}') if why else chosen.append(s))
+        if len(chosen) == REF_K:
+            break
+    return {'chosen': chosen, 'rejected': reasons, 'median': median, 'complete': complete,
+            'range': [lo, hi]}
+
+
+def label_summary(obs, column):
+    if obs is None or column not in obs:
+        return None, 0, 0.0
+    s = obs[column]
+    return s, int(s.dropna().astype(str).nunique()), float(s.notna().mean())
+
+
+def check_labels(rep, args, ctx):
+    rep.head('labels (P0-3, P0-6): T-own, H2 and H1 silver files')
+    import pandas as pd
+    silver, sets, rows = ctx['silver'], ctx['sets'], ctx['rows']
+    sections = list(OrderedDict.fromkeys(sets['TOWN'] + sets['H2'] + sets['H1'] + ['1022_batch20', '1022_batch21',
+                                                                                     '1010_batch20', '1000_batch29']))
+    found, missing, mismatch, dup = {}, [], [], []
+    per_dataset_columns = {}
+    for s in sections:
+        paths = silver.paths(s)
+        if not paths:
+            missing.append(s)
+            continue
+        if len(paths) > 1:
+            dup.append(f'{s} x{len(paths)}')
+        meta = silver.get(s)
+        found[s] = meta
+        obs = meta['obs']
+        d, b = section_key(s)
+        per_dataset_columns.setdefault(d, meta['obs_columns'])
+        uns = meta['uns']
+        sample_col = next((c for c in SAMPLE_COLUMNS if c in obs), None)
+        samples = sorted(obs[sample_col].astype(str).unique()) if sample_col else []
+        expected = rows.get(s, {}).get('sample_name')
+        uns_ok = str(uns.get('dataset_id')) == str(d) and str(uns.get('batch')).replace('batch', '') == str(b)
+        if (expected and samples and samples != [expected]) or not uns_ok:
+            mismatch.append(f"{s}: samples {samples[:2]} vs table {expected!r}; uns {uns.get('dataset_id')}/"
+                            f"{uns.get('batch')}")
+        meta['samples'] = samples
+    rep.line(f'  {len(found)} of {len(sections)} sections found in {args.silver_roots}; duplicates (first root used): '
+             f'{short(dup, 6) if dup else "-"}')
+    differing = []
+    for s in sections:
+        paths = silver.paths(s)
+        if len(paths) > 1:
+            import h5py
+            sizes = []
+            for q in paths:
+                with h5py.File(q, 'r') as f:
+                    g = f['obs']
+                    sizes.append(int(g[g.attrs.get('_index', '_index')].shape[0]))
+            if len(set(sizes)) > 1:
+                differing.append(f"{s}: {dict(zip(paths, sizes))}")
+    if differing:
+        rep.add('WARN', 'labels', f'silver copies of a section differ in cell number (the first is used): '
+                + ' | '.join(differing[:4]))
+    for d, cols in sorted(per_dataset_columns.items()):
+        rep.line(f'  xhs{d} obs columns: {short(cols, 40)}')
+    # per-section coverage
+    by_group = OrderedDict([('T-own', sets['TOWN']), ('H2', sets['H2']), ('H1', sets['H1'])])
+    coverage = {}
+    for g, secs in by_group.items():
+        parts = []
+        for s in secs:
+            if s not in found:
+                parts.append(f'{s}:MISSING')
+                continue
+            obs = found[s]['obs']
+            _, n_niche, f_niche = label_summary(obs, 'niche_type')
+            _, n_ct, f_ct = label_summary(obs, 'cell_type')
+            coverage[s] = (f_niche, n_niche)
+            parts.append(f"{s.replace('_batch', '_')}:{len(obs)}c,{len(found[s]['var_ids'])}g,niche "
+                         f"{f_niche:.2f}/{n_niche},ct {f_ct:.2f}/{n_ct}")
+        rep.line(f'  {g} (cells, genes, niche_type labelled fraction/labels, cell_type): ' + '; '.join(parts))
+    ctx['label_coverage'] = coverage
+    ctx['silver_found'] = found
+
+    def labelled(s, thr=0.5):
+        return s in coverage and coverage[s][0] >= thr and coverage[s][1] >= 2
+
+    def counts(sections, column='niche_type'):
+        c = Counter()
+        for s in sections:
+            if s in found and column in found[s]['obs']:
+                c.update(found[s]['obs'][column].dropna().astype(str))
+        return c
+    # T-own
+    town_prim = [s for s in sets['TOWN_PRIMARY'] if labelled(s)]
+    unl = [s for s in sets['TOWN_PRIMARY'] if s in found and not labelled(s)]
+    pairs_ok = [p for p, secs in sets['PAIRS'].items() if all(labelled(s) for s in secs)]
+    rep.line(f'  T-own primary labelled: {len(town_prim)}/{len(sets["TOWN_PRIMARY"])}; unlabelled '
+             f'{short(unl, 12) or "-"}; pairs with both sections labelled: {pairs_ok}')
+    pair_labels = {}
+    for p, secs in sorted(sets['PAIRS'].items()):
+        if all(s in found for s in secs):
+            ca, cb = counts([secs[0]]), counts([secs[1]])
+            least = args.min_cells // 2
+            shared = sorted(k for k in set(ca) & set(cb) if ca[k] >= least and cb[k] >= least)
+            pair_labels[p] = len(shared)
+            rep.line(f'    pair {p} {secs}: {len(shared)} labels with >= {args.min_cells // 2} cells on both')
+    # H2
+    h2p = [s for s in sets['H2_PRIMARY'] if s in found]
+    c5k = counts([s for s in h2p if s.startswith('1000_')])
+    c256 = counts([s for s in h2p if s.startswith('1009_')])
+    # Per label key, the label counts of the 5K and the 256-gene primary sections (rule R1-a)
+    ctx['h2_counts'] = {key: (counts([s for s in h2p if s.startswith('1000_')], key),
+                              counts([s for s in h2p if s.startswith('1009_')], key))
+                        for key in ('niche_type', 'cell_type')}
+    shared = sorted(set(c5k) & set(c256))
+    ok_labels = [k for k in shared if c5k[k] >= args.min_cells and c256[k] >= args.min_cells]
+    rep.line(f'  H2 primary niche_type: 5K {len(c5k)} labels, 256 {len(c256)}, shared {len(shared)}, with >= '
+             f'{args.min_cells} cells on both panels {len(ok_labels)}')
+    rep.line('    ' + '; '.join(f'{k}: {c5k[k]}|{c256[k]}' for k in sorted(set(c5k) | set(c256))))
+    strata = Counter({rows.get(s, {}).get('donor', ''): 0 for s in h2p})
+    if h2p:
+        donor_of = {s: rows.get(s, {}).get('donor', '') for s in h2p}
+        per = defaultdict(Counter)
+        for s in h2p:
+            panel = '5k' if s.startswith('1000_') else '256'
+            obs = found[s]['obs']
+            if 'niche_type' in obs:
+                for k, n in obs['niche_type'].dropna().astype(str).value_counts().items():
+                    per[(donor_of[s], k)][panel] += int(n)
+        half = Counter({d: 0 for d in strata})
+        for (donor, k), c in per.items():
+            if c['5k'] >= args.min_cells and c['256'] >= args.min_cells:
+                strata[donor] += 1
+            if c['5k'] >= args.min_cells // 2 and c['256'] >= args.min_cells // 2:
+                half[donor] += 1
+        rep.line(f'    donor x label strata with >= {args.min_cells} cells per panel: {dict(sorted(strata.items()))} '
+                 f'(>= {args.min_cells // 2}: {dict(sorted(half.items()))})')
+        g5 = set().union(*[found[s]['var_ids'] for s in h2p if s.startswith('1000_')] or [set()])
+        g256 = set().union(*[found[s]['var_ids'] for s in h2p if s.startswith('1009_')] or [set()])
+        rep.line(f'    genes: 5K {len(g5)}, 256-panel {len(g256)}, shared {len(g5 & g256)}')
+    # other label sets
+    c1010 = counts([s for s in sets['TOWN'] if s.startswith('1010_')] + ['1010_batch20'])
+    c1022 = counts(sets['H1'])
+    cnn = counts([s for s in sets['TOWN'] + sets['H2'] if s.startswith(('1000_', '1009_'))])
+    rep.line(f'  niche12 (xhs1010) labels {len(c1010)}: shared with NICHE_NAMES {sorted(set(c1010) & set(cnn))}')
+    rep.line(f'  niche19 (xhs1022 H1) labels {len(c1022)}: shared with NICHE_NAMES {sorted(set(c1022) & set(cnn))}, '
+             f'with niche12 {sorted(set(c1022) & set(c1010))}')
+    h1_unl = [s for s in sets['H1'] if s in found and not labelled(s, 0.99)]
+    for s in ('1022_batch20', '1022_batch21'):
+        if s in found:
+            fraction, n_labels = coverage.get(s, (0.0, 0))
+            rep.line(f'  {s}: niche_type labelled fraction {fraction:.3f}, {n_labels} labels')
+    # verdicts
+    if missing:
+        rep.add('FAIL' if any(s in sets['H2_PRIMARY'] or s in sets['TOWN_PRIMARY'] for s in missing) else 'WARN',
+                'labels', f'no silver file for {short(missing)}')
+    if mismatch:
+        rep.add('FAIL', 'labels', f'sample names / uns differ from the tables: {" | ".join(mismatch[:6])}')
+    rep.add('GO' if len(ok_labels) >= 5 else 'FAIL', 'labels',
+            f'H2: {len(ok_labels)} shared niche labels with >= {args.min_cells} cells per panel (go needs >= 5); '
+            f'donor x label strata {dict(strata)}')
+    pair_text = f'pair labels with >= {args.min_cells // 2} cells on both sections {pair_labels}'
+    if len(pairs_ok) == len(sets['PAIRS']) and not unl:
+        rep.add('GO', 'labels', f'T-own: all {len(town_prim)} primary sections labelled, {len(pairs_ok)} pairs; '
+                + pair_text)
+    else:
+        states = sorted({rows.get(s, {}).get('state', '') for s in town_prim})
+        rep.add('WARN', 'labels', f'T-own: {len(town_prim)}/{len(sets["TOWN_PRIMARY"])} primary sections labelled '
+                f'(states {states}), {len(pairs_ok)}/{len(sets["PAIRS"])} pairs; unlabelled sections keep only their '
+                'role as SWAP token sources; fallback / addition: xhs1010 training (niche12); ' + pair_text)
+    secondary = {s: coverage.get(s, (0.0, 0))[0] for s in ('1022_batch20', '1022_batch21') if s in found}
+    if secondary:
+        rep.add('GO' if all(v >= 0.5 for v in secondary.values()) else 'WARN', 'labels',
+                'xhs1022 20/21 (T-own secondary) niche_type labelled fraction '
+                + ', '.join(f'{k} {v:.2f}' for k, v in secondary.items()))
+    if h1_unl:
+        rep.add('WARN', 'labels', f'H1 sections not fully labelled: {short(h1_unl)}')
+
+
+def slide_counts(meta):
+    names = meta['obs'].index
+    hits = Counter()
+    for n in names:
+        m = XENIUM_SLIDE.search(n)
+        hits[f'{m.group(1)}:{m.group(2)}' if m else 'NA'] += 1
+    return hits
+
+
+def check_slides(rep, args, ctx):
+    rep.head('slides (P0-5): Xenium instrument:slide of xhs1022 and the xhs1011 siblings')
+    silver, sets, rows = ctx['silver'], ctx['sets'], ctx['rows']
+    x22 = [r['section'] for r in ctx['tables']['xhs1022_sections']]
+    sibs = sorted({s for r in ctx['tables']['xhs1022_sections']
+                   for s in re.findall(r'1011_batch\d+', r['xhs1011_sibling'])} | {'1011_batch12', '1011_batch13'},
+                  key=section_key)
+    slides, example, hint_values = {}, {}, {}
+    for s in x22 + sibs + ['1010_batch20', '1000_batch29']:
+        if not silver.paths(s):
+            continue
+        meta = silver.get(s)
+        slides[s] = slide_counts(meta)
+        example[s] = meta['obs'].index[0] if len(meta['obs']) else ''
+        hint_values[s] = {c: list(meta['obs'][c].astype(str).unique()[:3]) for c in meta.get('slide_columns', [])}
+    if not slides:
+        rep.add('FAIL', 'slides', 'no xhs1022 silver file found')
+        return
+    first = next(iter(slides))
+    rep.line(f'  obs_name example ({first}): {example[first]!r}; slide-like obs columns: {hint_values[first] or "-"}')
+    if args.bronze_xhs1022 and os.path.isfile(args.bronze_xhs1022):
+        # FC1 of campaign_cheap: the bronze object's sample_id -> instrument:slide (obs names), as a cross-check
+        import h5py
+        import numpy as np
+        read_elem = _read_elem()
+        with h5py.File(args.bronze_xhs1022, 'r') as f:
+            g = f['obs']
+            names = np.asarray(read_elem(g[g.attrs.get('_index', '_index')])).astype(str)
+            sample = np.asarray(read_elem(g['sample_id'])).astype(str) if 'sample_id' in g else None
+        if sample is not None:
+            per = defaultdict(Counter)
+            for n, s in zip(names, sample):
+                m = XENIUM_SLIDE.search(n)
+                per[s][f'{m.group(1)}:{m.group(2)}' if m else 'NA'] += 1
+            rep.line(f'  bronze {args.bronze_xhs1022}: {len(names):,} cells, {len(per)} samples')
+            for s, c in sorted(per.items()):
+                rep.line(f'    {s[:60]:<60} {dict(c.most_common(3))}')
+    for s in x22 + sibs + ['1010_batch20', '1000_batch29']:
+        if s in slides:
+            r = rows.get(s, {})
+            rep.line(f"  {s:<13} {r.get('tech_group', ''):<4} {dict(slides[s].most_common(3))} "
+                     f"{r.get('sample_name', '')[:40]}")
+    na = [s for s in slides if slides[s].get('NA', 0) == sum(slides[s].values())]
+    if na:
+        rep.add('WARN', 'slides', f'no XETG<n>__<slide>__ in the obs_names of {short(na)} (pass --bronze_xhs1022 or '
+                                  'read the slide columns above)')
+
+    def main_slides(secs):
+        return {slides[s].most_common(1)[0][0] for s in secs if s in slides}
+    tg = sets['H1_TG']
+    for g, run_a in (('TG1', ['1022_batch0', '1022_batch2']), ('TG2', ['1022_batch1', '1022_batch3'])):
+        a, b = main_slides(run_a), main_slides([s for s in tg[g] if s not in run_a])
+        status = 'GO' if a and b and not (a & b) and 'NA' not in a | b else 'WARN'
+        rep.add(status, 'slides', f'{g}: run_A {sorted(a)} vs run_B {sorted(b)}'
+                + ('' if status == 'GO' else ' (no cross-slide contrast: batch key = section)'))
+    for g in ('TG3', 'TG4'):
+        sl = Counter()
+        for s in tg[g]:
+            sl.update(slides.get(s, {}))
+        rep.add('GO' if len([k for k in sl if k != 'NA']) == 1 else 'WARN', 'slides',
+                f'{g}: slides {dict(sl.most_common(4))} (one slide = no-technical-effect reference; several = '
+                'slide becomes the batch key)')
+
+
+def check_duplication(rep, args, ctx):
+    rep.head('duplication (P0-7): xhs1022 batch0-3 vs the training sections xhs1011 batch12/13')
+    import numpy as np
+    silver = ctx['silver']
+    A = ['1022_batch0', '1022_batch1', '1022_batch2', '1022_batch3']
+    B = ['1011_batch12', '1011_batch13']
+    controls = [('1022_batch15', '1011_batch12'), ('1022_batch14', '1011_batch13')]
+    keys = {}
+    for s in A + B + [c[0] for c in controls]:
+        if not silver.paths(s):
+            continue
+        meta = silver.get(s, spatial=True)
+        names = list(meta['obs'].index)
+        cell = [n.split('_output-')[0] if '_output-' in n else n for n in names]
+        sl = [(lambda m: f'{m.group(1)}:{m.group(2)}' if m else 'NA')(XENIUM_SLIDE.search(n)) for n in names]
+        xy = set()
+        if meta.get('spatial') is not None:
+            xy = set(map(tuple, np.round(np.asarray(meta['spatial'])[:, :2].astype(float), 1).tolist()))
+        obs = meta['obs']
+        finger = set()
+        if all(c in obs for c in FINGERPRINT_COLUMNS):
+            finger = set(zip(np.round(obs['x_centroid'].astype(float), 2), np.round(obs['y_centroid'].astype(float), 2),
+                             obs['transcript_counts'].astype(int), np.round(obs['cell_area'].astype(float), 2)))
+        keys[s] = {'n': len(names), 'names': set(names), 'slide_cell': set(zip(sl, cell)), 'xy': xy,
+                   'finger': finger}
+    missing = [s for s in A + B if s not in keys]
+    if missing:
+        rep.add('WARN', 'duplication', f'no silver file for {missing}')
+        if any(s in missing for s in B) or len(missing) == len(A):
+            return
+    covered = {}
+    for a in A:
+        for b in B:
+            if a in keys and b in keys:
+                ka, kb = keys[a], keys[b]
+                same = (len(ka['names'] & kb['names']), len(ka['slide_cell'] & kb['slide_cell']),
+                        len(ka['xy'] & kb['xy']), len(ka['finger'] & kb['finger']))
+                covered[(a, b)] = max(same) / max(ka['n'], 1)
+                finger = (same[3] if ka['finger'] and kb['finger']
+                          else 'n/a (no x/y_centroid, transcript_counts, cell_area)')
+                rep.line(f'  {a} ({ka["n"]} cells) vs {b} ({kb["n"]}): same obs_names {same[0]}, same slide+cell '
+                         f'id {same[1]}, same xy {same[2]}, same Xenium fingerprint {finger} -> {covered[(a, b)]:.1%} '
+                         f'of {a}')
+    for a, b in controls:
+        if a in keys and b in keys:
+            ka, kb = keys[a], keys[b]
+            rep.line(f'  control {a} vs {b}: same obs_names {len(ka["names"] & kb["names"])}, same xy '
+                     f'{len(ka["xy"] & kb["xy"])}, same fingerprint {len(ka["finger"] & kb["finger"])} (another '
+                     'serial section: expect 0)')
+    expected = {('1022_batch0', '1011_batch12'), ('1022_batch2', '1011_batch12'), ('1022_batch1', '1011_batch13'),
+                ('1022_batch3', '1011_batch13')}
+    dup = {k for k, v in covered.items() if v >= 0.95}
+    union = {}
+    for b in B:
+        if b in keys:
+            halves = [a for a in A if (a, b) in dup]
+            best = 0.0
+            for measure in ('names', 'slide_cell', 'xy', 'finger'):
+                got = set().union(*[keys[a][measure] for a in halves]) if halves else set()
+                best = max(best, len(got & keys[b][measure]) / max(keys[b]['n'], 1))
+            union[b] = best
+    if dup == expected:
+        rep.add('WARN', 'duplication', 'CONFIRMED: xhs1022 0/2 are cells of xhs1011 12 and 1/3 of 13 (coverage of the '
+                                       f'training sections {", ".join(f"{b} {fmt(v)}" for b, v in union.items())}): '
+                                       'TG1/TG2 run_A sections are training cells (own tokens trained); use them as '
+                                       'the T-own bridge and keep TG1/TG2 descriptive or score them knowing this')
+    elif not dup:
+        rep.add('GO', 'duplication', 'xhs1022 0-3 share no cells with xhs1011 12/13: TG1/TG2 are held out')
+    else:
+        rep.add('WARN', 'duplication', f'partial overlap {sorted(dup)}: inspect the lines above')
+
+
+def check_corpus(rep, args, ctx):
+    rep.head('corpus (P0-10): columns of the tokenized corpus')
+    path = ctx['corpus']
+    info_path = os.path.join(path, 'dataset_info.json')
+    if not os.path.isfile(info_path):
+        rep.add('FAIL', 'corpus', f'no dataset_info.json in {path}')
+        return
+    info = json.load(open(info_path))
+    features = info.get('features') or {}
+    rep.line(f'  {path}: columns {list(features)}')
+    bv = features.get('batch_value')
+    rep.line(f'  batch_value: {json.dumps(bv)}')
+    state_path = os.path.join(path, 'state.json')
+    state = json.load(open(state_path)) if os.path.isfile(state_path) else {}
+    rep.line(f"  arrow files: {len(state.get('_data_files', []))}")
+    if bv is None:
+        rep.add('FAIL', 'corpus', 'no batch_value column: keep modes (REF/OWN/SWAP/MATCH) cannot run')
+    else:
+        rep.add('GO', 'corpus', f'batch_value present ({json.dumps(bv)[:80]})')
+
+
+def arrow_files(corpus):
+    state_path = os.path.join(corpus, 'state.json')
+    if os.path.isfile(state_path):
+        files = [os.path.join(corpus, f['filename']) for f in json.load(open(state_path)).get('_data_files', [])]
+        if files:
+            return files
+    return sorted(glob.glob(os.path.join(corpus, '*.arrow')))
+
+
+def _values_per_row(column):
+    """One value per row of a <name>_value column (list or scalar); -1 for rows without exactly one value."""
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    if isinstance(column, pa.ChunkedArray):
+        column = column.combine_chunks()
+    if pa.types.is_list(column.type) or pa.types.is_large_list(column.type) or pa.types.is_fixed_size_list(column.type):
+        lengths = np.asarray(pc.fill_null(pc.list_value_length(column), 0).to_numpy(zero_copy_only=False))
+        flat = np.asarray(pc.fill_null(pc.list_flatten(column), -1).to_numpy(zero_copy_only=False)).astype(np.int64)
+        out = np.full(len(lengths), -1, dtype=np.int64)
+        starts = np.concatenate([[0], np.cumsum(lengths)[:-1]]).astype(np.int64)
+        one = lengths == 1
+        out[one] = flat[starts[one]]
+        return out
+    return np.asarray(pc.fill_null(column, -1).to_numpy(zero_copy_only=False)).astype(np.int64)
+
+
+def scan_arrow_file(task):
+    """Per section of the five skin datasets: rows and counts of each *_value column's values in one arrow file."""
+    path, dataset_ids = task
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    t0 = time.time()
+    with pa.memory_map(path, 'r') as source:
+        try:
+            table = pa.ipc.open_stream(source).read_all()
+        except pa.ArrowInvalid:
+            table = pa.ipc.open_file(source).read_all()
+    ids = table.column('cell_id').combine_chunks()
+    if pa.types.is_dictionary(ids.type):
+        ids = ids.dictionary_decode()
+    # TERRA's batch id rule (_batch_ids_from_cell_ids): '<a>_<b>_...' -> '<a>_<b>'; only the five skin datasets
+    pattern = '^(?P<s>(?:' + '|'.join(dataset_ids) + ')_[^_]*)'
+    sec = pc.struct_field(pc.extract_regex(ids, pattern=pattern), [0])
+    mask = pc.is_valid(sec)
+    n_match = int(pc.sum(mask).as_py() or 0)
+    out = {'path': path, 'rows': table.num_rows, 'matched': n_match, 'values': {}, 'seconds': 0.0}
+    if n_match:
+        secs = np.asarray(sec.filter(mask).to_numpy(zero_copy_only=False)).astype(str)
+        for column in [c for c in table.column_names if c.endswith('_value')]:
+            vals = _values_per_row(table.column(column).filter(mask))
+            per = out['values'].setdefault(column, {})
+            for (s, v), c in Counter(zip(secs.tolist(), vals.tolist())).items():
+                per.setdefault(s, Counter())[int(v)] += int(c)
+    out['seconds'] = time.time() - t0
+    return out
+
+
+def check_rows(rep, args, ctx):
+    rep.head('rows (critique issue 9): stored batch_value per section == spv_<section> - offset (corpus scan)')
+    value_of = ctx.get('value_of')
+    if value_of is None:
+        rep.add('FAIL', 'rows', 'needs the dictionaries check')
+        return
+    files = arrow_files(ctx['corpus'])
+    if not files:
+        rep.add('FAIL', 'rows', f"no arrow files in {ctx['corpus']}")
+        return
+    import multiprocessing as mp
+    t0 = time.time()
+    tasks = [(f, DATASET_IDS) for f in files]
+    merged, total, matched = defaultdict(lambda: defaultdict(Counter)), 0, 0
+    if args.scan_workers > 1:
+        pool = mp.get_context('spawn').Pool(args.scan_workers)
+        results = pool.imap_unordered(scan_arrow_file, tasks, chunksize=4)
+    else:
+        pool, results = None, map(scan_arrow_file, tasks)
+    try:
+        for i, res in enumerate(results, 1):
+            total += res['rows']
+            matched += res['matched']
+            for column, per in res['values'].items():
+                for s, c in per.items():
+                    merged[column][s].update(c)
+            if i % max(1, len(files) // 10) == 0:
+                rep.line(f'    {i}/{len(files)} files, {total:,} rows, {matched:,} of the 5 datasets '
+                         f'({time.time() - t0:.0f} s)')
+    finally:
+        if pool is not None:
+            pool.close()
+            pool.join()
+    batch = merged.get('batch_value', {})
+    rep.line(f'  scanned {len(files)} files, {total:,} rows in {time.time() - t0:.0f} s; {len(batch)} sections of '
+             f'datasets {DATASET_IDS}')
+    wanted = set(ctx['sets']['H1'] + ctx['sets']['H2'] + ctx['sets']['TOWN'] + ctx['sets']['REF_ALL']
+                 + ctx['sets']['BORROW'])
+    bad, absent, malformed = [], sorted(s for s in wanted if s not in batch), []
+    for s, counts in sorted(batch.items(), key=lambda kv: section_key(kv[0]) if '_batch' in kv[0] else (0, 0)):
+        expected = value_of(s)
+        if -1 in counts:
+            malformed.append(f'{s}: {counts[-1]} rows')
+        if set(counts) - {-1} != {expected}:
+            bad.append(f'{s}: stored {dict(counts.most_common(3))} expected {expected}')
+    ctx['corpus_rows'] = {s: sum(c.values()) for s, c in batch.items()}
+    # For the REF / MATCH rules: the sections whose every row stores its own dictionary value
+    ctx['rows_ok'] = {s for s, counts in batch.items() if set(counts) == {value_of(s)}}
+    found = ctx.get('silver_found') or {}
+    diff = [f'{s}: corpus {ctx["corpus_rows"][s]} silver {len(found[s]["obs"])}' for s in sorted(wanted)
+            if s in found and s in ctx['corpus_rows'] and ctx['corpus_rows'][s] != len(found[s]['obs'])]
+    if diff:
+        rep.line(f'  corpus rows != silver cells: {short(diff, 6)}')
+    for column in ('assay_value', 'gene_panel_value'):
+        per = merged.get(column, {})
+        decode = {v - ctx['offset']: k[4:] for k, v in ctx['td'].items() if str(k).startswith('spv_')}
+        summary = Counter()
+        for s, c in per.items():
+            if s in wanted:
+                summary[tuple(sorted(decode.get(v, str(v)) for v in c))] += 1
+        rep.line(f'  {column} of the testbed sections: {dict(summary)}')
+    if malformed:
+        rep.add('FAIL', 'rows', f'rows without exactly one batch_value: {short(malformed)}')
+    if absent:
+        rep.add('FAIL', 'rows', f'testbed sections without corpus rows: {short(absent)}')
+    if bad:
+        rep.add('FAIL', 'rows', f'{len(bad)} sections store another batch_value than their dictionary value: '
+                + ' | '.join(bad[:6]))
+    if not (malformed or absent or bad):
+        rep.add('GO', 'rows', f'every row of the {len(batch)} skin sections stores its own dictionary value')
+
+
+def check_seeds(rep, args, ctx):
+    rep.head('seeds (P0-12): seed SD of the xhs1022 k-means NMI / ARI (runs.tsv)')
+    import pandas as pd
+    path = args.runs_tsv or os.path.join(args.artifact_folder_path, 'eval_xhs1022', 'runs.tsv')
+    if not os.path.isfile(path):
+        rep.add('WARN', 'seeds', f'no runs.tsv ({path}): run summarize_xhs1022_ablation.py first')
+        return
+    t = pd.read_csv(path, sep='\t')
+    rep.line(f"  {path} ({time.strftime('%d %b %H:%M', time.localtime(os.path.getmtime(path)))}): {len(t)} lines, "
+             f"{t['run_id'].nunique()} runs")
+    t = t[t['scope'] == 'all']
+    if 'clustering' in t:
+        t = t[t['clustering'].fillna('kmeans') == 'kmeans']
+    metrics = [m for m in ('NMI', 'ARI', 'NMI_kgrid', 'ARI_kgrid') if m in t]
+
+    def pooled(frame, metric):
+        num = den = 0.0
+        for _, g in frame.groupby('variant'):
+            v = pd.to_numeric(g[metric], errors='coerce').dropna()
+            if len(v) >= 2:
+                num += (len(v) - 1) * v.var(ddof=1)
+                den += len(v) - 1
+        return (math.sqrt(num / den) if den else float('nan')), int(den)
+    corpus_rows = t[t['source'] == 'corpus'] if 'source' in t else t
+    for label, frame in (('all variants', t), ('corpus rows', corpus_rows),
+                         ('metatoken arms', t[t['variant'].isin(list(ARMS))])):
+        parts = []
+        for m in metrics:
+            sd, df = pooled(frame, m)
+            parts.append(f'{m} s_p {fmt(sd, 4)} (df {df}, 2.5 s_p {fmt(2.5 * sd, 4)})')
+        rep.line(f'  {label}: ' + '; '.join(parts))
+    arms = t[t['variant'].isin(list(ARMS))]
+    for variant in ARMS:
+        g = arms[arms['variant'] == variant].sort_values('replicate')
+        rep.line(f'  {variant:<18} ' + ' | '.join(f"rep{int(r['replicate'])} NMI {fmt(r['NMI'])} ARI {fmt(r['ARI'])}"
+                                                   for _, r in g.iterrows()))
+    sd, df = pooled(t, 'NMI')
+    have = {(v, int(r)) for v, r in zip(arms['variant'], arms['replicate'])}
+    lacking = [f'{v} rep{r}' for v in ARMS for r in args.replicates if (v, int(r)) not in have]
+    rep.add('GO' if not lacking else 'WARN', 'seeds',
+            f'pooled seed SD of the xhs1022 NMI {fmt(sd, 4)} (df {df}); guard margin proxy 2.5 s_p = {fmt(2.5 * sd, 4)}'
+            + (f'; not evaluated yet: {lacking}' if lacking else ''))
+
+
+def check_cost(rep, args, ctx):
+    rep.head('cost (P0-8): free space')
+    for p in (args.artifact_folder_path, '/nfs/team361', DATA_DIRECTORY):
+        if os.path.exists(p):
+            u = shutil.disk_usage(p)
+            rep.line(f'  {p}: {u.free / 1e12:.2f} TB free of {u.total / 1e12:.2f} TB')
+
+
+def check_borrow(rep, args, ctx):
+    """C0: the batch slots borrowed for the Cervilla sections (cervilla_sections.tsv, else spv_1022_batch38..49):
+    distinct dictionary keys of held-out, unlabelled sections, outside the training subset, untrained in every token
+    run (keep modes still remap them through the hook)."""
+    rep.head('borrow (C0): the batch slots borrowed for the Cervilla sections')
+    sets, value_of = ctx['sets'], ctx.get('value_of')
+    if value_of is None:
+        rep.add('FAIL', 'borrow', 'needs the dictionaries check')
+        return
+    slots = sets['CERVILLA_SLOTS']
+    trained = ctx.get('trained') or {}
+    token_runs = [n for n in trained if not n.startswith('no_metatk')]
+    comp = ctx.get('comp')
+    rows = {s: value_of(s) for s in slots}
+    rep.line(f'  {len(slots)} slots: {short([f"{s}:{r}" for s, r in rows.items()], 12)}')
+    problems = []
+    missing = [s for s, r in rows.items() if r is None]
+    if missing:
+        problems.append(f'no dictionary key for {short(missing)}')
+    duplicates = sorted(s for s, c in Counter(slots).items() if c > 1)
+    if duplicates:
+        problems.append(f'slots listed twice: {duplicates}')
+    in_subset = [s for s in slots if comp is not None and s in comp.index]
+    if in_subset:
+        problems.append(f'training sections (in the subset): {short(in_subset)}')
+    labelled = [s for s in slots if s in sets['H1'] or s in sets['H2'] or s in sets['TOWN']]
+    if labelled:
+        problems.append(f'testbed sections: {short(labelled)}')
+    trained_in = {s: [n for n in token_runs if rows[s] is not None and rows[s] in trained[n]] for s in slots}
+    trained_slots = {s: runs for s, runs in trained_in.items() if runs}
+    rep.line(f'  trained in a token run: {sum(1 for v in trained_in.values() if v)} of {len(slots)} (must be 0) '
+             f'over {len(token_runs)} token runs')
+    if trained_slots:
+        problems.append('trained: ' + ', '.join(f'{s} in {runs}' for s, runs in trained_slots.items()))
+    if problems:
+        rep.add('FAIL', 'borrow', '; '.join(problems))
+    elif not token_runs:
+        rep.add('WARN', 'borrow', 'the trained rows are unknown (tokens check not run)')
+    else:
+        rep.add('GO', 'borrow', f'{len(slots)} borrowed slots: held out, distinct, untrained in all {len(token_runs)} '
+                                'token runs (keep modes still remap them through the hook)')
+
+
+def read_match_candidates(path):
+    """match_candidates.tsv (rule R1-f, Cervilla part): per (cervilla_platform, cervilla_tumour) and priority, the
+    candidate corpus sections in order (candidate_sections, comma-separated section keys)."""
+    out = defaultdict(list)
+    for r in read_tsv(path):
+        sections = [x.strip() for x in str(r.get('candidate_sections', '')).split(',') if x.strip()]
+        out[(r['cervilla_platform'], r['cervilla_tumour'])].append((int(r['priority']), sections))
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def check_proposals(rep, args, ctx):
+    """The rules of registry.yaml applied to the facts of the other checks: the R1 proposal block."""
+    import yaml
+    rep.head('proposals: the R1 rules of registry.yaml applied to these facts (applied by the R1 commit)')
+    sets, tables = ctx['sets'], ctx['tables']
+    value_of = ctx.get('value_of')
+    trained = ctx.get('trained') or {}
+    token_runs = [n for n in trained if not n.startswith('no_metatk')]
+    comp = ctx.get('comp')
+    rows_ok = ctx.get('rows_ok')
+    proposal, pending = OrderedDict(), []
+
+    def trained_everywhere(section):
+        return bool(token_runs) and value_of is not None and value_of(section) is not None and all(
+            value_of(section) in trained[n] for n in token_runs)
+
+    def value_ok(section):
+        # batch_value_ok of the composition table; the rows check (which scans the five skin datasets) where it applies
+        comp_ok = comp is not None and section in comp.index and str(
+            comp.loc[section].get('batch_value_ok', 'true')).lower() == 'true'
+        scanned = rows_ok is not None and section.split('_')[0] in DATASET_IDS
+        return comp_ok and (not scanned or section in rows_ok)
+
+    # R1-a: the H2 label
+    counts = ctx.get('h2_counts')
+    if counts is None:
+        pending.append('R1-a: needs the labels check')
+    else:
+        chosen, detail = None, {}
+        for key in ('niche_type', 'cell_type'):
+            c5k, c256 = counts[key]
+            ok = sorted(k for k in set(c5k) & set(c256) if c5k[k] >= H2_MIN_CELLS and c256[k] >= H2_MIN_CELLS)
+            detail[key] = len(ok)
+            if chosen is None and len(ok) >= H2_MIN_LABELS:
+                chosen = key
+        proposal['h2_label_key'] = chosen or 'UNTESTABLE'
+        rep.line(f'  R1-a H2 label: labels with >= {H2_MIN_CELLS} cells on both panels {detail} (needs '
+                 f'>= {H2_MIN_LABELS}) -> {proposal["h2_label_key"]}')
+        if args.min_cells != H2_MIN_CELLS:
+            rep.line(f'  (--min_cells {args.min_cells} changes the labels report only; R1-a uses the registered '
+                     f'{H2_MIN_CELLS})')
+    # R1-b: the town sections in label-based readouts
+    coverage = ctx.get('label_coverage')
+    if coverage is None:
+        pending.append('R1-b: needs the labels check')
+    else:
+        town = {r['section']: r for r in tables['town_sections'] if int(r.get('embed_cap') or 0) > 0}
+        labelled = [s for s in town if coverage.get(s, (0.0, 0))[0] >= TOWN_MIN_LABELLED]
+        unlabelled = [s for s in town if s not in labelled]
+        dropped_pairs = sorted(p for p, secs in sets['PAIRS'].items() if any(s in unlabelled for s in secs))
+        cap_zero = [s for s in unlabelled if town[s].get('role') != 'pair']
+        proposal['town_labelled_sections'] = labelled
+        proposal['town_embed_cap_zero'] = cap_zero
+        proposal['town_pairs_dropped'] = dropped_pairs
+        rep.line(f'  R1-b town: {len(labelled)} of {len(town)} embedded sections have >= {TOWN_MIN_LABELLED:.0%} '
+                 f'niche_type; embed_cap 0 for {short(cap_zero, 20) or "-"}; pairs with an unlabelled member '
+                 f'{dropped_pairs or "-"}')
+    # R1-e: the REF list
+    refs = propose_refs(ctx)
+    proposal['ref_list'] = refs['chosen']
+    rep.line(f"  R1-e REF: order {sets['REF']}; index cells within {REF_RANGE} x the T-own primary median "
+             f"({fmt(refs['median'], 0)}) -> {refs['chosen']}" + (f"; rejected {' | '.join(refs['rejected'])}"
+                                                                   if refs['rejected'] else ''))
+    if not refs['complete']:
+        pending.append('R1-e: needs the tokens and rows checks')
+    # R1-f, h2 part: 256 sections get the table's match_token_section (donor cycle), 5K sections REF_b
+    h2_match, bad_targets = OrderedDict(), []
+    for r in tables['h2_sections']:
+        if int(r.get('embed_cap') or 0) <= 0 or not r.get('match_token_section'):
+            continue
+        target = r['match_token_section']
+        if target in ('REF_a', 'REF_b', 'REF_c'):
+            index = {'REF_a': 0, 'REF_b': 1, 'REF_c': 2}[target]
+            target = refs['chosen'][index] if len(refs['chosen']) > index else f'{target} (no REF)'
+        h2_match[r['section']] = target
+        if not (trained_everywhere(target) and value_ok(target)):
+            bad_targets.append(target)
+    proposal['h2_match'] = h2_match
+    rep.line(f'  R1-f h2 MATCH: {len(h2_match)} sections; targets {sorted(set(h2_match.values()))}'
+             + (f'; NOT trained in every token run or batch_value not ok: {sorted(set(bad_targets))}'
+                if bad_targets else ''))
+    # R1-f, Cervilla part (after C5): per (platform, tumour) the first priority whose candidates pass, most index
+    # cells first
+    path = Path(args.match_candidates or Path(args.tables_dir) / 'match_candidates.tsv')
+    cervilla_match = OrderedDict()
+    if 'cervilla_sections' not in tables or not path.is_file():
+        pending.append('R1-f Cervilla: needs cervilla_sections.tsv and match_candidates.tsv (after C5)')
+    else:
+        candidates = read_match_candidates(path)
+        for r in tables['cervilla_sections']:
+            key = (r['platform'], r['tumour'])
+            pick = None
+            for priority, sections in candidates.get(key, []):
+                passing = [s for s in sections if trained_everywhere(s) and value_ok(s)]
+                if passing:
+                    pick = max(passing, key=lambda s: (int(comp.loc[s, 'n']) if comp is not None else 0,
+                                                       -sections.index(s)))
+                    break
+            cervilla_match[r['section']] = pick or 'NONE PASSES'
+        proposal['cervilla_match'] = cervilla_match
+        rep.line(f'  R1-f Cervilla MATCH: {dict(cervilla_match)}')
+    # Facts that R1 records as they are
+    proposal['composition_file_path'] = ctx.get('composition_path')
+    proposal['terra_commit'] = ctx.get('terra_commit')
+    proposal['sesoi_anchor'] = ('harmony' if ctx.get('harmonypy_version') else
+                                'harmonypy missing: user decision U1 (install it, or register the centring anchor)')
+    proposal['harmonypy_version'] = ctx.get('harmonypy_version')
+    proposal['scib_metrics_version'] = ctx.get('scib_metrics_version')
+    proposal['gpu_model'] = 'I-4 on the tiger head node (lshosts -gpu -w)'
+    ctx['proposals'] = proposal
+    rep.line('  R1 proposal block (registry.yaml r1; the farm check report sha256 is printed at the end):')
+    for line in yaml.safe_dump({'r1': json.loads(json.dumps(proposal))}, sort_keys=False, width=200).splitlines():
+        rep.line(f'    {line}')
+    if proposal.get('h2_label_key') == 'UNTESTABLE':
+        rep.add('WARN', 'proposals', 'R1-a: claim P is UNTESTABLE (too few shared H2 labels)')
+    elif proposal.get('h2_label_key') == 'cell_type':
+        rep.add('WARN', 'proposals', 'R1-a: the H2 label falls back to cell_type (registry label and quota label)')
+    if len(refs['chosen']) < REF_K:
+        rep.add('WARN', 'proposals', f"R1-e: only {len(refs['chosen'])} REF rows pass ({refs['chosen']})")
+    if bad_targets:
+        rep.add('WARN', 'proposals', f'R1-f: h2 MATCH targets not usable: {sorted(set(bad_targets))}')
+    if pending:
+        rep.add('WARN', 'proposals', 'pending: ' + ' | '.join(pending))
+    if (not pending and len(refs['chosen']) >= REF_K and not bad_targets
+            and proposal.get('h2_label_key') == 'niche_type'):
+        rep.add('GO', 'proposals', f"R1 proposal: REF {refs['chosen']}, H2 label niche_type, "
+                                   f"{len(proposal.get('town_labelled_sections', []))} labelled town sections")
+
+
+# -------------------------------------------------------------------------------------------------------------- main
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    here = Path(__file__).resolve().parent
+    default_tables = here / 'metatoken_testbeds' if (here / 'metatoken_testbeds').is_dir() else here
+    p.add_argument('--artifact_folder_path', default=ARTIFACT_FOLDER,
+                   help='The corpus0p1 campaign folder (manifest.tsv, campaign.env, runs/).')
+    p.add_argument('--manifest', default='', help='default <artifact>/manifest.tsv')
+    p.add_argument('--campaign_env', default='', help='default <artifact>/campaign.env')
+    p.add_argument('--token_dictionary', default='', help="default campaign.env's TOKEN_DICTIONARY_FILE_PATH")
+    p.add_argument('--eval_token_dictionary', default=EVAL_TOKEN_DICTIONARY,
+                   help='The dictionary test_model_checkpoint.py hard-codes (the /nfs copy; I-3 compares it).')
+    p.add_argument('--composition', default='', help='default from campaign.env SUBSET_SPLIT_FILE_PATH')
+    p.add_argument('--corpus', default='', help="default the runs' data.tokenized_data_folder_path")
+    p.add_argument('--silver_roots', nargs='+', default=list(SILVER_ROOTS),
+                   help='Folders searched (recursively, links followed) for the silver h5ad files.')
+    p.add_argument('--runs_tsv', default='', help='default <artifact>/eval_xhs1022/runs.tsv')
+    p.add_argument('--tables_dir', default=str(default_tables),
+                   help='The section tables and registry (default: metatoken_testbeds next to this script).')
+    p.add_argument('--replicates', default='1,2,3', help='registered replicates (seed 1000 r)')
+    p.add_argument('--epoch', type=int, default=299, help='The epoch of terra-latest.pth.tar every run must hold.')
+    p.add_argument('--min_cells', type=int, default=100,
+                   help='labels check: cells per label and panel for a shared H2 label in its report. The R1-a '
+                        f'proposal always uses the registered {H2_MIN_CELLS} (H2_MIN_CELLS).')
+    p.add_argument('--checks', default=','.join(c for c in ALL_CHECKS if c not in DEFAULT_SKIP),
+                   help='Comma-separated checks to run (default: all; see the list above).')
+    p.add_argument('--skip', default='', help='Comma-separated checks to leave out.')
+    p.add_argument('--scan_workers', type=int, default=8, help='rows: processes scanning the arrow files.')
+    p.add_argument('--no_import', action='store_true', help='packages: versions only, no imports')
+    p.add_argument('--bronze_xhs1022', default='/nfs/team361/sb75/DATASETS/bronze/xhs1022-55b_1p/'
+                                                'adata_psoriasis_validation_3d.h5ad',
+                   help="slides: the bronze object's sample_id -> slide as a cross-check ('' to skip)")
+    p.add_argument('--terra_src', default=TERRA_EVAL_SRC, help='terra (I-1): the src folder of the eval TERRA export')
+    p.add_argument('--match_candidates', default='',
+                   help='proposals (R1-f, Cervilla part): default <tables_dir>/match_candidates.tsv')
+    p.add_argument('--report_json', default='',
+                   help='Write every report line and the R1 proposals to this JSON file (its sha256 goes into r1).')
+    args = p.parse_args(argv)
+    args.replicates = [int(r) for r in args.replicates.split(',') if r.strip()]
+    wanted = [c.strip() for c in args.checks.split(',') if c.strip()]
+    unknown = [c for c in wanted + args.skip.split(',') if c and c not in ALL_CHECKS]
+    if unknown:
+        p.error(f'unknown checks {unknown}; choose from {ALL_CHECKS}')
+    args.run = [c for c in ALL_CHECKS if c in wanted and c not in args.skip.split(',')]
+    return args
+
+
+def guarded(rep, name, function, *args):
+    """Run one check; a crash is reported as FAIL and the other checks still run."""
+    try:
+        function(rep, *args)
+    except Exception as error:
+        import traceback
+        traceback.print_exc()
+        rep.add('FAIL', name, f'check crashed: {type(error).__name__}: {str(error)[:200]}')
+
+
+def corpus_path(args, ctx, env):
+    return args.corpus or next((r['tokenized'] for r in ctx.get('runs', []) if r.get('tokenized')), '') or (
+        f"{env.get('DATA_DIRECTORY_PATH', DATA_DIRECTORY)}/gold/cell-graph-tokenizer/{CORPUS_COHORT}/"
+        'hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704.dataset')
+
+
+def write_report(args, rep, ctx):
+    """--report_json: every report line, the R1 proposals and the facts they rest on (written atomically)."""
+    report = {'format': REPORT_FORMAT, 'created': time.strftime('%Y-%m-%dT%H:%M:%S'), 'host': os.uname().nodename,
+              'checks': args.run, 'tables_dir': str(args.tables_dir), 'items': rep.to_json(),
+              'proposals': ctx.get('proposals'), 'terra_commit': ctx.get('terra_commit'),
+              'corpus': ctx.get('corpus'), 'composition': ctx.get('composition_path'),
+              'corpus_record': ctx.get('corpus_record')}
+    path = Path(args.report_json)
+    tmp = path.with_name(f'.{path.name}.tmp-{os.getpid()}')
+    tmp.write_text(json.dumps(report, indent=1, default=str) + '\n')
+    os.replace(tmp, path)
+    print(f'\nReport: {path} (sha256 {sha256(path)})', flush=True)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    rep = Report()
+    tables, sets, rows = load_tables(args.tables_dir)
+    env = read_env(args.campaign_env or os.path.join(args.artifact_folder_path, 'campaign.env'))
+    ctx = {'tables': tables, 'sets': sets, 'rows': rows, 'env': env}
+    print(f"metatoken farm checks {time.strftime('%Y-%m-%d %H:%M')} on {os.uname().nodename}; checks {args.run}; "
+          f"tables {args.tables_dir}")
+    shown = ('TOKEN_DICTIONARY_FILE_PATH', 'SUBSET_SPLIT_FILE_PATH', 'CODE_VERSION')
+    print('campaign.env: ' + (', '.join(f'{k}={v}' for k, v in env.items() if k in shown) or 'not found'))
+    run = set(args.run)
+    if 'packages' in run:
+        guarded(rep, 'packages', check_packages, args, ctx)
+    if 'terra' in run:
+        guarded(rep, 'terra', check_terra, args, ctx)
+    if {'runs', 'tokens', 'dictionaries', 'proposals'} & run or ({'corpus', 'rows'} & run and not args.corpus):
+        guarded(rep, 'runs', check_runs, args, ctx)
+    ctx['corpus'] = corpus_path(args, ctx, env)
+    if {'dictionaries', 'tokens', 'rows', 'composition', 'proposals'} & run:
+        guarded(rep, 'dictionaries', check_dictionaries, args, ctx)
+    if {'composition', 'tokens', 'proposals'} & run:
+        guarded(rep, 'composition', check_composition, args, ctx)
+    if 'tokens' in run:
+        guarded(rep, 'tokens', check_tokens, args, ctx)
+        guarded(rep, 'borrow', check_borrow, args, ctx)
+    if {'labels', 'slides', 'duplication', 'rows', 'proposals'} & run:
+        ctx['silver'] = Silver(args.silver_roots)  # an index of file names only
+        rep.line(f"\nsilver index: {sum(len(v) for v in ctx['silver'].index.values())} files of "
+                 f"{len(ctx['silver'].index)} sections in {args.silver_roots}")
+    if 'labels' in run:
+        guarded(rep, 'labels', check_labels, args, ctx)
+    if 'slides' in run:
+        guarded(rep, 'slides', check_slides, args, ctx)
+    if 'duplication' in run:
+        guarded(rep, 'duplication', check_duplication, args, ctx)
+    if 'corpus' in run:
+        guarded(rep, 'corpus', check_corpus, args, ctx)
+    if 'rows' in run:
+        guarded(rep, 'rows', check_rows, args, ctx)
+    if 'seeds' in run:
+        guarded(rep, 'seeds', check_seeds, args, ctx)
+    if 'cost' in run:
+        guarded(rep, 'cost', check_cost, args, ctx)
+    if 'proposals' in run:
+        guarded(rep, 'proposals', check_proposals, args, ctx)
+    failed = rep.summary()
+    if args.report_json:
+        write_report(args, rep, ctx)
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

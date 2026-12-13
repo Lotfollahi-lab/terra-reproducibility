@@ -1,0 +1,1332 @@
+"""
+Offline tests of the inference side of the metatoken integration test (FARM_metatoken.md): metatoken_modes.py (the
+special_value_embed hook, the lookups, the trainedness rules), metatoken_cellsets.py (the cell-set builder),
+embed_metatoken_modes.py (the embedding job, end to end), metatoken_testbeds/build_section_tables.py (the committed
+tables), metatoken_farm_checks.py (on miniature farm trees), submit_metatoken_embeddings.sh and the two .lsf scripts
+(with stand-ins for bsub and bjobs).
+
+TERRA's real infer() runs on CPU on a tiny fixture that metatoken_fixture.py builds with TERRA's own code (the corpus0p1
+layout in miniature: 9 run folders trained 3 epochs with TERRA's train(), a corpus with training and held-out sections,
+the training subset and its composition table, and a Cervilla-like dataset in borrowed, untrained held-out slots).
+Needs TERRA f025864e on PYTHONPATH (the eval code), torch, datasets, anndata, scanpy, pyarrow and pyyaml; no GPU (the
+device name is stubbed). Results are fp32 on CPU and are not compared with farm numbers.
+
+Usage: PYTHONPATH=<TERRA f025864e>/src python test_metatoken_inference.py [--scratch DIR]
+(a new temporary folder is made inside DIR; nothing is deleted)
+"""
+
+import argparse
+import ast
+import contextlib
+import copy
+import csv
+import hashlib
+import io
+import json
+import logging
+import os
+import pickle
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
+TESTBEDS = HERE / 'metatoken_testbeds'
+sys.path.insert(0, str(HERE))
+import metatoken_cellsets as mc  # noqa: E402
+import metatoken_modes as mm  # noqa: E402
+
+N_PASS = 0
+LOG = None
+COMMIT = 'f025864ed030338767e6261f46f663baf6355010'
+GPU = 'NVIDIAL40S'
+NEW_FILES = ['metatoken_modes.py', 'metatoken_cellsets.py', 'embed_metatoken_modes.py', 'metatoken_farm_checks.py',
+             'metatoken_fixture.py', 'test_metatoken_inference.py', 'metatoken_testbeds/build_section_tables.py']
+SHELL_FILES = ['build_metatoken_cellsets.lsf', 'embed_metatoken_modes.lsf', 'submit_metatoken_embeddings.sh',
+               'metatoken_integration.env']
+SUBSET_SPLIT = 'mi_fixture_corpus_precomputed_split_train_sub50pct.pkl'
+COMPOSITION = 'mi_fixture_corpus_subsample_train_sub50pct_composition.tsv'
+TABLES = ['xhs1022_sections.tsv', 'h2_sections.tsv', 'town_sections.tsv', 'ref_candidates.tsv',
+          'dataset_label_keys.tsv']
+
+
+def check(condition, message):
+    global N_PASS
+    if not condition:
+        raise AssertionError(f'FAIL {message} (log: {LOG.name if LOG else "-"})')
+    N_PASS += 1
+    print(f'PASS {message}', flush=True)
+
+
+def raises(function, exception, text=''):
+    try:
+        function()
+    except exception as error:
+        return text in str(error)
+    return False
+
+
+def call(function, *args, **kwargs):
+    """Run an in-process main() with its output captured (and appended to the test log): (result, output)."""
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
+        try:
+            result = function(*args, **kwargs)
+        finally:
+            logging.basicConfig(level=logging.WARNING, stream=LOG, force=True)
+    LOG.write(buffer.getvalue())
+    LOG.flush()
+    return result, buffer.getvalue()
+
+
+def snapshot(folder: Path) -> dict:
+    """path -> (size, mtime_ns) of every file under `folder` (links not followed)."""
+    out = {}
+    for path in sorted(Path(folder).rglob('*')):
+        if path.is_file() and not path.is_symlink():
+            stat = path.stat()
+            out[str(path)] = (stat.st_size, stat.st_mtime_ns)
+    return out
+
+
+def sha256(path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+# ------------------------------------------------------------------------------------------------- unit checks
+
+def test_scripts():
+    for name in NEW_FILES:
+        ast.parse((HERE / name).read_text(), feature_version=(3, 10))
+    check(True, 'Python 3.10 grammar of the new Python files')
+    for name in SHELL_FILES:
+        result = subprocess.run(['bash', '-n', str(HERE / name)], capture_output=True, text=True)
+        check(result.returncode == 0, f'bash -n {name}')
+    import yaml
+    registry = yaml.safe_load((TESTBEDS / 'registry.yaml').read_text())
+    check(registry['format'] == 'terra_metatoken_registry_v1' and registry['status'] == 'draft'
+          and registry['r1'] == {} and registry['r2'] == {}, 'the committed registry is the R0 draft (empty r1, r2)')
+    check(registry['runs']['seeds'] == [1000, 2000, 3000] and registry['runs']['base_seeds'] == [1000, 2000, 3000]
+          and registry['runs']['arms'] == {'A0': 'no_metatk', 'A1': 'base', 'A2': 'metatoken_dropout'}
+          and registry['inference']['terra_commit'] == COMMIT and registry['inference']['batch_size'] == 128
+          and registry['inference']['check_rows'] == 2048 and registry['inference']['gpu_model'] is None
+          and registry['selection'] == {'key_seed': 0, 'key_person': 'terra-mtk-cells', 'cap_scored': 1000,
+                                        'cap_other': 250},
+          'registry runs, inference and selection constants')
+    check(registry['claims']['X']['primary_contrast'] == 'cervilla_cosmx_vs_mt'
+          and registry['claims']['P']['primary_contrast'] == 'h2_5k_vs_256'
+          and registry['modes']['1a']['check'] == {'MONCHECK': 'h2'}
+          and registry['modes']['1b']['check'] == {'IDCHECK': 'town'},
+          'registry claims and the checks of the phases')
+    env = (HERE / 'metatoken_integration.env').read_text()
+    check('GPU_MODEL=""' in env and f'EXPECTED_TERRA_COMMIT="{COMMIT}"' in env
+          and 'terra_f025864e/src' in env and 'corpus_sub0p1pct.env' in env,
+          'the env file: GPU_MODEL empty until R1, the eval TERRA export and its commit')
+    # The runbook's commands are pasted as they are: one line each, single spaces, the shared checkout only fetched
+    commands = re.findall(r'```bash\n(.*?)```', (HERE / 'FARM_metatoken.md').read_text(), flags=re.S)
+    prefix = 'cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && '
+    check(commands and all(c.count('\n') == 1 and c.startswith(prefix) and '  ' not in c for c in commands),
+          f'FARM_metatoken.md: its {len(commands)} commands are one line each, single spaces, cd + git fetch first')
+
+
+def test_selection_keys(root: Path):
+    keys = mc.selection_keys(list(mc.KEY_TEST_VECTORS), 0)
+    check(keys.dtype == np.uint64 and [int(k) for k in keys] == list(mc.KEY_TEST_VECTORS.values()),
+          'selection keys equal the 4 registered test vectors (seed 0)')
+    check(sum(int(k) >= 2 ** 63 for k in keys) == 2, 'two test vectors are >= 2**63')
+    frame = pd.DataFrame({'cell_id': list(mc.KEY_TEST_VECTORS), 'sel_key': keys})
+    path = root / 'keys.parquet'
+    frame.to_parquet(path, index=False)
+    import pyarrow.parquet as pq
+    back = pd.read_parquet(path)
+    check(str(pq.read_schema(path).field('sel_key').type) == 'uint64' and back['sel_key'].dtype == np.uint64
+          and back['sel_key'].tolist() == frame['sel_key'].tolist(), 'uint64 keys round-trip through parquet')
+    order = np.argsort(back['sel_key'].to_numpy(), kind='stable')
+    wrong = np.argsort(back['sel_key'].to_numpy().view(np.int64), kind='stable')
+    check([int(back['sel_key'][i]) for i in order] == sorted(mc.KEY_TEST_VECTORS.values())
+          and not np.array_equal(order, wrong), 'uint64 order is the numeric order (an int64 view sorts wrongly)')
+    check(np.array_equal(mc.selection_keys(['a', 'b'], 0), mc.selection_keys(['a', 'b'], 0))
+          and not np.array_equal(mc.selection_keys(['a'], 0), mc.selection_keys(['a'], 1)),
+          'keys are deterministic and depend on the seed')
+    check(mc.selection_keys([], 0).dtype == np.uint64 and len(mc.selection_keys([], 0)) == 0, 'no cells, no keys')
+
+
+def test_modes_unit():
+    import torch
+    check(mm.normalize_gpu_name('NVIDIA L40S') == mm.normalize_gpu_name('NVIDIAL40S') == 'nvidial40s'
+          and mm.normalize_gpu_name('NVIDIA H100 80GB HBM3') == mm.normalize_gpu_name('NVIDIAH100_80GB_HBM3'),
+          'GPU names compare normalized')
+    check(raises(lambda: mm.Mode('PAD', True), ValueError) and raises(lambda: mm.Mode('OWN', True), ValueError)
+          and raises(lambda: mm.Mode('RAND', False), ValueError) and mm.Mode('REF-1011_batch14', True, {2: 3}).kind
+          == 'REF', 'mode names, kinds and keep flags are validated')
+    pad = mm.SpecialValueHook(mm.Mode('PAD', False), 10, 1)
+    check(pad(None, (torch.zeros((4, 1), dtype=torch.int32),)) is None and pad.record()['input_histogram']
+          == {'0': 4} and raises(lambda: pad(None, (torch.tensor([[3]], dtype=torch.int32),)), RuntimeError, 'PAD'),
+          'PAD monitor passes zeros unchanged and raises on a non-zero id')
+    none = mm.SpecialValueHook(mm.Mode('NONE', False), 10, 0)
+    check(none(None, (torch.zeros((5, 0), dtype=torch.int32),)) is None and none.cells == 5
+          and raises(lambda: mm.SpecialValueHook(mm.Mode('NONE', False), 10, 1), ValueError),
+          'NONE monitor sees (B, 0) calls; NONE is refused for a model with a metatoken')
+    keep = mm.SpecialValueHook(mm.Mode('REF-x', True, {2: 7, 3: 7}), 10, 1)
+    fed = keep(None, (torch.tensor([[2], [3], [3]], dtype=torch.int32),))[0]
+    check(fed.dtype == torch.int32 and fed.flatten().tolist() == [7, 7, 7]
+          and keep.record()['output_histogram'] == {'7': 3}, 'a keep mode remaps through its lookup (dtype kept)')
+    check(raises(lambda: keep(None, (torch.tensor([[4]], dtype=torch.int32),)), RuntimeError, 'not in the lookup')
+          and raises(lambda: keep(None, (torch.tensor([[12]], dtype=torch.int32),)), RuntimeError, 'outside'),
+          'unknown ids and ids outside the table raise')
+    check(raises(lambda: mm.SpecialValueHook(mm.Mode('OWN', True, {2: 10}), 10, 1), ValueError, 'outside')
+          and raises(lambda: mm.SpecialValueHook(mm.Mode('OWN', True, {0: 0}), 10, 1), ValueError, 'outside'),
+          'an out-of-table target and row 0 are refused')
+    zero = mm.SpecialValueHook(mm.Mode('PAD', False), 10, 1)
+    check(zero(None, (torch.tensor(0),)) is None and zero.zero_calls == 1 and zero.calls == 0
+          and raises(lambda: zero(None, (torch.tensor(5),)), RuntimeError, '0-d'),
+          '0-d zero-count calls are passed through and counted')
+    rows = pd.DataFrame({'section': ['a', 'a', 'b'], 'batch_value': [2, 2, 3]})
+    check(mm.expected_histograms(mm.Mode('PAD', False), rows) == ({'0': 3}, {'0': 3})
+          and mm.expected_histograms(mm.Mode('NONE', False), rows) == ({}, {})
+          and mm.expected_histograms(mm.Mode('SWAP', True, {2: 3, 3: 2}), rows) == ({'2': 2, '3': 1},
+                                                                                   {'2': 1, '3': 2}),
+          'expected hook histograms of PAD, NONE and a keep mode')
+
+
+def lookup_fixture():
+    """A token dictionary, rows of three sets and their tables for the lookup checks (no TERRA)."""
+    token_dict = {'<pad>': 0, '<mask>': 1, '<cls_0>': 2, 'spv_homo_sapiens': 3}
+    for i, section in enumerate(['900_batch0', '900_batch1', '900_batch2', '901_batch0', '901_batch1']):
+        token_dict[f'spv_{section}'] = 4 + i
+    subtract = mm.spv_subtract(token_dict)   # 4 - 2 - 1 = 1 -> values 3..8
+
+    def rows(sections):
+        out = []
+        for s in sections:
+            out += [{'section': s, 'spv_key': f'spv_{s}', 'batch_value': token_dict[f'spv_{s}'] - subtract}] * 3
+        return pd.DataFrame(out)
+    tables = {'town': pd.DataFrame({'section': ['900_batch0', '900_batch1'], 'swap_token_section': ['900_batch1',
+                                                                                                    '900_batch0']}),
+              'h2': pd.DataFrame({'section': ['901_batch0', '901_batch1'],
+                                  'match_token_section': ['REF_b', '900_batch2']})}
+    tables = {k: v.set_index('section', drop=False) for k, v in tables.items()}
+    registry = {'modes': {'1b': {'A1': {'all': ['REF'], 'town': ['OWN', 'SWAP'], 'h2': ['MATCH']},
+                                 'A2': {'all': ['REF'], 'town': ['OWN', 'SWAP'], 'h2': ['MATCH']}}},
+                'r1': {'ref_list': ['900_batch2', '900_batch0', '900_batch1']}}
+    return token_dict, rows, tables, registry
+
+
+def test_lookups_unit():
+    token_dict, rows, tables, registry = lookup_fixture()
+    town = mm.build_lookups(rows(['900_batch0', '900_batch1']), tables, registry, token_dict, 'town')
+    check(list(town) == ['REF-900_batch2', 'REF-900_batch0', 'REF-900_batch1', 'OWN', 'SWAP'],
+          'town modes: REF per registered row, then OWN and SWAP')
+    check(town['OWN'].lookup == {4: 4, 5: 5} and town['SWAP'].lookup == {4: 5, 5: 4}
+          and town['REF-900_batch2'].lookup == {4: 6, 5: 6}, 'OWN identity, SWAP a permutation, REF the row value')
+    check(town['SWAP'].lookup_record()[0] == {'section': '900_batch0', 'spv_key': 'spv_900_batch0', 'stored': 4,
+                                              'fed': 5, 'fed_key': 'spv_900_batch1'}
+          and town['OWN'].sha256() == town['OWN'].sha256() != town['SWAP'].sha256(),
+          'lookup records name the section, keys and values; their sha256 identify them')
+    h2 = mm.build_lookups(rows(['901_batch0', '901_batch1']), tables, registry, token_dict, 'h2')
+    check(h2['MATCH'].lookup == {7: 4, 8: 6} and h2['MATCH'].entries[0]['fed_key'] == 'spv_900_batch0',
+          'MATCH resolves the alias REF_b to r1.ref_list[1]')
+    match_only = {'modes': {'1b': {arm: {'h2': ['MATCH']} for arm in ('A1', 'A2')}},
+                  'r1': {'ref_list': ['900_batch2']}}
+    check(raises(lambda: mm.build_lookups(rows(['901_batch0']), tables, match_only, token_dict, 'h2'), ValueError,
+                 'r1.ref_list'), 'an alias without its R1 row is refused')
+    check(raises(lambda: mm.build_lookups(rows(['900_batch0']), tables, {**registry, 'r1': {}}, token_dict, 'town'),
+                 ValueError, 'ref_list'), 'REF modes before R1 are refused')
+    bad_tables = {'town': tables['town'].assign(swap_token_section=['900_batch1', '900_batch1'])}
+    check(raises(lambda: mm.build_lookups(rows(['900_batch0', '900_batch1']), bad_tables, registry, token_dict,
+                                          'town'), ValueError, 'not a permutation'),
+          'a non-permutation SWAP is refused')
+    mixed = rows(['900_batch0'])
+    mixed.loc[0, 'batch_value'] = 5
+    check(raises(lambda: mm.build_lookups(mixed, tables, registry, token_dict, 'town'), ValueError, 'expected one'),
+          'a section with two stored values is refused')
+    big = dict(token_dict, spv_far=5000)
+    check(raises(lambda: mm.build_lookups(rows(['900_batch0']), tables, {**registry, 'r1': {'ref_list': ['far', 'x',
+                                                                                                         'y']}},
+                                          big, 'town'), ValueError, 'outside'), 'a target outside the table is refused')
+    trained = np.zeros(mm.N_TABLE_ROWS, dtype=bool)
+    trained[[4, 5, 6]] = True
+    check(mm.check_trainedness(town['REF-900_batch2'], trained, 'town') == []
+          and mm.check_trainedness(town['OWN'], trained, 'town') == [], 'trained targets and OWN sources pass')
+    untrained_target = trained.copy()
+    untrained_target[6] = False
+    check(any('target spv_900_batch2' in p for p in mm.check_trainedness(town['REF-900_batch2'], untrained_target,
+                                                                         'town')), 'an untrained target is refused')
+    untrained_source = trained.copy()
+    untrained_source[5] = False
+    check(any('source spv_900_batch1' in p and 'untrained' in p
+              for p in mm.check_trainedness(town['OWN'], untrained_source, 'town')),
+          'OWN on an untrained source is refused')
+    borrowed = trained.copy()
+    borrowed[7] = True
+    problems = mm.check_trainedness(h2['MATCH'], borrowed, 'h2')
+    check(any('held-out section 901_batch0 is trained' in p for p in problems)
+          and mm.check_trainedness(h2['MATCH'], trained, 'h2') == [],
+          'a trained held-out (or borrowed) source is refused')
+    import embed_metatoken_modes as em
+    run = {'seed': 1000}
+    params = {'seed': 1000, 'meta': {'gt_type': 'combined', 'count_encoding': 'mlp', 'special_tokens': []},
+              'data': {'nz_spc': True, 'n_special_values': 1448}, 'mask': {'special_token_pad_ratio': 0.0}}
+    check(em.check_params(params, 'no_metatk', run, keep_modes=False) == []
+          and any('keep modes are refused' in p for p in em.check_params(params, 'no_metatk', run, keep_modes=True)),
+          'keep modes are refused for no_metatk')
+    wrong = copy.deepcopy(params)
+    wrong['meta'].update(special_tokens=['batch', 'assay'], count_encoding='value_bins')
+    wrong['data']['n_special_values'] = 200
+    problems = em.check_params(wrong, 'metatoken_dropout', run, keep_modes=True)
+    check(len(problems) == 4, f'params refused: count_encoding, n_special_values, pad ratio, special tokens '
+                              f'({len(problems)} problems)')
+
+
+# --------------------------------------------------------------------------------------------- the fixture
+
+def build_fixture(root: Path) -> dict:
+    import metatoken_fixture as fx
+
+    def quiet(*args, **kwargs):
+        return None
+    (record, cervilla), _ = call(lambda: (fx.build_fixture(root / 'fixture', train_epochs=3, force=True, log=quiet),
+                                          fx.build_cervilla_like(root / 'fixture', log=quiet)))
+    runs = {run['run_name']: run for run in record['runs']}
+    check(len(runs) == 9 and all(run['special_value_embed_rows'] == mm.N_TABLE_ROWS for run in runs.values()),
+          'fixture: 9 runs with the campaign\'s 1450-row special value table')
+    trained = sorted(record['trained_batch_values'])
+    check(all(run['rows_with_gradient'] == trained for run in runs.values() if run['variant'] != 'no_metatk')
+          and trained == [1442, 1443, 1444, 1445] and record['n_special_values'] == mm.N_SPECIAL_VALUES,
+          'fixture: the token runs trained the 4 training sections\' rows, held-out rows untrained')
+    return {'record': record, 'cervilla': cervilla, 'runs': runs, 'dir': root / 'fixture'}
+
+
+def builder_args(fx: dict, registry, mi_root, sets, extra=(), cervilla_dataset=None):
+    d = fx['dir']
+    return ['--registry', str(registry), '--mi_root', str(mi_root), '--cell_sets', *sets,
+            '--manifest_file_path', str(d / 'manifest.tsv'),
+            '--corpus_dataset_path', str(d / 'gold' / 'mi_fixture_corpus.dataset'),
+            '--subset_split_file_path', str(d / 'tokenizer' / SUBSET_SPLIT),
+            '--composition_file_path', str(d / 'tokenizer' / COMPOSITION),
+            '--cervilla_dataset_path', str(cervilla_dataset or fx['cervilla']['dataset']),
+            '--cervilla_silver_folder_path', fx['cervilla']['silver'],
+            '--cervilla_sections_json', fx['cervilla']['sections_json'], *extra]
+
+
+def embed_args(fx: dict, registry, mi_root, run_id, phase, extra=()):
+    return ['--registry', str(registry), '--mi_root', str(mi_root), '--manifest_file_path',
+            str(fx['dir'] / 'manifest.tsv'), '--run_id', run_id, '--phase', phase, '--expected_gpu', GPU,
+            '--expected_terra_commit', COMMIT, *extra]
+
+
+def amended_testbeds(registry: Path, out: Path, table=None, section=None, column=None, value=None, ref_list=None,
+                     inference=None) -> Path:
+    """A copy of a testbeds folder with one R1 amendment: a section-table value, r1.ref_list or inference keys.
+    Returns the copy's registry path."""
+    import yaml
+    shutil.copytree(registry.parent, out)
+    if table:
+        path = out / table
+        frame = pd.read_csv(path, sep='\t', dtype=str, keep_default_na=False, quoting=csv.QUOTE_NONE)
+        frame.loc[frame['section'] == section, column] = value
+        frame.to_csv(path, sep='\t', index=False, quoting=csv.QUOTE_NONE)
+    data = yaml.safe_load((out / 'registry.yaml').read_text())
+    if ref_list is not None:
+        data['r1']['ref_list'] = list(ref_list)
+    data['inference'].update(inference or {})
+    (out / 'registry.yaml').write_text(yaml.safe_dump(data, sort_keys=False))
+    return out / 'registry.yaml'
+
+
+def corpus_scan(fx: dict) -> pd.DataFrame:
+    from datasets import load_from_disk
+    from terra.datasets.utils import _batch_ids_from_cell_ids
+    corpus = load_from_disk(str(fx['dir'] / 'gold' / 'mi_fixture_corpus.dataset'))
+    ids = np.asarray(corpus['cell_id'], dtype='U')
+    return pd.DataFrame({'row': np.arange(len(ids)), 'cell_id': ids, 'section': _batch_ids_from_cell_ids(ids)})
+
+
+def copy_dataset(source, target, batch_value_of=None, record_update=None, keep_check=True):
+    """A copy of a tokenized dataset (optionally with other batch values per section or another tokenizer record)
+    with its corpus-eval files."""
+    from datasets import load_from_disk
+    from terra.datasets.utils import _batch_ids_from_cell_ids
+    dataset = load_from_disk(str(source))
+    if batch_value_of:
+        def rewrite(row):
+            section = str(_batch_ids_from_cell_ids(np.asarray([row['cell_id']], dtype='U'))[0])
+            return {'batch_value': [batch_value_of.get(section, row['batch_value'][0])]}
+        dataset = dataset.map(rewrite, keep_in_memory=True)
+    dataset.save_to_disk(str(target))
+    for name in ('terra_tokenizer_params.json', 'corpus_eval_provenance.json', 'corpus_eval_check.json'):
+        if (Path(source) / name).is_file() and (keep_check or name != 'corpus_eval_check.json'):
+            shutil.copyfile(Path(source) / name, Path(target) / name)
+    if record_update:
+        record = json.loads((Path(target) / 'terra_tokenizer_params.json').read_text())
+        record.update(record_update)
+        (Path(target) / 'terra_tokenizer_params.json').write_text(json.dumps(record, indent=2, sort_keys=True))
+    return Path(target)
+
+
+# --------------------------------------------------------------------------------------------- the builder
+
+def test_builder(root: Path, fx: dict) -> dict:
+    import metatoken_fixture as fixture
+    registry = fixture.write_fixture_testbeds(root / 'testbeds', status='registered')
+    draft = fixture.write_fixture_testbeds(root / 'testbeds_draft', status='draft')
+    mi = root / 'mi'
+    sets = ['xhs1022', 'h2', 'town', 'cervilla']
+    code, out = call(mc.main, builder_args(fx, draft, mi, sets, ['--dry_run']))
+    check(code == 0 and not mi.exists() and 'TOTAL 698 cells in 4 cell sets' in out
+          and '(dry run: nothing written)' in out, 'builder --dry_run on a draft registry prints the totals, writes '
+                                                    'nothing')
+    town_line = next(line.split() for line in out.splitlines() if line.strip().startswith('900_batch0'))
+    check(town_line[:5] == ['900_batch0', '80', '40', '40', '40'] and 'cosmx_lung1' in out and '901_batch1' in out,
+          'the dry run lists every section with its rows, index rows dropped, eligible and selected cells')
+    code, out = call(mc.main, builder_args(fx, draft, mi, ['xhs1022']))
+    check(code == 2 and 'status is' in out and not mi.exists(), 'a draft registry is refused without --dry_run')
+    params_path = Path(fx['runs']['base_rep2']['run_folder_path']) / 'params.yaml'
+    original_params = params_path.read_text()
+    params_path.write_text(original_params.replace('\nseed: 2000\n', '\nseed: 7\n'))
+    try:
+        code, out = call(mc.main, builder_args(fx, draft, mi, ['h2'], ['--dry_run']))
+    finally:
+        params_path.write_text(original_params)
+    check(code == 2 and 'Run seeds' in out and 'params seed 7' in out and not mi.exists(),
+          "a run whose params.yaml seed is not 1000 x replicate is refused")
+    code, out = call(mc.main, builder_args(fx, registry, mi, sets))
+    check(code == 0 and all((mi / 'cellsets' / s / 'split.pkl.json').is_file() for s in sets),
+          'builder writes the 4 cell sets of a registered registry')
+    for s in sets:
+        folder = mi / 'cellsets' / s
+        expected = {'split.pkl', 'rows.parquet', 'modes.json', 'split.pkl.json'}
+        if s in ('h2', 'town'):
+            expected |= {'check_split.pkl', 'check_rows.parquet'}
+        files = {p.name for p in folder.iterdir() if p.is_file()}
+        check(files == expected and (folder / 'meta' / f'{s}-meta' / f'{s}.h5ad').is_file(),
+              f'{s}: files {sorted(files)} and the metadata stub')
+    record = json.loads((mi / 'cellsets' / 'town' / 'split.pkl.json').read_text())
+    for key in ('format', 'cell_set', 'created', 'repro_commit', 'registry_sha256', 'sections_table_sha256', 'dataset',
+                'token_dictionary', 'subset_split', 'composition', 'selection', 'sections', 'totals',
+                'full_value_check'):
+        check(key in record, f'split.pkl.json has {key}')
+    check(record['token_dictionary']['n_rows_table'] == 1450 and record['dataset']['kind'] == 'corpus'
+          and set(record['totals']) >= {'n_rows', 'batch_counts', 'cell_ids_sha256', 'rows_sha256', 'split_sha256',
+                                        'check_split'}, 'record: dictionary, dataset kind and totals')
+    section = record['sections']['900_batch0']
+    check(set(section) >= {'batch_id', 'spv_key', 'stored_value', 'n_rows_dataset', 'n_index_rows_dropped',
+                           'n_eligible', 'n_selected', 'label_counts_selected', 'silver_file', 'silver_size',
+                           'silver_mtime', 'silver_md5'} and section['silver_md5'] is None,
+          'record sections carry the counts and the silver file (size and mtime for corpus files)')
+    h2_record = json.loads((mi / 'cellsets' / 'h2' / 'split.pkl.json').read_text())
+    check(section['table_values'] == {'role': 'pair', 'embed_cap': 1000, 'donor': 'd1', 'state': 'NL',
+                                      'panel': 'xenium_prime5k', 'pair_id': 'NL_d1', 'swap_token_section': '900_batch1'}
+          and h2_record['sections']['901_batch0']['table_values']['match_token_section'] == '900_batch3'
+          and record['selection']['drop_index_rows'] is True and h2_record['selection']['drop_index_rows'] is False
+          and record['modes_json_sha256'] == sha256(mi / 'cellsets' / 'town' / 'modes.json'),
+          'record sections carry the table values their rows copy (aliases resolved); selection and modes.json sha256')
+    scan = corpus_scan(fx)
+    subset_rows = set(fx['record']['subset']['index_cells'])
+    index_rows, _ = mc.read_index_rows(fx['dir'] / 'tokenizer' / SUBSET_SPLIT,
+                                       __import__('datasets').load_from_disk(fx['record']['corpus']))
+    town = pd.read_parquet(mi / 'cellsets' / 'town' / 'rows.parquet')
+    check(all(record['sections'][s]['n_index_rows_dropped'] == 40 for s in subset_rows)
+          and not np.isin(town['source_row'], index_rows).any(),
+          'town: the index rows are dropped (40 per section, the composition table\'s n)')
+    pair_rows = scan[scan.section.isin(['900_batch0', '900_batch1']) & ~scan.row.isin(index_rows)].row.tolist()
+    check(town[town.section.isin(['900_batch0', '900_batch1'])].source_row.tolist() == pair_rows,
+          'town: rows of the uncapped sections equal the scan minus the index rows')
+    h2 = pd.read_parquet(mi / 'cellsets' / 'h2' / 'rows.parquet')
+    h2_sections = ['901_batch0', '901_batch1', '902_batch0', '902_batch1']
+    check(h2.source_row.tolist() == scan[scan.section.isin(h2_sections)].row.tolist()
+          and (np.diff(h2.source_row) > 0).all(), 'h2: rows equal the scan of its sections, ascending')
+    import pyarrow.parquet as pq
+    for s in sets:
+        rows = pd.read_parquet(mi / 'cellsets' / s / 'rows.parquet')
+        check(rows['sel_key'].dtype == np.uint64 and str(pq.read_schema(mi / 'cellsets' / s / 'rows.parquet')
+                                                          .field('sel_key').type) == 'uint64'
+              and rows['sel_key'].tolist() == mc.selection_keys(rows['cell_id'].tolist(), 0).tolist(),
+              f'{s}: sel_key is the registered key, stored as uint64')
+        check(list(rows.columns[:8]) == ['source_row', 'cell_id', 'dataset', 'batch_id', 'section', 'spv_key',
+                                         'batch_value', 'role'] and rows['batch_value'].dtype == np.int32
+              and rows['source_row'].dtype == np.int64 and rows['fov_edge'].dtype == bool
+              and list(rows.columns[-5:]) == ['fov_edge', 'in_shared_area', 'x_um', 'y_um', 'sel_key'],
+              f'{s}: rows.parquet columns and dtypes (schema 6.1)')
+    cerv = pd.read_parquet(mi / 'cellsets' / 'cervilla' / 'rows.parquet')
+    check(set(cerv.section) == {'cosmx_lung1', 'xmt1_lung1'} and set(cerv.batch_id) == {'902_batch0', '902_batch1'}
+          and set(cerv.dataset) == {'cervilla_like'} and set(cerv.spv_key) == {'spv_902_batch0', 'spv_902_batch1'}
+          and cerv['cell_class'].notna().all() and not cerv['fov_edge'].any(),
+          'cervilla: real sections and borrowed batch ids; only assigned, non-edge cells')
+    check(set(cerv.match_token_section) == {'900_batch2', '900_batch3'}
+          and set(h2.match_token_section) == {'900_batch3', '900_batch1', '900_batch0'},
+          'match_token_section aliases are resolved (REF_b -> r1.ref_list[1])')
+    cerv_record = json.loads((mi / 'cellsets' / 'cervilla' / 'split.pkl.json').read_text())
+    town_targets = set(fixture.FIXTURE_REF_LIST) | {'900_batch0', '900_batch1', '900_batch2', '900_batch3'}
+    check(set(cerv_record['full_value_check']) == {'902_batch0', '902_batch1', '900_batch0', '900_batch2',
+                                                   '900_batch3'}
+          and set(cerv_record['token_targets']) == {'900_batch0', '900_batch2', '900_batch3'}
+          and set(record['full_value_check']) == set(record['sections']) | town_targets
+          and cerv_record['full_value_check']['902_batch0']['key'] == 'spv_902_batch0',
+          "value checks of a set's records: its sections (Cervilla: the borrowed slots) and its own token targets")
+    # A built set is stale once a value its rows were built from changes, e.g. a batch slot or the quota label
+    registry_data = mc.load_registry(registry)
+    cerv_table = mc.read_table(mc.table_path(registry, registry_data, 'cervilla'))
+    slot = cerv_table.loc['cosmx_lung1', 'batch_id']
+    moved = cerv_table.copy()
+    moved.loc['cosmx_lung1', 'batch_id'] = '902_batch5'
+    relabelled = copy.deepcopy(registry_data)
+    relabelled['cell_sets']['cervilla']['quota_label'] = 'niche_class'
+    check(mc.stale_set_problems(cerv_record, 'cervilla', cerv_table, registry_data) == []
+          and f"cosmx_lung1 batch_id '{slot}' -> '902_batch5'" in ' '.join(
+              mc.stale_set_problems(cerv_record, 'cervilla', moved, registry_data))
+          and "selection quota_label 'cell_class' -> 'niche_class'" in mc.stale_set_problems(
+              cerv_record, 'cervilla', cerv_table, relabelled),
+          'a built set is current for its registry and table, stale after a change of a batch slot or the quota label')
+    # The selection: per (section, quota label, eligibility) the cap smallest keys among the eligible cells
+    caps = fixture.write_fixture_testbeds(root / 'testbeds_caps', status='registered',
+                                          caps={'901_batch1': 1000, '902_batch0': 1000, 'cosmx_lung1': 3,
+                                                'xmt1_lung1': 3})
+    code, _ = call(mc.main, builder_args(fx, caps, root / 'mi_caps', ['xhs1022', 'cervilla']))
+    check(code == 0, 'builder with other caps')
+    small = pd.read_parquet(mi / 'cellsets' / 'xhs1022' / 'rows.parquet')
+    large = pd.read_parquet(root / 'mi_caps' / 'cellsets' / 'xhs1022' / 'rows.parquet')
+    check(set(small.cell_id) <= set(large.cell_id) and len(large) > len(small), 'capped selections nest')
+    ok = True
+    for (section, label), part in large.groupby(['section', 'niche_type']):
+        cap = {'901_batch0': 1000, '901_batch1': 5, '902_batch0': 3}[section]
+        expected = np.sort(part['sel_key'].to_numpy(dtype=np.uint64))[:cap]
+        chosen = small[(small.section == section) & (small.niche_type == label)]['sel_key'].to_numpy(dtype=np.uint64)
+        ok &= np.array_equal(np.sort(chosen), expected)
+    check(ok, 'each (section, label) keeps its cap smallest uint64 keys')
+    full = pd.read_parquet(mi / 'cellsets' / 'cervilla' / 'rows.parquet')
+    three = pd.read_parquet(root / 'mi_caps' / 'cellsets' / 'cervilla' / 'rows.parquet')
+    groups_full = full.groupby(['section', 'cell_class', 'in_shared_area']).size()
+    groups_three = three.groupby(['section', 'cell_class', 'in_shared_area']).size()
+    check(groups_three.to_dict() == groups_full.clip(upper=3).to_dict() and full.in_shared_area.nunique() == 2,
+          'cervilla: the cap applies per (section, cell_class, in_shared_area) (eligibility groups)')
+    # TERRA reads the split back; infer() returns the stub's spatial
+    import embed_metatoken_modes as em
+    run = fx['runs']['base_rep1']
+    params = mc.read_params(run['run_folder_path'])
+    folder = mi / 'cellsets' / 'h2'
+    params_e = em.eval_params(params, 'terra-latest.pth.tar', 128, folder / 'split.pkl', folder / 'meta',
+                              fx['record']['corpus'])
+    test, selection = em.prepare_cell_set(params_e, h2)
+    check(selection['cell_ids_sha256'] == json.loads((folder / 'split.pkl.json').read_text())['totals'][
+        'cell_ids_sha256'], 'TERRA prepare_dataset reads split.pkl back: the rows table\'s cells, in order')
+    (adata, _), _ = call(lambda: (em.infer_call(params_e, test, run['run_folder_path'], False, {}), None))
+    check(np.allclose(np.asarray(adata.obsm['spatial'])[:, 0], h2['x_um']) and adata.n_obs == len(h2),
+          "infer() returns the stub's spatial coordinates (the silver obsm['spatial'])")
+    # split.pkl.json is written last: a failure before it leaves no record
+    original = mc.write_bytes_atomic
+
+    def failing(*args, **kwargs):
+        raise OSError('disk full (test)')
+    mc.write_bytes_atomic = failing
+    try:
+        result = raises(lambda: call(mc.main, builder_args(fx, registry, root / 'mi_fail', ['h2'])), OSError, 'disk')
+    finally:
+        mc.write_bytes_atomic = original
+    check(result and (root / 'mi_fail' / 'cellsets' / 'h2' / 'rows.parquet').is_file()
+          and not (root / 'mi_fail' / 'cellsets' / 'h2' / 'split.pkl.json').exists(),
+          'split.pkl.json is written last (a failure before it leaves no record)')
+    code, out = call(mc.main, builder_args(fx, registry, mi, ['h2']))
+    check(code == 0 and 'exists and is current' in out and 'kept' in out,
+          'an existing set that the registry and tables still give is kept without --overwrite')
+    # After an R1 amendment the kept set is refused, with the fix named (rows change: --overwrite; lookups: --modes_only)
+    before = snapshot(mi / 'cellsets')
+    panel = amended_testbeds(registry, root / 'testbeds_panel', 'h2_sections.tsv', '902_batch0', 'panel', 'xenium_x')
+    code, out = call(mc.main, builder_args(fx, panel, mi, ['h2']))
+    check(code == 2 and "902_batch0 panel 'xenium_skin256' -> 'xenium_x'" in out and '--overwrite' in out,
+          'a changed table column that rows.parquet copies (panel) refuses the kept set: rebuild with --overwrite')
+    cap = amended_testbeds(registry, root / 'testbeds_cap', 'h2_sections.tsv', '902_batch0', 'embed_cap', '4000')
+    code, out = call(mc.main, builder_args(fx, cap, mi, ['h2']))
+    check(code == 2 and '902_batch0 embed_cap 1000 -> 4000' in out and '--overwrite' in out,
+          'a raised embed_cap refuses the kept set')
+    ref_b = amended_testbeds(registry, root / 'testbeds_ref_b', ref_list=['900_batch2', '900_batch0', '900_batch3'])
+    code, out = call(mc.main, builder_args(fx, ref_b, mi, ['h2']))
+    check(code == 2 and "match_token_section '900_batch3' -> '900_batch0'" in out,
+          'a REF amendment that changes a resolved match_token_section (REF_b) refuses the kept set')
+    ref_a = amended_testbeds(registry, root / 'testbeds_ref_a', ref_list=['900_batch1', '900_batch3', '900_batch0'])
+    code, out = call(mc.main, builder_args(fx, ref_a, mi, ['h2']))
+    check(code == 2 and 'modes.json' in out and '--modes_only' in out and snapshot(mi / 'cellsets') == before,
+          'a REF amendment that changes only the lookups refuses the kept set: rewrite modes.json with --modes_only; '
+          'the refusals write nothing')
+    built_extra = {'panel_registry': panel, 'ref_a_registry': ref_a, 'ref_b_registry': ref_b}
+    # Refusals: a held-out set with index rows, a held-out section not excluded, a wrong composition count
+    from datasets import load_from_disk
+    from terra.datasets.utils import save_precomputed_split
+    corpus = load_from_disk(fx['record']['corpus'])
+    heldout_rows = scan[scan.section == '901_batch0'].row.tolist()[:3]
+    bad_split = root / 'bad_split.pkl'
+    save_precomputed_split(corpus, sorted(index_rows.tolist() + heldout_rows), str(bad_split),
+                           excluded_batch_ids=fx['record']['subset']['excluded_batch_ids'])
+    args = builder_args(fx, registry, root / 'mi_bad', ['xhs1022'])
+    args[args.index('--subset_split_file_path') + 1] = str(bad_split)
+    code, out = call(mc.main, args)
+    check(code == 2 and 'held-out set are index rows' in out, 'a held-out set with index rows is refused')
+    not_excluded = root / 'not_excluded_split.pkl'
+    save_precomputed_split(corpus, index_rows.tolist(), str(not_excluded), excluded_batch_ids=[])
+    args[args.index('--subset_split_file_path') + 1] = str(not_excluded)
+    code, out = call(mc.main, args)
+    check(code == 2 and 'excluded_batch_ids' in out, "a held-out section outside the subset's excluded_batch_ids is "
+                                                      'refused')
+    composition = Path(builder_args(fx, registry, mi, ['town'])[builder_args(fx, registry, mi, ['town']).index(
+        '--composition_file_path') + 1])
+    wrong = root / 'wrong_composition.tsv'
+    wrong.write_text(composition.read_text().replace('\t80\t40\t', '\t80\t39\t', 1))
+    args = builder_args(fx, registry, root / 'mi_bad', ['town'])
+    args[args.index('--composition_file_path') + 1] = str(wrong)
+    code, out = call(mc.main, args)
+    check(code == 2 and 'composition table gives 39' in out, 'index rows that differ from the composition are refused')
+    # Refusals of the Cervilla set: a stored value that is not the dictionary's, no corpus-eval check, the corpus
+    values = {'902_batch1': 1448}
+    wrong_values = copy_dataset(fx['cervilla']['dataset'], root / 'cerv_wrong_values.dataset', batch_value_of=values)
+    code, out = call(mc.main, builder_args(fx, registry, root / 'mi_bad', ['cervilla'], cervilla_dataset=wrong_values))
+    check(code == 2 and 'Stored batch values differ' in out and '902_batch1' in out,
+          'a stored value that differs from the dictionary is refused')
+    unchecked = copy_dataset(fx['cervilla']['dataset'], root / 'cerv_unchecked.dataset', keep_check=False)
+    code, out = call(mc.main, builder_args(fx, registry, root / 'mi_bad', ['cervilla'], cervilla_dataset=unchecked))
+    check(code == 2 and 'corpus_eval_check.json' in out, 'a Cervilla dataset without corpus_eval_check.json is refused')
+    code, out = call(mc.main, builder_args(fx, registry, root / 'mi_bad', ['cervilla'],
+                                           cervilla_dataset=fx['record']['corpus']))
+    check(code == 2 and 'is the corpus' in out, 'a Cervilla set on the corpus dataset is refused')
+    # --modes_only: an unchanged registry leaves modes.json as it is
+    before = sha256(mi / 'cellsets' / 'h2' / 'modes.json')
+    code, out = call(mc.main, builder_args(fx, registry, mi, ['h2'], ['--modes_only']))
+    check(code == 0 and 'modes.json unchanged' in out and sha256(mi / 'cellsets' / 'h2' / 'modes.json') == before,
+          '--modes_only with an unchanged registry leaves modes.json as it is')
+    modes = json.loads((mi / 'cellsets' / 'town' / 'modes.json').read_text())
+    check(sorted(modes['modes']) == sorted(['REF-900_batch2', 'REF-900_batch3', 'REF-900_batch0', 'OWN', 'SWAP'])
+          and modes['format'] == 'terra_metatoken_modes_v1'
+          and all(set(m) == {'kind', 'lookup', 'sha256'} for m in modes['modes'].values()),
+          'modes.json of town: REF x3, OWN, SWAP with their lookups and sha256')
+    # --modes_only after an R1 amendment of the REF rows (on copies of the h2 and xhs1022 sets)
+    amend = root / 'mi_amend'
+    for s in ('h2', 'xhs1022'):
+        shutil.copytree(mi / 'cellsets' / s, amend / 'cellsets' / s)
+    before = snapshot(amend)
+    code, out = call(mc.main, builder_args(fx, ref_a, amend, ['h2'], ['--modes_only', '--dry_run']))
+    check(code == 0 and 'would write modes.json' in out and snapshot(amend) == before,
+          '--modes_only --dry_run reports what it would write and writes nothing')
+    code, out = call(mc.main, builder_args(fx, ref_a, amend, ['xhs1022'], ['--modes_only']))
+    check(code == 2 and "['900_batch1'] were not value-checked" in out and snapshot(amend) == before,
+          '--modes_only refuses a new token target that the build did not value-check (rebuild with --overwrite)')
+    folder = amend / 'cellsets' / 'h2'
+    old_record = json.loads((folder / 'split.pkl.json').read_text())
+    code, out = call(mc.main, builder_args(fx, ref_a, amend, ['h2'], ['--modes_only']))
+    new_record = json.loads((folder / 'split.pkl.json').read_text())
+    new_modes = json.loads((folder / 'modes.json').read_text())['modes']
+    check(code == 0 and new_record['modes_json_sha256'] == sha256(folder / 'modes.json')
+          != old_record['modes_json_sha256'] and new_record['registry_sha256'] == sha256(ref_a)
+          and new_record['totals'] == old_record['totals']
+          and new_record['modes_only_updates'][0]['previous_modes_json_sha256'] == old_record['modes_json_sha256']
+          and set(new_record['token_targets']) == {'900_batch0', '900_batch1', '900_batch3'}
+          and 'REF-900_batch1' in new_modes and 'REF-900_batch2' not in new_modes,
+          '--modes_only after a REF amendment: modes.json, then split.pkl.json with its sha256, the amended registry and '
+          'the token targets (rows unchanged)')
+    h2_amended = mc.read_table(ref_a.parent / 'h2_sections.tsv')
+    loaded = em.load_cell_set(amend, 'h2', h2_amended, mc.load_registry(ref_a), new_record['token_dictionary']['sha256'])
+    check(loaded['modes_json_sha256'] == new_record['modes_json_sha256'],
+          'the embedding job accepts the set after --modes_only')
+    code, out = call(mc.main, builder_args(fx, ref_b, amend, ['h2'], ['--modes_only']))
+    check(code == 2 and 'changes the rows' in out and 'match_token_section' in out,
+          '--modes_only refuses an amendment that changes the rows (a resolved match_token_section)')
+    (folder / 'modes.json').write_text('{}\n')
+    check(raises(lambda: em.load_cell_set(amend, 'h2', h2_amended, mc.load_registry(ref_a),
+                                          new_record['token_dictionary']['sha256']), mc.Refusal,
+                 'modes.json is not the one its record names'),
+          'the embedding job refuses a modes.json that is not the one its record names (an unfinished --modes_only)')
+    return {'registry': registry, 'draft': draft, 'mi': mi, 'index_rows': index_rows, **built_extra}
+
+
+# ------------------------------------------------------------------------------------------------ the hook
+
+def same(a, b) -> bool:
+    return list(a.obs_names) == list(b.obs_names) and all(
+        np.array_equal(np.asarray(a.obsm[k]), np.asarray(b.obsm[k])) for k in ('neighborhood_emb_layer_3',
+                                                                                'cell_emb_layer_3'))
+
+
+def test_hook(root: Path, fx: dict, built: dict):
+    import importlib
+    import embed_metatoken_modes as em
+    import eval_utils
+    from datasets import load_from_disk
+    from terra.datasets.utils import save_precomputed_split
+    from terra.utils import helper
+
+    folder = built['mi'] / 'cellsets' / 'h2'
+    rows = pd.read_parquet(folder / 'rows.parquet')
+    with open(fx['record']['token_dictionary'], 'rb') as f:
+        token_dict = pickle.load(f)
+    values = sorted(set(int(v) for v in rows['batch_value']))
+    module = importlib.import_module(mm.INFER_MODULE)
+    for name in ('base_rep1', 'metatoken_dropout_rep1', 'no_metatk_rep1'):
+        run = fx['runs'][name]
+        params = mc.read_params(run['run_folder_path'])
+        params_e = em.eval_params(params, 'terra-latest.pth.tar', 128, folder / 'split.pkl', folder / 'meta',
+                                  fx['record']['corpus'])
+        test, _ = em.prepare_cell_set(params_e, rows)
+        genes, _ = call(eval_utils.resolve_eval_training_genes, 'auto', run['run_folder_path'], params,
+                        logging.getLogger('test'))
+        kwargs = genes.infer_kwargs()
+        folder_run = run['run_folder_path']
+        (plain_pad, _), _ = call(lambda: (em.infer_call(params_e, test, folder_run, False, kwargs), None))
+        if run['variant'] == 'no_metatk':
+            (none, hook, _), _ = call(em.run_mode, params_e, test, folder_run, mm.Mode('NONE', False), 0, kwargs)
+            check(same(none, plain_pad) and hook['input_histogram'] == {} and hook['calls'] == 3
+                  and hook['cells'] == len(rows), f'{name}: NONE with the monitor equals plain inference bitwise')
+            continue
+        (pad, hook, _), _ = call(em.run_mode, params_e, test, folder_run, mm.Mode('PAD', False), 1, kwargs)
+        check(same(pad, plain_pad) and hook['input_histogram'] == {'0': len(rows)}
+              and hook['output_histogram'] == {'0': len(rows)} and hook['modules'] == ['backbone.special_value_embed']
+              and hook['loads'] == 1, f'{name}: PAD with the monitor equals plain PAD bitwise; the table saw only 0')
+        (keep_plain, _), _ = call(lambda: (em.infer_call(params_e, test, folder_run, True, kwargs), None))
+        own_mode = mm.Mode('OWN', True, {v: v for v in values})
+        (own, hook, _), _ = call(em.run_mode, params_e, test, folder_run, own_mode, 1, kwargs)
+        check(same(own, keep_plain), f'{name}: the OWN identity hook equals plain keep bitwise')
+        check(not same(keep_plain, plain_pad), f'{name}: keep differs from PAD')
+        v_a, v_ref = mm.section_value(token_dict, '902_batch0'), mm.section_value(token_dict, '900_batch2')
+        lookup = {v: v for v in values}
+        lookup[v_a] = v_ref
+        (ref, hook, _), _ = call(em.run_mode, params_e, test, folder_run, mm.Mode('REF-900_batch2', True, lookup), 1,
+                                 kwargs)
+        changed = ~(np.asarray(ref.obsm['neighborhood_emb_layer_3']) == np.asarray(
+            own.obsm['neighborhood_emb_layer_3'])).all(1)
+        check(np.array_equal(changed, (rows.section == '902_batch0').to_numpy())
+              and hook['output_histogram'][str(v_ref)] == int((rows.section == '902_batch0').sum()),
+              f'{name}: REF changes only the remapped section')
+        rewritten = copy_dataset(fx['record']['corpus'], root / f'rewritten_{name}.dataset',
+                                 batch_value_of={'902_batch0': v_ref})
+        save_precomputed_split(load_from_disk(str(rewritten)), rows['source_row'].tolist(),
+                               str(root / f'rewritten_{name}.pkl'))
+        params_rw = em.eval_params(params, 'terra-latest.pth.tar', 128, root / f'rewritten_{name}.pkl',
+                                   folder / 'meta', rewritten)
+        test_rw, _ = em.prepare_cell_set(params_rw, rows)
+        (keep_rw, _), _ = call(lambda: (em.infer_call(params_rw, test_rw, folder_run, True, kwargs), None))
+        check(same(ref, keep_rw), f'{name}: REF equals keep on a rewritten batch_value column, bitwise')
+        partial = mm.Mode('REF-x', True, {values[0]: values[0]})
+        check(raises(lambda: call(em.run_mode, params_e, test, folder_run, partial, 1, kwargs), RuntimeError,
+                     'not in the lookup'), f'{name}: an id outside the lookup raises')
+        check(module.load_checkpoint is helper.load_checkpoint, f'{name}: load_checkpoint is restored')
+    # Nested and foreign patches are refused; one load per block
+    nested = False
+    try:
+        with mm.metatoken_mode(mm.Mode('PAD', False), mm.N_TABLE_ROWS, 1):
+            nested = raises(lambda: mm.metatoken_mode(mm.Mode('PAD', False), mm.N_TABLE_ROWS, 1).__enter__(),
+                            RuntimeError, 'refusing to hook')
+        no_call = False
+    except RuntimeError as error:
+        no_call = '0 model loads' in str(error)
+    check(nested and no_call, 'a nested patch is refused; a block without an infer() call raises')
+    module.load_checkpoint = lambda *args, **kwargs: None
+    try:
+        foreign = raises(lambda: mm.metatoken_mode(mm.Mode('PAD', False), mm.N_TABLE_ROWS, 1).__enter__(),
+                         RuntimeError, 'not terra.utils.helper.load_checkpoint')
+    finally:
+        module.load_checkpoint = helper.load_checkpoint
+    check(foreign, 'a foreign load_checkpoint is refused')
+    run = fx['runs']['base_rep1']
+    params = mc.read_params(run['run_folder_path'])
+    params_e = em.eval_params(params, 'terra-latest.pth.tar', 128, folder / 'split.pkl', folder / 'meta',
+                              fx['record']['corpus'])
+    test, _ = em.prepare_cell_set(params_e, rows)
+
+    def twice():
+        with mm.metatoken_mode(mm.Mode('PAD', False), mm.N_TABLE_ROWS, 1):
+            em.infer_call(params_e, test, run['run_folder_path'], False, {})
+            em.infer_call(params_e, test, run['run_folder_path'], False, {})
+    check(raises(lambda: call(twice), RuntimeError, '2 model loads')
+          and module.load_checkpoint is helper.load_checkpoint, 'two loads in one block raise; the patch is restored')
+    checkpoint = __import__('torch').load(run['checkpoint'], map_location='cpu', weights_only=False)
+    trained = mm.trained_rows(checkpoint, mm.N_TABLE_ROWS)
+    check(sorted(np.flatnonzero(trained).tolist()) == [1442, 1443, 1444, 1445],
+          'trained_rows: the non-zero exp_avg_sq rows of the unique (1450, D) optimizer state')
+    table = mc.read_table(built['registry'].parent / 'h2_sections.tsv')
+    registry = mc.load_registry(built['registry'])
+    lookups = mm.build_lookups(rows, {'h2': table}, registry, token_dict, 'h2')
+    check(all(mm.check_trainedness(m, trained, 'h2') == [] for m in lookups.values()),
+          'the fixture\'s h2 lookups pass the trainedness rules')
+    bad_registry = copy.deepcopy(registry)
+    bad_registry['r1']['ref_list'] = ['901_batch0', '900_batch3', '900_batch0']
+    town_rows = pd.read_parquet(built['mi'] / 'cellsets' / 'town' / 'rows.parquet')
+    town_table = mc.read_table(built['registry'].parent / 'town_sections.tsv')
+    bad = mm.build_lookups(town_rows, {'town': town_table}, bad_registry, token_dict, 'town')
+    check(any('untrained' in p for p in mm.check_trainedness(bad['REF-901_batch0'], trained, 'town')),
+          'a REF row that is untrained in the run is refused')
+    xhs = pd.read_parquet(built['mi'] / 'cellsets' / 'xhs1022' / 'rows.parquet')
+    borrowed_trained = trained.copy()
+    borrowed_trained[mm.section_value(token_dict, '901_batch0')] = True
+    xhs_table = mc.read_table(built['registry'].parent / 'xhs1022_sections.tsv')
+    xhs_modes = mm.build_lookups(xhs, {'xhs1022': xhs_table}, registry, token_dict, 'xhs1022')
+    check(any('held-out section 901_batch0 is trained' in p
+              for p in mm.check_trainedness(xhs_modes['REF-900_batch2'], borrowed_trained, 'xhs1022')),
+          'a held-out source trained in the run is refused')
+
+
+# ----------------------------------------------------------------------------------------- the embedding job
+
+def outputs_ok(mi: Path, run_id: str, cell_set: str, mode: str, rows_bytes: bytes) -> bool:
+    folder = mi / 'embeddings' / run_id / cell_set / mode
+    record = json.loads((folder / 'record.json').read_text())
+    n = len(pd.read_parquet(folder / 'obs.parquet'))
+    ok = (folder / 'obs.parquet').read_bytes() == rows_bytes and record['hook']['expected_output_ok']
+    for name in ('neighborhood_emb_layer_3.f16.npy', 'cell_emb_layer_3.f16.npy'):
+        array = np.load(folder / name)
+        meta = record['outputs'][name]
+        ok &= array.shape == (n, 16) and array.dtype == np.float16 and meta['sha256'] == sha256(folder / name)
+        ok &= meta['max_abs_fp16_error'] <= 1e-3 * meta['max_abs_fp32']
+    return bool(ok)
+
+
+def orphan_records(mi: Path) -> list:
+    """record.json files whose job record (job_<lsf_job_id>.json next to the run's embeddings) is missing or holds no
+    passed MONCHECK (NONE, PAD) or IDCHECK (keep modes): the hook precondition of the metric side's summary
+    (summarize_metatoken_integration.Store.job_check)."""
+    out = []
+    for path in sorted((mi / 'embeddings').glob('*/*/*/record.json')):
+        record = json.loads(path.read_text())
+        job_path = path.parents[2] / f"job_{record['lsf_job_id']}.json"
+        name = 'MONCHECK' if record['mode']['kind'] in mm.TOKEN_FREE_MODES else 'IDCHECK'
+        if not job_path.is_file() or (json.loads(job_path.read_text()).get(name) or {}).get('pass') is not True:
+            out.append(str(path))
+    return out
+
+
+RECORD_KEYS = {'format', 'created', 'host', 'lsf_job_id', 'code', 'terra', 'run', 'cell_set', 'token_dictionary',
+               'mode', 'hook', 'inference', 'outputs'}
+
+
+def test_embed(root: Path, fx: dict, built: dict):
+    import embed_metatoken_modes as em
+    em.device_name = lambda: 'NVIDIA L40S'
+    mi, registry = built['mi'], built['registry']
+    runs = fx['runs']
+    token_runs = [r for r in runs.values() if r['variant'] != 'no_metatk']
+    codes = {}
+    for run in runs.values():
+        codes[(run['run_name'], '1a')], _ = call(em.main, embed_args(fx, registry, mi, run['run_id'], '1a'))
+    for run in token_runs:
+        codes[(run['run_name'], '1b')], _ = call(em.main, embed_args(fx, registry, mi, run['run_id'], '1b'))
+    check(all(code == 0 for code in codes.values()) and len(codes) == 15,
+          'embedding job: phase 1a for the 9 runs and phase 1b for the 6 token runs')
+    code, out = call(em.main, embed_args(fx, registry, mi, runs['no_metatk_rep1']['run_id'], '1b'))
+    check(code == 2 and 'no modes in phase 1b' in out, 'phase 1b of a no_metatk run is refused')
+    expected_modes = {'1a_A0': ['NONE'], '1a': ['PAD'],
+                      '1b': {'xhs1022': ['REF-900_batch2', 'REF-900_batch3', 'REF-900_batch0'],
+                             'h2': ['REF-900_batch2', 'REF-900_batch3', 'REF-900_batch0', 'MATCH'],
+                             'town': ['REF-900_batch2', 'REF-900_batch3', 'REF-900_batch0', 'OWN', 'SWAP'],
+                             'cervilla': ['REF-900_batch2', 'REF-900_batch3', 'REF-900_batch0', 'MATCH']}}
+    ok, n_modes = True, 0
+    for run in runs.values():
+        for cell_set in ('xhs1022', 'h2', 'town', 'cervilla'):
+            rows_bytes = (mi / 'cellsets' / cell_set / 'rows.parquet').read_bytes()
+            names = list(expected_modes['1a_A0' if run['variant'] == 'no_metatk' else '1a'])
+            if run['variant'] != 'no_metatk':
+                names += expected_modes['1b'][cell_set]
+            present = sorted(p.name for p in (mi / 'embeddings' / run['run_id'] / cell_set).iterdir())
+            ok &= present == sorted(names)
+            for name in names:
+                ok &= outputs_ok(mi, run['run_id'], cell_set, name, rows_bytes)
+                n_modes += 1
+    check(ok and n_modes == 3 * 4 + 6 * (4 + 16), f'{n_modes} (run, set, mode) outputs: fp16 files of (n, 16), '
+                                                  'fp16 error <= 1e-3 relative, obs.parquet = rows.parquet bytes')
+    run = runs['metatoken_dropout_rep2']
+    record = json.loads((mi / 'embeddings' / run['run_id'] / 'h2' / 'MATCH' / 'record.json').read_text())
+    check(set(record) == RECORD_KEYS and record['format'] == 'terra_metatoken_embedding_v1',
+          'record.json has the keys of schema 6.4')
+    check(set(record['code']) >= {'repro_commit', 'embed_metatoken_modes.py_sha1', 'metatoken_modes.py_sha1',
+                                  'metatoken_cellsets.py_sha1', 'eval_utils.py_sha1', 'modes_json_sha256'}
+          and record['terra']['commit'] == COMMIT and record['terra']['gpu_name_normalized'] == 'nvidial40s'
+          and record['terra']['expected_gpu'] == GPU
+          and set(record['run']) >= {'run_id', 'manifest_index', 'variant', 'arm', 'replicate', 'seed', 'run_folder',
+                                     'special_tokens', 'special_token_pad_ratio', 'epochs', 'read_checkpoint',
+                                     'checkpoint', 'loaded_epoch'}
+          and record['run']['arm'] == 'A2' and record['run']['seed'] == 2000 and record['run']['loaded_epoch'] == 3
+          and set(record['run']['checkpoint']) == {'identity', 'sha256'},
+          'record: code sha1s, TERRA, GPU, run (arm, seed, checkpoint identity + sha256, loaded epoch)')
+    check(record['mode']['distribution'] == 'token-IN-pairing-OUT' and record['mode']['keep_special_tokens']
+          and all(set(e) == {'section', 'spv_key', 'stored', 'stored_trained', 'fed', 'fed_key', 'fed_trained',
+                             'n_cells'} for e in record['mode']['lookup'])
+          and all(not e['stored_trained'] and e['fed_trained'] for e in record['mode']['lookup'])
+          and record['token_dictionary']['n_rows'] == 1450 and record['inference']['batch_size'] == 128
+          and record['inference']['emb_layers'] == [3] and record['inference']['training_genes']['applied'] is False,
+          'record: mode lookup with trainedness (held-out sources untrained, targets trained), inference settings')
+    pad_a1 = json.loads((mi / 'embeddings' / runs['base_rep1']['run_id'] / 'xhs1022' / 'PAD' / 'record.json')
+                        .read_text())
+    pad_a2 = json.loads((mi / 'embeddings' / runs['metatoken_dropout_rep1']['run_id'] / 'xhs1022' / 'PAD' /
+                         'record.json').read_text())
+    none = json.loads((mi / 'embeddings' / runs['no_metatk_rep3']['run_id'] / 'town' / 'NONE' / 'record.json')
+                      .read_text())
+    check(pad_a1['mode']['distribution'] == 'OUT' and pad_a2['mode']['distribution'] == 'IN'
+          and none['mode']['distribution'] == 'IN' and none['hook']['input_histogram'] == {}
+          and pad_a1['hook']['output_histogram'] == {'0': pad_a1['cell_set']['n_cells']},
+          'distributions: A1 PAD out, A2 PAD and A0 NONE in; monitor histograms')
+    jobs = {}
+    for run in runs.values():
+        for path in (mi / 'embeddings' / run['run_id']).glob('job_*.json'):
+            job = json.loads(path.read_text())
+            jobs[(run['run_name'], job['phase'])] = job
+    checks = {key: job.get('IDCHECK' if key[1] == '1b' else 'MONCHECK') or {} for key, job in jobs.items()}
+    check(len(jobs) == 15 and all(c.get('pass') and c.get('bitwise') and c.get('rows') == 16 for c in checks.values())
+          and set(checks[('base_rep2', '1b')]) >= {'rows', 'plain_repeat_max_abs', 'hooked_vs_plain_max_abs',
+                                                   'bitwise', 'pass'}
+          and jobs[('base_rep2', '1b')]['trained_rows']['n_trained'] == 4
+          and all(job['status'] == 'complete' and job['written'] == job['planned'] for job in jobs.values()),
+          'job records of the 15 jobs: MONCHECK (phase 1a) and IDCHECK (phase 1b) passed bitwise; trained-row '
+          'summary; status complete with every planned mode written')
+    check(not orphan_records(mi) and all(json.loads(p.read_text())['lsf_job_id'].startswith('local-')
+                                         for p in (mi / 'embeddings').glob('*/*/*/record.json')),
+          "every record.json names its job's record job_<lsf_job_id>.json, which holds the passed check "
+          "('local-<time>-<pid>' outside LSF)")
+    # A complete run is skipped; --dry_run writes nothing; a missing record or a changed input re-embeds
+    run_id = runs['base_rep3']['run_id']
+    before = snapshot(mi)
+    code, out = call(em.main, embed_args(fx, registry, mi, run_id, '1a'))
+    check(code == 0 and 'nothing to do' in out and snapshot(mi) == before, 'a rerun skips the complete modes')
+    (mi / 'embeddings' / run_id / 'h2' / 'PAD' / 'record.json').unlink()
+    before = snapshot(mi)
+    code, out = call(em.main, embed_args(fx, registry, mi, run_id, '1a', ['--dry_run']))
+    check(code == 0 and 'incomplete: h2 PAD (no record)' in out and 'DRY_RUN' in out and '1 incomplete, 3 complete'
+          in out and snapshot(mi) == before, '--dry_run lists the incomplete modes and writes nothing')
+    original_write = em.write_npy_atomic
+
+    def slow_write(*args, **kwargs):  # writes that take measurable time: seconds_write must include them
+        time.sleep(0.06)
+        return original_write(*args, **kwargs)
+    em.write_npy_atomic = slow_write
+    try:
+        code, out = call(em.main, embed_args(fx, registry, mi, run_id, '1a'))
+    finally:
+        em.write_npy_atomic = original_write
+    written = json.loads((mi / 'embeddings' / run_id / 'h2' / 'PAD' / 'record.json').read_text())
+    job = json.loads((mi / 'embeddings' / run_id / f"job_{written['lsf_job_id']}.json").read_text())
+    check(code == 0 and job['written'] == ['h2/PAD'] and len(job['skipped']) == 3,
+          'only the incomplete mode is embedded again')
+    check(written['inference']['seconds_write'] >= 0.1
+          and job['timings'][0]['seconds_write'] == written['inference']['seconds_write'],
+          'record.json seconds_write measures the writes of the mode (and the job record copies it)')
+    import yaml
+    changed = root / 'testbeds_gpu'
+    shutil.copytree(registry.parent, changed)
+    data = yaml.safe_load((changed / 'registry.yaml').read_text())
+    data['inference']['gpu_model'] = 'NVIDIAA100'
+    (changed / 'registry.yaml').write_text(yaml.safe_dump(data, sort_keys=False))
+    args = embed_args(fx, changed / 'registry.yaml', mi, run_id, '1a', ['--dry_run'])
+    args[args.index('--expected_gpu') + 1] = 'NVIDIAA100'
+    code, out = call(em.main, args)
+    check(code == 0 and '4 incomplete' in out and 'expected GPU changed' in out,
+          'a changed input (the pinned GPU model) makes every mode incomplete')
+    # Refusals
+    code, out = call(em.main, embed_args(fx, built['draft'], mi, run_id, '1a'))
+    check(code == 2 and 'status' in out, 'a draft registry is refused')
+    unpinned = amended_testbeds(registry, root / 'testbeds_unpinned', inference={'gpu_model': None})
+    code, out = call(em.main, embed_args(fx, unpinned, mi, run_id, '1a', ['--dry_run']))
+    check(code == 2 and 'no inference.gpu_model' in out, 'a registered registry without inference.gpu_model is refused')
+    manifest = pd.read_csv(fx['dir'] / 'manifest.tsv', sep='\t', dtype=str, keep_default_na=False)
+    manifest.loc[manifest['run_id'] == run_id, 'source'] = 'minicorpus'
+    manifest.to_csv(root / 'manifest_minicorpus.tsv', sep='\t', index=False)
+    args = embed_args(fx, registry, mi, run_id, '1a', ['--dry_run'])
+    args[args.index('--manifest_file_path') + 1] = str(root / 'manifest_minicorpus.tsv')
+    code, out = call(em.main, args)
+    check(code == 2 and "source 'minicorpus'" in out, 'a run of another source than the corpus is refused')
+    no_refs = root / 'testbeds_no_refs'
+    shutil.copytree(registry.parent, no_refs)
+    data = yaml.safe_load((no_refs / 'registry.yaml').read_text())
+    data['r1'].pop('ref_list')
+    (no_refs / 'registry.yaml').write_text(yaml.safe_dump(data, sort_keys=False))
+    code, out = call(em.main, embed_args(fx, no_refs / 'registry.yaml', mi, run_id, '1b'))
+    check(code == 2 and 'r1.ref_list' in out, 'phase 1b without the registered REF rows is refused')
+    code, out = call(em.main, embed_args(fx, built['panel_registry'], mi, run_id, '1a', ['--dry_run']))
+    check(code == 2 and "902_batch0 panel 'xenium_skin256' -> 'xenium_x'" in out and '--overwrite' in out,
+          'a cell set whose section table changed since the build is refused (rebuild it with --overwrite)')
+    em.device_name = lambda: 'Tesla T4'
+    code, out = call(em.main, embed_args(fx, registry, mi, run_id, '1a'))
+    em.device_name = lambda: 'NVIDIA L40S'
+    check(code == 2 and 'Tesla T4' in out, 'another GPU than the pinned model is refused (stubbed device name)')
+    commit_file = Path(os.environ['TERRA_SRC']).parent / 'TERRA_COMMIT'
+    commit_file.write_text('0' * 40 + '\n')
+    try:
+        code, out = call(em.main, embed_args(fx, registry, mi, run_id, '1a'))
+    finally:
+        commit_file.write_text(COMMIT + '\n')
+    check(code == 2 and 'expected f025864e' in out, 'another TERRA commit is refused')
+    args = embed_args(fx, registry, mi, run_id, '1a')
+    args[args.index('--expected_terra_commit') + 1] = '1' * 40
+    code, out = call(em.main, args)
+    check(code == 2 and 'terra_commit' in out, "an --expected_terra_commit that is not the registry's is refused")
+    check_file = Path(fx['cervilla']['dataset']) / 'corpus_eval_check.json'
+    emb = mi / 'embeddings' / run_id
+    for cell_set in ('h2', 'cervilla'):
+        (emb / cell_set / 'PAD' / 'record.json').unlink()
+    check_file.rename(check_file.with_suffix('.moved'))
+    before = snapshot(mi)
+    try:
+        code, out = call(em.main, embed_args(fx, registry, mi, run_id, '1a'))
+    finally:
+        check_file.with_suffix('.moved').rename(check_file)
+    check(code == 2 and 'corpus_eval_check.json' in out and snapshot(mi) == before,
+          'a Cervilla dataset without corpus_eval_check.json is refused before anything is written (h2 PAD included)')
+    # A job that fails part-way keeps the job record that its written modes name (status failed, the passed check)
+    original_mode = em.run_mode
+    cervilla_path = str(fx['cervilla']['dataset'])
+
+    def failing_on_cervilla(params, *args, **kwargs):
+        if str(params['data']['tokenized_data_folder_path']) == cervilla_path:
+            raise RuntimeError('simulated failure in a later cell set')
+        return original_mode(params, *args, **kwargs)
+    em.run_mode = failing_on_cervilla
+    os.environ['LSB_JOBID'] = '111'
+    try:
+        failed = raises(lambda: call(em.main, embed_args(fx, registry, mi, run_id, '1a')), RuntimeError, 'simulated')
+    finally:
+        em.run_mode = original_mode
+        os.environ.pop('LSB_JOBID')
+    job = json.loads((emb / 'job_111.json').read_text())
+    check(failed and json.loads((emb / 'h2' / 'PAD' / 'record.json').read_text())['lsf_job_id'] == '111'
+          and not (emb / 'cervilla' / 'PAD' / 'record.json').exists() and job['status'] == 'failed'
+          and job['written'] == ['h2/PAD'] and job['MONCHECK']['pass'] is True and 'simulated' in job['error'],
+          'a job that fails part-way leaves its job record: status failed, the passed MONCHECK, the modes it wrote')
+    os.environ['LSB_JOBID'] = '222'
+    try:
+        code, _ = call(em.main, embed_args(fx, registry, mi, run_id, '1a'))
+    finally:
+        os.environ.pop('LSB_JOBID')
+    job = json.loads((emb / 'job_222.json').read_text())
+    check(code == 0 and job['status'] == 'complete' and job['written'] == ['cervilla/PAD']
+          and 'h2/PAD' in job['skipped'] and not orphan_records(mi),
+          'the resubmitted job embeds the rest; every record.json still names a job record with its passed check')
+    other = copy_dataset(fx['cervilla']['dataset'], root / 'cerv_other_record.dataset',
+                         record_update={'rank_tie_break_norm_factor': 'mean'})
+    mi_other = root / 'mi_other_record'
+    code, _ = call(mc.main, builder_args(fx, registry, mi_other, ['cervilla'], cervilla_dataset=other))
+    shutil.copytree(mi / 'cellsets' / 'h2', mi_other / 'cellsets' / 'h2')
+    code, out = call(em.main, embed_args(fx, registry, mi_other, run_id, '1a', ['--cell_sets', 'cervilla']))
+    check(code == 2 and 'not tokenized as' in out,
+          "check_eval_tokenization refuses a Cervilla dataset whose record is not the run's corpus record")
+    # A failing check exits 3 and writes nothing
+    (mi / 'embeddings' / run_id / 'town' / 'PAD' / 'record.json').unlink()
+    original = em.run_mode
+
+    def perturbed(*args, **kwargs):
+        adata, record, seconds = original(*args, **kwargs)
+        adata.obsm['neighborhood_emb_layer_3'] = np.asarray(adata.obsm['neighborhood_emb_layer_3']) + 1e-3
+        return adata, record, seconds
+    em.run_mode = perturbed
+    before = snapshot(mi)
+    try:
+        code, out = call(em.main, embed_args(fx, registry, mi, run_id, '1a'))
+    finally:
+        em.run_mode = original
+    check(code == 3 and 'MONCHECK FAIL' in out and snapshot(mi) == before,
+          'a MONCHECK that differs from plain inference exits 3 and writes nothing')
+    code, _ = call(em.main, embed_args(fx, registry, mi, run_id, '1a'))
+    check(code == 0, 'the run completes once the check passes')
+    # --modes_only refuses once keep modes used the current modes.json and the lookups would change
+    data = yaml.safe_load(registry.read_text())
+    data['r1']['ref_list'] = ['900_batch3', '900_batch2', '900_batch1']
+    amended = root / 'testbeds_amended'
+    shutil.copytree(registry.parent, amended)
+    (amended / 'registry.yaml').write_text(yaml.safe_dump(data, sort_keys=False))
+    code, out = call(mc.main, builder_args(fx, amended / 'registry.yaml', mi, ['town'], ['--modes_only']))
+    check(code == 2 and 'used another modes.json' in out,
+          '--modes_only refuses to change a modes.json that keep-mode embeddings used')
+
+
+# --------------------------------------------------------------------------------- tables and farm checks
+
+def test_section_tables(root: Path):
+    out = root / 'tables'
+    result = subprocess.run([sys.executable, '-B', str(TESTBEDS / 'build_section_tables.py'), '--repo_root',
+                             str(REPO_ROOT), '--output_folder_path', str(out)], capture_output=True, text=True)
+    check(result.returncode == 0 and 'checks passed' in result.stdout,
+          'build_section_tables.py runs and its asserts hold (H2 / T-own counts, pairs, 36 H1 sections, SWAP, roles)')
+    check(all((out / name).read_bytes() == (TESTBEDS / name).read_bytes() for name in TABLES),
+          'build_section_tables.py reproduces the committed tables')
+    tables = {name: list(csv.DictReader(open(TESTBEDS / name), delimiter='\t')) for name in TABLES[:4]}
+    check(all({'section', 'role', 'embed_cap', 'in_contrasts'} <= set(rows[0]) for rows in tables.values())
+          and {'tech_group', 'tech_batch', 'panel', 'donor', 'disease', 'state'}
+          <= set(tables['xhs1022_sections.tsv'][0])
+          and {'panel', 'donor', 'timepoint', 'match_token_section'} <= set(tables['h2_sections.tsv'][0])
+          and {'panel', 'donor', 'state', 'pair_id', 'swap_token_section', 'in_published_object'}
+          <= set(tables['town_sections.tsv'][0]), 'the tables carry the consumer columns of the spec')
+    caps = {(name, r['role'], r['embed_cap']) for name, rows in tables.items() for r in rows}
+    check({c[2] for c in caps} == {'0', '250', '1000'}, 'embed caps are 0, CAP_OTHER 250 or CAP_SCORED 1000')
+    candidates = list(csv.DictReader(open(TESTBEDS / 'match_candidates.tsv'), delimiter='\t'))
+    check({(r['cervilla_platform'], r['cervilla_tumour']) for r in candidates} == {
+        (p, t) for p in ('cosmx', 'xmt1', 'xmt2', 'x5k') for t in ('Breast', 'Lung', 'Colorectal')}
+          and all(r['candidate_sections'] and r['priority'] in ('1', '2') for r in candidates),
+          'match_candidates.tsv lists candidates for every Cervilla (platform, tumour)')
+
+
+def farm_check_args(tree: dict, tables_dir=None) -> list:
+    args = ['--artifact_folder_path', tree['artifact_folder_path'], '--eval_token_dictionary',
+            tree['eval_token_dictionary'], '--silver_roots', *tree['silver_roots'], '--bronze_xhs1022',
+            tree['bronze_xhs1022'], '--terra_src', tree['terra_src'], '--scan_workers', '2', '--no_import']
+    return args + (['--tables_dir', str(tables_dir)] if tables_dir else [])
+
+
+def summary_lines(text: str) -> list:
+    return [line.split(None, 2) for line in text.split('=== SUMMARY', 1)[1].splitlines()[1:]
+            if line.strip()[:4] in ('FAIL', 'WARN', 'GO  ', 'GO')]
+
+
+def test_farm_checks(root: Path):
+    import metatoken_fixture as fixture
+
+    def quiet(*args, **kwargs):
+        return None
+    trees = {}
+    for name, faults in (('clean', False), ('faults', True)):
+        trees[name], _ = call(fixture.build_fake_farm, root / f'fake_{name}', TESTBEDS, REPO_ROOT, faults, quiet)
+    harmony = __import__('importlib.util').util.find_spec('harmonypy') is not None
+    outputs = {}
+    for name, tree in trees.items():
+        before = snapshot(root / f'fake_{name}')
+        report = root / f'farm_report_{name}.json'
+        result = subprocess.run([sys.executable, '-B', str(HERE / 'metatoken_farm_checks.py'),
+                                 *farm_check_args(tree), '--report_json', str(report)],
+                                capture_output=True, text=True)
+        outputs[name] = (result, report)
+        check(snapshot(root / f'fake_{name}') == before and not list((root / f'fake_{name}').rglob('__pycache__')),
+              f'farm checks ({name} tree) change no file and write no byte code')
+    result, report = outputs['clean']
+    lines = summary_lines(result.stdout)
+    fails = sorted({check_name for status, check_name, _ in lines if status == 'FAIL'})
+    check(fails == ([] if harmony else ['packages']) and result.returncode == (0 if harmony else 1),
+          f'clean tree: only packages FAILs (harmonypy {"present" if harmony else "missing"}): {fails}')
+    gos = {check_name for status, check_name, _ in lines if status == 'GO'}
+    check({'terra', 'runs', 'dictionaries', 'composition', 'tokens', 'borrow', 'labels', 'corpus', 'rows'} <= gos,
+          'clean tree: GO for terra (I-1), runs (I-2), dictionaries (I-3), composition, tokens, borrow (C0), labels, '
+          'corpus, rows')
+    data = json.loads(report.read_text())
+    proposals = data['proposals']
+    check(data['format'] == 'terra_metatoken_farm_checks_v1' and proposals['ref_list'] == ['1011_batch14',
+                                                                                         '1011_batch1',
+                                                                                         '1011_batch15']
+          and proposals['h2_label_key'] == 'niche_type' and proposals['h2_match']['1009_batch0'] == '1009_batch16'
+          and proposals['h2_match']['1000_batch0'] == '1011_batch1' and '1022_batch20' in proposals[
+              'town_embed_cap_zero'] and 'r1:' in result.stdout,
+          'clean tree: the R1 proposal (REF list R1-e, H2 label R1-a, MATCH R1-f, town labels R1-b) and the report')
+    result, report = outputs['faults']
+    fails = {check_name for status, check_name, _ in summary_lines(result.stdout) if status == 'FAIL'}
+    planted = set(fixture.FAKE_FAULTS)
+    check(planted <= fails and result.returncode == 1,
+          f'faults tree: every planted fault is caught ({sorted(planted)})')
+    # The Cervilla part of rule R1-f with a sections table and candidates
+    tables = root / 'tables_cervilla'
+    shutil.copytree(TESTBEDS, tables)
+    with open(tables / 'cervilla_sections.tsv', 'w') as f:
+        f.write('k\tsection\tplatform\ttumour\tborrowed_slot\tbatch_id\n')
+        for k, (section, platform, tumour) in enumerate([('cosmx_lung', 'cosmx', 'Lung'),
+                                                         ('cosmx_colorectal', 'cosmx', 'Colorectal'),
+                                                         ('xmt1_lung', 'xmt1', 'Lung')]):
+            f.write(f'{k}\t{section}\t{platform}\t{tumour}\tspv_1022_batch{38 + k}\t1022_batch{38 + k}\n')
+    with open(tables / 'match_candidates.tsv', 'w') as f:
+        f.write('cervilla_platform\tcervilla_tumour\tpriority\tcandidate_sections\n'
+                'cosmx\tLung\t1\t59_batch2,59_batch3\ncosmx\tColorectal\t1\t59_batch0\n'
+                'cosmx\tColorectal\t2\t3903_batch1\nxmt1\tLung\t1\t36_batch0\n')
+    result = subprocess.run([sys.executable, '-B', str(HERE / 'metatoken_farm_checks.py'),
+                             *farm_check_args(trees['clean'], tables), '--checks',
+                             'runs,dictionaries,composition,tokens,labels,rows,proposals',
+                             '--report_json', str(root / 'farm_report_cervilla.json')], capture_output=True, text=True)
+    match = json.loads((root / 'farm_report_cervilla.json').read_text())['proposals']['cervilla_match']
+    comp = pd.read_csv(Path(trees['clean']['artifact_folder_path']).parents[1] / 'lustre' / 'DATASETS' / 'tokenizer'
+                       / ('hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704_subsample_train_'
+                          'sub0p1pct_composition.tsv'), sep='\t', skiprows=1).set_index('section')
+    best_59 = '59_batch2' if comp.loc['59_batch2', 'n'] >= comp.loc['59_batch3', 'n'] else '59_batch3'
+    check(match == {'cosmx_lung': best_59, 'cosmx_colorectal': '3903_batch1', 'xmt1_lung': '36_batch0'},
+          f'R1-f Cervilla: priority 1 when trained (most index cells first), else priority 2 ({match})')
+
+
+# ------------------------------------------------------------------------------------- shell scripts
+
+def fake_lsf(root: Path) -> dict:
+    """Stand-ins for bsub (records its arguments, folder, CELL_SETS of its environment and the first line of its
+    script) and bjobs (prints the states of the jobs of FAKE_BJOBS named by -J; FAKE_BJOBS_FAIL makes it fail)."""
+    folder = root / 'lsfbin'
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / 'bsub').write_text(
+        '#!/bin/bash\n'
+        'n=$(( $(cat "$FAKE_LSF_COUNTER" 2>/dev/null || echo 122) + 1 )); echo "$n" > "$FAKE_LSF_COUNTER"\n'
+        '{ echo "ARGS=$*"; echo "PWD=$(pwd)"; echo "CELL_SETS=${CELL_SETS-unset}"; echo "STDIN=$(head -1)"; '
+        'echo "--"; } >> "$FAKE_LSF_LOG"\n'
+        'echo "Job <$n> is submitted to queue <inference>."\n')
+    (folder / 'bjobs').write_text(
+        '#!/bin/bash\n'
+        'if [ -n "$FAKE_BJOBS_FAIL" ]; then echo "LSF is down" >&2; exit 1; fi\n'
+        'name=""; while [ $# -gt 0 ]; do [ "$1" = "-J" ] && name="$2"; shift; done\n'
+        'if [ -s "$FAKE_BJOBS" ] && grep -q "^$name " "$FAKE_BJOBS"; then grep "^$name " "$FAKE_BJOBS" | '
+        "awk '{print $2}'; else echo \"Job <$name> is not found\" >&2; exit 255; fi\n")
+    for name in ('bsub', 'bjobs'):
+        (folder / name).chmod(0o755)
+    return {**os.environ, 'PATH': f"{folder}:{os.environ['PATH']}", 'FAKE_LSF_LOG': str(root / 'lsf.log'),
+            'FAKE_BJOBS': str(root / 'bjobs.txt'), 'FAKE_LSF_COUNTER': str(root / 'lsf_counter'),
+            'PYTHON': sys.executable}
+
+
+def write_env_file(path: Path, fx: dict, built: dict, terra_src: Path, gpu: str = GPU, env_path: str = '/nonexistent'):
+    d = fx['dir']
+    path.write_text('\n'.join([
+        f'MI_ROOT="{built["mi"]}"', f'REGISTRY_FILE_PATH="{built["registry"]}"',
+        f'MANIFEST_FILE_PATHS="{d / "manifest.tsv"}"', f'TERRA_EVAL_SRC="{terra_src}"',
+        f'EXPECTED_TERRA_COMMIT="{COMMIT}"', f'GPU_MODEL="{gpu}"', f'ENV_PATH="{env_path}"',
+        f'CORPUS_DATASET_PATH="{d / "gold" / "mi_fixture_corpus.dataset"}"',
+        f'SUBSET_SPLIT_FILE_PATH="{d / "tokenizer" / SUBSET_SPLIT}"',
+        f'COMPOSITION_FILE_PATH="{d / "tokenizer" / COMPOSITION}"',
+        f'CERVILLA_DATASET_PATH="{fx["cervilla"]["dataset"]}"',
+        f'CERVILLA_SILVER_FOLDER_PATH="{fx["cervilla"]["silver"]}"',
+        f'CERVILLA_SECTIONS_JSON="{fx["cervilla"]["sections_json"]}"']) + '\n')
+
+
+def submitted(root: Path) -> list:
+    log = root / 'lsf.log'
+    if not log.is_file():
+        return []
+    return [dict(line.split('=', 1) for line in block.strip().splitlines())
+            for block in log.read_text().split('--\n') if block.strip()]
+
+
+def test_submit(root: Path, fx: dict, built: dict, terra_copy: Path):
+    env = fake_lsf(root)
+    script = HERE / 'submit_metatoken_embeddings.sh'
+    env_file = root / 'submit.env'
+    runs = fx['runs']
+
+    def submit(phase, names, env_file=env_file, **extra):
+        return subprocess.run(['bash', str(script), str(env_file), phase] + ([names] if names else []),
+                              capture_output=True, text=True, env={**env, **extra})
+    write_env_file(env_file, fx, built, terra_copy / 'src', gpu='')
+    result = submit('1a', 'base_rep1')
+    check(result.returncode == 1 and 'GPU_MODEL is empty' in result.stderr and not submitted(root),
+          'submit: an empty GPU_MODEL is refused')
+    write_env_file(env_file, fx, built, terra_copy / 'src', gpu='NVIDIAA100')
+    result = submit('1a', 'base_rep1')
+    check(result.returncode == 1 and 'differs from registry.yaml' in result.stderr,
+          "submit: a GPU_MODEL that is not the registry's is refused")
+    write_env_file(env_file, fx, built, terra_copy / 'src')
+    mi = built['mi']
+    (mi / 'embeddings' / runs['base_rep2']['run_id'] / 'h2' / 'PAD' / 'record.json').unlink()
+    (root / 'bjobs.txt').write_text('mtk_embed_no_metatk_rep2_1a RUN\n')
+    result = submit('1a', 'base_rep1,base_rep2,no_metatk_rep2', DRY_RUN='1')
+    out = result.stdout
+    check('base_rep1: complete (phase 1a), skipped' in out and 'base_rep2: 1 incomplete' in out
+          and 'no_metatk_rep2: refused, a mtk_embed_no_metatk_rep2_1a job is unfinished' in out
+          and result.returncode == 1 and not submitted(root),
+          'submit DRY_RUN: complete runs skipped, an unfinished job refused, nothing submitted')
+    line = next(line for line in out.splitlines() if line.startswith('DRY_RUN: '))
+    check(line.startswith('DRY_RUN: CELL_SETS="xhs1022 h2 town cervilla" bsub -J mtk_embed_base_rep2_1a ')
+          and '-gpu "num=1:gmodel=NVIDIAL40S:mode=exclusive_process:block=yes" ' in line
+          and f'-env "all,MI_ENV_FILE_PATH={env_file},RUN_ID={runs["base_rep2"]["run_id"]},PHASE=1a" ' in line
+          and line.endswith('< embed_metatoken_modes.lsf'),
+          'submit DRY_RUN prints the bsub line (CELL_SETS, job name, pinned gmodel, -env with the run and phase)')
+    (root / 'bjobs.txt').write_text('')
+    result = submit('1a', 'base_rep2', CELL_SETS='h2 town')
+    jobs = submitted(root)
+    check(result.returncode == 0 and len(jobs) == 1 and '-J mtk_embed_base_rep2_1a' in jobs[0]['ARGS']
+          and jobs[0]['STDIN'] == '#!/bin/bash' and jobs[0]['PWD'] == str(HERE)
+          and jobs[0]['CELL_SETS'] == 'h2 town' and 'CELL_SETS' not in jobs[0]['ARGS']
+          and (REPO_ROOT / 'logs' / 'inference' / 'metatoken_integration').is_dir(),
+          'submit: bsub < embed_metatoken_modes.lsf from the script folder, CELL_SETS in its environment (-env all); '
+          'the logs folder is made')
+    result = submit('1a', 'base_rep2', FAKE_BJOBS_FAIL='1')
+    check(result.returncode == 1 and 'refused' in result.stdout and len(submitted(root)) == 1,
+          'submit: a failing bjobs refuses the run')
+    result = submit('1b', 'no_metatk_rep1')
+    check(result.returncode != 0 and 'not registered runs of phase 1b' in result.stderr,
+          'submit: phase 1b covers the token runs only')
+    result = submit('1c', '')
+    check(result.returncode == 1 and 'Usage' in result.stderr, 'submit: the phase must be 1a or 1b')
+
+
+def test_lsf(root: Path, fx: dict, built: dict, terra_copy: Path):
+    venv = root / 'fakevenv'
+    (venv / 'bin').mkdir(parents=True)
+    (venv / 'bin' / 'activate').write_text(f'export PATH="{venv / "bin"}:$PATH"\n')
+    (venv / 'bin' / 'python').write_text(f'#!/bin/bash\nexec "{sys.executable}" "$@"\n')
+    (venv / 'bin' / 'python').chmod(0o755)
+    env_file = root / 'lsf.env'
+    write_env_file(env_file, fx, built, terra_copy / 'src', env_path=str(venv))
+    base = {**os.environ, 'MI_ENV_FILE_PATH': str(env_file)}
+    base.pop('TERRA_SRC', None)
+    run_id = fx['runs']['base_rep1']['run_id']
+    (built['mi'] / 'embeddings' / run_id / 'xhs1022' / 'PAD' / 'record.json').unlink()
+    commit_file = terra_copy / 'TERRA_COMMIT'
+    commit_file.write_text('0' * 40 + '\n')
+    result = subprocess.run(['bash', str(HERE / 'embed_metatoken_modes.lsf')], cwd=HERE, capture_output=True, text=True,
+                            env={**base, 'RUN_ID': run_id, 'PHASE': '1a'})
+    commit_file.write_text(COMMIT + '\n')
+    check(result.returncode == 2 and 'not EXPECTED_TERRA_COMMIT' in result.stderr,
+          'embed .lsf: a TERRA export of another commit stops the job before Python')
+    result = subprocess.run(['bash', str(HERE / 'embed_metatoken_modes.lsf')], cwd=HERE, capture_output=True, text=True,
+                            env={**base, 'RUN_ID': run_id, 'PHASE': '1a', 'CELL_SETS': 'xhs1022 h2'})
+    check(result.returncode == 2 and f'TERRA commit: {COMMIT}' in result.stdout and 'TERRA imported from' in
+          result.stdout and "The job runs on 'cpu'" in result.stderr,
+          'embed .lsf: the export check passes and the job refuses a host without the pinned GPU (no GPU here)')
+    result = subprocess.run(['bash', str(HERE / 'embed_metatoken_modes.lsf')], cwd=HERE, capture_output=True, text=True,
+                            env={**base, 'PHASE': '1a'})
+    check(result.returncode != 0 and 'RUN_ID' in result.stderr, 'embed .lsf: RUN_ID is required')
+    before = snapshot(built['mi'])
+    result = subprocess.run(['bash', str(HERE / 'build_metatoken_cellsets.lsf')], cwd=HERE, capture_output=True,
+                            text=True, env={**base, 'CELL_SETS': 'xhs1022 h2 town cervilla', 'EXTRA_ARGS': '--dry_run'})
+    check(result.returncode == 0 and 'TOTAL 698 cells in 4 cell sets' in result.stdout
+          and snapshot(built['mi']) == before, 'cell-set .lsf: the builder runs with the env file (dry run of the 4 '
+                                               'sets, Cervilla paths added)')
+
+
+# ------------------------------------------------------------------------------------------------- main
+
+def main():
+    global LOG
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--scratch', default=None,
+                        help='Folder in which a new temporary folder is made (default: the system temporary folder).')
+    cli = parser.parse_args()
+    if cli.scratch:
+        Path(cli.scratch).mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix='test_metatoken_inference_', dir=cli.scratch)).resolve()
+    os.environ.setdefault('HF_DATASETS_CACHE', str(root / 'hf_cache'))
+    os.environ.setdefault('HF_HOME', str(root / 'hf_home'))
+    LOG = open(root / 'test.log', 'w')
+    print(f'Working in {root} (log: {LOG.name})')
+    test_scripts()
+    test_selection_keys(root)
+    test_modes_unit()
+    test_lookups_unit()
+    test_section_tables(root)
+    test_farm_checks(root)
+    import terra
+    logging.basicConfig(level=logging.WARNING, stream=LOG, force=True)
+    # The eval TERRA as an export with its TERRA_COMMIT: a link for this process, a copy for the shell scripts
+    source = Path(terra.__file__).resolve().parent.parent
+    (root / 'terra_link').mkdir()
+    os.symlink(source, root / 'terra_link' / 'src')
+    (root / 'terra_link' / 'TERRA_COMMIT').write_text(COMMIT + '\n')
+    os.environ['TERRA_SRC'] = str(root / 'terra_link' / 'src')
+    terra_copy = root / 'terra_copy'
+    shutil.copytree(source / 'terra', terra_copy / 'src' / 'terra', ignore=shutil.ignore_patterns('__pycache__'))
+    (terra_copy / 'TERRA_COMMIT').write_text(COMMIT + '\n')
+    fx = build_fixture(root)
+    built = test_builder(root, fx)
+    test_hook(root, fx, built)
+    test_embed(root, fx, built)
+    logs = REPO_ROOT / 'logs'
+    made_logs = not logs.exists()
+    try:
+        test_submit(root, fx, built, terra_copy)
+        test_lsf(root, fx, built, terra_copy)
+    finally:
+        # The submit script makes ../../logs/inference/metatoken_integration next to the scripts: remove what the
+        # test made (empty folders only)
+        if made_logs and logs.is_dir() and not any(p.is_file() for p in logs.rglob('*')):
+            shutil.rmtree(logs)
+    print(f'\nAll {N_PASS} checks passed.')
+
+
+if __name__ == '__main__':
+    main()

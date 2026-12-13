@@ -1,0 +1,83 @@
+#!/bin/bash
+#BSUB -G s10396                                                                  # the inference queue needs this cost code
+#BSUB -q inference                                                               # tiger
+#BSUB -n 12                                                                      # data.num_workers 12 + main
+#BSUB -M 64G
+#BSUB -R "select[mem>64G] rusage[mem=64G] span[hosts=1]"
+#BSUB -W 6:00                                                                    # UNVERIFIED: 0.5-1.5 h expected
+#BSUB -gpu "num=1:mode=exclusive_process:block=yes"                              # the submit line pins gmodel
+#BSUB -o ../../logs/inference/metatoken_integration/embed_%J.out
+#BSUB -e ../../logs/inference/metatoken_integration/embed_%J.err
+
+# Embedding job of the metatoken integration test (FARM_metatoken.md, sections 9 and 12): one run, one phase, the
+# cell sets of CELL_SETS that are built, with the eval TERRA f025864e on the pinned GPU model (embed_metatoken_modes.py
+# refuses another device, another TERRA commit or a draft registry, and skips complete modes). Submitted by
+# submit_metatoken_embeddings.sh from the export's analysis/inference folder (one job per run and phase):
+#   CELL_SETS="xhs1022 h2 town cervilla" bsub -J mtk_embed_<run_name>_<phase> \
+#     -gpu "num=1:gmodel=${GPU_MODEL}:mode=exclusive_process:block=yes" \
+#     -env "all,MI_ENV_FILE_PATH=<env file>,RUN_ID=<run id>,PHASE=<1a|1b>" < embed_metatoken_modes.lsf
+# MI_ENV_FILE_PATH: metatoken_integration.env (MI_ROOT, REGISTRY_FILE_PATH, MANIFEST_FILE_PATHS, TERRA_EVAL_SRC,
+# EXPECTED_TERRA_COMMIT, GPU_MODEL, ENV_PATH). TERRA_SRC (default TERRA_EVAL_SRC): the src folder of the TERRA export
+# made on the head node; the job prints its TERRA_COMMIT and refuses when 'import terra' does not resolve to it or the
+# commit is not EXPECTED_TERRA_COMMIT. The logs folder must exist before submission (the submit script makes it).
+
+MI_ENV_FILE_PATH=${MI_ENV_FILE_PATH:?set MI_ENV_FILE_PATH (metatoken_integration.env)}
+RUN_ID=${RUN_ID:?set RUN_ID (the manifest run_id)}
+PHASE=${PHASE:?set PHASE (1a or 1b)}
+CELL_SETS=${CELL_SETS:-xhs1022 h2 town cervilla}
+TERRA_SRC_OVERRIDE=${TERRA_SRC:-}
+source "$MI_ENV_FILE_PATH"
+source "${ENV_PATH}/bin/activate"
+# Prints reach the log as they happen (and are kept when the job is killed)
+export PYTHONUNBUFFERED=1
+echo "Embedding ${RUN_ID}, phase ${PHASE}, cell sets ${CELL_SETS} on $(hostname) (GPU model ${GPU_MODEL})"
+
+# TERRA to embed with: the export of the eval code (test_model_checkpoint_epochs.lsf, TERRA_SRC branch)
+TERRA_SRC=${TERRA_SRC_OVERRIDE:-$TERRA_EVAL_SRC}
+if [[ ! -f "$TERRA_SRC/terra/__init__.py" ]]; then
+    echo "ERROR: TERRA_SRC='$TERRA_SRC' holds no terra package (give the src folder of a TERRA export)." >&2
+    exit 2
+fi
+EXPECTED=$(cd "$TERRA_SRC" && pwd -P)  # canonical path, to compare with Python's below
+if [[ -f "$EXPECTED/../TERRA_COMMIT" ]]; then
+    echo "TERRA commit: $(cat "$EXPECTED/../TERRA_COMMIT"), exported to $EXPECTED (TERRA_SRC)"
+else
+    echo "TERRA from $EXPECTED (TERRA_SRC)"
+fi
+if [[ -z "$EXPECTED" || ! -f "$EXPECTED/terra/__init__.py" ]]; then
+    echo "ERROR: no exported TERRA package in '$EXPECTED'." >&2
+    exit 2
+fi
+export PYTHONPATH="$EXPECTED${PYTHONPATH:+:$PYTHONPATH}"
+# The venv's own TERRA must not take precedence over the export
+TERRA_FILE=$(python -c "import os, terra; print(os.path.realpath(terra.__file__))") || {
+    echo "ERROR: 'import terra' fails with PYTHONPATH=$PYTHONPATH." >&2
+    exit 2
+}
+echo "TERRA imported from $TERRA_FILE"
+case "$TERRA_FILE" in
+    "$EXPECTED"/*) ;;
+    *) echo "ERROR: 'import terra' resolves to $TERRA_FILE, not to the exported TERRA in $EXPECTED (the venv's install takes precedence over PYTHONPATH)." >&2
+       exit 2 ;;
+esac
+COMMIT=$(cat "$EXPECTED/../TERRA_COMMIT" 2>/dev/null || true)
+if [[ "$COMMIT" != "$EXPECTED_TERRA_COMMIT" ]]; then
+    echo "ERROR: the TERRA export $EXPECTED is commit '${COMMIT}', not EXPECTED_TERRA_COMMIT $EXPECTED_TERRA_COMMIT." >&2
+    exit 2
+fi
+export TERRA_SRC="$EXPECTED"
+
+read -ra SET_ARGS <<< "$CELL_SETS"
+MANIFEST_ARGS=()
+for MANIFEST in $MANIFEST_FILE_PATHS; do
+    MANIFEST_ARGS+=(--manifest_file_path "$MANIFEST")
+done
+python embed_metatoken_modes.py \
+    --registry "$REGISTRY_FILE_PATH" \
+    --mi_root "$MI_ROOT" \
+    "${MANIFEST_ARGS[@]}" \
+    --run_id "$RUN_ID" \
+    --phase "$PHASE" \
+    --cell_sets "${SET_ARGS[@]}" \
+    --expected_gpu "$GPU_MODEL" \
+    --expected_terra_commit "$EXPECTED_TERRA_COMMIT"

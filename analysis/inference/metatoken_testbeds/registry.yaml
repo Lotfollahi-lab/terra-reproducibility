@@ -1,0 +1,91 @@
+# Registry of the pre-registered metatoken integration test (FARM_metatoken.md): the single declarative interface
+# between the inference side (metatoken_cellsets.py, embed_metatoken_modes.py, submit_metatoken_embeddings.sh) and the
+# metric side (metatoken_integration_metrics.py, summarize_metatoken_integration.py). Section tables are resolved
+# relative to this file. The commit that sets each status is the registration:
+#   R0 status draft       the rules (before any farm job that reads model outputs, and before the Cervilla prep);
+#   R1 status registered  the farm outcomes of the rules in r1, applied to contrasts, cell_sets and the section
+#                         tables (before any embedding job; the cell-set builder and the embedding job refuse draft);
+#   R2 status calibrated  r2: the calibration sha256 and the seeds decision (before any token arm is read).
+format: terra_metatoken_registry_v1
+status: draft            # draft (R0: rules) -> registered (R1: farm outcomes) -> calibrated (R2: seeds + calibration)
+claims:
+  X: {status: active, primary_contrast: cervilla_cosmx_vs_mt}   # status not_tested only by a recorded user decision
+  P: {status: active, primary_contrast: h2_5k_vs_256}
+runs:
+  arms: {A0: no_metatk, A1: base, A2: metatoken_dropout}
+  seeds: [1000, 2000, 3000]          # A0 and A2; must equal metatoken_decision.REGISTERED_SEEDS
+  base_seeds: [1000, 2000, 3000]     # A1 (contrasts C1, C3, PADcost, A1 MATCH-REF, mechanism A1)
+  read_checkpoint: terra-latest.pth.tar
+inference:
+  terra_commit: f025864ed030338767e6261f46f663baf6355010
+  batch_size: 128                    # fixed for every job (cuBLAS results can depend on it)
+  emb_layers: [3]
+  embeddings: [neighborhood_emb_layer_3, cell_emb_layer_3]   # primary, secondary
+  training_genes: auto               # the run's default (3a620d7 runs have no list: all genes)
+  gpu_model: null                    # R1 (I-4); every embedding job is pinned to it
+  check_rows: 2048                   # MONCHECK (h2) / IDCHECK (town) rows: smallest keys
+selection: {key_seed: 0, key_person: terra-mtk-cells, cap_scored: 1000, cap_other: 250}
+cell_sets:
+  xhs1022:  {dataset: corpus,   sections_table: xhs1022_sections.tsv,  quota_label: niche_type, eligibility: []}
+  h2:       {dataset: corpus,   sections_table: h2_sections.tsv,       quota_label: niche_type, eligibility: []}
+  town:     {dataset: corpus,   sections_table: town_sections.tsv,     quota_label: niche_type, eligibility: [],
+             drop_index_rows: true}
+  cervilla: {dataset: cervilla, sections_table: cervilla_sections.tsv, quota_label: cell_class,
+             eligibility: [in_shared_area], exclude: {fov_edge: true}}
+modes:
+  "1a": {A0: {all: [NONE]}, A1: {all: [PAD]}, A2: {all: [PAD]}, check: {MONCHECK: h2}}
+  "1b": {A1: {all: [REF], town: [OWN, SWAP], h2: [MATCH], cervilla: [MATCH]},
+         A2: {all: [REF], town: [OWN, SWAP], h2: [MATCH], cervilla: [MATCH]}, check: {IDCHECK: town}}
+contrasts:   # filter: rows.parquet column -> value or list; strata = unit x label; batches in this order
+  cervilla_cosmx_vs_mt:       {role: primary, claim: X, cell_set: cervilla, unit_key: tumour, label_key: cell_class,
+                               batch_key: platform, batches: [cosmx, xmt1], filter: {in_shared_area: true}, require_all: true}
+  h2_5k_vs_256:               {role: primary, claim: P, cell_set: h2, unit_key: donor, label_key: niche_type,
+                               batch_key: panel, batches: [xenium_prime5k, xenium_skin256], filter: {role: primary},
+                               require_all: true}
+  cervilla_cosmx_vs_mt_alt:   {role: secondary, claim: X, cell_set: cervilla, unit_key: tumour, label_key: cell_class,
+                               batch_key: platform, batches: [cosmx, xmt2], filter: {}, require_all: true}
+  cervilla_mt_vs_5k:          {role: secondary, claim: X, cell_set: cervilla, unit_key: tumour, label_key: cell_class,
+                               batch_key: platform, batches: [xmt2, x5k], filter: {}, require_all: true}
+  cervilla_cosmx_vs_mt_niche: {role: secondary, claim: X, cell_set: cervilla, unit_key: tumour, label_key: niche_class,
+                               batch_key: platform, batches: [cosmx, xmt1], filter: {in_shared_area: true}, require_all: true}
+  h2_5k_vs_256_celltype:      {role: secondary, claim: P, cell_set: h2, unit_key: donor, label_key: cell_type,
+                               batch_key: panel, batches: [xenium_prime5k, xenium_skin256], filter: {role: primary},
+                               require_all: true}
+  xhs1022_tg1: {role: secondary, claim: P, cell_set: xhs1022, unit_key: tech_group, label_key: niche_type,
+                batch_key: tech_batch, batches: [run_A, run_B], filter: {tech_group: TG1}, require_all: true,
+                min_harmony_gap: 0.05}
+  xhs1022_tg2: {role: secondary, claim: P, cell_set: xhs1022, unit_key: tech_group, label_key: niche_type,
+                batch_key: tech_batch, batches: [run_A, run_B], filter: {tech_group: TG2}, require_all: true,
+                min_harmony_gap: 0.05}
+  xhs1022_tg3: {role: reference, cell_set: xhs1022, unit_key: tech_group, label_key: niche_type, batch_key: section,
+                batches: [1022_batch22, 1022_batch25, 1022_batch28, 1022_batch31, 1022_batch33, 1022_batch36,
+                          1022_batch37], filter: {tech_group: TG3}, require_all: false}
+  xhs1022_tg4: {role: reference, cell_set: xhs1022, unit_key: tech_group, label_key: niche_type, batch_key: section,
+                batches: [1022_batch23, 1022_batch24, 1022_batch26, 1022_batch27, 1022_batch29, 1022_batch30,
+                          1022_batch32, 1022_batch34, 1022_batch35], filter: {tech_group: TG4}, require_all: false}
+  town_pairs:  {role: mechanism, cell_set: town, unit_key: pair_id, label_key: niche_type, batch_key: panel,
+                batches: [xenium_prime5k, xenium_skin256], filter: {role: pair}, require_all: true}
+mechanism: {cell_set: town, contrast: town_pairs, label_key: niche_type, group_key: section,
+            token_group_key: swap_token_section, sections_roles: [pair, primary, secondary]}
+rules:       # applied mechanically to farm facts (never to model outputs); outcomes go to r1 at R1
+  R1-a_h2_label: "niche_type if >= 5 niche_type labels have >= 100 cells on both panels among the 19 primary H2
+                  sections (P0-6); else cell_type by the same test; else claim P is UNTESTABLE (descriptive only)"
+  R1-b_town_labels: "a town section enters label-based readouts if >= 50 % of its cells have niche_type; sections
+                     below that are embedded only if role pair (a pair with an unlabelled member is dropped)"
+  R1-c_cervilla_mt: "xmt1 (Zenodo 17986017, 2023, no multimodal segmentation; serial sections processed with the
+                     CosMx ones) is the Claim X Xenium side unless its --inspect/prep QC fails (a tumour with < 5 % of
+                     cells or a panel other than hMulti_v1); then xmt2, and the _alt contrast uses xmt1"
+  R1-d_shared_area: "Claim X cells are restricted to the shared area (xmt1 cells inside CosMx FOV boxes after the
+                     authors' transform; CosMx FOVs holding >= 50 xmt1 cells) if the alignment QC passes for all 3
+                     tumours (xmt1/CosMx cells inside the FOV boxes in [0.8, 1.6]); else whole sections (filter {})"
+  R1-e_ref_list: "the first 3 sections of ref_candidates.tsv in ref_preference order that are trained in all 6 token
+                  runs, store batch_value == dictionary value on every row, and have index cells within [0.5, 2] x
+                  the median over the T-own primary sections (P0-2 composition)"
+  R1-f_match: "h2: 256 sections get match_token_section of h2_sections.tsv (donor cycle, never their own donor), 5K
+               sections REF_b. cervilla: per (platform, tumour) the priority-1 candidate of match_candidates.tsv if
+               trained in all 6 runs with batch_value_ok, else priority 2; ties by most index cells"
+  R1-g_sesoi_anchor: "harmony (harmonypy on PCA-50 of A0, random_state 0); centring only by an R1 amendment made
+                      before any A0 metric is computed, if harmonypy cannot be used on the farm"
+r1: {}       # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, shared_area_applied, match table sha256s,
+             #     gpu_model, sesoi_anchor + harmonypy version, scib_metrics version, farm check report sha256, user answers
+r2: {}       # R2: calibration_sha256, gate (per primary + family), seeds decision, gate_override (reason) or null

@@ -1,0 +1,14 @@
+cervilla_platform	cervilla_tumour	priority	candidate_sections	corpus_dataset	assay	panel	tissue	rationale
+cosmx	Lung	1	59_batch2,59_batch3	chl59-8b_1p (NanoString NSCLC FFPE)	cosmx	UCC 960-plex (predecessor of the 1000-plex)	lung	same assay, tissue and panel family
+cosmx	Colorectal	1	61_batch0,61_batch1,61_batch2	chc61-9b_1p (GSE234713 IBD colonic mucosa)	cosmx	CosMx 1000-plex (to verify: gene count)	colon	same assay and tissue; the healthy batches 0-2 first
+cosmx	Colorectal	2	61_batch3,61_batch4,61_batch5,61_batch6,61_batch7,61_batch8	chc61-9b_1p	cosmx	CosMx 1000-plex	colon	the other chc61 batches
+cosmx	Breast	2	59_batch2,59_batch3,61_batch0	chl59 / chc61	cosmx	see above	lung / colon	no CosMx breast in the corpus: same assay, nearest panel
+xmt1	Lung	1	29_batch0	xhl29-1b_1p (10x Human Lung Cancer preview, Multi-Tissue panel)	xenium	hMulti_v1 377, nuclear expansion	lung	same assay, panel and tissue
+xmt1	Breast	2	29_batch0	xhl29	xenium	hMulti_v1 377	lung	no Multi-Tissue breast section known
+xmt1	Colorectal	2	29_batch0	xhl29	xenium	hMulti_v1 377	lung	no Multi-Tissue colon section known
+xmt2	Lung	1	28_batch0	xhl28-1b_1p (10x preview lung cancer, multimodal segmentation)	xenium	hMulti_v1 377 + multimodal	lung	same assay, panel, segmentation and tissue
+xmt2	Breast	2	28_batch0	xhl28	xenium	hMulti_v1 + multimodal	lung	no multimodal Multi-Tissue breast section known
+xmt2	Colorectal	2	28_batch0	xhl28	xenium	hMulti_v1 + multimodal	lung	no multimodal Multi-Tissue colon section known
+x5k	Lung	1	82_batch1,1021_batch0,1021_batch1	xhl82-2b_1p (10x Prime lung cancer) / xhl1021-2b_1p	xenium	hAtlas 5K	lung	same assay, panel and tissue (82 batch1 = Prime: to verify)
+x5k	Breast	1	81_batch0	xhb81-1b_1p (10x Prime breast + 100 custom genes)	xenium	hAtlas 5K + 100	breast	same assay, panel and tissue
+x5k	Colorectal	2	82_batch1,81_batch0	xhl82 / xhb81	xenium	hAtlas 5K	lung / breast	no 5K colon section known

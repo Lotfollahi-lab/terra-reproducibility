@@ -1,0 +1,80 @@
+#!/bin/bash
+#BSUB -G team361
+#BSUB -q normal                                                                  # farm22
+#BSUB -n 16
+#BSUB -M 64G
+#BSUB -R "select[mem>64G] rusage[mem=64G] span[hosts=1]"
+#BSUB -W 4:00                                                                    # UNVERIFIED (--dry_run first)
+#BSUB -J build_metatoken_cellsets
+#BSUB -o ../../logs/inference/metatoken_integration/cellsets_%J.out
+#BSUB -e ../../logs/inference/metatoken_integration/cellsets_%J.err
+
+# Cell sets of the metatoken integration test (FARM_metatoken.md, section 8): metatoken_cellsets.py with the values of
+# metatoken_integration.env, the eval TERRA f025864e on PYTHONPATH. Submit from the export's analysis/inference folder:
+#   mkdir -p ../../logs/inference/metatoken_integration && CELL_SETS="xhs1022 h2 town" bsub -env all < build_metatoken_cellsets.lsf
+# CELL_SETS: cell sets of registry.yaml (default xhs1022 h2 town; cervilla once the Cervilla tokenization passed its
+# check, which adds the Cervilla paths of the env file). EXTRA_ARGS: further options, e.g. --dry_run, --modes_only or
+# --overwrite. Both are set in the submitting shell (values with spaces), which bsub -env all passes on. MI_ENV_FILE_PATH (default ./metatoken_integration.env); TERRA_SRC (default TERRA_EVAL_SRC).
+
+MI_ENV_FILE_PATH=${MI_ENV_FILE_PATH:-./metatoken_integration.env}
+CELL_SETS=${CELL_SETS:-xhs1022 h2 town}
+EXTRA_ARGS=${EXTRA_ARGS:-}
+TERRA_SRC_OVERRIDE=${TERRA_SRC:-}
+source "$MI_ENV_FILE_PATH"
+source "${ENV_PATH}/bin/activate"
+export PYTHONUNBUFFERED=1
+echo "Building the cell sets ${CELL_SETS} on $(hostname) ${EXTRA_ARGS:+(${EXTRA_ARGS})}"
+
+# TERRA: the export of the eval code (as embed_metatoken_modes.lsf)
+TERRA_SRC=${TERRA_SRC_OVERRIDE:-$TERRA_EVAL_SRC}
+if [[ ! -f "$TERRA_SRC/terra/__init__.py" ]]; then
+    echo "ERROR: TERRA_SRC='$TERRA_SRC' holds no terra package (give the src folder of a TERRA export)." >&2
+    exit 2
+fi
+EXPECTED=$(cd "$TERRA_SRC" && pwd -P)  # canonical path, to compare with Python's below
+if [[ -f "$EXPECTED/../TERRA_COMMIT" ]]; then
+    echo "TERRA commit: $(cat "$EXPECTED/../TERRA_COMMIT"), exported to $EXPECTED (TERRA_SRC)"
+else
+    echo "TERRA from $EXPECTED (TERRA_SRC)"
+fi
+export PYTHONPATH="$EXPECTED${PYTHONPATH:+:$PYTHONPATH}"
+TERRA_FILE=$(python -c "import os, terra; print(os.path.realpath(terra.__file__))") || {
+    echo "ERROR: 'import terra' fails with PYTHONPATH=$PYTHONPATH." >&2
+    exit 2
+}
+echo "TERRA imported from $TERRA_FILE"
+case "$TERRA_FILE" in
+    "$EXPECTED"/*) ;;
+    *) echo "ERROR: 'import terra' resolves to $TERRA_FILE, not to the exported TERRA in $EXPECTED (the venv's install takes precedence over PYTHONPATH)." >&2
+       exit 2 ;;
+esac
+COMMIT=$(cat "$EXPECTED/../TERRA_COMMIT" 2>/dev/null || true)
+if [[ "$COMMIT" != "$EXPECTED_TERRA_COMMIT" ]]; then
+    echo "ERROR: the TERRA export $EXPECTED is commit '${COMMIT}', not EXPECTED_TERRA_COMMIT $EXPECTED_TERRA_COMMIT." >&2
+    exit 2
+fi
+
+read -ra SET_ARGS <<< "$CELL_SETS"
+read -ra EXTRA <<< "$EXTRA_ARGS"
+MANIFEST_ARGS=()
+for MANIFEST in $MANIFEST_FILE_PATHS; do
+    MANIFEST_ARGS+=(--manifest_file_path "$MANIFEST")
+done
+CERVILLA_ARGS=()
+for SET in "${SET_ARGS[@]}"; do
+    if [[ "$SET" == cervilla ]]; then
+        CERVILLA_ARGS=(--cervilla_dataset_path "$CERVILLA_DATASET_PATH"
+                       --cervilla_silver_folder_path "$CERVILLA_SILVER_FOLDER_PATH"
+                       --cervilla_sections_json "$CERVILLA_SECTIONS_JSON")
+    fi
+done
+python metatoken_cellsets.py \
+    --registry "$REGISTRY_FILE_PATH" \
+    --mi_root "$MI_ROOT" \
+    --cell_sets "${SET_ARGS[@]}" \
+    "${MANIFEST_ARGS[@]}" \
+    --corpus_dataset_path "$CORPUS_DATASET_PATH" \
+    --subset_split_file_path "$SUBSET_SPLIT_FILE_PATH" \
+    --composition_file_path "$COMPOSITION_FILE_PATH" \
+    ${CERVILLA_ARGS[@]+"${CERVILLA_ARGS[@]}"} \
+    ${EXTRA[@]+"${EXTRA[@]}"}
