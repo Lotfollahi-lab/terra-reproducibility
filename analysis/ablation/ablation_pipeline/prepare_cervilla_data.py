@@ -29,15 +29,16 @@ Per section, in this order:
 8. Shared area (rule R1-d; cervilla_readers.shared_area) of each tumour's xmt1 and CosMx sections: the xmt1 cells in the
    CosMx FOV boxes after the authors' transform (computed on all bundle cells and all CosMx cells of the tumour, before
    steps 4-6), the CosMx FOVs whose box holds >= 50 xmt1 cells; obs `cosmx_fov`, `fov_has_xenium`, `in_shared_area`;
-   the alignment QC passes if xmt1 / CosMx cells in these FOVs lie in [0.8, 1.6], and `shared_area_applied` is true
-   only if it passes for every tumour.
+   the alignment QC passes if xmt1 / CosMx cells in these FOVs lie in [0.8, 1.6] (the paper's shared-area ratio), and
+   `shared_area_applied` is true only if it passes for every tumour of the table (shared_area_rule).
 9. The slots are asserted (at the start): held out (heldout_batch_ids.py), not 1022 batches 0-37, distinct.
 10. The corpus-overlap check: every corpus silver file under --overlap_silver_roots with the same assay (or none) and
     n_obs within +-25 % of a section is compared with it (backed reads): Jaccard of the min-shifted coordinates rounded
     to 1 um (CosMx px at 0.12028 and 0.18 um/px, x/y swapped, y flipped), KS distance of the per-cell totals, Pearson r
     of the per-gene detection rates on 20,000 cells. A candidate is flagged if Jaccard > 0.2, or KS < 0.01 with
     |dn|/n < 0.001, or r > 0.995 with |dn|/n < 0.05; a file that cannot be read is flagged too (it cannot be ruled
-    out). Any flag: exit 1 and no .done (`--overlap_only` reruns the check on the written silver files).
+    out), while a dangling link (its file is gone) is only listed. Any flag: exit 1 and no .done (`--overlap_only`
+    reruns the check on the written silver files).
 11. The label QC TSV.
 
 Outputs (next to the silver folder <DATA>/silver/cervilla_xc_3p/, which holds the 12 silver files
@@ -389,6 +390,13 @@ def apply_shared_area(sections: dict, table: pd.DataFrame, raw: dict) -> dict:
     return alignment_qc
 
 
+def shared_area_rule(alignment_qc: dict, table: pd.DataFrame) -> bool:
+    """Rule R1-d: the shared area applies (shared_area_applied) only if the alignment QC exists and passes for every
+    tumour of the sections table; otherwise claim X uses whole sections."""
+    tumours = sorted(set(table["tumour"]))
+    return bool(tumours) and all(tumour in alignment_qc and alignment_qc[tumour]["pass"] for tumour in tumours)
+
+
 # ---------------------------------------------------------------- step 10: corpus-overlap check
 
 def h5ad_screen(file_path: Path) -> tuple:
@@ -513,19 +521,28 @@ def overlap_check(summaries: dict, roots: list, exclude_folders: list, output_fi
     from scipy.stats import ks_2samp
 
     excluded = [Path(folder).resolve() for folder in exclude_folders]
-    files, seen = [], set()
+    files, seen, dangling = [], set(), []
     for root in roots:
         root = Path(root)
         if not root.is_dir():
             print(f"Overlap check: {root} does not exist (skipped).", flush=True)
             continue
         for path in sorted(root.rglob("*.h5ad")):
-            resolved = path.resolve()
+            try:
+                resolved = path.resolve()
+                exists = resolved.exists()
+            except (OSError, RuntimeError):  # a symlink loop
+                resolved, exists = path, False
             if path.name.startswith(".") or resolved in seen or any(folder in resolved.parents for folder in excluded):
                 continue
             seen.add(resolved)
-            files.append(resolved)
-    rows, cache = [], {}
+            if exists:
+                files.append(resolved)
+            else:
+                dangling.append(path)  # a link whose file is gone holds no cells: listed, not compared
+    rows = [{"section": "*", "candidate_file": str(path), "flagged": False, "flags": "",
+             "status": "dangling link (no file)"} for path in dangling]
+    cache = {}
     section_keys = {section: coordinate_keys(summary["xy_um"]) for section, summary in summaries.items()}
     for file_path in files:
         try:
@@ -573,13 +590,13 @@ def overlap_check(summaries: dict, roots: list, exclude_folders: list, output_fi
     os.replace(temporary_path, output_file_path)
     n_flags = int(table["flagged"].fillna(False).astype(bool).sum())
     n_pairs = int((table["section"] != "*").sum())
-    print(f"Overlap check: {len(files)} corpus silver files screened, {n_pairs} candidate pairs compared, {n_flags} "
-          f"flagged; {output_file_path}", flush=True)
+    print(f"Overlap check: {len(files)} corpus silver files screened ({len(dangling)} dangling links listed, not "
+          f"compared), {n_pairs} candidate pairs compared, {n_flags} flagged; {output_file_path}", flush=True)
     for row in table[table["flagged"].fillna(False).astype(bool)].itertuples():
         print(f"  FLAGGED {row.section} ~ {row.candidate_file}: {row.flags} (jaccard {row.jaccard}, ks {row.ks}, r "
               f"{row.detection_r}, |dn|/n {row.rel_dn})", flush=True)
     return {"file": str(output_file_path), "n_flags": n_flags, "n_candidate_pairs": n_pairs,
-            "n_files_screened": len(files), "roots": [str(root) for root in roots]}
+            "n_files_screened": len(files), "n_dangling_links": len(dangling), "roots": [str(root) for root in roots]}
 
 
 # ---------------------------------------------------------------- outputs
@@ -674,8 +691,9 @@ def code_record() -> dict:
 
 
 def write_done(done_file_path: Path, paths: dict, md5s: dict, outputs: list):
-    done_file_path.write_text("".join(f"silver: {paths[section]} {md5s[section]}\n" for section in paths)
-                              + "".join(f"output: {path}\n" for path in outputs))
+    """The .done file (atomically, last): the silver files with their md5 and the other outputs."""
+    write_text_atomic(done_file_path, "".join(f"silver: {paths[section]} {md5s[section]}\n" for section in paths)
+                      + "".join(f"output: {path}\n" for path in outputs))
     print(f"Wrote {done_file_path}.", flush=True)
 
 
@@ -727,6 +745,10 @@ def main(args):
         token_dict = pickle.load(file)
     tie_break = load_tie_break(Path(args.norm_factor_file_path))
     overrides = read_fov_overrides(Path(args.cosmx_fov_overrides)) if args.cosmx_fov_overrides else {}
+    unknown_slides = sorted({slide for slide, _ in overrides}
+                            - set(table.loc[table["platform"] == "cosmx", "cosmx_slide"]))
+    if unknown_slides:
+        raise ValueError(f"--cosmx_fov_overrides names slides of no CosMx section of the table: {unknown_slides}")
 
     # Steps 1-6
     slides, sections, infos, raw = {}, {}, {}, {}
@@ -763,7 +785,7 @@ def main(args):
 
     # Step 8: shared area
     alignment_qc = apply_shared_area(sections, table, raw)
-    shared_area_applied = bool(alignment_qc) and all(qc["pass"] for qc in alignment_qc.values())
+    shared_area_applied = shared_area_rule(alignment_qc, table)
     print(f"shared_area_applied: {shared_area_applied}", flush=True)
 
     # Silver files (step 9, the slots, was asserted with the table)
