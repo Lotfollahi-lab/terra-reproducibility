@@ -117,6 +117,16 @@ def test_verdict_codes():
     rec = verdict([0.46, 0.47, 0.45], b0, f0, f0, enough_units=False)
     check(rec["verdict"] == "UNTESTABLE" and "units" in rec["answer"],
           "UNTESTABLE: a primary contrast with fewer than 2 qualifying units, even with B up")
+    over = ([0.50, 0.51, 0.49], b0, [0.60, 0.61, 0.60], f0)
+    rec, rec_units = verdict(*over, G=0.03), verdict(*over, enough_units=False)
+    check(rec["verdict"] == "HURTS_BIOLOGY" and rec["B_up"] and rec["F_down"] and not rec["testable"]
+          and rec_units["verdict"] == "HURTS_BIOLOGY",
+          "not testable (G 0.03, or too few units): B up with F down reads HURTS_BIOLOGY, not OVER_MIXING (only "
+          "HURTS can be called, design section 10.3 step 1)")
+    codes, _ = md.contrast_verdicts(np.array([over[0]] * 2), np.array([b0] * 2), np.array([over[2]] * 2),
+                                    np.array([f0] * 2), 0.04, is_testable=np.array([True, False]))
+    check([md.VERDICTS[c] for c in codes] == ["OVER_MIXING", "HURTS_BIOLOGY"],
+          "contrast_verdicts: the same values read OVER_MIXING when testable and HURTS_BIOLOGY when not")
     rec = md.contrast_verdict([0.46, 0.47, 0.45], b0, f0, f0, 0.2, preconditions_ok=False)
     check(rec["verdict"] == "INVALID", "INVALID: a failed precondition")
     rec = md.contrast_verdict([0.46, np.nan, 0.45], b0, f0, f0, 0.2)
@@ -187,6 +197,18 @@ def test_preconditions_and_controls():
           "a failed noise control leaves NO_EFFECT (flagged)")
     out = md.apply_preconditions(helps, offset_ok=True, noise_ok=True)
     check(out["verdict"] == "HELPS" and out["flags"] == [], "passing preconditions change nothing")
+    check(helps["verdict_with_paired_interval"] == "HELPS"
+          and md.apply_preconditions(helps, offset_ok=False, noise_ok=True)["verdict_with_paired_interval"] == "INVALID"
+          and md.apply_preconditions(helps, offset_ok=True, noise_ok=True,
+                                     hook_ok=False)["verdict_with_paired_interval"] == "INVALID"
+          and md.apply_preconditions(helps, offset_ok=True,
+                                     noise_ok=False)["verdict_with_paired_interval"] == "HELPS_GUARD_INCONCLUSIVE"
+          and md.apply_preconditions(helps, offset_ok=True, noise_ok=True)["verdict_with_paired_interval"] == "HELPS",
+          "the paired-interval verdict next to the primary goes through the preconditions too (INVALID; the noise "
+          "downgrade)")
+    claim = md.claim_verdict("P", md.apply_preconditions(helps, offset_ok=False, noise_ok=True), {})
+    check(claim["verdict"] == "INVALID" and not any(f.startswith("paired_interval_gives") for f in claim["flags"]),
+          "an INVALID primary gets no paired_interval_gives flag")
     ok, v = md.control_verdict("offset", [0.20, 0.21, 0.19], b0, f0, f0, 0.2)
     check(ok and v == "HURTS_BATCH", "offset control (B down) reads HURTS_BATCH: passes")
     ok, v = md.control_verdict("noise", [0.60, 0.61, 0.59], b0, np.array(f0) - 0.05, f0, 0.2)
@@ -197,6 +219,8 @@ def test_preconditions_and_controls():
     check(not ok and v == "NO_EFFECT", "an offset control the endpoint misses fails")
     ok, v = md.control_verdict("noise", [0.60, 0.61, 0.59], b0, f0, f0, 0.2)
     check(not ok and v == "HELPS", "a noise control the guard misses (reads HELPS) fails")
+    ok, v = md.control_verdict("noise", [0.60, 0.61, 0.59], b0, np.array(f0) - 0.05, f0, 0.03)
+    check(ok and v == "HURTS_BIOLOGY", "on an untestable contrast the noise control reads HURTS_BIOLOGY: passes")
 
 
 def toy_embeddings(mech, r, seed, dim=32, n_labels=6, n=300):

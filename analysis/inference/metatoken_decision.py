@@ -207,7 +207,8 @@ def contrast_verdicts(B_arm, B_ref, F_arm, F_ref, delta_B, is_testable=True, int
     codes[F_down & B_down] = CODE["HURTS_BOTH"]
     codes[B_up & ~F_down & ~F_ni] = CODE["HELPS_GUARD_INCONCLUSIVE"]
     codes[B_up & ~F_down & F_ni] = CODE["HELPS"]
-    codes[B_up & F_down] = CODE["OVER_MIXING"]
+    # Not testable: only HURTS_* can be called, so B up with F down stays HURTS_BIOLOGY there
+    codes[B_up & F_down & is_testable] = CODE["OVER_MIXING"]
     harm = B_down | F_down
     codes[~is_testable & ~harm] = CODE["UNTESTABLE"]
     details = dict(n=n, df_B=dfB, df_F=dfF, mean_dB=mB, se_dB=seB, ci95_dB=(mB - t975B * seB, mB + t975B * seB),
@@ -317,18 +318,24 @@ def apply_preconditions(record: dict, offset_ok: bool, noise_ok: bool, hook_ok: 
       NMI_within is not above a random embedding's -> INVALID;
     - noise control fails (the guard F does not catch noise-made mixing) -> HELPS becomes HELPS_GUARD_INCONCLUSIVE
       with flag 'guard_insensitive'; NO_EFFECT / HURTS / INCONCLUSIVE stand.
+    The paired-interval verdict reported next to a primary one (verdict_with_paired_interval) gets the same treatment.
     """
     out = dict(record)
     flags = list(out.get("flags", []))
+    paired = out.get("verdict_with_paired_interval")
     if not (offset_ok and hook_ok and nmi_above_random):
         failed = [n for n, ok in (("offset_control", offset_ok), ("hook", hook_ok), ("nmi_vs_random",
                                                                                      nmi_above_random)) if not ok]
         out.update(verdict="INVALID", answer=CLAIM_ANSWER["INVALID"], reason=f"precondition failed: {failed}")
+        if paired is not None:
+            out["verdict_with_paired_interval"] = "INVALID"
         return out
     if not noise_ok:
         flags.append("guard_insensitive")
         if out["verdict"] == "HELPS":
             out.update(verdict="HELPS_GUARD_INCONCLUSIVE", answer=CLAIM_ANSWER["HELPS_GUARD_INCONCLUSIVE"])
+        if paired == "HELPS":
+            out["verdict_with_paired_interval"] = "HELPS_GUARD_INCONCLUSIVE"
     out["flags"] = flags
     return out
 

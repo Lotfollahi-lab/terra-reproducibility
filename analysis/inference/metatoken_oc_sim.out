@@ -1,4 +1,4 @@
-REPS 100000 per cell; rule: metatoken_decision.py (sha1 a0002d91ea963d2bbf1f1f96ffe957f441aa519e); generator seed 20261212; numpy 2.4.4
+REPS 100000 per cell; rule: metatoken_decision.py (sha1 ec7f201a496c3ce0496020be744590a347dc9c3b); generator seed 20261212; numpy 2.4.4
 Units: seed SD of each endpoint. dB = SESOI of B; dF = max(floor, 2.5 s_p(F)).
 
 === 1. One claim, base model (rho 0, r_BF 0, equal SDs, F floor not binding): verdict shares ===
@@ -245,4 +245,4 @@ seeds   dB | NO_EFFECT|null  YES|+3  YES|+4  false|null
     5  2.5 |          0.946   0.783   0.989       0.002
     5  3.0 |          0.991   0.499   0.941       0.002
 
-63 s
+55 s
