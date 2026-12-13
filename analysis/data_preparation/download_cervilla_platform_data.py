@@ -24,7 +24,9 @@ for them and no other User-Agent. From each zip only the files the preparation r
 polygons and images never are. Every extracted file has a marker (`markers/<zip stem>/<file>.extracted`: size,
 modification time, zip MD5, member CRC-32) and every zip a summary marker (`markers/<zip stem>.json`), so that a rerun
 extracts nothing again, also after `--delete_zips_after_extraction` (default: the zips stay). `download_manifest.json`
-records the sources, checks and extracted files (merged across runs, e.g. with `--files`).
+records the sources, checks and extracted files (merged across runs, e.g. with `--files`). Markers and the manifest are
+written atomically (a temporary file, then renamed); a damaged marker counts as missing (the file is checked or
+extracted again).
 
 `--inspect` (read-only on the data; nothing is downloaded) reads the extracted files and writes
 `inspect/inspect_report.{txt,json}` and `inspect/cosmx_fov_table.tsv`:
@@ -33,8 +35,10 @@ records the sources, checks and extracted files (merged across runs, e.g. with `
   >= 10 genes, median genes per cell, x/y ranges (um), segmentation_method counts, the cell id dtypes and whether the
   matrix barcodes are the cells.parquet ids;
 - per CosMx slide: the columns of the flat files (counts, negative and system-control probes, combined names), cell_ID
-  0 rows, the coordinate source and the px -> mm slope (expected 0.00012028), the FOV -> tumour table of
-  cervilla_readers.assign_cosmx_tumours (expected 40-58 FOVs per tumour; problems listed: the user reviews the table and,
+  0 rows, the coordinate source, the px -> mm slope (expected 0.00012028; a problem if off by > 1 %) and intercept (a
+  problem to review if the metadata has global px only: the tumour rules then assume zero offset), the FOV -> tumour
+  table of cervilla_readers.assign_cosmx_tumours (expected 40-58 FOVs per tumour; problems listed, and, not blocking,
+  the FOVs to review: assigned to one rule but partly in the area of an overlapping one; the user reviews the table and,
   if needed, writes the --cosmx_fov_overrides TSV of prepare_cervilla_data.py), cross-FOV duplicates and the fov_edge
   share;
 - per section, the genes: mapped to Ensembl ids (corpus gene map), in the token dictionary, with a finite
@@ -137,14 +141,29 @@ def file_md5(file_path: Path) -> str:
     return hasher.hexdigest()
 
 
+def read_json_record(file_path: Path) -> dict | None:
+    """A JSON record (marker, manifest) as a dict; None if it is missing or damaged (e.g. truncated by a job killed by an
+    older version of this script, whose markers were not written atomically), so that it is written again instead of
+    stopping every rerun."""
+    try:
+        record = json.loads(Path(file_path).read_text())
+    except (OSError, ValueError):  # json.JSONDecodeError and UnicodeDecodeError are ValueErrors
+        return None
+    return record if isinstance(record, dict) else None
+
+
 def marker_matches(marker_path: Path,
                    file_path: Path,
                    **expected) -> bool:
-    """Whether a marker file records the current size and modification time of `file_path` (and `expected`)."""
+    """Whether a marker file records the current size and modification time of `file_path` (and `expected`); a missing
+    or damaged marker does not match (the file is checked or extracted again)."""
     if not marker_path.exists() or not file_path.exists():
         return False
     stat = file_path.stat()
-    marker = json.loads(marker_path.read_text())
+    marker = read_json_record(marker_path)
+    if marker is None:
+        print(f"WARNING: {marker_path} cannot be read: checked again.", flush=True)
+        return False
     return (marker.get("size") == stat.st_size and marker.get("mtime_ns") == stat.st_mtime_ns
             and all(marker.get(key) == value for key, value in expected.items()))
 
@@ -152,9 +171,11 @@ def marker_matches(marker_path: Path,
 def write_marker(marker_path: Path,
                  file_path: Path,
                  **content):
+    """A marker with the size and modification time of `file_path`, written atomically."""
     stat = file_path.stat()
     marker_path.parent.mkdir(parents=True, exist_ok=True)
-    marker_path.write_text(json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, **content}, indent=2))
+    write_text_atomic(marker_path, json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, **content},
+                                              indent=2))
 
 
 def download_file(url: str,
@@ -304,12 +325,12 @@ def extraction_complete(output_directory_path: Path,
                         name: str,
                         md5: str) -> dict | None:
     """The zip's summary marker if its extraction is complete for the pinned MD5 (every extracted file with a matching
-    marker), else None."""
+    marker), else None (also for a damaged marker: the zip is then checked and extracted again)."""
     marker_path = zip_marker_path(output_directory_path, name)
     if not marker_path.exists():
         return None
-    marker = json.loads(marker_path.read_text())
-    if marker.get("md5") != md5:
+    marker = read_json_record(marker_path)
+    if marker is None or marker.get("md5") != md5:
         return None
     stem = name.removesuffix(".zip")
     for entry in marker.get("extracted", []):
@@ -375,7 +396,11 @@ def write_manifest(output_directory_path: Path,
     """download_manifest.json, merged with the records of earlier runs (by zip name); a zip whose extraction is not
     complete now (failed, stopped, or an extracted file changed since) is listed under incomplete_files instead."""
     manifest_path = output_directory_path / "download_manifest.json"
-    previous = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
+    previous = read_json_record(manifest_path) if manifest_path.exists() else {}
+    if previous is None:
+        # Only the zips of this run are then listed; a rerun without --files lists the others again (already extracted)
+        print(f"WARNING: {manifest_path} cannot be read: written again from this run's zips.", flush=True)
+        previous = {}
     by_name = {record["name"]: record for record in previous.get("files", [])}
     by_name.update({record["name"]: record for record in records})
     pinned = {file[1]: file for file in FILES}
@@ -464,12 +489,15 @@ def inspect_zip(output_directory_path: Path, file: tuple) -> dict:
         result["md5_source"] = ".verified marker" if marker_matches(verified, zip_path, md5=md5) else "computed"
         with zipfile.ZipFile(zip_path) as zip_file:
             result["members"] = {info.filename: info.file_size for info in zip_file.infolist() if not info.is_dir()}
-    elif marker_path.exists():
-        marker = json.loads(marker_path.read_text())
+    elif read_json_record(marker_path) is not None:
+        marker = read_json_record(marker_path)
         result["md5"] = marker.get("md5")
         result["md5_source"] = "extraction marker (zip deleted)"
         result["members"] = {entry["member"]: entry["size"] for entry in marker.get("extracted", [])}
         result["skipped_members"] = marker.get("skipped_members", {})
+    elif marker_path.exists():
+        result["md5"] = None
+        result["md5_source"] = "zip deleted and its extraction marker damaged (rerun the download)"
     else:
         result["md5"] = None
         result["md5_source"] = "not downloaded"
@@ -509,6 +537,36 @@ def inspect_xenium(folder: Path, name: str) -> tuple[dict, object]:
     return result, adata
 
 
+def px_to_mm(obs, coordinate_source: str, slide: str, problems: list) -> dict:
+    """The global px -> slide mm relation of a CosMx slide. With both coordinate types: per axis the slope (expected
+    EXPECTED_COSMX_UM_PER_PX_SLOPE; a slope off by > 1 % is a problem) and the intercept (median of mm - slope x px; the
+    reader uses the slide mm, so it is informational). With global px only, the reader puts slide mm = px x 0.12028 um
+    with zero offset, which the absolute mm thresholds of the tumour rules depend on: a problem to review."""
+    import numpy as np
+
+    has_px = "CenterX_global_px" in obs and "CenterY_global_px" in obs
+    if has_px and coordinate_source == "x_slide_mm/y_slide_mm":
+        slopes, intercepts = [], []
+        for axis in ("x", "y"):
+            px = obs[f"Center{axis.upper()}_global_px"].to_numpy(dtype=np.float64)
+            mm = obs[f"{axis}_slide_mm"].to_numpy(dtype=np.float64)
+            slope = float(np.polyfit(px, mm, 1)[0])
+            slopes.append(slope)
+            intercepts.append(float(np.median(mm - slope * px)))
+        ok = bool(all(abs(slope / EXPECTED_COSMX_UM_PER_PX_SLOPE - 1) < 0.01 for slope in slopes))
+        if not ok:
+            problems.append(f"{slide}: px -> mm slope {slopes} differs from the expected {EXPECTED_COSMX_UM_PER_PX_SLOPE}"
+                            f" by more than 1 % (the reader uses x/y_slide_mm; check the pixel size)")
+        return {"px_to_mm_slope": slopes, "px_to_mm_intercept_mm": intercepts, "px_to_mm_slope_ok": ok}
+    if has_px:
+        problems.append(f"{slide}: no x/y_slide_mm in the metadata: the tumour rules read global px x 0.12028 um with "
+                        f"zero offset (unverified): check the FOV table against the tumour blocks")
+        return {"px_to_mm_slope": "not computable (no x/y_slide_mm: slide mm = global px x 0.12028 um, zero offset)",
+                "px_to_mm_intercept_mm": None, "px_to_mm_slope_ok": None}
+    return {"px_to_mm_slope": "not computable (no global px: the slide mm are used)", "px_to_mm_intercept_mm": None,
+            "px_to_mm_slope_ok": None}
+
+
 def inspect_cosmx(folder: Path, slide: str, problems: list) -> tuple[dict, object, object]:
     """--inspect of one CosMx slide; also returns the reader's AnnData (with tumour and duplicate columns) and the FOV
     table."""
@@ -520,15 +578,8 @@ def inspect_cosmx(folder: Path, slide: str, problems: list) -> tuple[dict, objec
     obs = adata.obs
     columns = adata.uns["cosmx_columns"]
     result = {"columns": columns, "n_cells": int(adata.n_obs), "n_cell_id_0_rows": columns["n_cell_id_0_rows"],
-              "coordinate_source": columns["coordinate_source"]}
-    if "CenterX_global_px" in obs and columns["coordinate_source"] == "x_slide_mm/y_slide_mm":
-        slopes = [float(np.polyfit(obs[f"Center{axis.upper()}_global_px"].to_numpy(dtype=np.float64),
-                                   obs[f"{axis}_slide_mm"].to_numpy(dtype=np.float64), 1)[0]) for axis in ("x", "y")]
-        result["px_to_mm_slope"] = slopes
-        result["px_to_mm_slope_ok"] = bool(all(abs(slope / EXPECTED_COSMX_UM_PER_PX_SLOPE - 1) < 0.01
-                                               for slope in slopes))
-    else:
-        result["px_to_mm_slope"] = "not computable (one coordinate type only)"
+              "coordinate_source": columns["coordinate_source"],
+              **px_to_mm(obs, columns["coordinate_source"], slide, problems)}
     tumour, table = R.assign_cosmx_tumours(obs, slide)
     adata.obs["tumour"] = tumour.to_numpy()
     result["fovs_per_tumour"] = {str(k): int(v) for k, v in table["tumour"].value_counts().items()}
@@ -542,6 +593,11 @@ def inspect_cosmx(folder: Path, slide: str, problems: list) -> tuple[dict, objec
     for _, row in fov_problems.iterrows():
         problems.append(f"{slide}: FOV {row['fov']}: {row['problem']} (review cosmx_fov_table.tsv; overrides: "
                         f"prepare_cervilla_data.py --cosmx_fov_overrides)")
+    fov_notes = table[table["note"].notna()]
+    result["fov_notes"] = {str(row["fov"]): row["note"] for _, row in fov_notes.iterrows()}
+    for _, row in fov_notes.iterrows():
+        problems.append(f"{slide}: FOV {row['fov']}: assigned to {row['tumour']}, {row['note']} (not blocking; an "
+                        f"override can change it)")
     totals = np.asarray(adata.X.sum(axis=1)).ravel()
     drop, n_pairs = R.cross_fov_duplicates(np.asarray(adata.obsm["spatial_um"], dtype=np.float64),
                                            obs["fov"].to_numpy(), totals)
@@ -652,6 +708,8 @@ def inspect(args):
         report["zips"][name] = inspect_zip(output_directory_path, file)
         if not report["zips"][name]["md5_ok"] and report["zips"][name]["md5"] is not None:
             problems.append(f"{name}: MD5 {report['zips'][name]['md5']} is not the pinned {file[3]}")
+        elif report["zips"][name]["md5"] is None and report["zips"][name]["md5_source"] != "not downloaded":
+            problems.append(f"{name}: {report['zips'][name]['md5_source']}")
         folder = output_directory_path / "extracted" / stem
         if not folder.is_dir():
             problems.append(f"{name}: not extracted ({folder} missing)")
@@ -738,10 +796,12 @@ def report_text(report: dict) -> str:
                      f"({columns['genes']} genes, negative probes {len(columns['negative_probes'])}, system controls "
                      f"{len(columns['system_controls'])}, combined names {columns['combined_gene_names']}); "
                      f"{entry['n_cell_id_0_rows']} cell_ID 0 rows; coordinates {entry['coordinate_source']}; px -> mm "
-                     f"slope {entry['px_to_mm_slope']} (expected {EXPECTED_COSMX_UM_PER_PX_SLOPE}); FOVs per tumour "
+                     f"slope {entry['px_to_mm_slope']} (expected {EXPECTED_COSMX_UM_PER_PX_SLOPE}), intercept "
+                     f"{entry['px_to_mm_intercept_mm']} mm; FOVs per tumour "
                      f"{entry['fovs_per_tumour']} (expected {EXPECTED_FOVS_PER_TUMOUR[0]}-"
                      f"{EXPECTED_FOVS_PER_TUMOUR[1]}); cells per tumour {entry['cells_per_tumour']}; FOV problems "
-                     f"{entry['fov_problems'] or 'none'}; cross-FOV duplicates {entry['cross_fov_duplicates_dropped']} "
+                     f"{entry['fov_problems'] or 'none'}; FOVs to review {entry['fov_notes'] or 'none'}; cross-FOV "
+                     f"duplicates {entry['cross_fov_duplicates_dropped']} "
                      f"({entry['cross_fov_duplicate_pairs']} pairs); fov_edge share {entry['fov_edge_share']}; metadata "
                      f"columns {columns['metadata_columns']}; fov positions {entry['fov_positions']}")
     lines += ["", "== Genes"]

@@ -6,11 +6,12 @@ files and a stray hidden partial file) are served by a local HTTP server with ra
 (cut transfers, HTTP 403/429), so nothing is downloaded from the internet:
 1. download: MD5 refusal, resume from a cut transfer and from a .part file, a 403 or 429 stops the run at once (no
    retry, the plain User-Agent), at most 2 parallel streams, selective extraction (hidden, transcript, polygon and
-   image members skipped), markers (a rerun downloads and extracts nothing; a changed file is extracted again),
-   --delete_zips_after_extraction, --files, --skip_noseg_xenium;
+   image members skipped), markers (a rerun downloads and extracts nothing; a changed file is extracted again; damaged
+   markers and manifest are written again, atomically), --delete_zips_after_extraction, --files, --skip_noseg_xenium;
 2. --inspect on the synthetic bundles: bytes cell ids decoded, non-gene features dropped, cell_ID 0 rows dropped, the
-   px -> mm slope, the FOV -> tumour table and its problems (a FOV across a tumour boundary; bladder FOVs by
-   elimination), duplicates, fov_edge, gene checks, the shared-area QC and the corpus CosMx silver ranges;
+   px -> mm slope and intercept (problems: another pixel size; global px only), the FOV -> tumour table and its
+   problems (a FOV across a tumour boundary; bladder FOVs by elimination) and FOVs to review (partly in the area of an
+   overlapping rule), duplicates, fov_edge, gene checks, the shared-area QC and the corpus CosMx silver ranges;
 3. the 13 reader checks of the reference readers (fake bundles).
 The writers of the synthetic bundles (write_xenium_bundle, write_cosmx_slide, cosmx_layout, aligned_xenium_xy) are
 also used by analysis/ablation/ablation_pipeline/test_prepare_cervilla_data.py.
@@ -287,12 +288,13 @@ def cosmx_zip(zip_path: Path, stem: str, slide_folder: Path, slide: str, rng):
 # ---------------------------------------------------------------- the synthetic Zenodo records
 XENIUM_GENES = ["EPCAM", "PDGFRA", "CD3E", "KIT", "MS4A1", "CD68", "PECAM1", "MZB1"] + [f"GENE{i:02d}" for i in range(1, 8)]
 COSMX_GENES = ["EPCAM", "PDGFRA", "CD3E", "KIT", "FCGR3A/B"] + [f"GENE{i:02d}" for i in range(1, 11)]
-# CosMx slide S1: Breast FOVs (y < 6.5 mm), Lung FOVs (y > 6, x > 7.5), bladder FOVs (no rule: by elimination) and a
-# FOV across the Breast boundary y = 6.5 mm
+# CosMx slide S1: Breast FOVs (y < 6.5 mm), Lung FOVs (y > 6, x > 7.5), bladder FOVs (no rule: by elimination), a
+# FOV across the Breast boundary y = 6.5 mm (a problem) and a Breast FOV partly in the Lung area, where the two rules
+# overlap (6 < y < 6.5, x > 7.5: assigned, a FOV to review)
 S1_FOVS = {1: (1.0, 1.0), 2: (1.5, 1.0), 3: (1.0, 1.5), 4: (1.5, 1.5),
            5: (9.0, 8.0), 6: (9.5, 8.0), 7: (9.0, 8.5), 8: (9.5, 8.5),
            9: (2.0, 8.0), 10: (2.5, 8.0),
-           11: (4.0, 6.3)}
+           11: (4.0, 6.3), 12: (9.0, 5.8)}
 
 
 def poisson_counts(n: int, n_genes: int, rng, rate: float = 2.0) -> np.ndarray:
@@ -426,6 +428,26 @@ def test_download(root: Path) -> dict:
     check(error is None and victim.read_bytes() == original and Handler.requests == []
           and log3.count("Extracting") == 1,
           "download: a changed extracted file is extracted again from the kept zip (and nothing else)")
+
+    # Damaged records (e.g. truncated by a job killed while an older version wrote them) count as missing: the member
+    # is extracted again, the MD5 of the zip with a damaged .verified and summary marker is checked again, and the
+    # manifest is written again; no rerun stops on them
+    member_marker = bronze / "markers" / "xenium_Breast" / "cells.parquet.extracted"
+    member_marker.write_text(member_marker.read_text()[:25])
+    (bronze / "zips" / "xenium_Lung.zip.verified").write_text('{"size": 12')
+    (bronze / "markers" / "xenium_Lung.json").write_text('{"zip": ')
+    (bronze / "download_manifest.json").write_text("{")
+    Handler.requests.clear()
+    manifest, log4, error = run_download(dl, bronze)
+    records = [member_marker, bronze / "zips" / "xenium_Lung.zip.verified", bronze / "markers" / "xenium_Lung.json"]
+    check(error is None and Handler.requests == [] and log4.count("Extracting") == 1
+          and "Extracting xenium_Breast/cells.parquet" in log4 and log4.count("Checking the MD5") == 1
+          and "Checking the MD5 of xenium_Lung.zip" in log4 and manifest["failed_files"] == []
+          and sorted(r["name"] for r in manifest["files"]) == names
+          and all(isinstance(dl.read_json_record(path), dict) for path in records)
+          and not list(bronze.rglob("*.tmp")),
+          "download: damaged markers and manifest are written again (one member extracted, one MD5 checked again; "
+          "no temporary files left: the records are written atomically)")
 
     # A wrong MD5 deletes the file and fails
     wrong = dl.FILES
@@ -576,15 +598,49 @@ def test_inspect(root: Path, downloaded: dict):
           and cosmx["columns"]["combined_gene_names"] == ["FCGR3A/B"],
           "inspect: CosMx cell_ID 0 rows dropped and counted; negative, system and combined columns reported")
     check(cosmx["coordinate_source"] == "x_slide_mm/y_slide_mm" and cosmx["px_to_mm_slope_ok"]
-          and all(abs(slope - 0.00012028) < 1e-8 for slope in cosmx["px_to_mm_slope"]),
-          "inspect: the px -> mm slope of the CosMx coordinates (0.00012028)")
+          and all(abs(slope - 0.00012028) < 1e-8 for slope in cosmx["px_to_mm_slope"])
+          and all(abs(intercept) < 1e-6 for intercept in cosmx["px_to_mm_intercept_mm"])
+          and not any("px -> mm" in p or "x/y_slide_mm" in p for p in report["problems"]),
+          "inspect: the px -> mm slope (0.00012028) and intercept (0 mm) of the CosMx coordinates")
     table = pd.read_csv(bronze / "inspect" / "cosmx_fov_table.tsv", sep="\t")
-    check(cosmx["fovs_per_tumour"] == {"Breast": 4, "Lung": 4, "Bladder": 2}
+    check(cosmx["fovs_per_tumour"] == {"Breast": 5, "Lung": 4, "Bladder": 2}
           and cosmx["fov_problems"] == {"11": "partly in the area of ['Breast']"} and len(table) == len(S1_FOVS)
           and table.set_index("fov").loc[9, "tumour"] == "Bladder" and pd.isna(table.set_index("fov").loc[11, "tumour"])
           and any("FOV 11: partly in the area of ['Breast']" in p for p in report["problems"])
-          and any("4 FOVs assigned to Breast (expected 40-58)" in p for p in report["problems"]),
+          and any("5 FOVs assigned to Breast (expected 40-58)" in p for p in report["problems"]),
           "inspect: the FOV -> tumour table (bladder by elimination) with its problems (a FOV across a boundary)")
+    fov12 = table.set_index("fov").loc[12]
+    check(set(cosmx["fov_notes"]) == {"12"} and "also partly in the area of ['Lung']" in cosmx["fov_notes"]["12"]
+          and fov12["tumour"] == "Breast" and pd.isna(fov12["problem"]) and fov12["note"] == cosmx["fov_notes"]["12"]
+          and table["note"].notna().sum() == 1
+          and any("FOV 12: assigned to Breast, review: also partly in the area of ['Lung']" in p and "not blocking" in p
+                  for p in report["problems"]),
+          "inspect: a FOV assigned to one rule but partly in the area of an overlapping rule is listed for review (note "
+          "column and problems list; not blocking)")
+    # The px -> mm relation of other metadata: global px only (the tumour rules then assume zero offset: a problem to
+    # review), and slide mm of another pixel size with an offset (a slope problem; the intercepts are reported)
+    rng = np.random.default_rng(5)
+    probe_cells = cosmx_layout({1: (1.0, 1.0), 2: (1.5, 1.0)}, 40, rng)
+    shifted = probe_cells.copy()
+    shifted["x_slide_mm"] = shifted["CenterX_global_px"] * 0.18 / 1000 + 0.5
+    shifted["y_slide_mm"] = shifted["CenterY_global_px"] * COSMX_UM_PER_PX / 1000 + 0.25
+    probes = {}
+    for name, cells, slide_mm in (("px_only", probe_cells, False), ("shifted", shifted, True)):
+        folder = root / "inspect_probes" / name
+        write_cosmx_slide(folder, "CxAms124S1", cells, COSMX_GENES,
+                          poisson_counts(len(cells), len(COSMX_GENES), rng), rng, slide_mm=slide_mm)
+        problems = []
+        with contextlib.redirect_stdout(io.StringIO()):
+            result, _, _ = dl.inspect_cosmx(folder, "CxAms124S1", problems)
+        probes[name] = (result, problems)
+    (px_only, px_problems), (moved, moved_problems) = probes["px_only"], probes["shifted"]
+    check(px_only["px_to_mm_slope_ok"] is None and px_only["px_to_mm_intercept_mm"] is None
+          and any("no x/y_slide_mm" in p and "zero offset" in p for p in px_problems)
+          and moved["px_to_mm_slope_ok"] is False and abs(moved["px_to_mm_slope"][0] - 0.00018) < 1e-9
+          and abs(moved["px_to_mm_intercept_mm"][0] - 0.5) < 1e-6 and abs(moved["px_to_mm_intercept_mm"][1] - 0.25) < 1e-6
+          and any("px -> mm slope" in p and "1 %" in p for p in moved_problems),
+          "inspect: global px only is a problem to review (zero offset assumed); another pixel size is a problem; the "
+          "intercepts are reported")
     check(cosmx["cross_fov_duplicates_dropped"] == 1 and 0 < cosmx["fov_edge_share"] < 0.1
           and cosmx["fov_positions"]["n_rows"] == len(S1_FOVS),
           "inspect: cross-FOV duplicates, the fov_edge share and the FOV positions")

@@ -199,7 +199,9 @@ def assign_cosmx_tumours(obs: pd.DataFrame, slide: str, min_share: float = 0.99)
     """Tumour of every cell of a slide by FOV: the FOV's cells must satisfy one tumour rule of the slide (>= min_share of
     them) and no other; a FOV whose cells satisfy no rule of the slide at all takes the slide's elimination tumour
     (COSMX_ELIMINATION_TUMOUR, the bladder block of S1). Returns the per-cell tumour (None for FOVs with a problem) and
-    the per-FOV table for --inspect (problem: several rules, partly in the area of a rule, or no rule)."""
+    the per-FOV table for --inspect (problem: several rules, partly in the area of a rule, or no rule; note: a FOV
+    assigned to one rule whose cells also lie partly in the area of an overlapping rule, e.g. S1 Breast y < 6.5 and Lung
+    y > 6 & x > 7.5; not blocking, but the least certain assignments, so the user reviews them)."""
     rules = {t: f for t, (s, f) in COSMX_TUMOUR_RULES.items() if s == slide}
     if not rules:
         raise ValueError(f"no tumour rules for the CosMx slide {slide}")
@@ -209,9 +211,12 @@ def assign_cosmx_tumours(obs: pd.DataFrame, slide: str, min_share: float = 0.99)
         shares = {t: float(np.mean(f(x, y))) for t, f in rules.items()}
         hits = [t for t, s in shares.items() if s >= min_share]
         partial = [t for t, s in shares.items() if 0 < s < min_share]
-        tumour, problem = None, None
+        tumour, problem, note = None, None, None
         if len(hits) == 1:
             tumour = hits[0]
+            if partial:
+                note = (f"review: also partly in the area of {partial} (shares "
+                        f"{', '.join(f'{t} {shares[t]:.3f}' for t in partial)})")
         elif hits:
             problem = f"several rules {hits}"
         elif partial:
@@ -222,7 +227,7 @@ def assign_cosmx_tumours(obs: pd.DataFrame, slide: str, min_share: float = 0.99)
             problem = "no rule"
         rows.append({"slide": slide, "fov": fov, "n_cells": len(d), "x_mm": float(np.median(x)),
                      "y_mm": float(np.median(y)), **{f"share_{t}": s for t, s in shares.items()},
-                     "tumour": tumour, "problem": problem})
+                     "tumour": tumour, "problem": problem, "note": note})
     table = pd.DataFrame(rows)
     tumour_of = dict(zip(table["fov"], table["tumour"]))
     return obs["fov"].map(tumour_of), table
