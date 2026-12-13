@@ -6,32 +6,39 @@ OWN, SWAP, MATCH of the token arms), with the eval TERRA f025864e on one pinned 
 submitted by submit_metatoken_embeddings.sh).
 
 Flow:
-1. Refusals: the registry status (registered or calibrated), the manifest row (one of the three variants, seed 1000 x
-   replicate, a registered seed), TERRA (TERRA_COMMIT next to the export's src equals --expected_terra_commit and
-   terra.__file__ lies inside the export) and the GPU (the normalized CUDA device name equals --expected_gpu).
+1. Refusals: the registry status (registered or calibrated) and its inference.gpu_model (set at R1, equal to
+   --expected_gpu), the manifest row (one of the three variants, seed 1000 x replicate, a registered seed), TERRA
+   (TERRA_COMMIT next to the export's src equals --expected_terra_commit and terra.__file__ lies inside the export)
+   and the GPU (the normalized CUDA device name equals --expected_gpu).
 2. The run's params.yaml (gt_type combined, count_encoding mlp, data.nz_spc, n_special_values 1448, the arm's special
    tokens and pad ratio; keep modes are refused for special_tokens []), its token dictionary (sha256 equal to the
    corpus record's and to each cell set's), training genes ('auto': eval_utils.resolve_eval_training_genes), the
    checkpoint (identity + sha256) and, for token runs, its trained special_value_embed rows.
-3. The check first, on the check rows of a cell set (2,048 rows with the smallest keys): MONCHECK in phase 1a (h2:
-   plain infer twice, then the monitored PAD / NONE call), IDCHECK in phase 1b (town: plain keep twice, then OWN with
-   the identity hook). It passes if the hooked call equals the first plain call bit for bit when the two plain calls
-   are equal, else if its largest difference is within theirs. A failure exits 3 and writes nothing; IDCHECK outputs
-   are never written.
-4. Per cell set (xhs1022, h2, town, cervilla; sets without split.pkl.json are skipped): its record and rows verified,
-   the evaluation params (eval_params: the run's params with data.precomputed_test_split = the set's split, the
-   metadata stub as raw data folder), for Cervilla the layout check (TERRA's _layout_mismatches) and
-   eval_utils.check_eval_tokenization against the run's corpus, then TERRA's prepare_dataset (never
-   eval_utils.prepare_eval_dataset, which drops data.precomputed_test_split) and the stored values of the rows.
-5. Per mode: keep-mode lookups re-derived (metatoken_modes.build_lookups) and compared with the set's modes.json,
-   refused on an untrained target, an untrained OWN source or a trained held-out source; a complete mode (record.json
-   present and matching the current inputs, spec 6.4) is skipped; else one infer() inside
-   metatoken_modes.metatoken_mode with the kwargs of the xhs1022 scoring (dataset_ids None, obs_cols [] with the stub),
-   the hook record checked (cells n, calls ceil(n / 128), the expected histograms), and written:
-   MI_ROOT/embeddings/<run_id>/<set>/<MODE>/{neighborhood_emb_layer_3,cell_emb_layer_3}.f16.npy, obs.parquet (a copy
-   of rows.parquet), record.json (written last).
-6. Free space (twice the expected output) before the first write; the job record job_<LSB_JOBID>.json last (its
-   MONCHECK / IDCHECK result under that name; each record.json names its job in lsf_job_id).
+3. Per cell set (xhs1022, h2, town, cervilla; sets without split.pkl.json are skipped): its record, rows and
+   modes.json verified, and the set still the one the current section table and registry give (the per-section table
+   values and selection settings it was built from; else rebuild it). Per mode: keep-mode lookups re-derived
+   (metatoken_modes.build_lookups) and compared with modes.json, refused on an untrained target, an untrained OWN
+   source or a trained held-out source; a complete mode (record.json present and matching the current inputs, spec
+   6.4) is skipped.
+4. Every set with work is set up before anything is written (a refusal leaves no output): the evaluation params
+   (eval_params: the run's params with data.precomputed_test_split = the set's split, the metadata stub as raw data
+   folder), for Cervilla the layout check (TERRA's _layout_mismatches) and eval_utils.check_eval_tokenization against
+   the run's corpus, TERRA's prepare_dataset (never eval_utils.prepare_eval_dataset, which drops
+   data.precomputed_test_split) and the stored values of the rows; then the free space (twice the expected output).
+5. The check, on the check rows of a cell set (2,048 rows with the smallest keys): MONCHECK in phase 1a (h2: plain
+   infer twice, then the monitored PAD / NONE call), IDCHECK in phase 1b (town: plain keep twice, then OWN with the
+   identity hook). It passes if the hooked call equals the first plain call bit for bit when the two plain calls are
+   equal, else if its largest difference is within theirs. A failure exits 3 and writes nothing; IDCHECK outputs are
+   never written.
+6. The job record job_<LSB_JOBID>.json (its MONCHECK / IDCHECK result under that name, status running), written as
+   soon as the check has passed, so that every record.json, which names its job in lsf_job_id, has it even if the job
+   stops part-way; rewritten after every mode (written, timings) and at the end (status complete, or failed with the
+   error).
+7. Per mode: one infer() inside metatoken_modes.metatoken_mode with the kwargs of the xhs1022 scoring (dataset_ids
+   None, obs_cols [] with the stub), the hook record checked (cells n, calls ceil(n / 128), the expected histograms),
+   and written: MI_ROOT/embeddings/<run_id>/<set>/<MODE>/{neighborhood_emb_layer_3,cell_emb_layer_3}.f16.npy,
+   obs.parquet (a copy of rows.parquet), record.json (written last). A mode stopped part-way has no record.json and is
+   embedded again by the next job.
 
 --dry_run lists the incomplete (set, mode) pairs and exits 0, writing nothing (no GPU needed; TERRA is imported only
 when a record exists to compare with). Exit codes: 0 done, 2 refused, 3 check failed.
@@ -89,8 +96,7 @@ FP16_MAX_RELATIVE_ERROR = 1e-3
 # Inference keys of a record that the completeness rule compares (training genes: the restriction, not the counts)
 TRAINING_GENES_KEYS = ('choice', 'applied', 'list_sha256')
 CODE_FILES = ('embed_metatoken_modes.py', 'metatoken_modes.py', 'metatoken_cellsets.py', 'eval_utils.py')
-# Outside LSF (tests, interactive runs) the job record and record.json lsf_job_id use this id
-LOCAL_JOB_ID = 'local'
+# Outside LSF (tests, interactive runs) the job id is 'local-<time>-<pid>': one job record per job, as LSB_JOBID gives
 
 
 class CheckFailed(Exception):
@@ -261,7 +267,8 @@ def write_npy_atomic(path: Path, array: np.ndarray):
 def write_mode(out_dir: Path, adata, rows: pd.DataFrame, rows_path: Path, rows_sha256: str, layer: int,
                record: dict) -> dict:
     """fp16 embeddings (rows in the rows table's order), obs.parquet (the bytes of rows.parquet) and record.json
-    (written last)."""
+    (written last, with inference.seconds_write: the fp16 checks and the writes before it)."""
+    t0 = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / 'record.json').unlink(missing_ok=True)
     if list(map(str, adata.obs_names)) != rows['cell_id'].astype(str).tolist():
@@ -290,6 +297,7 @@ def write_mode(out_dir: Path, adata, rows: pd.DataFrame, rows_path: Path, rows_s
         raise RuntimeError('obs.parquet is not a copy of rows.parquet')
     outputs[obs_path.name] = {'n_rows': len(rows), 'sha256': rows_sha256}
     record = {'format': RECORD_FORMAT, **record, 'outputs': outputs}
+    record['inference'] = {**record['inference'], 'seconds_write': round(time.time() - t0, 1)}
     mc.write_json_atomic(out_dir / 'record.json', record)
     return record
 
@@ -449,7 +457,10 @@ def run(args) -> int:
                          f"{registry['inference']['terra_commit']}.")
     batch_size = int(registry['inference']['batch_size'])
     gpu_model = registry['inference'].get('gpu_model')
-    if gpu_model and mm.normalize_gpu_name(gpu_model) != mm.normalize_gpu_name(args.expected_gpu):
+    if not gpu_model:
+        raise mc.Refusal(f"The registry ({registry.get('status')}) has no inference.gpu_model: R1 (I-4) pins the GPU "
+                         'model of every embedding job.')
+    if mm.normalize_gpu_name(gpu_model) != mm.normalize_gpu_name(args.expected_gpu):
         raise mc.Refusal(f"--expected_gpu {args.expected_gpu} is not the registry's gpu_model {gpu_model}.")
     # The manifest row
     rows = [r for r in mc.read_manifests(args.manifest_file_path) if r.get('run_id') == args.run_id]
@@ -573,6 +584,20 @@ def run(args) -> int:
         if problems:
             raise mc.Refusal(f'{args.run_id} {name}: ' + '; '.join(problems))
 
+    # Every cell set with work is set up before anything is written, so that a refusal leaves no output: the
+    # evaluation params, for Cervilla the layout and tokenization checks, TERRA's selection of the rows, their values
+    prepared = {}
+    for name, cell_set in sets.items():
+        work = [mode for set_name, mode, _ in todo if set_name == name]
+        if not work:
+            continue
+        params_e = eval_params(params, read_checkpoint, batch_size, cell_set['split_path'], cell_set['meta_folder'],
+                               cell_set['dataset_path'])
+        extra = check_cervilla(params_e, corpus_path) if cell_set['kind'] == 'cervilla' else {}
+        test, selection = prepare_cell_set(params_e, cell_set['rows'])
+        mc.refusing(mm.check_section_values, test, token_dict)
+        prepared[name] = {'params': params_e, 'test': test, 'selection': selection, 'extra': extra, 'work': work}
+
     # Free space
     dim = int(params['meta']['enc_emb_dim'])
     expected_bytes = sum(len(sets[name]['rows']) * dim * 2 * len(EMBEDDINGS) + os.path.getsize(
@@ -586,96 +611,98 @@ def run(args) -> int:
     check = run_check(args.phase, registry, Path(args.mi_root), run, run_folder, params, read_checkpoint, batch_size,
                       tables, token_dict, trained, n_special_tokens, eval_genes, arm, layer)
 
-    # Per cell set and mode
+    # The job record: written as soon as the check has passed, again after every mode and at the end, so that the
+    # job record that every record.json names (lsf_job_id) holds that check even if the job stops part-way
     gpu = {'gpu_name': gpu_name, 'gpu_name_normalized': mm.normalize_gpu_name(gpu_name),
            'expected_gpu': args.expected_gpu}
     code = {'repro_commit': mc.repro_commit(), **{f'{f}_sha1': file_sha1(HERE / f) for f in CODE_FILES}}
-    job_id = os.environ.get('LSB_JOBID') or LOCAL_JOB_ID
-    timings, written = [], []
-    stored_trained = (lambda v: None if trained is None else bool(trained[int(v)]))
-    for name in sets:
-        work = [mode for set_name, mode, _ in todo if set_name == name]
-        if not work:
-            continue
-        cell_set = sets[name]
-        rows = cell_set['rows']
-        params_e = eval_params(params, read_checkpoint, batch_size, cell_set['split_path'], cell_set['meta_folder'],
-                               cell_set['dataset_path'])
-        extra = {}
-        if cell_set['kind'] == 'cervilla':
-            extra = check_cervilla(params_e, corpus_path)
-        test, selection = prepare_cell_set(params_e, rows)
-        mc.refusing(mm.check_section_values, test, token_dict)
-        for mode in work:
-            adata, hook, seconds_infer = run_mode(params_e, test, run_folder, mode, n_special_tokens,
-                                                  eval_genes.infer_kwargs())
-            problems = hook_problems(hook, mode, rows, batch_size)
-            if problems:
-                raise RuntimeError(f'{args.run_id} {name} {mode.name}: ' + '; '.join(problems))
-            t0 = time.time()
-            n_cells = rows.groupby('section').size().to_dict()
-            lookup = [{**entry, 'stored_trained': stored_trained(entry['stored']), 'fed_trained':
-                       stored_trained(entry['fed']), 'n_cells': int(n_cells.get(entry['section'], 0))}
-                      for entry in mode.lookup_record()]
-            distribution = ('IN' if arm == 'A2' else 'OUT') if mode.kind == 'PAD' else DISTRIBUTION[mode.kind]
-            record = {
-                'created': datetime.now().isoformat(timespec='seconds'), 'host': socket.gethostname(),
-                'lsf_job_id': job_id,
-                'code': {**code, 'modes_json_sha256': cell_set['modes_json_sha256']},
-                'terra': {'path': terra_info['path'], 'commit': terra_info['commit'], 'torch': torch.__version__,
-                          'cuda': torch.version.cuda, **gpu},
-                'run': {'run_id': args.run_id, 'manifest_index': run_row.get('index'), 'variant': variant,
-                        'arm': arm, 'replicate': replicate, 'seed': seed, 'run_folder': str(run_folder),
-                        'special_tokens': list(params['meta'].get('special_tokens') or []),
-                        'special_token_pad_ratio': (params.get('mask') or {}).get('special_token_pad_ratio'),
-                        'epochs': (params.get('optimization') or {}).get('epochs'),
-                        'read_checkpoint': read_checkpoint,
-                        'checkpoint': {'identity': identity, 'sha256': checkpoint_sha256},
-                        'loaded_epoch': hook['loaded_epoch']},
-                'cell_set': {'name': name, 'dataset_path': cell_set['dataset_path'],
-                             'split_sha256': cell_set['split_sha256'], 'rows_sha256': cell_set['rows_sha256'],
-                             'n_cells': selection['n_cells'],
-                             'batch_counts': {str(k): int(v) for k, v in sorted(n_cells.items())},
-                             'cell_ids_sha256': selection['cell_ids_sha256'],
-                             'seconds_selection': selection['seconds_selection'], **extra},
-                'token_dictionary': {'path': str(token_dict_path), 'sha256': token_dict_sha256,
-                                     'subtract': int(subtract), 'n_rows': mm.N_TABLE_ROWS},
-                'mode': {'name': mode.name, 'kind': mode.kind, 'keep_special_tokens': mode.keep,
-                         'distribution': distribution, 'lookup': lookup},
-                'hook': {key: hook[key] for key in ('modules', 'loads', 'calls', 'zero_calls', 'cells',
-                                                    'input_histogram', 'output_histogram')},
-                'inference': {'batch_size': batch_size, 'num_workers': params['data'].get('num_workers'),
-                              'emb_layers': [layer], 'use_bfloat16': params['meta'].get('use_bfloat16'),
-                              'attention_backend': params['meta'].get('attention_backend'),
-                              'training_genes': eval_genes.record(adata), 'seconds_infer': seconds_infer}}
-            record['hook']['expected_output_ok'] = True
-            record['inference']['seconds_write'] = round(time.time() - t0, 1)
-            write_mode(out_root / name / mode.name, adata, rows, cell_set['rows_path'], cell_set['rows_sha256'],
-                       layer, record)
-            timings.append({'cell_set': name, 'mode': mode.name, 'n_cells': len(rows), 'seconds_infer': seconds_infer,
-                            'seconds_write': record['inference']['seconds_write']})
-            written.append(f'{name}/{mode.name}')
-            shown = hook['output_histogram'] if len(hook['output_histogram']) < 6 else '...'
-            print(f'{name} {mode.name}: {len(rows):,} cells embedded in {seconds_infer:.1f} s (hook: '
-                  f"{hook['calls']} calls, output {shown})")
-
-    # Job record last
+    job_id = os.environ.get('LSB_JOBID') or f"local-{datetime.now().strftime('%Y%m%dT%H%M%S%f')}-{os.getpid()}"
     used = sorted({e['stored'] for _, m, _ in todo for e in m.lookup_record()} | {
         e['fed'] for _, m, _ in todo for e in m.lookup_record()})
-    job = {'format': JOB_RECORD_FORMAT, 'phase': args.phase, 'created': datetime.now().isoformat(timespec='seconds'),
-           'host': socket.gethostname(), 'lsf_job_id': job_id, 'run_id': args.run_id,
-           'variant': variant, 'arm': arm, 'seed': seed, **gpu,
+    job_path = out_root / f'job_{job_id}.json'
+    job = {'format': JOB_RECORD_FORMAT, 'status': None, 'phase': args.phase,
+           'created': datetime.now().isoformat(timespec='seconds'), 'updated': None, 'host': socket.gethostname(),
+           'lsf_job_id': job_id, 'run_id': args.run_id, 'variant': variant, 'arm': arm, 'seed': seed, **gpu,
            'terra': {**terra_info, 'torch': torch.__version__, 'cuda': torch.version.cuda},
            'code': code,
            'trained_rows': (None if trained is None else
                             {'n_trained': int(np.sum(trained)),
                              'rows_used': {str(v): bool(trained[v]) for v in used}}),
-           check['check']: check, 'timings': timings, 'written': written,
-           'skipped': [f'{name}/{mode.name}' for name, mode, _ in skipped],
-           'seconds': round(time.time() - t_job, 1)}
+           check['check']: check, 'planned': [f'{name}/{mode.name}' for name, mode, _ in todo],
+           'written': [], 'timings': [], 'skipped': [f'{name}/{mode.name}' for name, mode, _ in skipped],
+           'seconds': None}
+
+    def save_job(status: str, error: str = None):
+        job.update(status=status, updated=datetime.now().isoformat(timespec='seconds'),
+                   seconds=round(time.time() - t_job, 1))
+        if error is not None:
+            job['error'] = error
+        mc.write_json_atomic(job_path, job)
+
     out_root.mkdir(parents=True, exist_ok=True)
-    mc.write_json_atomic(out_root / f'job_{job_id}.json', job)
-    print(f'{args.run_id} phase {args.phase}: wrote {len(written)} modes, skipped {len(skipped)} complete; '
+    save_job('running')
+    stored_trained = (lambda v: None if trained is None else bool(trained[int(v)]))
+    try:
+        for name, item in prepared.items():
+            cell_set, params_e, test, selection = sets[name], item['params'], item['test'], item['selection']
+            rows = cell_set['rows']
+            n_cells = rows.groupby('section').size().to_dict()
+            for mode in item['work']:
+                adata, hook, seconds_infer = run_mode(params_e, test, run_folder, mode, n_special_tokens,
+                                                      eval_genes.infer_kwargs())
+                problems = hook_problems(hook, mode, rows, batch_size)
+                if problems:
+                    raise RuntimeError(f'{args.run_id} {name} {mode.name}: ' + '; '.join(problems))
+                lookup = [{**entry, 'stored_trained': stored_trained(entry['stored']), 'fed_trained':
+                           stored_trained(entry['fed']), 'n_cells': int(n_cells.get(entry['section'], 0))}
+                          for entry in mode.lookup_record()]
+                distribution = ('IN' if arm == 'A2' else 'OUT') if mode.kind == 'PAD' else DISTRIBUTION[mode.kind]
+                record = {
+                    'created': datetime.now().isoformat(timespec='seconds'), 'host': socket.gethostname(),
+                    'lsf_job_id': job_id,
+                    'code': {**code, 'modes_json_sha256': cell_set['modes_json_sha256']},
+                    'terra': {'path': terra_info['path'], 'commit': terra_info['commit'], 'torch': torch.__version__,
+                              'cuda': torch.version.cuda, **gpu},
+                    'run': {'run_id': args.run_id, 'manifest_index': run_row.get('index'), 'variant': variant,
+                            'arm': arm, 'replicate': replicate, 'seed': seed, 'run_folder': str(run_folder),
+                            'special_tokens': list(params['meta'].get('special_tokens') or []),
+                            'special_token_pad_ratio': (params.get('mask') or {}).get('special_token_pad_ratio'),
+                            'epochs': (params.get('optimization') or {}).get('epochs'),
+                            'read_checkpoint': read_checkpoint,
+                            'checkpoint': {'identity': identity, 'sha256': checkpoint_sha256},
+                            'loaded_epoch': hook['loaded_epoch']},
+                    'cell_set': {'name': name, 'dataset_path': cell_set['dataset_path'],
+                                 'split_sha256': cell_set['split_sha256'], 'rows_sha256': cell_set['rows_sha256'],
+                                 'n_cells': selection['n_cells'],
+                                 'batch_counts': {str(k): int(v) for k, v in sorted(n_cells.items())},
+                                 'cell_ids_sha256': selection['cell_ids_sha256'],
+                                 'seconds_selection': selection['seconds_selection'], **item['extra']},
+                    'token_dictionary': {'path': str(token_dict_path), 'sha256': token_dict_sha256,
+                                         'subtract': int(subtract), 'n_rows': mm.N_TABLE_ROWS},
+                    'mode': {'name': mode.name, 'kind': mode.kind, 'keep_special_tokens': mode.keep,
+                             'distribution': distribution, 'lookup': lookup},
+                    'hook': {**{key: hook[key] for key in ('modules', 'loads', 'calls', 'zero_calls', 'cells',
+                                                           'input_histogram', 'output_histogram')},
+                             'expected_output_ok': True},
+                    'inference': {'batch_size': batch_size, 'num_workers': params['data'].get('num_workers'),
+                                  'emb_layers': [layer], 'use_bfloat16': params['meta'].get('use_bfloat16'),
+                                  'attention_backend': params['meta'].get('attention_backend'),
+                                  'training_genes': eval_genes.record(adata), 'seconds_infer': seconds_infer}}
+                record = write_mode(out_root / name / mode.name, adata, rows, cell_set['rows_path'],
+                                    cell_set['rows_sha256'], layer, record)
+                job['timings'].append({'cell_set': name, 'mode': mode.name, 'n_cells': len(rows),
+                                       'seconds_infer': seconds_infer,
+                                       'seconds_write': record['inference']['seconds_write']})
+                job['written'].append(f'{name}/{mode.name}')
+                save_job('running')
+                shown = hook['output_histogram'] if len(hook['output_histogram']) < 6 else '...'
+                print(f'{name} {mode.name}: {len(rows):,} cells embedded in {seconds_infer:.1f} s (hook: '
+                      f"{hook['calls']} calls, output {shown})")
+    except BaseException as error:  # also KeyboardInterrupt: LSF sends SIGINT first when it kills a job
+        save_job('failed', f'{type(error).__name__}: {error}')
+        raise
+    save_job('complete')
+    print(f"{args.run_id} phase {args.phase}: wrote {len(job['written'])} modes, skipped {len(skipped)} complete; "
           f'{time.time() - t_job:.0f} s')
     return 0
 

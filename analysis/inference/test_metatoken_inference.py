@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
@@ -777,6 +778,20 @@ def outputs_ok(mi: Path, run_id: str, cell_set: str, mode: str, rows_bytes: byte
     return bool(ok)
 
 
+def orphan_records(mi: Path) -> list:
+    """record.json files whose job record (job_<lsf_job_id>.json next to the run's embeddings) is missing or holds no
+    passed MONCHECK (NONE, PAD) or IDCHECK (keep modes): the hook precondition of the metric side's summary
+    (summarize_metatoken_integration.Store.job_check)."""
+    out = []
+    for path in sorted((mi / 'embeddings').glob('*/*/*/record.json')):
+        record = json.loads(path.read_text())
+        job_path = path.parents[2] / f"job_{record['lsf_job_id']}.json"
+        name = 'MONCHECK' if record['mode']['kind'] in mm.TOKEN_FREE_MODES else 'IDCHECK'
+        if not job_path.is_file() or (json.loads(job_path.read_text()).get(name) or {}).get('pass') is not True:
+            out.append(str(path))
+    return out
+
+
 RECORD_KEYS = {'format', 'created', 'host', 'lsf_job_id', 'code', 'terra', 'run', 'cell_set', 'token_dictionary',
                'mode', 'hook', 'inference', 'outputs'}
 
@@ -849,16 +864,20 @@ def test_embed(root: Path, fx: dict, built: dict):
     jobs = {}
     for run in runs.values():
         for path in (mi / 'embeddings' / run['run_id']).glob('job_*.json'):
-            jobs[run['run_name']] = json.loads(path.read_text())
-    checks = {name: job.get('IDCHECK' if job['phase'] == '1b' else 'MONCHECK') or {} for name, job in jobs.items()}
-    check(len(jobs) == 9 and all(c.get('pass') and c.get('bitwise') and c.get('rows') == 16 for c in checks.values())
-          and jobs['base_rep2']['phase'] == '1b' and jobs['no_metatk_rep2']['phase'] == '1a'
-          and set(checks['base_rep2']) >= {'rows', 'plain_repeat_max_abs', 'hooked_vs_plain_max_abs', 'bitwise', 'pass'}
-          and jobs['base_rep2']['trained_rows']['n_trained'] == 4,
-          'job records: MONCHECK (phase 1a) and IDCHECK (phase 1b) passed bitwise; trained-row summary')
-    check(all(json.loads(p.read_text())['lsf_job_id'] == 'local' for p in (mi / 'embeddings').glob('*/*/*/record.json'))
-          and all(p.name == 'job_local.json' for p in (mi / 'embeddings').glob('*/job_*.json')),
-          "record.json lsf_job_id names the job record (job_<lsf_job_id>.json; 'local' outside LSF)")
+            job = json.loads(path.read_text())
+            jobs[(run['run_name'], job['phase'])] = job
+    checks = {key: job.get('IDCHECK' if key[1] == '1b' else 'MONCHECK') or {} for key, job in jobs.items()}
+    check(len(jobs) == 15 and all(c.get('pass') and c.get('bitwise') and c.get('rows') == 16 for c in checks.values())
+          and set(checks[('base_rep2', '1b')]) >= {'rows', 'plain_repeat_max_abs', 'hooked_vs_plain_max_abs',
+                                                   'bitwise', 'pass'}
+          and jobs[('base_rep2', '1b')]['trained_rows']['n_trained'] == 4
+          and all(job['status'] == 'complete' and job['written'] == job['planned'] for job in jobs.values()),
+          'job records of the 15 jobs: MONCHECK (phase 1a) and IDCHECK (phase 1b) passed bitwise; trained-row '
+          'summary; status complete with every planned mode written')
+    check(not orphan_records(mi) and all(json.loads(p.read_text())['lsf_job_id'].startswith('local-')
+                                         for p in (mi / 'embeddings').glob('*/*/*/record.json')),
+          "every record.json names its job's record job_<lsf_job_id>.json, which holds the passed check "
+          "('local-<time>-<pid>' outside LSF)")
     # A complete run is skipped; --dry_run writes nothing; a missing record or a changed input re-embeds
     run_id = runs['base_rep3']['run_id']
     before = snapshot(mi)
@@ -869,10 +888,23 @@ def test_embed(root: Path, fx: dict, built: dict):
     code, out = call(em.main, embed_args(fx, registry, mi, run_id, '1a', ['--dry_run']))
     check(code == 0 and 'incomplete: h2 PAD (no record)' in out and 'DRY_RUN' in out and '1 incomplete, 3 complete'
           in out and snapshot(mi) == before, '--dry_run lists the incomplete modes and writes nothing')
-    code, out = call(em.main, embed_args(fx, registry, mi, run_id, '1a'))
-    job = json.loads((mi / 'embeddings' / run_id / 'job_local.json').read_text())
+    original_write = em.write_npy_atomic
+
+    def slow_write(*args, **kwargs):  # writes that take measurable time: seconds_write must include them
+        time.sleep(0.06)
+        return original_write(*args, **kwargs)
+    em.write_npy_atomic = slow_write
+    try:
+        code, out = call(em.main, embed_args(fx, registry, mi, run_id, '1a'))
+    finally:
+        em.write_npy_atomic = original_write
+    written = json.loads((mi / 'embeddings' / run_id / 'h2' / 'PAD' / 'record.json').read_text())
+    job = json.loads((mi / 'embeddings' / run_id / f"job_{written['lsf_job_id']}.json").read_text())
     check(code == 0 and job['written'] == ['h2/PAD'] and len(job['skipped']) == 3,
           'only the incomplete mode is embedded again')
+    check(written['inference']['seconds_write'] >= 0.1
+          and job['timings'][0]['seconds_write'] == written['inference']['seconds_write'],
+          'record.json seconds_write measures the writes of the mode (and the job record copies it)')
     import yaml
     changed = root / 'testbeds_gpu'
     shutil.copytree(registry.parent, changed)
@@ -887,6 +919,9 @@ def test_embed(root: Path, fx: dict, built: dict):
     # Refusals
     code, out = call(em.main, embed_args(fx, built['draft'], mi, run_id, '1a'))
     check(code == 2 and 'status' in out, 'a draft registry is refused')
+    unpinned = amended_testbeds(registry, root / 'testbeds_unpinned', inference={'gpu_model': None})
+    code, out = call(em.main, embed_args(fx, unpinned, mi, run_id, '1a', ['--dry_run']))
+    check(code == 2 and 'no inference.gpu_model' in out, 'a registered registry without inference.gpu_model is refused')
     manifest = pd.read_csv(fx['dir'] / 'manifest.tsv', sep='\t', dtype=str, keep_default_na=False)
     manifest.loc[manifest['run_id'] == run_id, 'source'] = 'minicorpus'
     manifest.to_csv(root / 'manifest_minicorpus.tsv', sep='\t', index=False)
@@ -920,15 +955,46 @@ def test_embed(root: Path, fx: dict, built: dict):
     code, out = call(em.main, args)
     check(code == 2 and 'terra_commit' in out, "an --expected_terra_commit that is not the registry's is refused")
     check_file = Path(fx['cervilla']['dataset']) / 'corpus_eval_check.json'
-    (mi / 'embeddings' / run_id / 'cervilla' / 'PAD' / 'record.json').unlink()
+    emb = mi / 'embeddings' / run_id
+    for cell_set in ('h2', 'cervilla'):
+        (emb / cell_set / 'PAD' / 'record.json').unlink()
     check_file.rename(check_file.with_suffix('.moved'))
+    before = snapshot(mi)
     try:
         code, out = call(em.main, embed_args(fx, registry, mi, run_id, '1a'))
     finally:
         check_file.with_suffix('.moved').rename(check_file)
-    check(code == 2 and 'corpus_eval_check.json' in out, 'a Cervilla dataset without corpus_eval_check.json is refused')
-    code, _ = call(em.main, embed_args(fx, registry, mi, run_id, '1a'))
-    check(code == 0, 'the Cervilla mode is embedded once the check file is back')
+    check(code == 2 and 'corpus_eval_check.json' in out and snapshot(mi) == before,
+          'a Cervilla dataset without corpus_eval_check.json is refused before anything is written (h2 PAD included)')
+    # A job that fails part-way keeps the job record that its written modes name (status failed, the passed check)
+    original_mode = em.run_mode
+    cervilla_path = str(fx['cervilla']['dataset'])
+
+    def failing_on_cervilla(params, *args, **kwargs):
+        if str(params['data']['tokenized_data_folder_path']) == cervilla_path:
+            raise RuntimeError('simulated failure in a later cell set')
+        return original_mode(params, *args, **kwargs)
+    em.run_mode = failing_on_cervilla
+    os.environ['LSB_JOBID'] = '111'
+    try:
+        failed = raises(lambda: call(em.main, embed_args(fx, registry, mi, run_id, '1a')), RuntimeError, 'simulated')
+    finally:
+        em.run_mode = original_mode
+        os.environ.pop('LSB_JOBID')
+    job = json.loads((emb / 'job_111.json').read_text())
+    check(failed and json.loads((emb / 'h2' / 'PAD' / 'record.json').read_text())['lsf_job_id'] == '111'
+          and not (emb / 'cervilla' / 'PAD' / 'record.json').exists() and job['status'] == 'failed'
+          and job['written'] == ['h2/PAD'] and job['MONCHECK']['pass'] is True and 'simulated' in job['error'],
+          'a job that fails part-way leaves its job record: status failed, the passed MONCHECK, the modes it wrote')
+    os.environ['LSB_JOBID'] = '222'
+    try:
+        code, _ = call(em.main, embed_args(fx, registry, mi, run_id, '1a'))
+    finally:
+        os.environ.pop('LSB_JOBID')
+    job = json.loads((emb / 'job_222.json').read_text())
+    check(code == 0 and job['status'] == 'complete' and job['written'] == ['cervilla/PAD']
+          and 'h2/PAD' in job['skipped'] and not orphan_records(mi),
+          'the resubmitted job embeds the rest; every record.json still names a job record with its passed check')
     other = copy_dataset(fx['cervilla']['dataset'], root / 'cerv_other_record.dataset',
                          record_update={'rank_tie_break_norm_factor': 'mean'})
     mi_other = root / 'mi_other_record'

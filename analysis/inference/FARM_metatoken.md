@@ -195,8 +195,11 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && L=$(ls -t /nfs
 **Expected:** `TERRA commit: f025864e...`, `MONCHECK pass (bitwise; 2048 rows of h2; ...)`, one
 `<set> PAD: N cells embedded ...` (`NONE` for no_metatk) line per cell set, `<run id> phase 1a: wrote ... modes` and
 `Successfully completed.`. `MONCHECK pass (not bitwise; ...)` is allowed only when the plain repeat is not bitwise
-itself (U10). Exit 3 (`CHECK FAILED`) wrote nothing: report it. Once the Cervilla set exists, rerun the submit line:
-only the missing cervilla modes are embedded.
+itself (U10). Exit 3 (`CHECK FAILED`) wrote nothing: report it. A job that stops part-way (`TERM_RUNLIMIT`,
+`TERM_MEMLIMIT`, an error after the check) keeps the modes it wrote: their job record `job_<ID>.json` in
+`MI_ROOT/embeddings/<run id>/` holds the passed check (`status` failed, or running after a kill); report the log, then
+rerun the submit line, which embeds only the missing modes. Once the Cervilla set exists, rerun the submit line: only
+the missing cervilla modes are embedded.
 
 ## 10. A0 metrics and calibration (farm22 head node)
 
