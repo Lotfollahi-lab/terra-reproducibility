@@ -111,7 +111,7 @@ reviews the label QC and the overlap TSV. An overlap flag exits 1 without `.done
 
 The line submits only if bjobs on farm22 lists no unfinished tokenize_corpus_eval_data job and refuses if bjobs fails:
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && if { bjobs -o stat -noheader -J tokenize_corpus_eval_data 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a tokenize_corpus_eval_data job is unfinished (or bjobs failed): wait"; else bsub -M 256GB -R "select[mem>256GB] rusage[mem=256GB] span[hosts=1]" -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_cervilla_xc_3p.env" < tokenize_corpus_eval_data.lsf; fi
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/corpus_eval && if { bjobs -o stat -noheader -J tokenize_corpus_eval_data 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a tokenize_corpus_eval_data job is unfinished (or bjobs failed): wait"; else bsub -M 256GB -R "select[mem>256GB] rusage[mem=256GB] span[hosts=1]" -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_cervilla_xc_3p.env" < tokenize_corpus_eval_data.lsf; fi
 ```
 **Expected:** `PASS (a)` ... `PASS (e)`, `Wrote .../corpus_eval_check.json.` and `Successfully completed.`. The Cervilla
 cell set (step 8) requires `corpus_eval_check.json` and `corpus_eval_provenance.json` in the dataset.
@@ -121,7 +121,7 @@ cell set (step 8) requires `corpus_eval_check.json` and `corpus_eval_provenance.
 First the builder's dry run with the draft registry (farm22 head node; counts per section and the storage estimate,
 nothing written; UNVERIFIED: up to an hour for the corpus pass):
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && bsub -env "all,CELL_SETS=xhs1022 h2 town,EXTRA_ARGS=--dry_run" < build_metatoken_cellsets.lsf
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && CELL_SETS="xhs1022 h2 town" EXTRA_ARGS=--dry_run bsub -env all < build_metatoken_cellsets.lsf
 ```
 Read its log once it has ended:
 ```bash
@@ -142,18 +142,19 @@ it; then re-export (step 0).
 The line submits only if no build_metatoken_cellsets job is unfinished (and refuses if bjobs fails); it writes
 `MI_ROOT/cellsets/<set>/` with `modes.json` and the record `split.pkl.json` last (UNVERIFIED: under 2 h):
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && if { bjobs -o stat -noheader -J build_metatoken_cellsets 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a build_metatoken_cellsets job is unfinished (or bjobs failed): wait"; else bsub -env "all,CELL_SETS=xhs1022 h2 town" < build_metatoken_cellsets.lsf; fi
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && if { bjobs -o stat -noheader -J build_metatoken_cellsets 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a build_metatoken_cellsets job is unfinished (or bjobs failed): wait"; else CELL_SETS="xhs1022 h2 town" bsub -env all < build_metatoken_cellsets.lsf; fi
 ```
 **Expected** (log line of step 7): `xhs1022: wrote .../cellsets/xhs1022 (rows sha256 ..., modes [...])`, the same for h2
 and town, `TOTAL ...` and `Successfully completed.`. A `REFUSED: ...` line names the input that failed a check (e.g. a
 section's index rows differ from the composition table, a held-out section with index rows, a stored value that is not
 the dictionary's): report it. Then the strata report (farm22, interactive; reads only the rows and the registry):
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 2 -M 8000 -R "select[mem>8000] rusage[mem=8000]" bash -c 'source metatoken_integration.env && "$ENV_PATH/bin/python" metatoken_integration_metrics.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" --manifest_file_path $MANIFEST_FILE_PATHS --run_id none --stage a0 --strata_report'
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 2 -M 8000 -R "select[mem>8000] rusage[mem=8000]" bash -c 'source ./metatoken_integration.env && "$ENV_PATH/bin/python" metatoken_integration_metrics.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" --strata_report'
 ```
 **Expected:** per contrast and unit the qualifying strata (at least 100 cells per batch), m and the cells. A primary
 contrast with fewer than 2 qualifying units is UNTESTABLE (registered). Report the numbers: they may still prompt an R1
-amendment, since nothing has been embedded yet. After step 6 has passed, the same build line with `CELL_SETS=cervilla`.
+amendment, since nothing has been embedded yet. After step 6 has passed, the same build line with
+`CELL_SETS=cervilla`.
 
 ## 9. Phase 1a embeddings (tiger head node; 9 jobs, one GPU each)
 
@@ -164,7 +165,8 @@ the dry run (it prints the bsub lines; it imports TERRA once per run that has re
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && DRY_RUN=1 bash submit_metatoken_embeddings.sh metatoken_integration.env 1a
 ```
 **Expected:** per run `<run name>: 3 incomplete (cell set, mode) pairs` (4 once the Cervilla set exists) and a
-`DRY_RUN: bsub -J mtk_embed_<run name>_1a -gpu num=1:gmodel=<GPU_MODEL>:mode=exclusive_process:block=yes -env ...` line,
+`DRY_RUN: CELL_SETS="xhs1022 h2 town cervilla" bsub -J mtk_embed_<run name>_1a -gpu
+"num=1:gmodel=<GPU_MODEL>:mode=exclusive_process:block=yes" -env "all,MI_ENV_FILE_PATH=...,RUN_ID=...,PHASE=1a" < ...` line,
 then `Phase 1a: submitted 9 (DRY_RUN: printed only), complete 0, refused 0`. Then the same line without `DRY_RUN=1`:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash submit_metatoken_embeddings.sh metatoken_integration.env 1a
@@ -186,7 +188,7 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```
 Once the 3 A0 jobs have ended (`complete_a0.json` in `MI_ROOT/metrics/<run id>/`), the calibration (interactive):
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source metatoken_integration.env && "$ENV_PATH/bin/python" summarize_metatoken_integration.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" --manifest_file_path $MANIFEST_FILE_PATHS --stage calibrate'
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source ./metatoken_integration.env && M=(); for F in $MANIFEST_FILE_PATHS; do M+=(--manifest_file_path "$F"); done && "$ENV_PATH/bin/python" summarize_metatoken_integration.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" "${M[@]}" --stage calibrate'
 ```
 **Expected:** `calibration.json` / `calibration.tsv` under `MI_ROOT/summary` with, per contrast, G per seed and its mean,
 dB, testable, the offset and noise control verdicts, the pseudo-batch reference and nmi_random; the gate result of the
@@ -200,7 +202,7 @@ push it; re-export (step 0). Then (farm22 head node):
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash submit_metatoken_metrics.sh metatoken_integration.env 1a
 ```
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source metatoken_integration.env && "$ENV_PATH/bin/python" summarize_metatoken_integration.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" --manifest_file_path $MANIFEST_FILE_PATHS --stage verdict'
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source ./metatoken_integration.env && M=(); for F in $MANIFEST_FILE_PATHS; do M+=(--manifest_file_path "$F"); done && "$ENV_PATH/bin/python" summarize_metatoken_integration.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" "${M[@]}" --stage verdict'
 ```
 **Expected:** `verdicts.tsv`, `claims.json`, `summary_record.json` and the registered answer text of claims X and P
 (primary C2 = A2 PAD - A0 NONE) and C1.
@@ -218,10 +220,10 @@ line per (set, mode) and `Successfully completed.`. A `REFUSED: ... target ... i
 `bash submit_metatoken_metrics.sh metatoken_integration.env 1b`, the verdict line of step 11 again, the figure and,
 optionally, the descriptive baselines:
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source metatoken_integration.env && "$ENV_PATH/bin/python" plot_metatoken_integration.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT"'
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source ./metatoken_integration.env && "$ENV_PATH/bin/python" plot_metatoken_integration.py --mi_root "$MI_ROOT"'
 ```
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && bsub < metatoken_integration_baselines.lsf
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && bsub -env "all,MI_ENV_FILE_PATH=$PWD/metatoken_integration.env" < metatoken_integration_baselines.lsf
 ```
 **Expected:** `MI_ROOT/summary/figures/metatoken_integration.{pdf,png}` and `MI_ROOT/baselines/<contrast>/*.json`.
 

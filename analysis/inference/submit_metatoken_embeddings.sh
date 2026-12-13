@@ -99,15 +99,16 @@ while read -r RUN_NAME RUN_ID; do
         COMPLETE=$((COMPLETE + 1))
         continue
     fi
-    COMMAND=(bsub -J "${JOB_NAME}" -gpu "num=1:gmodel=${GPU_MODEL}:mode=exclusive_process:block=yes"
-             -env "all,MI_ENV_FILE_PATH=${ENV_FILE_PATH},RUN_ID=${RUN_ID},PHASE=${PHASE},CELL_SETS=${CELL_SETS}")
+    # CELL_SETS holds spaces: it reaches the job through the submission environment (-env all), as the repo's
+    # runbooks pass such values, not inside the comma-separated -env list
+    GPU_SPEC="num=1:gmodel=${GPU_MODEL}:mode=exclusive_process:block=yes"
+    ENV_SPEC="all,MI_ENV_FILE_PATH=${ENV_FILE_PATH},RUN_ID=${RUN_ID},PHASE=${PHASE}"
     echo "${RUN_NAME}: ${INCOMPLETE} incomplete (cell set, mode) pairs"
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        printf 'DRY_RUN:'
-        printf ' %q' "${COMMAND[@]}"
-        printf ' < embed_metatoken_modes.lsf\n'
+        printf 'DRY_RUN: CELL_SETS="%s" bsub -J %s -gpu "%s" -env "%s" < embed_metatoken_modes.lsf\n' \
+            "${CELL_SETS}" "${JOB_NAME}" "${GPU_SPEC}" "${ENV_SPEC}"
     else
-        "${COMMAND[@]}" < embed_metatoken_modes.lsf
+        CELL_SETS="${CELL_SETS}" bsub -J "${JOB_NAME}" -gpu "${GPU_SPEC}" -env "${ENV_SPEC}" < embed_metatoken_modes.lsf
     fi
     SUBMITTED=$((SUBMITTED + 1))
 done <<< "${RUNS}"

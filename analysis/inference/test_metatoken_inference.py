@@ -975,14 +975,15 @@ def test_farm_checks(root: Path):
 # ------------------------------------------------------------------------------------- shell scripts
 
 def fake_lsf(root: Path) -> dict:
-    """Stand-ins for bsub (records its arguments, folder and the first line of its script) and bjobs (prints the
-    states of the jobs of FAKE_BJOBS named by -J; FAKE_BJOBS_FAIL makes it fail)."""
+    """Stand-ins for bsub (records its arguments, folder, CELL_SETS of its environment and the first line of its
+    script) and bjobs (prints the states of the jobs of FAKE_BJOBS named by -J; FAKE_BJOBS_FAIL makes it fail)."""
     folder = root / 'lsfbin'
     folder.mkdir(parents=True, exist_ok=True)
     (folder / 'bsub').write_text(
         '#!/bin/bash\n'
         'n=$(( $(cat "$FAKE_LSF_COUNTER" 2>/dev/null || echo 122) + 1 )); echo "$n" > "$FAKE_LSF_COUNTER"\n'
-        '{ echo "ARGS=$*"; echo "PWD=$(pwd)"; echo "STDIN=$(head -1)"; echo "--"; } >> "$FAKE_LSF_LOG"\n'
+        '{ echo "ARGS=$*"; echo "PWD=$(pwd)"; echo "CELL_SETS=${CELL_SETS-unset}"; echo "STDIN=$(head -1)"; '
+        'echo "--"; } >> "$FAKE_LSF_LOG"\n'
         'echo "Job <$n> is submitted to queue <inference>."\n')
     (folder / 'bjobs').write_text(
         '#!/bin/bash\n'
@@ -1046,18 +1047,21 @@ def test_submit(root: Path, fx: dict, built: dict, terra_copy: Path):
           and 'no_metatk_rep2: refused, a mtk_embed_no_metatk_rep2_1a job is unfinished' in out
           and result.returncode == 1 and not submitted(root),
           'submit DRY_RUN: complete runs skipped, an unfinished job refused, nothing submitted')
-    line = next(line for line in out.splitlines() if line.startswith('DRY_RUN: bsub'))
-    check('-J mtk_embed_base_rep2_1a' in line and 'gmodel=NVIDIAL40S:mode=exclusive_process:block=yes' in line
-          and f"RUN_ID={runs['base_rep2']['run_id']}" in line and 'PHASE=1a' in line
-          and 'MI_ENV_FILE_PATH=' in line and line.endswith('< embed_metatoken_modes.lsf'),
-          'submit DRY_RUN prints the bsub line (job name, pinned gmodel, -env with the run and phase)')
+    line = next(line for line in out.splitlines() if line.startswith('DRY_RUN: '))
+    check(line.startswith('DRY_RUN: CELL_SETS="xhs1022 h2 town cervilla" bsub -J mtk_embed_base_rep2_1a ')
+          and '-gpu "num=1:gmodel=NVIDIAL40S:mode=exclusive_process:block=yes" ' in line
+          and f'-env "all,MI_ENV_FILE_PATH={env_file},RUN_ID={runs["base_rep2"]["run_id"]},PHASE=1a" ' in line
+          and line.endswith('< embed_metatoken_modes.lsf'),
+          'submit DRY_RUN prints the bsub line (CELL_SETS, job name, pinned gmodel, -env with the run and phase)')
     (root / 'bjobs.txt').write_text('')
-    result = submit('1a', 'base_rep2')
+    result = submit('1a', 'base_rep2', CELL_SETS='h2 town')
     jobs = submitted(root)
     check(result.returncode == 0 and len(jobs) == 1 and '-J mtk_embed_base_rep2_1a' in jobs[0]['ARGS']
           and jobs[0]['STDIN'] == '#!/bin/bash' and jobs[0]['PWD'] == str(HERE)
+          and jobs[0]['CELL_SETS'] == 'h2 town' and 'CELL_SETS' not in jobs[0]['ARGS']
           and (REPO_ROOT / 'logs' / 'inference' / 'metatoken_integration').is_dir(),
-          'submit: bsub < embed_metatoken_modes.lsf from the script folder; the logs folder is made')
+          'submit: bsub < embed_metatoken_modes.lsf from the script folder, CELL_SETS in its environment (-env all); '
+          'the logs folder is made')
     result = submit('1a', 'base_rep2', FAKE_BJOBS_FAIL='1')
     check(result.returncode == 1 and 'refused' in result.stdout and len(submitted(root)) == 1,
           'submit: a failing bjobs refuses the run')

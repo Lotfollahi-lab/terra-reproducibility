@@ -13,9 +13,9 @@
 # cell sets of CELL_SETS that are built, with the eval TERRA f025864e on the pinned GPU model (embed_metatoken_modes.py
 # refuses another device, another TERRA commit or a draft registry, and skips complete modes). Submitted by
 # submit_metatoken_embeddings.sh from the export's analysis/inference folder (one job per run and phase):
-#   bsub -J mtk_embed_<run_name>_<phase> -gpu "num=1:gmodel=${GPU_MODEL}:mode=exclusive_process:block=yes" \
-#     -env "all,MI_ENV_FILE_PATH=<env file>,RUN_ID=<run id>,PHASE=<1a|1b>,CELL_SETS=xhs1022 h2 town cervilla" \
-#     < embed_metatoken_modes.lsf
+#   CELL_SETS="xhs1022 h2 town cervilla" bsub -J mtk_embed_<run_name>_<phase> \
+#     -gpu "num=1:gmodel=${GPU_MODEL}:mode=exclusive_process:block=yes" \
+#     -env "all,MI_ENV_FILE_PATH=<env file>,RUN_ID=<run id>,PHASE=<1a|1b>" < embed_metatoken_modes.lsf
 # MI_ENV_FILE_PATH: metatoken_integration.env (MI_ROOT, REGISTRY_FILE_PATH, MANIFEST_FILE_PATHS, TERRA_EVAL_SRC,
 # EXPECTED_TERRA_COMMIT, GPU_MODEL, ENV_PATH). TERRA_SRC (default TERRA_EVAL_SRC): the src folder of the TERRA export
 # made on the head node; the job prints its TERRA_COMMIT and refuses when 'import terra' does not resolve to it or the

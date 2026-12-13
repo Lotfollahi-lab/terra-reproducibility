@@ -11,12 +11,12 @@
 
 # Cell sets of the metatoken integration test (FARM_metatoken.md, section 8): metatoken_cellsets.py with the values of
 # metatoken_integration.env, the eval TERRA f025864e on PYTHONPATH. Submit from the export's analysis/inference folder:
-#   mkdir -p ../../logs/inference/metatoken_integration && bsub -env "all,CELL_SETS=xhs1022 h2 town" < build_metatoken_cellsets.lsf
+#   mkdir -p ../../logs/inference/metatoken_integration && CELL_SETS="xhs1022 h2 town" bsub -env all < build_metatoken_cellsets.lsf
 # CELL_SETS: cell sets of registry.yaml (default xhs1022 h2 town; cervilla once the Cervilla tokenization passed its
 # check, which adds the Cervilla paths of the env file). EXTRA_ARGS: further options, e.g. --dry_run, --modes_only or
-# --overwrite. MI_ENV_FILE_PATH (default metatoken_integration.env); TERRA_SRC (default TERRA_EVAL_SRC).
+# --overwrite. Both are set in the submitting shell (values with spaces), which bsub -env all passes on. MI_ENV_FILE_PATH (default ./metatoken_integration.env); TERRA_SRC (default TERRA_EVAL_SRC).
 
-MI_ENV_FILE_PATH=${MI_ENV_FILE_PATH:-metatoken_integration.env}
+MI_ENV_FILE_PATH=${MI_ENV_FILE_PATH:-./metatoken_integration.env}
 CELL_SETS=${CELL_SETS:-xhs1022 h2 town}
 EXTRA_ARGS=${EXTRA_ARGS:-}
 TERRA_SRC_OVERRIDE=${TERRA_SRC:-}
