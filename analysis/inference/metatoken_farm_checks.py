@@ -1480,6 +1480,9 @@ def check_proposals(rep, args, ctx):
         proposal['h2_label_key'] = chosen or 'UNTESTABLE'
         rep.line(f'  R1-a H2 label: labels with >= {H2_MIN_CELLS} cells on both panels {detail} (needs '
                  f'>= {H2_MIN_LABELS}) -> {proposal["h2_label_key"]}')
+        if args.min_cells != H2_MIN_CELLS:
+            rep.line(f'  (--min_cells {args.min_cells} changes the labels report only; R1-a uses the registered '
+                     f'{H2_MIN_CELLS})')
     # R1-b: the town sections in label-based readouts
     coverage = ctx.get('label_coverage')
     if coverage is None:
@@ -1590,7 +1593,8 @@ def parse_args(argv=None):
     p.add_argument('--replicates', default='1,2,3', help='registered replicates (seed 1000 r)')
     p.add_argument('--epoch', type=int, default=299, help='The epoch of terra-latest.pth.tar every run must hold.')
     p.add_argument('--min_cells', type=int, default=100,
-                   help='labels / R1-a: cells per label and panel for a shared H2 label.')
+                   help='labels check: cells per label and panel for a shared H2 label in its report. The R1-a '
+                        f'proposal always uses the registered {H2_MIN_CELLS} (H2_MIN_CELLS).')
     p.add_argument('--checks', default=','.join(c for c in ALL_CHECKS if c not in DEFAULT_SKIP),
                    help='Comma-separated checks to run (default: all; see the list above).')
     p.add_argument('--skip', default='', help='Comma-separated checks to leave out.')

@@ -791,10 +791,11 @@ FAKE_DIM = 16
 FAKE_DATASET_FOLDERS = {1000: ['xhs1000-39b_1p'], 1009: ['xhs1009-17b_1p'], 1010: ['xhs1010-26b_1p'],
                         1011: ['xhs1011-22b_1p'], 1022: ['xhs1022-1-55b_1p', 'xhs1022-2-55b_1p', 'xhs1022-3-55b_1p']}
 FAKE_N_BATCHES = {1000: 39, 1009: 17, 1010: 26, 1011: 22, 1022: 55}
-# other corpus datasets (Cervilla MATCH candidates and noise): id -> (assay, tissue, panel, batches, training batches)
+# other corpus datasets (Cervilla MATCH candidates and noise; synthetic ids): id -> (assay, tissue, panel, batches,
+# training batches)
 FAKE_OTHER = {59: ('cosmx', 'lung', 960, 8, (2, 3)), 36: ('xenium', 'skin', 377, 2, (0, 1)),
-              2001: ('xenium', 'breast', 380, 4, (0, 1, 2, 3)), 2002: ('xenium', 'lung', 5001, 2, (0, 1)),
-              2003: ('cosmx', 'colon', 1000, 2, (0, 1)), 1020: ('xenium', 'lung', 343, 9, tuple(range(9)))}
+              3901: ('xenium', 'breast', 380, 4, (0, 1, 2, 3)), 3902: ('xenium', 'lung', 5001, 2, (0, 1)),
+              3903: ('cosmx', 'colon', 1000, 2, (0, 1)), 1020: ('xenium', 'lung', 343, 9, tuple(range(9)))}
 FAKE_NICHE_NAMES = ['Epidermis', 'Dermis', 'Vascular', 'Immune', 'Follicle', 'Adipose', 'Gland']
 FAKE_NICHE_256_ONLY = ['Keratinocyte_256']
 FAKE_NICHE12 = [f'N{i}' for i in range(1, 12)] + ['Dermis']

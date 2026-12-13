@@ -118,19 +118,21 @@ cell set (step 8) requires `corpus_eval_check.json` and `corpus_eval_provenance.
 
 ## 7. R1 (registration of the farm outcomes; before any embedding)
 
-First the builder's dry run with the draft registry (farm22 head node; counts per section and the storage estimate,
-nothing written; UNVERIFIED: up to an hour for the corpus pass):
+First the builder's dry run with the draft registry (counts per section and the storage estimate, nothing written;
+UNVERIFIED: up to an hour for the corpus pass). It is submitted from the farm22 head node as a batch job of
+build_metatoken_cellsets.lsf (the TERRA export check and the env file of every builder run), not as the interactive job
+the spec names, so that no terminal has to stay open through the corpus pass:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && CELL_SETS="xhs1022 h2 town" EXTRA_ARGS=--dry_run bsub -env all < build_metatoken_cellsets.lsf
 ```
 Read its log once it has ended:
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && L=$(ls -t /nfs/team361/sb75/review_exports/metatoken_integration/logs/inference/metatoken_integration/cellsets_*.out | head -n 1) && echo "$L" && grep -a -E "^TERRA|registered runs|Corpus rows|Stored batch values|cells of|TOTAL|REFUSED|Error|ERROR|Successfully completed|Exited with|Max Memory|Run time" "$L" "${L%.out}.err" | cut -c1-300
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && L=$(ls -t /nfs/team361/sb75/review_exports/metatoken_integration/logs/inference/metatoken_integration/cellsets_*.out | head -n 1) && echo "$L" && sed -n '/registered runs/,/^TOTAL/p' "$L" | cut -c1-300 && grep -a -E "^TERRA|REFUSED|Error|ERROR|Successfully completed|Exited with|Max Memory|Run time" "$L" "${L%.out}.err" | cut -c1-300
 ```
-**Expected:** `TERRA commit: f025864ed030338767e6261f46f663baf6355010 ...`, `9 registered runs; token dictionary ...`,
-`Stored batch values checked on N rows of M sections`, per cell set the section table (rows, index rows dropped,
-eligible, selected, label counts), `TOTAL ... cells in 3 cell sets; embeddings about ... GB` and
-`Successfully completed.`. Report the totals.
+**Expected:** the cell-set part of the log from `9 registered runs; token dictionary ...` to `TOTAL ... cells in 3
+cell sets; embeddings about ... GB` (`Stored batch values checked on N rows of M sections`, then per cell set the section
+table: rows, index rows dropped, eligible, selected, label counts; and its line `<set>: N cells of M dataset rows`),
+then `TERRA commit: f025864ed030338767e6261f46f663baf6355010 ...` and `Successfully completed.`. Report the totals.
 
 Inputs of R1: the farm check report (its sha256), the I-4 output, P0-9, the dry-run totals and the user's answers to
 the open questions. I make the registry commit (r1 filled, the rule outcomes applied to `contrasts`, `cell_sets` and the

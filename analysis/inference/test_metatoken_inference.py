@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import pickle
+import re
 import shutil
 import subprocess
 import sys
@@ -129,6 +130,11 @@ def test_scripts():
     check('GPU_MODEL=""' in env and f'EXPECTED_TERRA_COMMIT="{COMMIT}"' in env
           and 'terra_f025864e/src' in env and 'corpus_sub0p1pct.env' in env,
           'the env file: GPU_MODEL empty until R1, the eval TERRA export and its commit')
+    # The runbook's commands are pasted as they are: one line each, single spaces, the shared checkout only fetched
+    commands = re.findall(r'```bash\n(.*?)```', (HERE / 'FARM_metatoken.md').read_text(), flags=re.S)
+    prefix = 'cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && '
+    check(commands and all(c.count('\n') == 1 and c.startswith(prefix) and '  ' not in c for c in commands),
+          f'FARM_metatoken.md: its {len(commands)} commands are one line each, single spaces, cd + git fetch first')
 
 
 def test_selection_keys(root: Path):
@@ -1124,7 +1130,7 @@ def test_farm_checks(root: Path):
     with open(tables / 'match_candidates.tsv', 'w') as f:
         f.write('cervilla_platform\tcervilla_tumour\tpriority\tcandidate_sections\n'
                 'cosmx\tLung\t1\t59_batch2,59_batch3\ncosmx\tColorectal\t1\t59_batch0\n'
-                'cosmx\tColorectal\t2\t2003_batch1\nxmt1\tLung\t1\t36_batch0\n')
+                'cosmx\tColorectal\t2\t3903_batch1\nxmt1\tLung\t1\t36_batch0\n')
     result = subprocess.run([sys.executable, '-B', str(HERE / 'metatoken_farm_checks.py'),
                              *farm_check_args(trees['clean'], tables), '--checks',
                              'runs,dictionaries,composition,tokens,labels,rows,proposals',
@@ -1134,7 +1140,7 @@ def test_farm_checks(root: Path):
                        / ('hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704_subsample_train_'
                           'sub0p1pct_composition.tsv'), sep='\t', skiprows=1).set_index('section')
     best_59 = '59_batch2' if comp.loc['59_batch2', 'n'] >= comp.loc['59_batch3', 'n'] else '59_batch3'
-    check(match == {'cosmx_lung': best_59, 'cosmx_colorectal': '2003_batch1', 'xmt1_lung': '36_batch0'},
+    check(match == {'cosmx_lung': best_59, 'cosmx_colorectal': '3903_batch1', 'xmt1_lung': '36_batch0'},
           f'R1-f Cervilla: priority 1 when trained (most index cells first), else priority 2 ({match})')
 
 
