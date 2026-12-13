@@ -7,13 +7,17 @@ test_corpus_eval.py. Checked:
 1. labels: the 23 checks of the reference labels (cervilla_labels.py; synthetic sections of three noise levels);
 2. the preparation: the silver obs, uns and obsm; cell ids 1022_batch<38+k>_<i> with the slots of the table; the CosMx
    FOVs (a FOV across a tumour boundary stops the script until --cosmx_fov_overrides names it; bladder FOVs stay
-   unassigned), cross-FOV duplicates removed and fov_edge set; genes without a finite tie_break_mean dropped; the labels
-   (accuracy, the label genes present in every section); in_shared_area and the alignment QC (a failing QC, and
-   shared_area_applied only if every tumour passes); the corpus-overlap check (the dataset's own silver folder
-   excluded, decoys compared and not flagged, a planted copy of a section, shifted and in px at 0.18 um/px, flagged
-   with exit 1 and no .done, an unreadable file flagged, a dangling link listed, --overlap_only); no foreign files; the
-   sections JSON and label QC; .done last; refusals (slots of the table, marker table, an override of an unknown
-   slide, bronze manifest);
+   unassigned; a FOV partly in the area of an overlapping rule is recorded for review, not blocking), cross-FOV
+   duplicates removed and fov_edge set; genes without a finite tie_break_mean dropped; the labels (accuracy, the label
+   genes present in every section); in_shared_area and the alignment QC (a failing QC, and shared_area_applied only if
+   every tumour passes); the corpus-overlap check (the dataset's own silver folder excluded, decoys compared and not
+   flagged, a planted copy of a section, shifted and in px at 0.18 um/px, flagged with exit 1 and no .done, an
+   unreadable file flagged, a dangling link listed, --overlap_only; linked folders followed: a copy rotated by 180
+   degrees behind a linked folder outside the roots flagged, a link loop ended; a copy of the dataset's own silver file
+   excluded); a job that ends during the overlap check leaves the sections JSON (overlap check pending) and
+   --overlap_only completes it; no foreign files; the sections JSON and label QC; .done last; refusals (slots of the
+   table, marker table, an override of an unknown slide, a special value missing from the token dictionary, bronze
+   manifest);
 3. end to end with the campaign's pinned TERRA: tokenize_corpus_eval_data.lsf (create_tokenized_dataset.py with the
    Cervilla config, then check_corpus_eval_dataset.py --include_special_tokens true) passes on the prepared silver files
    and writes corpus_eval_check.json; a planted wrong batch_value fails check (f).
@@ -410,8 +414,26 @@ def test_preparation(root: Path, campaign: dict) -> dict:
     check(set(cosmx.obs["fov"]) == {1, 2, 3, 4} and set(lung.obs["fov"]) == {5, 6, 7, 8}
           and summary["sections"][0]["preparation"]["cosmx_slide"]["fovs_per_tumour"]
           == {"Breast": 4, "Lung": 4, "Bladder": 2}
-          and summary["sections"][0]["preparation"]["cosmx_slide"]["overridden_fovs"] == {"11": "none"},
+          and summary["sections"][0]["preparation"]["cosmx_slide"]["overridden_fovs"] == {"11": "none"}
+          and summary["sections"][0]["preparation"]["cosmx_slide"]["fovs_to_review"] == {},
           "prep: CosMx cells split by FOV into tumours; bladder FOVs and the overridden FOV are in no section")
+    # A FOV assigned to Breast but partly in the Lung area (the rules overlap at 6 < y < 6.5, x > 7.5): recorded for
+    # review, not blocking; an override can change it
+    review_cells = platform.cosmx_layout({1: (1.0, 1.0), 2: (9.0, 5.8), 3: (9.0, 8.0)}, 60, rng)
+    review_folder = root / "review_slide"
+    platform.write_cosmx_slide(review_folder, "CxAms124S1", review_cells, COSMX_PANEL,
+                               expression(draw_classes(["mixed"] * len(review_cells), rng), COSMX_PANEL, rng, 0.15, 3.0),
+                               rng)
+    with contextlib.redirect_stdout(io.StringIO()) as review_log:
+        reviewed, review_info = prepare.prepare_cosmx_slide(review_folder, "CxAms124S1", {})
+        overridden, override_info = prepare.prepare_cosmx_slide(review_folder, "CxAms124S1",
+                                                                {("CxAms124S1", "2"): "Lung"})
+    check(set(review_info["fovs_to_review"]) == {"2"} and "partly in the area of ['Lung']" in review_info["fovs_to_review"]["2"]
+          and set(reviewed.obs.loc[reviewed.obs["fov"] == 2, "tumour"]) == {"Breast"}
+          and "FOVs to review" in review_log.getvalue() and override_info["fovs_to_review"] == {}
+          and set(overridden.obs.loc[overridden.obs["fov"] == 2, "tumour"]) == {"Lung"},
+          "prep: a CosMx FOV assigned to one rule but partly in the area of an overlapping rule is recorded for review "
+          "(not blocking); an override changes it")
     check(np.allclose(cosmx.obsm["spatial"], cosmx.obs[["CenterX_global_px", "CenterY_global_px"]].to_numpy(), atol=0.01)
           and np.allclose(cosmx.obsm["spatial_um"], cosmx.obs[["x_slide_mm", "y_slide_mm"]].to_numpy() * 1000,
                           atol=0.05)
@@ -525,6 +547,8 @@ def test_preparation(root: Path, campaign: dict) -> dict:
     overlap = pd.read_csv(out["overlap"], sep="\t", keep_default_na=False)
     compared = overlap[overlap["status"] == "compared"]
     check(not overlap["candidate_file"].str.contains(f"/silver/{DATASET}/").any()
+          and overlap.loc[overlap["status"] == "excluded (own silver folder)", "candidate_file"].tolist()
+          == [str(paths["silver"])]
           and set(compared["candidate_file"].map(lambda p: Path(p).name)) == {"xhb_decoy_batch0.h5ad",
                                                                               "noassay_decoy.h5ad",
                                                                               "chc_decoy_batch0.h5ad"}
@@ -574,6 +598,71 @@ def test_preparation(root: Path, campaign: dict) -> dict:
           "link (its file is gone) is listed, not flagged")
     shutil.rmtree(dangling.parent)
 
+    # Linked folders are followed: a copy of a section (rotated by 180 degrees) in a dataset folder outside the roots,
+    # linked into a root, is flagged; a link loop ends; a copy of this dataset's own silver file in a root is excluded
+    elsewhere = root / "outside_roots" / "xhb_rotated-1b_1p"
+    source = adatas["xmt1_breast"]
+    write_h5ad(elsewhere / "xhb_rotated_batch0.h5ad", source.X, source.var["ensembl_id"].to_numpy(),
+               [9000.0, 7000.0] - np.asarray(source.obsm["spatial_um"], dtype=np.float64), "xenium")
+    link = paths["decoys"] / "xhb_rotated-1b_1p"
+    link.symlink_to(elsewhere, target_is_directory=True)
+    loop = paths["decoys"] / "loop-1b_1p" / "up"
+    loop.parent.mkdir()
+    loop.symlink_to(paths["decoys"], target_is_directory=True)
+    own_copy = paths["decoys"] / DATASET / f"{DATASET}_x5k_lung.h5ad"
+    own_copy.parent.mkdir()
+    shutil.copy(paths["silver"] / f"{DATASET}_x5k_lung.h5ad", own_copy)
+    outcome, log = run_prepare(paths, overlap_only=True)
+    overlap = pd.read_csv(out["overlap"], sep="\t", keep_default_na=False)
+    flagged = overlap[overlap["flagged"].astype(str) == "True"]
+    record = json.loads(out["sections"].read_text())["overlap_check"]
+    status = dict(zip(overlap["candidate_file"], overlap["status"]))
+    check(outcome == 1 and not out["done"].exists() and list(flagged["section"]) == ["xmt1_breast"]
+          and flagged["candidate_file"].iloc[0] == str((elsewhere / "xhb_rotated_batch0.h5ad").resolve())
+          and float(flagged["jaccard"].iloc[0]) > 0.9
+          and flagged["jaccard_variant"].iloc[0] == "um, x flipped, y flipped"
+          and status.get(str(link)) == f"linked folder -> {elsewhere.resolve()}: followed (outside the roots)"
+          and record["n_linked_folders_followed"] == 1 and record["n_linked_folders_outside_roots"] == 1
+          and status.get(str(loop)) == f"linked folder -> {paths['decoys'].resolve()}: already screened",
+          "prep: the overlap check follows linked folders (a copy rotated by 180 degrees, behind a linked folder "
+          "outside the roots, is flagged) and ends link loops; the linked folders are listed")
+    check((overlap["candidate_file"] == str(own_copy.resolve())).sum() == 1
+          and status.get(str(own_copy.resolve()), "").startswith("excluded (own data")
+          and record["n_excluded_own_data"] == 1 and record["n_files_read"] < record["n_files_screened"],
+          "prep: a copy of this dataset's silver files in a corpus root is excluded (own data), not compared or "
+          "flagged")
+    for path in (link, loop.parent, own_copy.parent, elsewhere):
+        if path.is_symlink():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
+
+    # The job ends during the overlap check (here: when the check starts): the silver files, the label QC and the
+    # sections JSON (overlap check pending) are there, no .done; --overlap_only completes the preparation
+    overlap_check = prepare.overlap_check
+
+    def killed(*args, **kwargs):
+        raise SystemExit("TERM_RUNLIMIT: job killed after reaching LSF run time limit")
+
+    prepare.overlap_check = killed
+    try:
+        outcome, log = run_prepare(paths, overrides=overrides)
+    finally:
+        prepare.overlap_check = overlap_check
+    pending = json.loads(out["sections"].read_text())
+    check(str(outcome).startswith("TERM_RUNLIMIT") and not out["done"].exists()
+          and pending["overlap_check"] == {"status": "pending", "file": str(out["overlap"]), "n_flags": None}
+          and out["label_qc"].exists() and "overlap check pending" in log
+          and all(entry["md5"] == corpus_eval.file_md5(Path(entry["silver_file"])) for entry in pending["sections"]),
+          "prep: a job that ends during the overlap check leaves the silver files, the label QC and the sections JSON "
+          "(overlap check pending), and no .done")
+    outcome, log = run_prepare(paths, overlap_only=True)
+    completed = json.loads(out["sections"].read_text())
+    check(outcome == 0 and out["done"].exists() and completed["overlap_check"]["status"] == "done"
+          and completed["overlap_check"]["n_flags"] == 0 and completed["sections"] == pending["sections"]
+          and "read in full" in log,
+          "prep: --overlap_only then completes the preparation (the .done file)")
+
     # Refusals: slots of the table, the marker table, the bronze manifest
     for change, text in [({"uns_batch": "batch20", "batch_id": "1022_batch20", "borrowed_slot": "spv_1022_batch20"},
                           "is not held out"),
@@ -609,6 +698,13 @@ def test_preparation(root: Path, campaign: dict) -> dict:
     outcome, _ = run_prepare(paths, overrides=typo)
     check(isinstance(outcome, ValueError) and "['CxAms124S2']" in str(outcome),
           "prep: an override of a slide that no CosMx section of the table uses is refused (never ignored)")
+    token_dict_missing = {key: value for key, value in campaign["token_dict"].items() if key != "spv_1022_batch41"}
+    (root / "token_dict_missing.pkl").write_bytes(pickle.dumps(token_dict_missing))
+    outcome, log = run_prepare({**paths, "token_dict": root / "token_dict_missing.pkl"}, overrides=overrides)
+    check(isinstance(outcome, KeyError) and "xmt1_breast" in str(outcome) and "spv_1022_batch41" in str(outcome)
+          and "== " not in log,
+          "prep: a special value missing from the token dictionary (the xmt1_breast slot) is refused before any section "
+          "is read")
     bronze_copy = root / "bronze_copy"
     shutil.copytree(built["bronze"], bronze_copy)
     manifest = json.loads((bronze_copy / "download_manifest.json").read_text())

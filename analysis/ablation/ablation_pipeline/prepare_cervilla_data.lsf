@@ -7,7 +7,10 @@
 # With a reviewed FOV override TSV: -env "all,EVAL_ENV_FILE_PATH=...,COSMX_FOV_OVERRIDES=/path/to/overrides.tsv";
 # to rerun only the overlap check: PREP_EXTRA_ARGS=--overlap_only. Memory and time (UNVERIFIED): 1.5-3.5 million cells
 # of 12 sections held at once (the labels need the label genes of every section), per-section Leiden on the marker
-# genes, and backed reads of the corpus silver files of the overlap check: 1-3 h estimated.
+# genes, and backed reads of the corpus silver files of the overlap check: 1-3 h estimated. The overlap check comes
+# last (after the silver files, the label QC and the sections JSON) and prints the number and size of the files it
+# reads in full; if the job ends during it, complete the preparation with PREP_EXTRA_ARGS=--overlap_only, on the long
+# queue if needed (bsub -q long -W 48:00 -env "all,EVAL_ENV_FILE_PATH=...,PREP_EXTRA_ARGS=--overlap_only" < ...).
 #BSUB -G team361
 #BSUB -J prepare_cervilla_data                                                         # Job name
 #BSUB -o ../../../logs/ablation/corpus_eval/prepare_cervilla_data_%J.out               # Standard output (%J = job ID)

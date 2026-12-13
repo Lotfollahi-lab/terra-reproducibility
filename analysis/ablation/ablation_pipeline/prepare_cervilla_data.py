@@ -12,8 +12,9 @@ Per section, in this order:
 2. CosMx: the tumour of each FOV by the authors' slide rules (assign_cosmx_tumours; the bladder FOVs of slide S1 by
    elimination). The script stops if a FOV has a problem (several rules, or partly in the area of one), unless
    --cosmx_fov_overrides gives a TSV (slide, fov, tumour; tumour `none` leaves the FOV out) that the user wrote after
-   reviewing inspect/cosmx_fov_table.tsv; every FOV with a problem must be listed. Bladder, ovarian and lymphoma FOVs
-   stay unassigned (in no section).
+   reviewing inspect/cosmx_fov_table.tsv; every FOV with a problem must be listed. FOVs assigned to one rule but partly
+   in the area of an overlapping one (the table's note) are printed and recorded for review, not blocking (an override
+   can change them too). Bladder, ovarian and lymphoma FOVs stay unassigned (in no section).
 3. CosMx: cross-FOV duplicates removed (centroids within 2 um in different FOVs; the copy with fewer counts goes) and
    `fov_edge` set (local centroid in the authors' barrel band). Xenium: `fov_edge` False.
 4. harmonize_batch as for the TERRA corpus (Ensembl ids from the corpus gene map, >= --min_genes genes per cell, integer
@@ -31,15 +32,21 @@ Per section, in this order:
    steps 4-6), the CosMx FOVs whose box holds >= 50 xmt1 cells; obs `cosmx_fov`, `fov_has_xenium`, `in_shared_area`;
    the alignment QC passes if xmt1 / CosMx cells in these FOVs lie in [0.8, 1.6] (the paper's shared-area ratio), and
    `shared_area_applied` is true only if it passes for every tumour of the table (shared_area_rule).
-9. The slots are asserted (at the start): held out (heldout_batch_ids.py), not 1022 batches 0-37, distinct.
-10. The corpus-overlap check: every corpus silver file under --overlap_silver_roots with the same assay (or none) and
-    n_obs within +-25 % of a section is compared with it (backed reads): Jaccard of the min-shifted coordinates rounded
-    to 1 um (CosMx px at 0.12028 and 0.18 um/px, x/y swapped, y flipped), KS distance of the per-cell totals, Pearson r
-    of the per-gene detection rates on 20,000 cells. A candidate is flagged if Jaccard > 0.2, or KS < 0.01 with
-    |dn|/n < 0.001, or r > 0.995 with |dn|/n < 0.05; a file that cannot be read is flagged too (it cannot be ruled
-    out), while a dangling link (its file is gone) is only listed. Any flag: exit 1 and no .done (`--overlap_only`
-    reruns the check on the written silver files).
-11. The label QC TSV.
+9. The slots are asserted (at the start, with their special values in the token dictionary): held out
+   (heldout_batch_ids.py), not 1022 batches 0-37, distinct.
+10. The corpus-overlap check: every corpus silver file under --overlap_silver_roots (linked folders followed; each
+    folder and file once, by its real path) with the same assay (or none) and n_obs within +-25 % of a section is
+    compared with it (backed reads; the number and size of the files read in full are printed first): Jaccard of the
+    min-shifted coordinates rounded to 1 um (CosMx px at 0.12028 and 0.18 um/px; the 8 axis-aligned orientations: x/y
+    swapped, x flipped, y flipped), KS distance of the per-cell totals, Pearson r of the per-gene detection rates on
+    20,000 cells. A candidate is flagged if Jaccard > 0.2, or KS < 0.01 with |dn|/n < 0.001, or r > 0.995 with
+    |dn|/n < 0.05; a file that cannot be read is flagged too (it cannot be ruled out). Listed, not flagged: dangling
+    links (the file is gone), folders that cannot be listed, the linked folders, and copies of this dataset's silver
+    files (uns batch_slot_note of this script: written after the corpus was built, so never in it). Any flag: exit 1
+    and no .done.
+11. The label QC TSV. It and the sections JSON (overlap check `pending`) are written before step 10, so that
+    `--overlap_only` completes a preparation that ended during the check: it reruns the check on the written silver
+    files (their md5s must be those of the sections JSON).
 
 Outputs (next to the silver folder <DATA>/silver/cervilla_xc_3p/, which holds the 12 silver files
 cervilla_xc_3p_<section>.h5ad and nothing else): cervilla_xc_3p_sections.json (format terra_cervilla_sections_v1),
@@ -112,6 +119,10 @@ OVERLAP_SILVER_ROOTS = ("/lustre/scratch126/cellgen/lotfollahi/DATASETS/silver",
                         "/nfs/team361/sb75/DATASETS/silver")
 OVERLAP_N_OBS_TOLERANCE = 0.25
 OVERLAP_COSMX_UM_PER_PX = (readers.COSMX_UM_PER_PX, 0.18)  # the Cervilla and the corpus (chl59) CosMx pixel sizes
+# (x/y swapped, x flipped, y flipped): the 8 axis-aligned orientations of a copy (the spec's swap and y flip, and the
+# x flips, which add the 180-degree rotation, the other 90-degree rotation and the other mirror images)
+OVERLAP_ORIENTATIONS = tuple((swap, flip_x, flip_y) for swap in (False, True) for flip_x in (False, True)
+                             for flip_y in (False, True))
 OVERLAP_DETECTION_CELLS = 20_000
 OVERLAP_SEED = 0
 OVERLAP_JACCARD_MAX = 0.2
@@ -276,6 +287,10 @@ def prepare_cosmx_slide(folder: Path, slide: str, overrides: dict):
     final = [None if override == "none" else override if override is not None else tumour
              for tumour, override in zip(table["tumour"], table["override"])]
     table["final_tumour"] = final
+    review = table[table["note"].notna() & table["override"].isna()]
+    if len(review):
+        print(f"{slide}: FOVs to review (assigned, not blocking; an override can change them): "
+              f"{dict(zip(review['fov'].astype(str), review['note']))}", flush=True)
     adata.obs["tumour"] = adata.obs["fov"].astype(str).map(dict(zip(fov_names, final)))
     totals = np.asarray(adata.X.sum(axis=1)).ravel()
     drop, n_pairs = readers.cross_fov_duplicates(np.asarray(adata.obsm["spatial_um"], dtype=np.float64),
@@ -286,6 +301,7 @@ def prepare_cosmx_slide(folder: Path, slide: str, overrides: dict):
             "n_duplicates_removed": int(drop.sum()),
             "fovs_per_tumour": {str(t): int(n) for t, n in pd.Series(final, dtype=object).value_counts().items()},
             "overridden_fovs": {f: o for f, o in zip(fov_names, table["override"]) if o is not None},
+            "fovs_to_review": dict(zip(review["fov"].astype(str), review["note"])),
             "coordinate_source": adata.uns["cosmx_columns"]["coordinate_source"],
             "fov_table": json.loads(table.to_json(orient="records"))}
     print(f"{slide}: {adata.n_obs} cells after removing {info['n_duplicates_removed']} cross-FOV duplicates; FOVs per "
@@ -328,24 +344,34 @@ def harmonize_section(adata: ad.AnnData, row, gene_map: dict, token_dict: dict, 
     return adata, info
 
 
-def check_token_dictionary(adatas: list, token_dict: dict, n_special_values: int) -> dict:
-    """Gene coverage, special values of every section (batch slot, assay, species, tissue; distinct batch values) and
-    the rows the special value embedding needs (prepare_lung_data.py). Returns the batch value of each section."""
+def table_uns(row) -> dict:
+    """The uns values of a section of the sections table (what harmonize_batch writes into its silver file)."""
+    return {"section": row.section, "dataset_id": int(row.uns_dataset_id), "batch": row.uns_batch,
+            "assay": row.uns_assay, "species": row.uns_species, "tissue": row.uns_tissue}
+
+
+def check_token_dictionary(sections: list, token_dict: dict, n_special_values: int, genes: dict | None = None) -> dict:
+    """Special values of every section (batch slot, assay, species, tissue; distinct batch values) and the rows the
+    special value embedding needs (prepare_lung_data.py); with `genes` ({section: Ensembl ids}) also the gene coverage.
+    `sections` holds uns-like dicts (section, dataset_id, batch, assay, species, tissue): run on the sections table
+    before any data are read (a missing key fails at once), and again on the silver uns. Returns the batch value of each
+    section."""
     spv_start_idx = min(value for key, value in token_dict.items() if str(key).startswith("spv_"))
     max_cls_tokens = sum(1 for key in token_dict if "cls" in str(key))
     offset = spv_start_idx - 2 - max_cls_tokens
     batch_values = {}
-    for adata in adatas:
-        section = adata.uns["section"]
-        keys = [f"spv_{adata.uns['dataset_id']}_{adata.uns['batch']}", f"spv_{adata.uns['assay']}",
-                f"spv_{adata.uns['species']}", f"spv_{adata.uns['tissue']}"]
+    for uns in sections:
+        section = uns["section"]
+        keys = [f"spv_{uns['dataset_id']}_{uns['batch']}", f"spv_{uns['assay']}", f"spv_{uns['species']}",
+                f"spv_{uns['tissue']}"]
         missing = [key for key in keys if key not in token_dict]
         if missing:
             raise KeyError(f"{section}: special values missing from the token dictionary: {missing}")
         batch_values[section] = int(token_dict[keys[0]] - offset)
-        n_in_dict = int(adata.var["ensembl_id"].isin(list(token_dict.keys())).sum())
-        print(f"{section}: {n_in_dict} of {adata.n_vars} genes in the token dictionary; batch slot {keys[0]}, batch "
-              f"special value {batch_values[section]}", flush=True)
+        if genes is not None:
+            section_genes = pd.Index(genes[section])
+            print(f"{section}: {int(section_genes.isin(list(token_dict.keys())).sum())} of {len(section_genes)} genes in "
+                  f"the token dictionary; batch slot {keys[0]}, batch special value {batch_values[section]}", flush=True)
     if len(set(batch_values.values())) != len(batch_values):
         raise ValueError(f"Sections share a batch special value: {batch_values}")
     needed = max(batch_values.values()) - 1
@@ -399,22 +425,25 @@ def shared_area_rule(alignment_qc: dict, table: pd.DataFrame) -> bool:
 
 # ---------------------------------------------------------------- step 10: corpus-overlap check
 
-def h5ad_screen(file_path: Path) -> tuple:
-    """uns['assay'] (None if absent) and n_obs of an h5ad file, read with h5py (no AnnData load)."""
+def h5ad_screen(file_path: Path) -> dict:
+    """uns['assay'] and uns['batch_slot_note'] (None if absent) and n_obs of an h5ad file, read with h5py (no AnnData
+    load)."""
     import h5py
 
+    def uns_string(f, key):
+        if "uns" not in f or key not in f["uns"] or not isinstance(f["uns"][key], h5py.Dataset):
+            return None
+        value = f["uns"][key][()]
+        return value.decode() if isinstance(value, bytes) else str(value)
+
     with h5py.File(file_path, "r") as f:
-        assay = None
-        if "uns" in f and "assay" in f["uns"]:
-            value = f["uns"]["assay"][()]
-            assay = value.decode() if isinstance(value, bytes) else str(value)
         X = f["X"]
         if isinstance(X, h5py.Dataset):
             n_obs = int(X.shape[0])
         else:
             shape = X.attrs.get("shape", X.attrs.get("h5sparse_shape"))
             n_obs = int(shape[0])
-    return assay, n_obs
+        return {"assay": uns_string(f, "assay"), "batch_slot_note": uns_string(f, "batch_slot_note"), "n_obs": n_obs}
 
 
 def detection_rates(genes: np.ndarray, detected: np.ndarray, n_cells: int) -> pd.Series:
@@ -459,8 +488,9 @@ def h5ad_row_reader(X, n_vars: int):
     return rows
 
 
-def candidate_summary(file_path: Path) -> dict:
-    """The same for a corpus silver file, read with h5py in row chunks (coordinates as stored: Xenium um, CosMx px)."""
+def candidate_summary(file_path: Path, n: int) -> dict:
+    """The same for a corpus silver file of n cells, read with h5py in row chunks (coordinates as stored: Xenium um,
+    CosMx px)."""
     import h5py
 
     try:
@@ -473,7 +503,6 @@ def candidate_summary(file_path: Path) -> dict:
                  else var.index.astype(str).to_numpy())
         xy = (np.asarray(read_elem(f["obsm"]["spatial"]), dtype=np.float64)[:, :2]
               if "obsm" in f and "spatial" in f["obsm"] else None)
-        _, n = h5ad_screen(file_path)
         read_rows = h5ad_row_reader(f["X"], len(genes))
         sample = np.sort(np.random.default_rng(OVERLAP_SEED).choice(n, min(n, OVERLAP_DETECTION_CELLS), replace=False))
         totals, detected = np.zeros(n), np.zeros(len(genes))
@@ -495,86 +524,173 @@ def coordinate_keys(xy: np.ndarray) -> np.ndarray:
 
 def best_jaccard(section_keys: np.ndarray, candidate_xy: np.ndarray, candidate_assay) -> tuple:
     """The largest Jaccard index of the section's coordinate keys with the candidate's, over the candidate's units
-    (um; CosMx or unknown assays also px at OVERLAP_COSMX_UM_PER_PX) and orientations (x/y swapped, y flipped)."""
+    (um; CosMx or unknown assays also px at OVERLAP_COSMX_UM_PER_PX) and its 8 axis-aligned orientations (x/y swapped,
+    x flipped, y flipped: every 90-degree rotation and mirror image). A flip is a negation: coordinate_keys min-shifts."""
     scales = {"um": 1.0}
     if candidate_assay in (None, "cosmx"):
         scales.update({f"px*{scale}": scale for scale in OVERLAP_COSMX_UM_PER_PX})
     best, best_variant = 0.0, ""
     for unit, scale in scales.items():
-        for swap in (False, True):
-            for flip in (False, True):
-                xy = candidate_xy * scale
-                if swap:
-                    xy = xy[:, ::-1]
-                if flip:
-                    xy = np.column_stack([xy[:, 0], xy[:, 1].max() - xy[:, 1]])
-                keys = coordinate_keys(xy)
-                n_shared = len(np.intersect1d(section_keys, keys, assume_unique=True))
-                value = n_shared / (len(section_keys) + len(keys) - n_shared)
-                if value > best:
-                    best, best_variant = value, f"{unit}{', swapped' if swap else ''}{', y flipped' if flip else ''}"
+        for swap, flip_x, flip_y in OVERLAP_ORIENTATIONS:
+            xy = candidate_xy * scale
+            if swap:
+                xy = xy[:, ::-1]
+            if flip_x or flip_y:
+                xy = xy * np.array([-1.0 if flip_x else 1.0, -1.0 if flip_y else 1.0])
+            keys = coordinate_keys(xy)
+            n_shared = len(np.intersect1d(section_keys, keys, assume_unique=True))
+            value = n_shared / (len(section_keys) + len(keys) - n_shared)
+            if value > best:
+                best = value
+                best_variant = (f"{unit}{', swapped' if swap else ''}{', x flipped' if flip_x else ''}"
+                                f"{', y flipped' if flip_y else ''}")
     return best, best_variant
 
 
-def overlap_check(summaries: dict, roots: list, exclude_folders: list, output_file_path: Path) -> dict:
-    """Step 10 (module docstring); writes the TSV and returns {file, n_flags, n_candidate_pairs, n_files_screened}."""
-    from scipy.stats import ks_2samp
+def within(path: Path, folders: list) -> bool:
+    return any(path == folder or folder in path.parents for folder in folders)
 
-    excluded = [Path(folder).resolve() for folder in exclude_folders]
-    files, seen, dangling = [], set(), []
+
+def collect_candidate_files(roots: list, exclude_folders: list) -> dict:
+    """The .h5ad files below the overlap roots, linked folders followed: the silver roots link dataset folders (folders
+    of links to the datasets of a cohort; dataset folders linked between the roots), and Path.rglob does not descend
+    into linked folders before Python 3.13. Each folder and file is taken once, by its real path (this also stops link
+    loops); hidden files and everything in the excluded folders (the dataset's own silver folder) are skipped. Returns
+    the files (real paths, in walk order), the dangling links (.h5ad names whose target is gone), the linked folders
+    ({link, target, status: followed | already screened | excluded (own silver folder), outside_roots}), the excluded
+    folders met (not linked) and the folders that could not be listed ({folder, error})."""
+    excluded = [Path(os.path.realpath(folder)) for folder in exclude_folders]
+    root_folders = [Path(os.path.realpath(root)) for root in roots if Path(root).is_dir()]
+    files, dangling, linked, excluded_met, unlistable = [], [], [], [], []
+    seen_folders, seen_files = set(), set()
+
+    def unlisted(error: OSError):
+        unlistable.append({"folder": str(error.filename), "error": repr(error)})
+
     for root in roots:
-        root = Path(root)
-        if not root.is_dir():
+        if not Path(root).is_dir():
             print(f"Overlap check: {root} does not exist (skipped).", flush=True)
             continue
-        for path in sorted(root.rglob("*.h5ad")):
-            try:
-                resolved = path.resolve()
-                exists = resolved.exists()
-            except (OSError, RuntimeError):  # a symlink loop
-                resolved, exists = path, False
-            if path.name.startswith(".") or resolved in seen or any(folder in resolved.parents for folder in excluded):
+        print(f"Overlap check: collecting the .h5ad files below {root} (linked folders followed)...", flush=True)
+        for folder, subfolders, names in os.walk(root, followlinks=True, onerror=unlisted):
+            real = Path(os.path.realpath(folder))
+            screened, own = real in seen_folders, within(real, excluded)
+            if os.path.islink(folder):
+                linked.append({"link": folder, "target": str(real), "outside_roots": not within(real, root_folders),
+                               "status": "excluded (own silver folder)" if own
+                               else "already screened" if screened else "followed"})
+                if linked[-1]["outside_roots"] and linked[-1]["status"] == "followed":
+                    print(f"Overlap check: following {folder} -> {real} (outside the roots)", flush=True)
+            elif own and not screened:
+                excluded_met.append(folder)
+            if screened or own:
+                subfolders[:] = []  # the folder's files were (or are never) taken: do not descend again
+                seen_folders.add(real)
                 continue
-            seen.add(resolved)
-            if exists:
-                files.append(resolved)
-            else:
-                dangling.append(path)  # a link whose file is gone holds no cells: listed, not compared
-    rows = [{"section": "*", "candidate_file": str(path), "flagged": False, "flags": "",
-             "status": "dangling link (no file)"} for path in dangling]
-    cache = {}
-    section_keys = {section: coordinate_keys(summary["xy_um"]) for section, summary in summaries.items()}
-    for file_path in files:
+            seen_folders.add(real)
+            subfolders.sort()
+            for name in sorted(names):
+                if name.startswith(".") or not name.endswith(".h5ad"):
+                    continue
+                path = os.path.join(folder, name)
+                if not os.path.exists(path):  # a dangling link (or a link loop) holds no cells
+                    dangling.append(path)
+                    continue
+                real_file = Path(os.path.realpath(path))
+                if real_file not in seen_files and not within(real_file, excluded):
+                    seen_files.add(real_file)
+                    files.append(real_file)
+    return {"files": files, "dangling": dangling, "linked": linked, "excluded": excluded_met,
+            "unlistable": unlistable}
+
+
+def compare_pair(section_keys: np.ndarray, summary: dict, candidate: dict, assay) -> dict:
+    """The three tests of one (section, candidate) pair: Jaccard (and its variant), KS, detection r."""
+    from scipy.stats import ks_2samp
+
+    result = {}
+    if candidate["xy"] is not None and len(candidate["xy"]):
+        result["jaccard"], result["jaccard_variant"] = best_jaccard(section_keys, candidate["xy"], assay)
+    result["ks"] = float(ks_2samp(summary["totals"], candidate["totals"], method="asymp").statistic)
+    shared = summary["detection"].index.intersection(candidate["detection"].index)
+    result["n_shared_genes"] = len(shared)
+    a, b = summary["detection"][shared].to_numpy(), candidate["detection"][shared].to_numpy()
+    if len(shared) >= 3 and a.std() > 0 and b.std() > 0:
+        result["detection_r"] = float(np.corrcoef(a, b)[0, 1])
+    return result
+
+
+def overlap_check(summaries: dict, roots: list, exclude_folders: list, output_file_path: Path) -> dict:
+    """Step 10 (module docstring). The candidates are collected (collect_candidate_files) and screened first (h5py:
+    assay, n_obs, the uns batch_slot_note of this script), so that the number and size of the files read in full are
+    printed before they are read; then each is read once and compared with its sections. Writes the TSV (one row per
+    candidate pair, plus rows of section '*': unreadable files, files of this dataset, dangling links, linked folders,
+    excluded and unlistable folders) and returns the record of the sections JSON."""
+    found = collect_candidate_files(roots, exclude_folders)
+    rows = [{"section": "*", "candidate_file": path, "flagged": False, "flags": "",
+             "status": "dangling link (no file)"} for path in found["dangling"]]
+    rows += [{"section": "*", "candidate_file": entry["link"], "flagged": False, "flags": "",
+              "status": f"linked folder -> {entry['target']}: {entry['status']}"
+                        f"{' (outside the roots)' if entry['outside_roots'] else ''}"} for entry in found["linked"]]
+    rows += [{"section": "*", "candidate_file": folder, "flagged": False, "flags": "",
+              "status": "excluded (own silver folder)"} for folder in found["excluded"]]
+    # A folder that cannot be listed is reported, not flagged: the spec flags only by the three tests (an existing file
+    # that cannot be read is flagged, as it could be a damaged corpus file)
+    rows += [{"section": "*", "candidate_file": entry["folder"], "flagged": False, "flags": "",
+              "status": f"unlistable folder: {entry['error']}"} for entry in found["unlistable"]]
+    for entry in found["unlistable"]:
+        print(f"WARNING: overlap check: {entry['folder']} cannot be listed ({entry['error']}).", flush=True)
+    candidates, n_own = [], 0
+    for file_path in found["files"]:
         try:
-            assay, n_obs = h5ad_screen(file_path)
+            screen = h5ad_screen(file_path)
         except Exception as e:  # noqa: BLE001 (flagged: a file that cannot be read cannot be ruled out)
             rows.append({"section": "*", "candidate_file": str(file_path), "flagged": True, "flags": "unreadable",
                          "status": f"unreadable: {e!r}"})
             continue
-        for section, summary in summaries.items():
-            rel_dn = abs(n_obs - summary["n_obs"]) / summary["n_obs"]
-            if (assay is not None and assay != summary["assay"]) or rel_dn > OVERLAP_N_OBS_TOLERANCE:
-                continue
+        if screen["batch_slot_note"] == BATCH_SLOT_NOTE:
+            # A copy of this dataset's silver files (e.g. synced between the roots): written by this script after the
+            # corpus was built, so it cannot be in the corpus
+            n_own += 1
+            rows.append({"section": "*", "candidate_file": str(file_path), "candidate_assay": screen["assay"] or "",
+                         "candidate_n_cells": screen["n_obs"], "flagged": False, "flags": "",
+                         "status": "excluded (own data: uns batch_slot_note of prepare_cervilla_data.py)"})
+            continue
+        sections = [section for section, summary in summaries.items()
+                    if (screen["assay"] is None or screen["assay"] == summary["assay"])
+                    and abs(screen["n_obs"] - summary["n_obs"]) / summary["n_obs"] <= OVERLAP_N_OBS_TOLERANCE]
+        if sections:
+            candidates.append((file_path, screen, sections))
+    n_bytes = sum(os.path.getsize(file_path) for file_path, _, _ in candidates)
+    n_pairs = sum(len(sections) for _, _, sections in candidates)
+    linked_followed = [entry for entry in found["linked"] if entry["status"] == "followed"]
+    print(f"Overlap check: {len(found['files'])} corpus silver files found ({len(linked_followed)} linked folders "
+          f"followed, {sum(entry['outside_roots'] for entry in linked_followed)} of them outside the roots; "
+          f"{len(found['dangling'])} dangling links; {n_own} files of this dataset excluded); {len(candidates)} files "
+          f"({n_bytes / 1e9:.2f} GB) are read in full for {n_pairs} candidate pairs.", flush=True)
+    section_keys = {section: coordinate_keys(summary["xy_um"]) for section, summary in summaries.items()}
+    for file_path, screen, sections in candidates:
+        try:
+            candidate, error = candidate_summary(file_path, screen["n_obs"]), None
+        except Exception as e:  # noqa: BLE001 (flagged: a candidate that cannot be read cannot be ruled out)
+            candidate, error = None, e
+        for section in sections:
+            summary = summaries[section]
+            rel_dn = abs(screen["n_obs"] - summary["n_obs"]) / summary["n_obs"]
             row = {"section": section, "section_assay": summary["assay"], "section_n_cells": summary["n_obs"],
-                   "candidate_file": str(file_path), "candidate_assay": assay if assay is not None else "",
-                   "candidate_n_cells": n_obs, "rel_dn": round(rel_dn, 6)}
-            try:
-                if file_path not in cache:
-                    cache[file_path] = candidate_summary(file_path)
-                candidate = cache[file_path]
-                if candidate["xy"] is not None and len(candidate["xy"]):
-                    row["jaccard"], row["jaccard_variant"] = best_jaccard(section_keys[section], candidate["xy"],
-                                                                          assay)
-                row["ks"] = float(ks_2samp(summary["totals"], candidate["totals"], method="asymp").statistic)
-                shared = summary["detection"].index.intersection(candidate["detection"].index)
-                row["n_shared_genes"] = len(shared)
-                a, b = summary["detection"][shared].to_numpy(), candidate["detection"][shared].to_numpy()
-                if len(shared) >= 3 and a.std() > 0 and b.std() > 0:
-                    row["detection_r"] = float(np.corrcoef(a, b)[0, 1])
-                row["status"] = "compared"
-            except Exception as e:  # noqa: BLE001 (flagged: a candidate that cannot be read cannot be ruled out)
-                row["status"] = f"unreadable: {e!r}"
-            flags = ["unreadable"] if row["status"].startswith("unreadable") else []
+                   "candidate_file": str(file_path), "candidate_assay": screen["assay"] or "",
+                   "candidate_n_cells": screen["n_obs"], "rel_dn": round(rel_dn, 6)}
+            flags = []
+            if candidate is None:
+                row["status"] = f"unreadable: {error!r}"
+                flags.append("unreadable")
+            else:
+                try:
+                    row.update(compare_pair(section_keys[section], summary, candidate, screen["assay"]))
+                    row["status"] = "compared"
+                except Exception as e:  # noqa: BLE001 (flagged: a pair that cannot be compared cannot be ruled out)
+                    row["status"] = f"comparison failed: {e!r}"
+                    flags.append("error")
             if row.get("jaccard", 0.0) > OVERLAP_JACCARD_MAX:
                 flags.append("jaccard")
             if row.get("ks", 1.0) < OVERLAP_KS_MAX and rel_dn < OVERLAP_KS_DN_MAX:
@@ -583,20 +699,24 @@ def overlap_check(summaries: dict, roots: list, exclude_folders: list, output_fi
                 flags.append("detection_r")
             row["flagged"], row["flags"] = bool(flags), ",".join(flags)
             rows.append(row)
+        del candidate  # one candidate in memory at a time
     table = pd.DataFrame(rows, columns=OVERLAP_COLUMNS)
     output_file_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = output_file_path.with_name(f".{output_file_path.name}.tmp")
     table.to_csv(temporary_path, sep="\t", index=False)
     os.replace(temporary_path, output_file_path)
     n_flags = int(table["flagged"].fillna(False).astype(bool).sum())
-    n_pairs = int((table["section"] != "*").sum())
-    print(f"Overlap check: {len(files)} corpus silver files screened ({len(dangling)} dangling links listed, not "
-          f"compared), {n_pairs} candidate pairs compared, {n_flags} flagged; {output_file_path}", flush=True)
+    print(f"Overlap check: {n_pairs} candidate pairs compared, {n_flags} flagged; {output_file_path}", flush=True)
     for row in table[table["flagged"].fillna(False).astype(bool)].itertuples():
         print(f"  FLAGGED {row.section} ~ {row.candidate_file}: {row.flags} (jaccard {row.jaccard}, ks {row.ks}, r "
               f"{row.detection_r}, |dn|/n {row.rel_dn})", flush=True)
-    return {"file": str(output_file_path), "n_flags": n_flags, "n_candidate_pairs": n_pairs,
-            "n_files_screened": len(files), "n_dangling_links": len(dangling), "roots": [str(root) for root in roots]}
+    return {"status": "done", "checked": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "file": str(output_file_path), "n_flags": n_flags, "n_candidate_pairs": n_pairs,
+            "n_files_screened": len(found["files"]), "n_files_read": len(candidates), "bytes_read": n_bytes,
+            "n_excluded_own_data": n_own, "n_dangling_links": len(found["dangling"]),
+            "n_linked_folders": len(found["linked"]), "n_linked_folders_followed": len(linked_followed),
+            "n_linked_folders_outside_roots": sum(entry["outside_roots"] for entry in linked_followed),
+            "n_unlistable_folders": len(found["unlistable"]), "roots": [str(root) for root in roots]}
 
 
 # ---------------------------------------------------------------- outputs
@@ -705,9 +825,25 @@ def output_paths(args) -> dict:
             "done": Path(f"{base}.done")}
 
 
+def run_overlap_check(args, paths: dict, summary: dict, summaries: dict, silver_paths: dict, md5s: dict):
+    """Step 10 and the end of the preparation: the overlap check, its record in the sections JSON (rewritten), then exit
+    1 on any flag, else the .done file."""
+    summary["overlap_check"] = overlap_check(summaries, args.overlap_silver_roots, [paths["silver"]], paths["overlap"])
+    write_text_atomic(paths["sections"], json.dumps(summary, indent=2, default=to_json))
+    if summary["overlap_check"]["n_flags"]:
+        print(f"FAIL: the overlap check flagged {summary['overlap_check']['n_flags']} candidates ({paths['overlap']}); "
+              f"no .done file.", flush=True)
+        sys.exit(1)
+    write_done(paths["done"], silver_paths, md5s, [paths["sections"], paths["label_qc"], paths["overlap"]])
+
+
 def overlap_only(args, paths: dict):
-    """--overlap_only: the overlap check of the written silver files (their md5s must be those of the sections JSON);
-    the .done file is written if nothing is flagged."""
+    """--overlap_only: the overlap check of the written silver files (their md5s must be those of the sections JSON,
+    which the preparation writes before its overlap check, so this also completes a preparation that ended during the
+    check); the .done file is written if nothing is flagged."""
+    if not paths["sections"].exists():
+        raise FileNotFoundError(f"{paths['sections']} does not exist: the preparation ended before its overlap check; "
+                                f"rerun the whole preparation.")
     summary = json.loads(paths["sections"].read_text())
     summaries, silver_paths, md5s = {}, {}, {}
     for entry in summary["sections"]:
@@ -717,13 +853,7 @@ def overlap_only(args, paths: dict):
             raise ValueError(f"{path} changed since {paths['sections']} was written: rerun the whole preparation.")
         silver_paths[entry["section"]] = path
         summaries[entry["section"]] = section_overlap_summary(ad.read_h5ad(path))
-    summary["overlap_check"] = overlap_check(summaries, args.overlap_silver_roots, [paths["silver"]], paths["overlap"])
-    write_text_atomic(paths["sections"], json.dumps(summary, indent=2, default=to_json))
-    if summary["overlap_check"]["n_flags"]:
-        print(f"FAIL: the overlap check flagged {summary['overlap_check']['n_flags']} candidates ({paths['overlap']}); "
-              f"no .done file.", flush=True)
-        sys.exit(1)
-    write_done(paths["done"], silver_paths, md5s, [paths["sections"], paths["label_qc"], paths["overlap"]])
+    run_overlap_check(args, paths, summary, summaries, silver_paths, md5s)
 
 
 def main(args):
@@ -743,6 +873,8 @@ def main(args):
         gene_map = pickle.load(file)
     with open(args.token_dictionary_file_path, "rb") as file:
         token_dict = pickle.load(file)
+    table_values = check_token_dictionary([table_uns(row) for row in table.itertuples()], token_dict,
+                                          args.n_special_values)
     tie_break = load_tie_break(Path(args.norm_factor_file_path))
     overrides = read_fov_overrides(Path(args.cosmx_fov_overrides)) if args.cosmx_fov_overrides else {}
     unknown_slides = sorted({slide for slide, _ in overrides}
@@ -791,13 +923,17 @@ def main(args):
     # Silver files (step 9, the slots, was asserted with the table)
     finals = [finalize_section(sections[row.section], row, *label_results[row.section], common_genes,
                                bronze["entries"][row.zip], alignment_qc) for row in table.itertuples()]
-    batch_values = check_token_dictionary(finals, token_dict, args.n_special_values)
+    batch_values = check_token_dictionary([adata.uns for adata in finals], token_dict, args.n_special_values,
+                                          genes={adata.uns["section"]: adata.var["ensembl_id"].astype(str).tolist()
+                                                 for adata in finals})
+    if batch_values != table_values:
+        raise ValueError(f"The batch values of the silver uns {batch_values} are not those of the table {table_values}")
     silver_paths = write_silver(finals, paths["silver"], args.dataset_name, stale)
     md5s = {section: file_md5(path) for section, path in silver_paths.items()}
 
-    # Step 10: overlap check; step 11: label QC
+    # Step 11 (label QC) and the sections JSON come before the overlap check (step 10), which can be the longest step:
+    # if the job ends during it, --overlap_only completes the preparation from the written files
     summaries = {adata.uns["section"]: section_overlap_summary(adata) for adata in finals}
-    overlap = overlap_check(summaries, args.overlap_silver_roots, [paths["silver"]], paths["overlap"])
     label_qc_table(finals).to_csv(paths["label_qc"].with_name(f".{paths['label_qc'].name}.tmp"), sep="\t", index=False)
     os.replace(paths["label_qc"].with_name(f".{paths['label_qc'].name}.tmp"), paths["label_qc"])
     entries = []
@@ -835,15 +971,15 @@ def main(args):
                "dataset_name": args.dataset_name, "silver_folder": str(paths["silver"]), "sections": entries,
                "alignment_qc": alignment_qc, "shared_area_applied": shared_area_applied,
                "label_genes": common_genes, "label_constants": dict(labels.LABEL_CONSTANTS),
-               "markers": labels.MARKERS, "batch_slot_note": BATCH_SLOT_NOTE, "overlap_check": overlap,
+               "markers": labels.MARKERS, "batch_slot_note": BATCH_SLOT_NOTE,
+               "overlap_check": {"status": "pending", "file": str(paths["overlap"]), "n_flags": None},
                "label_qc_file": str(paths["label_qc"]), "code": code_record(), "inputs": inputs}
     write_text_atomic(paths["sections"], json.dumps(summary, indent=2, default=to_json))
-    print(f"Section summary: {paths['sections']}; label QC: {paths['label_qc']}.", flush=True)
-    if overlap["n_flags"]:
-        print(f"FAIL: the overlap check flagged {overlap['n_flags']} candidates ({paths['overlap']}); no .done file.",
-              flush=True)
-        sys.exit(1)
-    write_done(paths["done"], silver_paths, md5s, [paths["sections"], paths["label_qc"], paths["overlap"]])
+    print(f"Section summary: {paths['sections']} (overlap check pending; if the job ends during the check, rerun with "
+          f"--overlap_only); label QC: {paths['label_qc']}.", flush=True)
+
+    # Step 10: the overlap check, then the .done file (or exit 1 on any flag)
+    run_overlap_check(args, paths, summary, summaries, silver_paths, md5s)
 
 
 if __name__ == '__main__':
