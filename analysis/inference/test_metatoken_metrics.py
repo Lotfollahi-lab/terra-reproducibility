@@ -1849,10 +1849,13 @@ def test_baselines(root: Path, w: World):
     adata = ad.read_h5ad(silver)
     adata.obsm["spatial"] = adata.obsm["spatial"] + 5.0
     adata.write_h5ad(silver)
+    shutil.rmtree(folder / "cervilla_cosmx_vs_mt")
     code, out, err = in_process(mib.main, ["--registry", str(w.registry_path), "--mi_root", str(w.mi_root),
-                                           "--contrasts", "h2_5k_vs_256", "--overwrite"])
-    check(code == 2 and "silver coordinates differ" in err,
-          "baselines refuse silver files whose coordinates are not the rows' (another file than the cell set's)")
+                                           "--contrasts", "h2_5k_vs_256", "cervilla_cosmx_vs_mt", "--overwrite"])
+    check(code == 2 and "REFUSED: h2_5k_vs_256: silver coordinates differ" in err
+          and all((folder / "cervilla_cosmx_vs_mt" / f"{b}.json").is_file() for b in mib.BASELINES),
+          "baselines refuse silver files whose coordinates are not the rows' (another file than the cell set's); the "
+          "refused contrast does not stop the next one (cervilla written after h2 was refused; exit 2)")
 
 
 def main():

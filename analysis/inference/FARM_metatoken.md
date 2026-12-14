@@ -277,7 +277,9 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && bsub -env "all,MI_ENV_FILE_PATH=$PWD/metatoken_integration.env" < metatoken_integration_baselines.lsf
 ```
-**Expected:** `MI_ROOT/summary/figures/metatoken_integration.{pdf,png}` and `MI_ROOT/baselines/<contrast>/*.json`.
+**Expected:** `MI_ROOT/summary/figures/metatoken_integration.{pdf,png}` and `MI_ROOT/baselines/<contrast>/*.json`. A
+contrast the baselines refuse (`REFUSED: <contrast> ...`, e.g. a primary without a qualifying stratum) does not stop the
+others, which are written; the job then ends with exit code 2: report the refused contrasts.
 
 ## 13. Disk and cleanup
 

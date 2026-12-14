@@ -11,7 +11,8 @@
 
 # Descriptive expression baselines of the metatoken integration test (metatoken_integration_baselines.py; run after the
 # verdicts are fixed): PCA-50 of log-normalised counts, Harmony on it and its spatial 10-NN mean, scored with B and F
-# on the scored cells of the primary contrasts. Writes MI_ROOT/baselines/<contrast>/.
+# on the scored cells of the primary contrasts. Writes MI_ROOT/baselines/<contrast>/. A refused contrast (REFUSED: ...)
+# does not stop the others; the job then exits 2.
 # Settings (bsub passes the environment on):
 #   MI_ENV_FILE_PATH  metatoken_integration.env (absolute path): MI_ROOT, REGISTRY_FILE_PATH, ENV_PATH
 #   CONTRASTS         optional: space-separated contrast ids (default: the primary contrasts of the active claims)
