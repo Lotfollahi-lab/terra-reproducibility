@@ -1199,9 +1199,14 @@ def test_farm_checks(root: Path):
     check(fails == ([] if harmony else ['packages']) and result.returncode == (0 if harmony else 1),
           f'clean tree: only packages FAILs (harmonypy {"present" if harmony else "missing"}): {fails}')
     gos = {check_name for status, check_name, _ in lines if status == 'GO'}
-    check({'terra', 'runs', 'dictionaries', 'composition', 'tokens', 'borrow', 'labels', 'corpus', 'rows'} <= gos,
+    check({'terra', 'runs', 'dictionaries', 'composition', 'tokens', 'borrow', 'labels', 'corpus', 'rows',
+           'regions'} <= gos,
           'clean tree: GO for terra (I-1), runs (I-2), dictionaries (I-3), composition, tokens, borrow (C0), labels, '
-          'corpus, rows')
+          'corpus, rows, regions (P0-13)')
+    check(not [line for line in lines if line[1] == 'regions' and line[0] != 'GO']
+          and json.loads(report.read_text())['regions']['n_sections'] == 159,
+          'clean tree: regions audits the 159 skin sections, no FAIL or WARN (the anatomical slide hint of xhs1009 '
+          'never decides)')
     data = json.loads(report.read_text())
     proposals = data['proposals']
     check(data['format'] == 'terra_metatoken_farm_checks_v1' and proposals['ref_list'] == ['1011_batch14',
@@ -1216,6 +1221,7 @@ def test_farm_checks(root: Path):
     planted = set(fixture.FAKE_FAULTS)
     check(planted <= fails and result.returncode == 1,
           f'faults tree: every planted fault is caught ({sorted(planted)})')
+    test_farm_check_regions(root, trees['faults'])
     # The Cervilla part of rule R1-f with a sections table and candidates
     tables = root / 'tables_cervilla'
     shutil.copytree(TESTBEDS, tables)
@@ -1240,6 +1246,91 @@ def test_farm_checks(root: Path):
     best_59 = '59_batch2' if comp.loc['59_batch2', 'n'] >= comp.loc['59_batch3', 'n'] else '59_batch3'
     check(match == {'cosmx_lung': best_59, 'cosmx_colorectal': '3903_batch1', 'xmt1_lung': '36_batch0'},
           f'R1-f Cervilla: priority 1 when trained (most index cells first), else priority 2 ({match})')
+
+
+def test_farm_check_regions(root: Path, tree: dict):
+    """P0-13 regions alone (--checks regions) on the faults tree, whose silver sections carry the cases of
+    metatoken_fixture.FAKE_REGION_SCENARIOS (the 1022_batch30 overlay, an H2 primary overlay, a key from Xenium slide
+    number + Xenium region number2, two pieces of one region, two disjoint key values, strays, no usable key)."""
+    import metatoken_farm_checks as fc
+    # TERRA's graph: 16 neighbours without the cell itself, also where duplicate coordinates and distance ties abound
+    rng = np.random.default_rng(0)
+    xy = np.vstack([np.zeros((30, 2)), np.ones((5, 2)), rng.uniform(0, 50, (20, 2)),
+                    [(i, j) for i in range(5) for j in range(5)]])
+    neighbours = fc.knn_neighbours(xy)
+    check(neighbours.shape == (len(xy), 16) and not (neighbours == np.arange(len(xy))[:, None]).any()
+          and all(len(set(row)) == 16 for row in neighbours.tolist())
+          and fc.knn_neighbours(xy[:1]).shape == (1, 0) and fc.knn_neighbours(xy[:6]).shape == (6, 5),
+          'regions: 16 distinct neighbours per cell without the cell itself (30 cells at one point, a grid of ties); '
+          'fewer cells: all others')
+    report = root / 'farm_report_regions.json'
+    result = subprocess.run([sys.executable, '-B', str(HERE / 'metatoken_farm_checks.py'), *farm_check_args(tree),
+                             '--checks', 'regions', '--report_json', str(report)], capture_output=True, text=True)
+    LOG.write(f'--- farm checks --checks regions (exit {result.returncode})\n{result.stdout}{result.stderr}')
+    data = json.loads(report.read_text())
+    block = data['regions']
+    heads = re.findall(r'^=== (\w+)', result.stdout, flags=re.M)
+    check(result.returncode == 1 and data['checks'] == ['regions'] and heads == ['regions', 'SUMMARY']
+          and block['n_sections'] == 159 and 'Traceback' not in result.stderr,
+          f'regions alone: only the regions check runs (no runs, corpus scan or other check; {block["seconds"]} s), '
+          'audits the 159 skin sections and writes its block into --report_json')
+    flagged = {e['section']: e['severity'] for e in block['flagged']}
+    check(flagged == {'1022_batch30': 'WARN', '1009_batch0': 'FAIL', '1000_batch5': 'WARN', '1011_batch20': 'INFO',
+                      '1022_batch50': 'INFO'},
+          f'regions: flagged = the overlaid cases (WARN reference / T-own, FAIL H2 primary, INFO training or '
+          f'excluded): {flagged}')
+    sections = block['sections']
+    s30 = sections['1022_batch30']
+    names = s30['keys']['obs_names']
+    check(s30['key'] == 'obs_names' and s30['foreign_mean'] > 0.3 and s30['foreign_share'] > 0.5
+          and [r['n'] for r in names['regions']] == [300, 260] and names['overlap'][0][2] > 0.8
+          and {r['value'] for r in names['regions']} == {'XETG00200:0044444:R1022-30', 'XETG00200:0033333:R1022-37'}
+          and set(s30['labels']) == {r['value'] for r in names['regions']},
+          f"regions: 1022_batch30 (two regions of two slides in one frame, grid ties, duplicate coordinates): foreign "
+          f"fraction {s30['foreign_mean']}, bbox overlap {names['overlap'][0][2]}, labels per region")
+    exclusions = {e['section']: e['action'] for e in block['proposed_exclusions']}
+    check(set(exclusions) == {'1022_batch30', '1000_batch5', '1009_batch0'}
+          and 'embed_cap 0 in xhs1022_sections.tsv' in exclusions['1022_batch30']
+          and 'drop it from xhs1022_tg4' in exclusions['1022_batch30']
+          and 'replace it as swap_token_section of 1000_batch18' in exclusions['1000_batch5']
+          and 'h2_5k_vs_256' in exclusions['1009_batch0'],
+          f"regions: R1 exclusion proposals (1022_batch30: {exclusions.get('1022_batch30')})")
+    s5 = sections['1000_batch5']
+    check(s5['key'] == 'Xenium slide number+Xenium region number2' and not s5['keys']['obs_names']['usable']
+          and 'xenium_id' not in s5['keys'] and s5['foreign_mean'] > 0.3,
+          'regions: an xhs1000-style section without XETG obs names is flagged by Xenium slide number + Xenium region '
+          'number2')
+    s26, s2, s23, s1 = (sections[s] for s in ('1022_batch26', '1009_batch2', '1022_batch23', '1009_batch1'))
+    check(s26['severity'] == 'CLEAN' and s26['n_regions'] == 1 and 'graph' not in s26,
+          'regions: one region in two tissue pieces is clean (no graph needed)')
+    disjoint = s2['keys']['slide_id+section_id']
+    check(s2['severity'] == 'CLEAN' and len(disjoint['regions']) == 2 and disjoint['foreign_mean'] < 0.01
+          and s2['n_regions'] == 2 and len(s2['keys']['obs_names']['regions']) == 1,
+          f"regions: two disjoint key values are reported (2 regions) and clean (foreign {disjoint['foreign_mean']})")
+    check(s23['severity'] == 'CLEAN' and s23['n_strays'] == 2 and block['strays'] == {'1022_batch23': 2},
+          'regions: 2 stray cells of another region are strays (INFO), not a region')
+    check(s1['severity'] == 'CLEAN' and s1['keys']['region']['kind'] == 'hint'
+          and s1['keys']['region']['foreign_mean'] > 0.3,
+          f"regions: an anatomical slide hint (xhs1009 region, foreign {s1['keys']['region']['foreign_mean']}) never "
+          'decides')
+    unauditable = {u['section'] for u in block['unauditable']}
+    check('1010_batch5' in unauditable and sections['1010_batch5']['severity'] == 'UNAUDITABLE'
+          and unauditable <= {'1010_batch5', '1022_batch0', '1022_batch1', '1022_batch2', '1022_batch3'},
+          f'regions: sections without a usable acquisition key are unauditable ({sorted(unauditable)}; the renamed '
+          '1022 halves of the faults tree too)')
+    summary = result.stdout.split('=== SUMMARY', 1)[1]
+    lines = [line.split(None, 2) for line in summary.splitlines()[1:] if line.strip()]
+    by_status = {status: [text for st, name, text in lines if st == status and name == 'regions']
+                 for status in ('FAIL', 'WARN', 'GO', 'INFO')}
+    check(len(by_status['FAIL']) == 1 and by_status['FAIL'][0].startswith('1009_batch0 (H2 primary, claim P)')
+          and sorted(t.split()[0] for t in by_status['WARN'] if t[0].isdigit() and '_batch' in t.split()[0])
+          == ['1000_batch5', '1022_batch30']
+          and any('cannot be audited' in t and '1010_batch5' in t for t in by_status['WARN']) and not by_status['GO']
+          and any('1011_batch20' in t and '1022_batch50' in t for t in by_status['INFO'])
+          and any(t.startswith('stray cells') and '1022_batch23' in t for t in by_status['INFO'])
+          and 'R1 proposal (P0-13): 1022_batch30: exclude: ' in result.stdout,
+          'regions: SUMMARY FAIL 1009_batch0, WARN 1022_batch30 / 1000_batch5 / unauditable 1010_batch5, INFO for the '
+          'sections outside the testbeds and the strays; the R1 proposal line')
 
 
 # ------------------------------------------------------------------------------------- shell scripts

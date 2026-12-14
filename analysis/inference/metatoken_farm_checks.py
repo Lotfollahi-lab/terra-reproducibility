@@ -30,6 +30,13 @@ Checks (--checks / --skip; default: all; `rows` scans the corpus's cell ids, a f
                 pairs, niche12 / niche19 vs NICHE_NAMES), shared genes 5K vs 256
   slides        xhs1022 (and xhs1011 siblings) Xenium instrument:slide from obs_names (XETG<n>__<slide>__)
   duplication   xhs1022 batch0-3 vs the training sections xhs1011 batch12/13 (obs_names, slide+cell id, xy)
+  regions       P0-13: every silver section of the five skin datasets audited for several acquisition regions filed
+                under one section in one coordinate frame (1022_batch30 holds the BK22 C1 region of another slide): per
+                key (obs_names instrument:slide:region folder; xenium_id; Xenium slide + region number; slide /
+                section ids) the regions (>= 50 cells and >= 0.5 %) and strays, and on TERRA's graph (16 nearest
+                neighbours on obsm spatial, self excluded, per section) the foreign-neighbour fraction; a contaminated
+                H2 primary section FAILs, another testbed section WARNs with an R1 exclusion proposal (alone: fast,
+                --checks regions)
   corpus        the corpus's features (batch_value present, type) without opening its arrow files
   rows          scan of the corpus's cell_id and *_value columns (--scan_workers processes): stored batch_value ==
                 spv_<section> - spv_idx_subtract for every row of the five skin datasets (heavy: minutes)
@@ -44,6 +51,7 @@ Checks (--checks / --skip; default: all; `rows` scans the corpus's cell ids, a f
 usage (farm, interactive CPU job, e.g. bsub -Is -q normal -n 8 -M 32000 -R "select[mem>32000] rusage[mem=32000]" bash):
   /nfs/team361/sb75/.venvs/terra/bin/python -B metatoken_farm_checks.py [--checks rows,...] [--scan_workers 8] \
       [--report_json <path>]
+  (the regions check alone, 2 cores and 8 GB: --checks regions --report_json <path>)
 """
 import sys
 
@@ -88,7 +96,7 @@ CERVILLA_TISSUE = re.compile(r'breast|lung|colon|colorectal|intestin|bowel|rect'
 CERVILLA_PLATFORMS = OrderedDict([('cosmx_1k', ('cosmx', 900, 1100)), ('xenium_mt377', ('xenium', 350, 420)),
                                   ('xenium_prime5k', ('xenium', 4500, 10 ** 6))])
 ALL_CHECKS = ('packages', 'terra', 'runs', 'dictionaries', 'composition', 'tokens', 'labels', 'slides', 'duplication',
-              'corpus', 'rows', 'seeds', 'cost', 'proposals')
+              'regions', 'corpus', 'rows', 'seeds', 'cost', 'proposals')
 DEFAULT_SKIP = ()
 # I-1: the eval TERRA export of the xhs1022 scoring (submit_xhs1022_ablation_eval.py), the embedding jobs' TERRA
 TERRA_EVAL_SRC = '/nfs/team361/sb75/retok_checks/review_panel_subsampling/terra_f025864e/src'
@@ -103,6 +111,25 @@ TOWN_MIN_LABELLED = 0.5
 REF_RANGE = (0.5, 2.0)
 REF_K = 3
 REPORT_FORMAT = 'terra_metatoken_farm_checks_v1'
+# P0-13 regions. TERRA's tokenizer (3a620d7 CellGraphTokenizer, the corpus record's n_neighs 16, delaunay and radius
+# off) builds one graph per section file: squidpy's generic kNN on obsm['spatial'] (every column), the cell itself
+# excluded, after filter_cells (filter_pass == 1 where the column exists)
+REGION_NAME = re.compile(r'XETG(\d+)__(\d+)__(.*?)(?:__(\d{8})__|$)')   # instrument, slide, region folder, date
+# The acquisition keys of the obs columns, each usable alone (a combined key needs all its columns)
+ACQUISITION_KEYS = OrderedDict([('xenium_id', ('xenium_id',)),
+                                ('Xenium slide number+Xenium region number2', ('Xenium slide number',
+                                                                               'Xenium region number2')),
+                                ('slide_and_section_id', ('slide_and_section_id',)),
+                                ('slide_id+section_id', ('slide_id', 'section_id')),
+                                ('slide_id', ('slide_id',))])
+REGION_COLUMNS = (tuple(OrderedDict.fromkeys(c for cs in ACQUISITION_KEYS.values() for c in cs))
+                  + ('niche_type', 'cell_type', 'x_centroid', 'y_centroid', 'filter_pass') + SAMPLE_COLUMNS)
+REGION_K = 16                  # neighbours per cell (TERRA's corpus graph)
+REGION_COVERAGE = 0.95         # a key is usable if >= 95 % of the cells have a value (obs_names: the pattern matches)
+REGION_MIN_CELLS, REGION_MIN_FRACTION = 50, 0.005   # a region: >= 50 cells and >= 0.5 % of the section; else strays
+REGION_MAX_STRAYS = 0.05       # more stray cells than this: a fragmented key (not an acquisition region), not usable
+REGION_CONTAMINATED = 0.01     # mean foreign-neighbour fraction of a contaminated section
+REGION_FOREIGN_CELL = 0.25     # a cell with >= 25 % of its neighbours in another region (the share is reported)
 
 
 # ------------------------------------------------------------------------------------------------------------ report
@@ -125,8 +152,9 @@ class Report:
         return [{'status': s, 'check': c, 'text': t} for s, c, t in self.items]
 
     def summary(self):
-        print('\n=== SUMMARY (GO = as expected; WARN = decide; FAIL = fix before Phase 1)', flush=True)
-        for status in ('FAIL', 'WARN', 'GO'):
+        print('\n=== SUMMARY (GO = as expected; WARN = decide; FAIL = fix before Phase 1; INFO = recorded, no '
+              'decision)', flush=True)
+        for status in ('FAIL', 'WARN', 'GO', 'INFO'):
             for s, check, text in self.items:
                 if s == status:
                     print(f'  {s:<4} {check:<12} {text}', flush=True)
@@ -1185,6 +1213,440 @@ def check_duplication(rep, args, ctx):
         rep.add('WARN', 'duplication', f'partial overlap {sorted(dup)}: inspect the lines above')
 
 
+# ------------------------------------------------------------------------------------------------- regions (P0-13)
+def num(x, digits=4):
+    """A float for the JSON report (None for NaN / None)."""
+    if x is None or (isinstance(x, float) and math.isnan(x)):
+        return None
+    return round(float(x), digits)
+
+
+def knn_neighbours(coords, k=REGION_K):
+    """The k nearest neighbours of every cell, the cell itself excluded, as TERRA's graph (squidpy's generic kNN:
+    sklearn kneighbors without a query set). Where duplicate coordinates keep a cell out of its own k + 1 nearest, the
+    farthest of them is dropped instead. An (n, min(k, n - 1)) array of cell indices."""
+    import numpy as np
+    from scipy.spatial import cKDTree
+    coords = np.asarray(coords, dtype=float)
+    n = len(coords)
+    k_query = min(k + 1, n)
+    if k_query < 2:
+        return np.zeros((n, 0), dtype=np.int64)
+    _, idx = cKDTree(coords).query(coords, k=k_query)
+    idx = np.asarray(idx, dtype=np.int64).reshape(n, k_query)
+    drop = idx == np.arange(n)[:, None]
+    drop[~drop.any(axis=1), -1] = True
+    return idx[~drop].reshape(n, k_query - 1)
+
+
+def foreign_fraction(codes, neighbours):
+    """Per cell of a region (code >= 0): the share of its neighbours in a region that lie in another region (stray and
+    unkeyed neighbours are left out, so strays alone never make a section contaminated). (mean over these cells,
+    share of them with >= REGION_FOREIGN_CELL, their number)."""
+    import numpy as np
+    codes = np.asarray(codes, dtype=np.int64)
+    if neighbours.shape[1] == 0:
+        return float('nan'), float('nan'), 0
+    near = codes[neighbours]
+    valid = near >= 0
+    n_valid = valid.sum(axis=1)
+    use = (codes >= 0) & (n_valid > 0)
+    if not use.any():
+        return float('nan'), float('nan'), 0
+    fraction = (valid & (near != codes[:, None]))[use].sum(axis=1) / n_valid[use]
+    return float(fraction.mean()), float((fraction >= REGION_FOREIGN_CELL).mean()), int(use.sum())
+
+
+def key_values(column):
+    """An obs column as a positional Series of strings, NaN where missing (NaN, None, empty)."""
+    import numpy as np
+    import pandas as pd
+    raw = pd.Series(np.asarray(column, dtype=object))
+    text = raw.astype(str).str.strip()
+    return text.where(~(raw.isna() | (text == '')), np.nan)
+
+
+def region_keys(obs, slide_columns):
+    """The candidate region keys of a section's cells, name -> (kind, columns, positional Series of str with NaN):
+    (a) obs_names, XETG<instrument>:<slide>:<region folder> of the Xenium output folder in the name; (b) the
+    acquisition columns of ACQUISITION_KEYS (kind 'acquisition', as (a)); (c) the other slide-hint columns (kind
+    'hint': reported only, some may be anatomical annotations)."""
+    import numpy as np
+    import pandas as pd
+    keys = OrderedDict()
+    match = pd.Series(np.asarray(obs.index).astype(str)).str.extract(REGION_NAME)
+    hit = match[0].notna()
+    values = pd.Series(np.nan, index=match.index, dtype=object)
+    values[hit] = 'XETG' + match.loc[hit, 0] + ':' + match.loc[hit, 1] + ':' + match.loc[hit, 2].fillna('')
+    keys['obs_names'] = ('acquisition', [], values)
+    for name, columns in ACQUISITION_KEYS.items():
+        if all(c in obs.columns for c in columns):
+            parts = [key_values(obs[c]) for c in columns]
+            keys[name] = ('acquisition', list(columns),
+                          parts[0] if len(parts) == 1 else parts[0].str.cat(parts[1:], sep='|'))
+    acquisition_columns = {c for cs in ACQUISITION_KEYS.values() for c in cs}
+    for c in slide_columns:
+        if c not in acquisition_columns and c in obs.columns:
+            keys[c] = ('hint', [c], key_values(obs[c]))
+    return keys
+
+
+def region_table(values, xy):
+    """The regions of a key, largest first: values with >= REGION_MIN_CELLS cells (all cells in a smaller section) and
+    >= REGION_MIN_FRACTION of the section, with their bounding boxes [x_min, x_max, y_min, y_max] (None without
+    coordinates); the other values are strays. (regions, stray cells, the 5 largest stray values, values)."""
+    counts = values.value_counts()
+    n = len(values)
+    threshold = max(min(REGION_MIN_CELLS, n), REGION_MIN_FRACTION * n)
+    array = values.to_numpy()
+    regions = []
+    for value, count in counts[counts >= threshold].items():
+        box = None
+        if xy is not None:
+            p = xy[array == value]
+            box = [round(float(p[:, 0].min()), 1), round(float(p[:, 0].max()), 1), round(float(p[:, 1].min()), 1),
+                   round(float(p[:, 1].max()), 1)]
+        regions.append({'value': str(value), 'n': int(count), 'bbox': box})
+    small = counts[counts < threshold]
+    return regions, int(small.sum()), {str(k): int(v) for k, v in small.head(5).items()}, int(len(counts))
+
+
+def bbox_overlap(a, b):
+    """Intersection area of two boxes [x_min, x_max, y_min, y_max] over the smaller box's area (NaN: a box without
+    area)."""
+    smaller = min((a[1] - a[0]) * (a[3] - a[2]), (b[1] - b[0]) * (b[3] - b[2]))
+    if smaller <= 0:
+        return float('nan')
+    width = min(a[1], b[1]) - max(a[0], b[0])
+    height = min(a[3], b[3]) - max(a[2], b[2])
+    return max(width, 0.0) * max(height, 0.0) / smaller
+
+
+def audit_regions(path):
+    """The P0-13 facts of one silver section file: its cells as TERRA tokenizes them (filter_pass == 1 where the column
+    exists), the coordinates, every candidate key with its regions and strays, and, on one kNN graph built only if a
+    usable key has two or more regions, each such key's foreign-neighbour fraction; the deciding acquisition key (the
+    highest fraction), contamination and the labels per region of a contaminated section."""
+    import numpy as np
+    import pandas as pd
+    meta = read_silver(path, columns=REGION_COLUMNS, spatial=True, var=False)
+    obs = meta['obs']
+    facts = OrderedDict([('path', path), ('cells_in_file', int(len(obs))), ('notes', [])])
+    if meta.get('note'):
+        facts['notes'].append(meta['note'])
+    keep = np.ones(len(obs), dtype=bool)
+    if 'filter_pass' in obs.columns:
+        keep = np.asarray(obs['filter_pass']) == 1
+        if not keep.all():
+            facts['notes'].append(f'filter_pass: {int((~keep).sum())} cells left out (as TERRA filter_cells)')
+    coords, facts['coordinates'] = None, 'none'
+    spatial = meta.get('spatial')
+    if spatial is not None and len(spatial) == len(obs) and np.asarray(spatial).ndim == 2 and np.shape(spatial)[1] >= 2:
+        coords, facts['coordinates'] = np.asarray(spatial, dtype=float), 'obsm spatial'
+    elif 'x_centroid' in obs.columns and 'y_centroid' in obs.columns:
+        coords = np.column_stack([pd.to_numeric(obs['x_centroid'], errors='coerce'),
+                                  pd.to_numeric(obs['y_centroid'], errors='coerce')]).astype(float)
+        facts['coordinates'] = 'x_centroid/y_centroid (no obsm spatial)'
+    if coords is not None:
+        finite = np.isfinite(coords).all(axis=1)
+        if not finite[keep].all():
+            facts['notes'].append(f'{int((keep & ~finite).sum())} cells without finite coordinates left out')
+        keep &= finite
+        coords = coords[keep]
+    obs = obs[keep]
+    n = int(len(obs))
+    facts['n'] = n
+    positions = len(np.unique(coords, axis=0)) if coords is not None and n else 0
+    if coords is not None and n and positions < 0.5 * n:  # e.g. all cells at (0, 0): no meaningful graph
+        facts['notes'].append(f'degenerate coordinates: {positions} positions for {n} cells')
+        facts['coordinates'] += ' (degenerate: not used)'
+        coords = None
+    xy = coords[:, :2] if coords is not None else None
+    sample_column = next((c for c in SAMPLE_COLUMNS if c in obs.columns), None)
+    facts['samples'] = ({str(k): int(v) for k, v in key_values(obs[sample_column]).value_counts().head(3).items()}
+                        if sample_column else {})
+    keys = region_keys(obs, meta.get('slide_columns', []))
+    facts['keys'], codes = OrderedDict(), OrderedDict()
+    for name, (kind, columns, values) in keys.items():
+        valid = int(values.notna().sum())
+        coverage = valid / n if n else 0.0
+        regions, n_strays, strays, n_values = region_table(values, xy)
+        usable, reason = True, ''
+        if coverage < REGION_COVERAGE:
+            usable, reason = False, f'values for {coverage:.1%} of the cells'
+        elif n_strays > REGION_MAX_STRAYS * valid:
+            usable, reason = False, f'fragmented: {n_values} values, {n_strays / valid:.1%} of the cells in strays'
+        fact = OrderedDict([('kind', kind), ('columns', columns), ('coverage', num(coverage)), ('usable', usable),
+                            ('reason', reason), ('n_values', n_values), ('regions', regions), ('n_strays', n_strays),
+                            ('strays', strays), ('foreign_mean', None), ('foreign_share', None), ('overlap', [])])
+        if usable and len(regions) == 1:
+            fact['foreign_mean'], fact['foreign_share'] = 0.0, 0.0
+        elif usable and len(regions) >= 2:
+            code_of = {r['value']: i for i, r in enumerate(regions)}
+            codes[name] = values.map(code_of).fillna(-1).to_numpy().astype(np.int64)
+            if xy is not None:
+                fact['overlap'] = [[a['value'], b['value'], num(bbox_overlap(a['bbox'], b['bbox']))]
+                                   for i, a in enumerate(regions) for b in regions[i + 1:]]
+        facts['keys'][name] = fact
+    if codes and coords is not None:
+        neighbours = knn_neighbours(coords)
+        facts['graph'] = f'{neighbours.shape[1]} neighbours per cell'
+        for name, c in codes.items():
+            mean, share, scored = foreign_fraction(c, neighbours)
+            facts['keys'][name].update(foreign_mean=num(mean), foreign_share=num(share), cells_scored=scored)
+    usable = OrderedDict((k, f) for k, f in facts['keys'].items() if f['kind'] == 'acquisition' and f['usable'])
+    scored = OrderedDict((k, f) for k, f in usable.items() if f['foreign_mean'] is not None)
+    facts['usable_keys'] = list(usable)
+    facts['n_regions'] = max((len(f['regions']) for f in usable.values()), default=0)
+    facts['n_strays'] = max((f['n_strays'] for f in usable.values()), default=0)
+    facts['contaminated'] = False
+    if not usable:
+        reasons = [f"{k}: {f['reason']}" for k, f in facts['keys'].items() if f['kind'] == 'acquisition']
+        if len(reasons) == 1:  # obs_names only
+            reasons.append('no acquisition column')
+        facts['unauditable'] = 'no usable acquisition key (' + '; '.join(reasons) + ')'
+    elif len(scored) < len(usable):
+        facts['unauditable'] = (f"several regions under {', '.join(k for k in usable if k not in scored)} but no usable "
+                                f"coordinates ({facts['coordinates']})")
+    if scored:
+        key = max(scored, key=lambda k: (scored[k]['foreign_mean'], len(scored[k]['regions'])))
+        facts['key'], facts['foreign_mean'] = key, scored[key]['foreign_mean']
+        facts['foreign_share'] = scored[key]['foreign_share']
+        facts['contaminated'] = not facts.get('unauditable') and scored[key]['foreign_mean'] >= REGION_CONTAMINATED
+    if facts['contaminated']:
+        values = keys[facts['key']][2]
+        labels = OrderedDict()
+        for r in facts['keys'][facts['key']]['regions']:
+            selected = (values == r['value']).to_numpy()
+            labels[r['value']] = OrderedDict(
+                (c, [[str(k), int(v)] for k, v in key_values(np.asarray(obs[c], dtype=object)[selected])
+                     .value_counts().head(3).items()]) for c in ('niche_type', 'cell_type') if c in obs.columns)
+        facts['labels'] = labels
+    return facts
+
+
+def region_roles(section, ctx, registry, cervilla_sections, cervilla_candidates):
+    """The testbed roles of a section: (roles, fail reason, active, R1 exclusion actions). fail: H2 primary (claim P
+    data) or a Cervilla section (claim X data); active: embedded (embed_cap > 0), in a contrast (in_contrasts, or a
+    registry contrast's batches), a REF / MATCH candidate or the MATCH / SWAP token of an embedded section."""
+    tables, sets = ctx['tables'], ctx['sets']
+    roles, caps, contrasts, tokens = [], [], [], []
+    for name in ('xhs1022_sections', 'h2_sections', 'town_sections'):
+        for r in tables[name]:
+            if r['section'] == section:
+                roles.append(' '.join(x for x in (name.replace('_sections', ''), r.get('role', ''),
+                                                   r.get('tech_group', '')) if x))
+                if int(r.get('embed_cap') or 0) > 0:
+                    caps.append(f'{name}.tsv')
+                contrasts += [c.strip() for c in (r.get('in_contrasts') or '').split(',') if c.strip()]
+    for name, contrast in ((registry or {}).get('contrasts') or {}).items():
+        if section in [str(b) for b in (contrast or {}).get('batches') or []]:
+            contrasts.append(name)
+    contrasts = list(OrderedDict.fromkeys(contrasts))
+    if section in sets['REF']:
+        roles.append('REF candidate')
+        tokens.append('drop it from the REF candidates (R1-e takes the next)')
+    if section in sets['MATCH256']:
+        roles.append('MATCH_256 target')
+        tokens.append('drop it as a MATCH_256 target')
+    for table, column, what in (('h2_sections', 'match_token_section', 'MATCH'),
+                                ('town_sections', 'swap_token_section', 'SWAP')):
+        users = [r['section'] for r in tables[table]
+                 if r.get(column) == section and int(r.get('embed_cap') or 0) > 0]
+        if users:
+            roles.append(f'{what} token of {short(users, 4)}')
+            tokens.append(f'replace it as {column} of {short(users, 6)}')
+    if cervilla_candidates.get(section):
+        roles.append(f'Cervilla MATCH candidate ({short(cervilla_candidates[section], 3)})')
+        tokens.append(f'drop it from the Cervilla MATCH candidates ({short(cervilla_candidates[section], 3)})')
+    fail = ('H2 primary, claim P' if section in sets['H2_PRIMARY'] else
+            'Cervilla section, claim X' if section in cervilla_sections else '')
+    actions = ([f"embed_cap 0 in {', '.join(caps)}"] if caps else []) + (
+        [f"drop it from {', '.join(contrasts)}"] if contrasts else []) + tokens
+    return roles, fail, bool(caps or contrasts or tokens), actions
+
+
+def region_text(facts, key=None):
+    """'<key>: <k> regions: <value> <n> [x .., y ..], ...; bbox overlap ..; foreign .., cells >= 25 % foreign ..'."""
+    key = key or facts.get('key')
+    f = facts['keys'][key]
+    boxes = ', '.join(f"{r['value']} {r['n']}" + (f" [x {r['bbox'][0]:.0f}-{r['bbox'][1]:.0f}, y {r['bbox'][2]:.0f}-"
+                                                  f"{r['bbox'][3]:.0f}]" if r['bbox'] else '') for r in f['regions'])
+    overlap = max((o[2] for o in f['overlap'] if o[2] is not None), default=None)
+    return (f"{key}: {len(f['regions'])} region{'s' if len(f['regions']) != 1 else ''}: {boxes}"
+            + (f'; largest bbox overlap {fmt(overlap, 2)}' if overlap is not None else '')
+            + f"; foreign {fmt(f['foreign_mean'])}, cells >= {REGION_FOREIGN_CELL:.0%} foreign {fmt(f['foreign_share'])}")
+
+
+def check_regions(rep, args, ctx):
+    """P0-13: every silver section of the five skin datasets audited for several acquisition regions filed under one
+    section in one coordinate frame (1022_batch30: the BK22 C1 region of slide 0056853 under the BK25 D2 section of
+    slide 0056865), which mixes two tissues in TERRA's neighbourhoods. Severity from the acquisition keys only (obs_names,
+    ACQUISITION_KEYS): a contaminated H2 primary (or Cervilla) section FAILs, another testbed section WARNs with an R1
+    exclusion proposal, a section outside the testbeds (or already excluded) is INFO; a section without a usable
+    acquisition key (or coordinates) WARNs as unauditable."""
+    import yaml
+    rep.head(f'regions (P0-13): acquisition regions per silver section (TERRA graph: {REGION_K} nearest neighbours on '
+             'obsm spatial, per section)')
+    t0 = time.time()
+    silver, tables = ctx['silver'], ctx['tables']
+    registry_path = Path(args.tables_dir) / 'registry.yaml'
+    registry = yaml.safe_load(registry_path.read_text()) if registry_path.is_file() else {}
+    cervilla_sections = {r['section'] for r in tables.get('cervilla_sections', [])}
+    candidates_path = Path(args.match_candidates or Path(args.tables_dir) / 'match_candidates.tsv')
+    cervilla_candidates = defaultdict(list)
+    if candidates_path.is_file():
+        for (platform, tumour), entries in read_match_candidates(candidates_path).items():
+            for _, secs in entries:
+                for s in secs:
+                    cervilla_candidates[s].append(f'{platform}/{tumour}')
+    sections = [f'{d}_batch{b}' for d, b in sorted(silver.index)]
+    rep.line(f'  {len(sections)} sections of datasets {", ".join(DATASET_IDS)}; acquisition keys: obs_names, '
+             f"{', '.join(ACQUISITION_KEYS)} (other slide-hint columns are reported only)")
+    rep.line(f'  region: a key value with >= {REGION_MIN_CELLS} cells and >= {REGION_MIN_FRACTION:.1%} of the '
+             f'section (else strays); usable key: values for >= {REGION_COVERAGE:.0%} of the cells, <= '
+             f'{REGION_MAX_STRAYS:.0%} strays; contaminated: mean foreign-neighbour fraction >= {REGION_CONTAMINATED} '
+             'on an acquisition key')
+    if cervilla_sections:
+        rep.line('  the Cervilla sections (claim X) are not in this silver index: the overlap check of their prep '
+                 '(FARM_metatoken.md step 5) covers them')
+    if not sections:
+        rep.add('FAIL', 'regions', f'no silver section of datasets {DATASET_IDS} in {args.silver_roots}')
+        return
+    facts = OrderedDict()
+    for i, s in enumerate(sections, 1):
+        path = silver.paths(s)[0]
+        try:
+            facts[s] = audit_regions(path)
+        except Exception as error:
+            facts[s] = OrderedDict([('path', path), ('n', None), ('notes', []), ('keys', {}), ('usable_keys', []),
+                                    ('n_regions', 0), ('n_strays', 0), ('contaminated', False),
+                                    ('unauditable', f'unreadable: {type(error).__name__}: {str(error)[:160]}')])
+        if i % 20 == 0 or i == len(sections):
+            rep.line(f'    {i}/{len(sections)} sections read ({time.time() - t0:.0f} s)')
+    flagged, unauditable, exclusions, outside, stray_sections = [], [], [], [], []
+    hints = defaultdict(list)
+    for s, f in facts.items():
+        roles, fail, active, actions = region_roles(s, ctx, registry, cervilla_sections, cervilla_candidates)
+        f['roles'], f['fail_reason'] = roles, fail
+        if f.get('unauditable'):
+            f['severity'] = 'UNAUDITABLE'
+            unauditable.append(s)
+        elif f['contaminated']:
+            f['severity'] = 'FAIL' if fail else 'WARN' if active else 'INFO'
+            entry = OrderedDict([('section', s), ('severity', f['severity']), ('key', f['key']),
+                                 ('foreign_mean', f['foreign_mean']), ('foreign_share', f['foreign_share']),
+                                 ('regions', f['keys'][f['key']]['regions']),
+                                 ('overlap', f['keys'][f['key']]['overlap']), ('roles', roles)])
+            flagged.append(entry)
+            if f['severity'] == 'INFO':
+                outside.append(s)
+            else:
+                f['action'] = 'exclude: ' + ('; '.join(actions) if actions else 'drop it from every testbed table')
+                exclusions.append(OrderedDict([('section', s), ('severity', f['severity']), ('reason', fail or '; '.join(
+                    roles)), ('action', f['action'])]))
+        else:
+            f['severity'] = 'CLEAN'
+        if f.get('n_strays'):
+            stray_sections.append(s)
+        for k, kf in f.get('keys', {}).items():
+            if kf['kind'] == 'hint' and len(kf['regions']) >= 2 and kf['foreign_mean'] is not None:
+                hints[k].append((s, kf['foreign_mean']))
+    # Per dataset: the keys used, regions per section, strays
+    datasets = OrderedDict()
+    for d in DATASET_IDS:
+        secs = [s for s in facts if s.startswith(f'{d}_')]
+        if not secs:
+            continue
+        audited = [s for s in secs if not facts[s].get('unauditable')]
+        regions = Counter(min(facts[s]['n_regions'], 3) for s in audited)
+        datasets[d] = OrderedDict([
+            ('sections', len(secs)), ('keys_used', dict(Counter(k for s in secs for k in facts[s]['usable_keys']))),
+            ('coordinates', dict(Counter(facts[s].get('coordinates', 'unreadable') for s in secs))),
+            ('regions_1', regions[1]), ('regions_2', regions[2]), ('regions_3_or_more', regions[3]),
+            ('unauditable', [s for s in secs if s in unauditable]),
+            ('stray_sections', [s for s in secs if s in stray_sections]),
+            ('stray_cells', sum(facts[s]['n_strays'] for s in secs)),
+            ('contaminated', [s for s in secs if facts[s]['contaminated']])])
+        x = datasets[d]
+        rep.line(f"  xhs{d}: {x['sections']} sections; coordinates {x['coordinates']}; usable acquisition keys "
+                 f"{x['keys_used'] or '-'}; regions per section 1: {x['regions_1']}, 2: {x['regions_2']}, 3+: "
+                 f"{x['regions_3_or_more']}; unauditable "
+                 f"{len(x['unauditable'])}; strays in {len(x['stray_sections'])} sections ({x['stray_cells']} cells); "
+                 f"contaminated {short(x['contaminated'], 6) or '-'}")
+    # The sections worth a look: contaminated, several regions, strays, unauditable
+    for s, f in facts.items():
+        several = [k for k in f['usable_keys'] if len(f['keys'][k]['regions']) >= 2]
+        if not (f['contaminated'] or several or f.get('n_strays') or f.get('unauditable')):
+            continue
+        sample = ', '.join(f.get('samples', {})) or '-'
+        rep.line(f"  {s} {f['severity']} | {'; '.join(f['roles']) or 'no testbed role'} | {fmt(f['n'])} cells "
+                 f"({f.get('coordinates', '-')}) | sample {sample[:60]}")
+        if f.get('unauditable'):
+            rep.line(f"      unauditable: {f['unauditable']}")
+        for k in ([f['key']] if f.get('key') in several else []) + [k for k in several if k != f.get('key')]:
+            rep.line(f'      {region_text(f, k)}')
+        for k in f['usable_keys']:
+            if f['keys'][k]['n_strays']:
+                rep.line(f"      strays of {k}: {f['keys'][k]['n_strays']} cells {f['keys'][k]['strays']}")
+        for value, per in (f.get('labels') or {}).items():
+            listed = [f"{c} {', '.join(f'{lab} ({cnt})' for lab, cnt in top)}" for c, top in per.items() if top]
+            if listed:
+                rep.line(f"      labels of {value}: {'; '.join(listed)}")
+        if f.get('notes'):
+            rep.line(f"      notes: {'; '.join(f['notes'])}")
+        if f.get('action'):
+            rep.line(f"      R1 proposal (P0-13): {s}: {f['action']}")
+    # Verdicts
+    for e in flagged:
+        f = facts[e['section']]
+        overlap = max((o[2] for o in e['overlap'] if o[2] is not None), default=None)
+        what = (f"{len(e['regions'])} acquisition regions in one frame under {e['key']} ("
+                + ', '.join(f"{r['value']} {r['n']}" for r in e['regions'])
+                + f"; foreign-neighbour fraction {fmt(e['foreign_mean'])}, bbox overlap {fmt(overlap, 2)})")
+        if e['severity'] == 'FAIL':
+            rep.add('FAIL', 'regions', f"{e['section']} ({f['fail_reason']}): {what}: its neighbourhoods mix tissues; "
+                                       f"decide before R1: {f['action']} (a change of the primary data), or rebuild the "
+                                       'section from one region')
+        elif e['severity'] == 'WARN':
+            rep.add('WARN', 'regions', f"{e['section']} ({'; '.join(e['roles'])}): {what}: R1 proposal: {f['action']}")
+    if unauditable:
+        why = {s: ('no key' if facts[s]['unauditable'].startswith('no usable') else 'unreadable'
+                   if facts[s]['unauditable'].startswith('unreadable') else 'no coordinates') for s in unauditable}
+        rep.add('WARN', 'regions', f'{len(unauditable)} sections cannot be audited from their metadata (no usable '
+                                   'acquisition key, or no coordinates; see the lines above): '
+                + short([f'{s} ({why[s]})' for s in unauditable], 12))
+    if outside:
+        rep.add('INFO', 'regions', 'contaminated sections outside the testbeds (no testbed role, or already excluded: '
+                                   'embed_cap 0, no contrast, no token role): ' + short(
+                                       [f"{s} ({facts[s]['key']} foreign {fmt(facts[s]['foreign_mean'])}; "
+                                        f"{'; '.join(facts[s]['roles']) or 'no testbed role'})" for s in outside], 6))
+    if stray_sections:
+        rep.add('INFO', 'regions', f'stray cells (a key value of < {REGION_MIN_CELLS} cells or < '
+                                   f'{REGION_MIN_FRACTION:.1%}) in {len(stray_sections)} sections: ' + short(
+                                       [f"{s} {facts[s]['n_strays']}" for s in stray_sections], 10))
+    if hints:
+        rep.add('INFO', 'regions', 'slide-hint columns with several values (reported only; some are anatomical): '
+                + '; '.join(f'{k} in {len(v)} sections (foreign {fmt(min(x for _, x in v), 2)}-'
+                            f'{fmt(max(x for _, x in v), 2)})' for k, v in hints.items()))
+    blocking = [e['section'] for e in flagged if e['severity'] in ('FAIL', 'WARN')]
+    if not blocking:
+        rep.add('GO', 'regions', f'{len(sections) - len(unauditable)} of {len(sections)} sections audited: no testbed '
+                                 'section holds overlaid acquisition regions')
+    ctx['regions'] = OrderedDict([
+        ('fact', 'P0-13'), ('seconds', round(time.time() - t0, 1)),
+        ('graph', OrderedDict([('k', REGION_K), ('coordinates', "obsm['spatial'] (x/y_centroid if missing)"),
+                               ('self', 'excluded'), ('cells', 'filter_pass == 1 where the column exists')])),
+        ('thresholds', OrderedDict([('region_min_cells', REGION_MIN_CELLS), ('region_min_fraction', REGION_MIN_FRACTION),
+                                    ('key_coverage', REGION_COVERAGE), ('key_max_strays', REGION_MAX_STRAYS),
+                                    ('contaminated_foreign_mean', REGION_CONTAMINATED),
+                                    ('foreign_cell', REGION_FOREIGN_CELL)])),
+        ('n_sections', len(sections)), ('flagged', flagged),
+        ('unauditable', [OrderedDict([('section', s), ('reason', facts[s]['unauditable'])]) for s in unauditable]),
+        ('proposed_exclusions', exclusions), ('strays', {s: facts[s]['n_strays'] for s in stray_sections}),
+        ('datasets', datasets), ('sections', facts)])
+
+
 def check_corpus(rep, args, ctx):
     rep.head('corpus (P0-10): columns of the tokenized corpus')
     path = ctx['corpus']
@@ -1543,6 +2005,14 @@ def check_proposals(rep, args, ctx):
             cervilla_match[r['section']] = pick or 'NONE PASSES'
         proposal['cervilla_match'] = cervilla_match
         rep.line(f'  R1-f Cervilla MATCH: {dict(cervilla_match)}')
+    # P0-13: testbed sections holding overlaid acquisition regions (the regions check; R1 decides, no registered rule)
+    regions = ctx.get('regions')
+    if regions is None:
+        pending.append('P0-13 regions: needs the regions check')
+    else:
+        proposal['regions_exclusions'] = OrderedDict((e['section'], e['action'])
+                                                     for e in regions['proposed_exclusions'])
+        rep.line(f"  P0-13 regions: exclusions proposed for {sorted(proposal['regions_exclusions']) or '-'}")
     # Facts that R1 records as they are
     proposal['composition_file_path'] = ctx.get('composition_path')
     proposal['terra_commit'] = ctx.get('terra_commit')
@@ -1640,7 +2110,7 @@ def write_report(args, rep, ctx):
               'checks': args.run, 'tables_dir': str(args.tables_dir), 'items': rep.to_json(),
               'proposals': ctx.get('proposals'), 'terra_commit': ctx.get('terra_commit'),
               'corpus': ctx.get('corpus'), 'composition': ctx.get('composition_path'),
-              'corpus_record': ctx.get('corpus_record')}
+              'corpus_record': ctx.get('corpus_record'), 'regions': ctx.get('regions')}
     path = Path(args.report_json)
     tmp = path.with_name(f'.{path.name}.tmp-{os.getpid()}')
     tmp.write_text(json.dumps(report, indent=1, default=str) + '\n')
@@ -1673,7 +2143,7 @@ def main(argv=None):
     if 'tokens' in run:
         guarded(rep, 'tokens', check_tokens, args, ctx)
         guarded(rep, 'borrow', check_borrow, args, ctx)
-    if {'labels', 'slides', 'duplication', 'rows', 'proposals'} & run:
+    if {'labels', 'slides', 'duplication', 'regions', 'rows', 'proposals'} & run:
         ctx['silver'] = Silver(args.silver_roots)  # an index of file names only
         rep.line(f"\nsilver index: {sum(len(v) for v in ctx['silver'].index.values())} files of "
                  f"{len(ctx['silver'].index)} sections in {args.silver_roots}")
@@ -1683,6 +2153,8 @@ def main(argv=None):
         guarded(rep, 'slides', check_slides, args, ctx)
     if 'duplication' in run:
         guarded(rep, 'duplication', check_duplication, args, ctx)
+    if 'regions' in run:
+        guarded(rep, 'regions', check_regions, args, ctx)
     if 'corpus' in run:
         guarded(rep, 'corpus', check_corpus, args, ctx)
     if 'rows' in run:

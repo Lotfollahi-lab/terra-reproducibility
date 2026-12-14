@@ -812,6 +812,25 @@ FAKE_FAULTS = {
     'borrow': 'the borrowed slot 1022_batch40 is trained in metatoken_dropout rep1',
     'labels': 'the silver sample name of 1000_batch2 differs from the table',
     'rows': '1009_batch3 stores the value of 1009_batch4',
+    'regions': 'the H2 primary section 1009_batch0 holds a second acquisition region in its frame (with the other '
+               'cases of FAKE_REGION_SCENARIOS)',
+}
+# The cases of the regions check (P0-13) planted in the faults tree: section -> (kind, expected outcome). The silver
+# obs names follow the Xenium output folder (<cell>-1_output-XETG<n>__<slide>__<region>__<date>__<time>) and carry the
+# acquisition columns of the farm's silver files (xhs1000/1010/1011: xenium_id, Xenium slide number, Xenium region
+# number2; xhs1009: slide_id, section_id, slide_and_section_id and an anatomical-like slide hint `region`)
+FAKE_REGION_SCENARIOS = {
+    '1022_batch30': ('overlay', 'WARN: xhs1022 reference (TG4) with a region of another slide in its frame (the farm '
+                                'defect); cells on a grid (distance ties) and 10 duplicate coordinates'),
+    '1009_batch0': ('overlay', 'FAIL: H2 primary with a second region (slide_id, section_id, obs_names)'),
+    '1000_batch5': ('overlay_columns', 'WARN: T-own primary (SWAP token of 1000_batch18) whose obs names lack XETG: '
+                                       'two regions by Xenium slide number + Xenium region number2'),
+    '1011_batch20': ('overlay', 'INFO: a section without a testbed role'),
+    '1022_batch50': ('overlay', 'INFO: an excluded validation section (embed_cap 0, no contrast)'),
+    '1022_batch26': ('pieces', 'clean: one region, two tissue pieces far apart'),
+    '1009_batch2': ('disjoint', 'clean: two section_id values side by side, apart (2 regions)'),
+    '1022_batch23': ('strays', 'clean: 2 stray cells named after another region (INFO strays)'),
+    '1010_batch5': ('no_key', 'WARN unauditable: obs names without XETG, no acquisition column'),
 }
 
 
@@ -846,7 +865,8 @@ def build_fake_farm(out: Path, tables_dir: Path, repo_root: Path, faults: bool =
     """A miniature farm tree (dictionaries, composition table, 9 run folders with checkpoints and AdamW state,
     manifest, campaign.env, runs.tsv, silver files across roots with links and a duplicate, the corpus with its
     tokenizer record, a bronze xhs1022 object and a TERRA export) for metatoken_farm_checks.py; `faults` plants the
-    errors of FAKE_FAULTS. Returns the paths the check script takes as arguments."""
+    errors of FAKE_FAULTS and the cases of the regions check (FAKE_REGION_SCENARIOS). Returns the paths the check
+    script takes as arguments."""
     import anndata as ad
     import datasets
     import pandas as pd
@@ -978,36 +998,55 @@ def build_fake_farm(out: Path, tables_dir: Path, repo_root: Path, faults: bool =
         else:
             slide[s] = 'XETG00099__0011111'
     not_published = {r['section'] for r in tables['town_sections'] if r.get('in_published_object') == 'no'}
+    # Region folder of each section's Xenium output (obs names), and the acquisition columns of the farm's silver files
+    region = {s: f"R{s.split('_')[0]}-{s.split('batch')[1]}" for s in sections_}
 
-    def make_obs(s, n):
+    def cell_names(prefix, slide_, region_, n):
+        return [f'{prefix}{i:05d}-1_output-{slide_}__{region_}__20250710__120000' for i in range(n)]
+
+    def set_acquisition(obs, d, slide_, region_, region_number):
+        """The acquisition columns of a section's cells in one region (xhs1009: slide / section ids; the others:
+        xenium_id, Xenium slide number, Xenium region number2); xhs1022 has none (obs names only)."""
+        n, number = len(obs), int(slide_.split('__')[1])
+        if d == 1009:
+            obs['slide_id'] = [f'S{number}'] * n
+            obs['section_id'] = [f'sec{region_}'] * n
+            obs['slide_and_section_id'] = [f'S{number}_sec{region_}'] * n
+        elif d in (1000, 1010, 1011):
+            obs['xenium_id'] = [f'{slide_}__{region_}'] * n
+            obs['Xenium slide number'] = np.full(n, number)
+            obs['Xenium region number2'] = np.full(n, region_number)
+
+    def make_obs(s, n, gen=None):
+        gen = rng if gen is None else gen
         d, b = int(s.split('_')[0]), int(s.split('batch')[1])
         r = rows.get(s, {})
         sample = r.get('sample_name', f'{d}_sample{b}')
         if faults and s == '1000_batch2':
             sample = 'BK21_Week 12'
-        obs = pd.DataFrame(index=[f'c{d}{b:02d}{i:05d}-1_output-{slide[s]}__REG__{i}' for i in range(n)])
+        obs = pd.DataFrame(index=cell_names(f'c{d}{b:02d}', slide[s], region[s], n))
         obs['sample' if d in (1000, 1009, 1010) else 'sample_id'] = pd.Categorical([sample] * n)
         if d in (1000, 1009):
             labels = FAKE_NICHE_NAMES + (FAKE_NICHE_256_ONLY if d == 1009 else [])
-            col = pd.Categorical(rng.choice(labels, n))
+            col = pd.Categorical(gen.choice(labels, n))
             if s in not_published:
                 col = pd.Categorical([np.nan] * n, categories=labels)
             obs['NICHE_NAMES'] = col
             obs['niche_type'] = col
-            obs['Annotation'] = pd.Categorical(rng.choice(['KC', 'FB', 'EC', 'T'], n))
+            obs['Annotation'] = pd.Categorical(gen.choice(['KC', 'FB', 'EC', 'T'], n))
             obs['cell_type'] = obs['Annotation']
         elif d == 1010:
-            obs['niche12'] = pd.Categorical(rng.choice(FAKE_NICHE12, n))
+            obs['niche12'] = pd.Categorical(gen.choice(FAKE_NICHE12, n))
             obs['niche_type'] = obs['niche12']
-            obs['lvl5_annotation'] = pd.Categorical(rng.choice(['KC', 'FB'], n))
+            obs['lvl5_annotation'] = pd.Categorical(gen.choice(['KC', 'FB'], n))
             obs['cell_type'] = obs['lvl5_annotation']
         elif d == 1022:
             labelled = b < 20 or 22 <= b <= 37 or (b == 21)
-            col = pd.Categorical(rng.choice(FAKE_NICHE19, n)) if labelled else pd.Categorical(
+            col = pd.Categorical(gen.choice(FAKE_NICHE19, n)) if labelled else pd.Categorical(
                 [np.nan] * n, categories=FAKE_NICHE19)
             obs['niche19'] = col
             obs['niche_type'] = col
-            obs['lvl5_annotation_all'] = pd.Categorical(rng.choice(['KC', 'FB'], n))
+            obs['lvl5_annotation_all'] = pd.Categorical(gen.choice(['KC', 'FB'], n))
             obs['cell_type'] = obs['lvl5_annotation_all']
             obs['disease_overall'] = pd.Categorical([rows.get(s, {}).get('disease', 'eczema')] * n)
         obs['cell_id'] = [f'{s}_{i}' for i in range(n)]
@@ -1017,7 +1056,53 @@ def build_fake_farm(out: Path, tables_dir: Path, repo_root: Path, faults: bool =
             obs['y_centroid'] = g.uniform(0, 8000, n).round(3)
             obs['transcript_counts'] = g.integers(10, 500, n)
             obs['cell_area'] = g.uniform(20, 300, n).round(4)
+        set_acquisition(obs, d, slide[s], region[s], b % 4 + 1)
+        if d == 1009:  # a slide hint that is an anatomical annotation (the regions check reports it, never decides)
+            obs['region'] = np.random.default_rng(9000 + b).choice(['epidermis', 'dermis'], n)
+        elif d in (1000, 1010, 1011):
+            obs['xenium_id_recoded'] = [f'X{b}'] * n
         return obs
+
+    def plant_region_case(s, obs, xy):
+        """FAKE_REGION_SCENARIOS (faults tree): obs and coordinates of one case of the regions check."""
+        kind = FAKE_REGION_SCENARIOS[s][0]
+        d, b = int(s.split('_')[0]), int(s.split('batch')[1])
+        g = np.random.default_rng(7000 + d + b)
+        n = len(obs)
+        if kind in ('overlay', 'overlay_columns'):
+            # A second region of another slide (and region folder) in the same frame, as 1022_batch30 on the farm
+            m = 260 if s == '1022_batch30' else 300 if s == '1000_batch5' else 200
+            other_slide = 'XETG00200__0033333' if d == 1022 else 'XETG00099__0022222'
+            other_region = f'R{d}-{b}x' if s != '1022_batch30' else 'R1022-37'
+            extra = make_obs(s, m, gen=g)
+            extra.index = cell_names(f'o{d}{b:02d}', other_slide, other_region, m)
+            extra['cell_id'] = [f'{s}_{n + i}' for i in range(m)]
+            set_acquisition(extra, d, other_slide, other_region, (b + 1) % 4 + 1)
+            if s == '1022_batch30':  # the section's own region on a grid (distance ties)
+                xy = np.array([(125.0 + 250 * (i % 20), 166.0 + 333 * (i // 20)) for i in range(n)])
+            xy_extra = g.uniform(0, 5000, size=(m, 2)).round(1)
+            xy_extra[:10] = xy[:10]  # duplicate coordinates across the two regions
+            obs, xy = pd.concat([obs, extra]), np.vstack([xy, xy_extra])
+            if kind == 'overlay_columns':  # obs names without XETG (as 1000_batch29 on the farm), no xenium_id
+                obs.index = [f'cell{i}' for i in range(len(obs))]
+                obs = obs.drop(columns=['xenium_id'])
+        elif kind == 'pieces':  # one region, two pieces 2 mm apart, cells on a grid
+            xy = np.array([(100.0 + 20 * (i % 15) + 3000 * (i >= n // 2), 100.0 + 20 * ((i % (n // 2)) // 15)
+                            + 3000 * (i >= n // 2)) for i in range(n)])
+        elif kind == 'disjoint':  # two tissue sections of one region side by side, 1 mm apart
+            second = np.arange(n) >= n // 2
+            obs['section_id'] = np.where(second, f'sec{region[s]}b', f'sec{region[s]}')
+            obs['slide_and_section_id'] = obs['slide_id'].astype(str) + '_' + obs['section_id'].astype(str)
+            xy = np.column_stack([g.uniform(0, 2000, n) + 3000 * second, g.uniform(0, 5000, n)]).round(1)
+        elif kind == 'strays':  # 2 cells named after another region of another slide, inside the frame
+            extra = make_obs(s, 2, gen=g)
+            extra.index = cell_names(f'o{d}{b:02d}', 'XETG00200__0033333', 'R1022-25', 2)
+            extra['cell_id'] = [f'{s}_{n + i}' for i in range(2)]
+            obs, xy = pd.concat([obs, extra]), np.vstack([xy, [[2500.0, 2500.0], [2600.0, 2400.0]]])
+        elif kind == 'no_key':  # obs names without XETG and no acquisition column (the slide hint stays)
+            obs.index = [f'cell{i}' for i in range(n)]
+            obs = obs.drop(columns=['xenium_id', 'Xenium slide number', 'Xenium region number2'])
+        return obs, np.asarray(xy, dtype=float)
 
     def write(adata, folder, name):
         folder.mkdir(parents=True, exist_ok=True)
@@ -1044,6 +1129,9 @@ def build_fake_farm(out: Path, tables_dir: Path, repo_root: Path, faults: bool =
             if faults:  # a re-processed object: renamed cells, shifted coordinates; only the fingerprint is kept
                 obs.index = [f'half{b}_{i}' for i in range(n)]
                 xy = xy + 1000.0
+        if faults and s in FAKE_REGION_SCENARIOS:
+            obs, xy = plant_region_case(s, obs, xy)
+            n = len(obs)
         genes = genes256 if d == 1009 else genes5k
         a = ad.AnnData(X=np.zeros((n, len(genes)), dtype=np.float32), obs=obs, var=pd.DataFrame(index=genes))
         a.var['ensembl_id'] = genes
@@ -1189,7 +1277,8 @@ def main(argv=None):
                         help='Build the miniature farm tree for metatoken_farm_checks.py instead of the fixture.')
     parser.add_argument('--tables_dir', default=str(TESTBEDS_FOLDER), help='--fake_farm: the section tables.')
     parser.add_argument('--repo_root', default=str(HERE.parent.parent), help='--fake_farm: a checkout.')
-    parser.add_argument('--faults', action='store_true', help='--fake_farm: plant one error per check.')
+    parser.add_argument('--faults', action='store_true',
+                        help='--fake_farm: plant one error per check (and the cases of the regions check).')
     parser.add_argument('--force', action='store_true', help='Remove OUT_DIR first.')
     args = parser.parse_args(argv)
     out = Path(args.out_dir).resolve()

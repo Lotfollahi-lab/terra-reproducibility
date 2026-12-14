@@ -47,8 +47,33 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && E=/nfs/team361
 - `GO composition`, `GO tokens` (P0-1: T-own / REF / MATCH rows trained, H1 / H2 / borrowed rows untrained), `GO borrow`
   (C0: the 12 Cervilla slots `spv_1022_batch38..49` untrained in all 6 token runs), `GO labels` (P0-3, P0-6),
   `GO slides` (P0-5), `GO corpus` (P0-10: batch_value `List(int32)`), `GO rows`;
+- `WARN regions` (P0-13) for 1022_batch30 with its R1 exclusion proposal, as in the regions run below (the proposal
+  block then lists it under `regions_exclusions`);
 - WARN lines are decisions (e.g. P0-7 duplication `CONFIRMED`, unlabelled T-own D3/D14 sections, `pending: R1-f
   Cervilla` until the Cervilla data exist); `FAIL packages` if harmonypy is missing (open question U1).
+
+**Regions** (P0-13; farm22, interactive, 2 cores, 8 GB: one section at a time, it reads only a few obs columns, the
+obs names and `obsm['spatial']` of the 159 silver sections, never X, and builds one 16-neighbour graph for a section
+with several regions: a synthetic 300,000-cell section with two regions took 3 s and 0.6 GB locally; on the farm a few
+minutes in all, UNVERIFIED). It runs alone, without the runs, the corpus scan or any other check, and writes its own
+report:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && E=/nfs/team361/sb75/review_exports/metatoken_integration && bsub -Is -G team361 -q normal -n 2 -M 8000 -R "select[mem>8000] rusage[mem=8000] span[hosts=1]" /nfs/team361/sb75/.venvs/terra/bin/python -B $E/analysis/inference/metatoken_farm_checks.py --checks regions --report_json $E/farm_checks_regions.json
+```
+**Expected:** the `regions (P0-13)` block: per dataset the usable acquisition keys (xhs1022: the obs names
+`XETG<n>__<slide>__<region folder>`; xhs1000 / 1010 / 1011: obs names, `xenium_id`, `Xenium slide number` + `Xenium
+region number2`; xhs1009: `slide_id` / `section_id` columns), the sections with 1 / 2 / 3+ regions and the strays; a
+line per section worth a look (several regions, strays, unauditable); then the SUMMARY and `Report:
+.../farm_checks_regions.json (sha256 ...)`. 1022_batch30 must show up as `WARN regions`: 2 regions under obs_names
+(slides 0056853 and 0056865, about 22,069 and 19,248 cells), bounding-box overlap near 1, a foreign-neighbour fraction
+far above the 0.01 threshold (the share of a cell's 16 graph neighbours from the other region; up to about 0.5 where the
+two tissues overlap fully, UNVERIFIED), the labels per region and the line
+`R1 proposal (P0-13): 1022_batch30: exclude: embed_cap 0 in xhs1022_sections.tsv; drop it from xhs1022_tg4`;
+`INFO regions` lists stray cells (e.g. 1022_batch23 and 1022_batch26: a few cells named after other regions).
+Meaning: GO = no testbed section holds overlaid acquisition regions; WARN = a testbed section does (decide at R1: the
+proposal line names the exclusion), or sections cannot be audited from their metadata (listed); FAIL = an H2 primary
+section (claim P data) does: report it before R1; INFO = contaminated sections outside the testbeds, strays and
+slide-hint columns such as an anatomical `region` (never decisive). Report the SUMMARY lines and the sha256.
 
 **I-4** (tiger head node): the GPU models of the inference queue (pick one for all 15 jobs) and the free space for
 about 60 GB of fp16 embeddings (UNVERIFIED):
@@ -75,7 +100,7 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 4 -M 16G -R "select[mem>16G] rusage[mem=16G] span[hosts=1]" -W 2:00 -o ../../../logs/inference/metatoken_integration/test_C_%J.out -e ../../../logs/inference/metatoken_integration/test_C_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python ../../data_preparation/test_cervilla_platform_data.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_prepare_cervilla_data.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_corpus_eval.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml"
 ```
-**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 202;
+**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 215;
 B 159, then 70; C 51, 70, then 140 (as run locally on Python 3.11; the counts can only differ by SKIP lines). The A
 test's farm-check part needs `config/bronze_to_silver` (added to the export by its line). Report a FAIL line.
 
