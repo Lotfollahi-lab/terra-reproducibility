@@ -46,7 +46,8 @@ Per section, in this order:
     |dn|/n < 0.05; a file that cannot be read is flagged too (it cannot be ruled out). Listed, not flagged: dangling
     links (the file is gone), folders that cannot be listed, the linked folders, and copies of this dataset's silver
     files (uns batch_slot_note of this script: written after the corpus was built, so never in it). Any flag: exit 1
-    and no .done.
+    and no .done. The CosMx sections are tumour subsets of slides, so slide-level corpus copies (about 3x n_obs) fall
+    outside the window: the first row of the TSV and the overlap record say so (OVERLAP_COSMX_SLIDE_NOTE).
 11. The label QC TSV. It and the sections JSON (overlap check `pending`) are written before step 10, so that
     `--overlap_only` completes a preparation that ended during the check: it reruns the check on the written silver
     files (their md5s must be those of the sections JSON).
@@ -121,6 +122,11 @@ OVERLAP_SILVER_ROOTS = ("/lustre/scratch126/cellgen/lotfollahi/DATASETS/silver",
                         "/lustre/scratch126/cellgen/team361/DATASETS/silver",
                         "/nfs/team361/sb75/DATASETS/silver")
 OVERLAP_N_OBS_TOLERANCE = 0.25
+# The limit of the n_obs window for the CosMx sections (the first row of the overlap TSV and the overlap record): the
+# corpus stores a CosMx dataset as one file per slide (extract_utils.pre_process_cosmx)
+OVERLAP_COSMX_SLIDE_NOTE = (f"CosMx sections are tumour subsets of slides (CxAms124S1: Breast, Lung, Bladder; "
+                            f"CxAms124S2: Colorectal, Ovarian, Lymphoma), so slide-level copies (about 3x n_obs) fall "
+                            f"outside the +-{round(OVERLAP_N_OBS_TOLERANCE * 100)} % window and are not screened")
 OVERLAP_COSMX_UM_PER_PX = (readers.COSMX_UM_PER_PX, 0.18)  # the Cervilla and the corpus (chl59) CosMx pixel sizes
 # (x/y swapped, x flipped, y flipped): the 8 axis-aligned orientations of a copy (the spec's swap and y flip, and the
 # x flips, which add the 180-degree rotation, the other 90-degree rotation and the other mirror images)
@@ -647,11 +653,16 @@ def overlap_check(summaries: dict, roots: list, exclude_folders: list, output_fi
     """Step 10 (module docstring). The candidates are collected (collect_candidate_files) and screened first (h5py:
     assay, n_obs, the uns batch_slot_note of this script), so that the number and size of the files read in full are
     printed before they are read; then each is read once and compared with its sections. Writes the TSV (one row per
-    candidate pair, plus rows of section '*': unreadable files, files of this dataset, dangling links, linked folders,
-    excluded and unlistable folders) and returns the record of the sections JSON."""
+    candidate pair, plus rows of section '*': first the note on the CosMx sections (OVERLAP_COSMX_SLIDE_NOTE, also in
+    the record) if there are any, unreadable files, files of this dataset, dangling links, linked folders, excluded and
+    unlistable folders) and returns the record of the sections JSON."""
     found = collect_candidate_files(roots, exclude_folders)
-    rows = [{"section": "*", "candidate_file": path, "flagged": False, "flags": "",
-             "status": "dangling link (no file)"} for path in found["dangling"]]
+    cosmx_note = (OVERLAP_COSMX_SLIDE_NOTE if any(summary["assay"] == "cosmx" for summary in summaries.values())
+                  else None)
+    rows = ([{"section": "*", "candidate_file": "", "flagged": False, "flags": "", "status": f"note: {cosmx_note}"}]
+            if cosmx_note else [])
+    rows += [{"section": "*", "candidate_file": path, "flagged": False, "flags": "",
+              "status": "dangling link (no file)"} for path in found["dangling"]]
     rows += [{"section": "*", "candidate_file": entry["link"], "flagged": False, "flags": "",
               "status": f"linked folder -> {entry['target']}: {entry['status']}"
                         f"{' (outside the roots)' if entry['outside_roots'] else ''}"} for entry in found["linked"]]
@@ -730,11 +741,13 @@ def overlap_check(summaries: dict, roots: list, exclude_folders: list, output_fi
     os.replace(temporary_path, output_file_path)
     n_flags = int(table["flagged"].fillna(False).astype(bool).sum())
     print(f"Overlap check: {n_pairs} candidate pairs compared, {n_flags} flagged; {output_file_path}", flush=True)
+    if cosmx_note:
+        print(f"Overlap check: note: {cosmx_note}.", flush=True)
     for row in table[table["flagged"].fillna(False).astype(bool)].itertuples():
         print(f"  FLAGGED {row.section} ~ {row.candidate_file}: {row.flags} (jaccard {row.jaccard}, ks {row.ks}, r "
               f"{row.detection_r}, |dn|/n {row.rel_dn})", flush=True)
     return {"status": "done", "checked": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-            "file": str(output_file_path), "n_flags": n_flags, "n_candidate_pairs": n_pairs,
+            "file": str(output_file_path), "note": cosmx_note, "n_flags": n_flags, "n_candidate_pairs": n_pairs,
             "n_files_screened": len(found["files"]), "n_files_read": len(candidates), "bytes_read": n_bytes,
             "n_excluded_own_data": n_own, "n_dangling_links": len(found["dangling"]),
             "n_linked_folders": len(found["linked"]), "n_linked_folders_followed": len(linked_followed),

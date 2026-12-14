@@ -20,7 +20,8 @@ test_corpus_eval.py. Checked:
    the roots flagged, a link loop ended; a copy of the dataset's own silver file excluded); a job that ends during the
    overlap check leaves the sections JSON (overlap check pending) and --overlap_only completes it; no foreign files;
    the sections JSON and label QC; .done last; refusals (slots of the table, marker table, an override of an unknown
-   slide, a special value missing from the token dictionary, bronze manifest);
+   slide, a special value missing from the token dictionary, bronze manifest); the note of the overlap TSV (its first
+   row) and record that the CosMx sections are tumour subsets of slides (slide-level copies fall outside the window);
 3. end to end with the campaign's pinned TERRA: tokenize_corpus_eval_data.lsf (create_tokenized_dataset.py with the
    Cervilla config, then check_corpus_eval_dataset.py --include_special_tokens true) passes on the prepared silver files
    and writes corpus_eval_check.json; a planted wrong batch_value fails check (f).
@@ -620,6 +621,21 @@ def test_preparation(root: Path, campaign: dict) -> dict:
           and not compared["candidate_file"].str.endswith("xhl_far_batch0.h5ad").any(),
           "prep: the overlap check compares the corpus files of the same (or no) assay and size (+-25 %), not the "
           "dataset's own folder; no decoy is flagged")
+    # The limit of the window for the CosMx sections (tumour subsets of slides) is stated in the TSV (its first row)
+    # and in the overlap record; a check without CosMx sections has no such note
+    note = prepare.OVERLAP_COSMX_SLIDE_NOTE
+    with contextlib.redirect_stdout(io.StringIO()):
+        xenium_only = prepare.overlap_check({"xmt1_breast": prepare.section_overlap_summary(adatas["xmt1_breast"])},
+                                            [str(root / "no_corpus_here")], [], root / "overlap_xenium_only.tsv")
+    check(overlap.iloc[0]["section"] == "*" and overlap.iloc[0]["status"] == f"note: {note}"
+          and overlap.iloc[0]["candidate_file"] == "" and str(overlap.iloc[0]["flagged"]) == "False"
+          and overlap["status"].str.startswith("note: ").sum() == 1 and summary["overlap_check"]["note"] == note
+          and all(text in note for text in ("CosMx sections are tumour subsets of slides", "slide-level copies",
+                                            "about 3x n_obs", "+-25 % window"))
+          and xenium_only["note"] is None
+          and pd.read_csv(root / "overlap_xenium_only.tsv", sep="\t").empty,
+          "prep: the overlap TSV (first row) and the overlap record state that the CosMx sections are tumour subsets "
+          "of slides, so slide-level copies (about 3x n_obs) fall outside the +-25 % window (no note without CosMx)")
 
     # A planted copy of a section (shifted, in px at 0.18 um/px) is flagged: exit 1, no .done; --overlap_only reruns
     source = adatas["cosmx_breast"]
