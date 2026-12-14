@@ -1540,6 +1540,15 @@ def test_summary_scenarios(root: Path):
           and list(verdicts.loc[verdicts["contrast"] == X, "answer"]) == [answer],
           "planted: a primary without a qualifying stratum -> UNTESTABLE whose answer (claims.json, verdicts.tsv, the "
           "printed text) names the missing strata, not the Harmony gap")
+    cal_tsv = pd.read_csv(w.mi_root / "summary" / "calibration.tsv", sep="\t", dtype=str,
+                          keep_default_na=False) if code == 0 else None
+    x_row = cal_tsv[cal_tsv["contrast"] == X].iloc[0] if code == 0 else {}
+    skipped = f"not testable: no qualifying stratum ({reason}); NO EFFECT is out of reach at any seed count"
+    check(code == 0 and x_row["gate_skipped"] == skipped and x_row["extend_to_5_seeds"] == "False"
+          and claims["family"]["gate"]["per_claim"]["X"]["skipped"] == skipped
+          and f"X skipped ({skipped})" in w.calibrate_log,
+          "planted: the seed gate of a primary without a qualifying stratum is skipped, with its reason in "
+          "calibration.tsv (gate_skipped) as in calibration.json and the printed gate line")
     wide = np.array([0.40, 0.50, 0.60])
     code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER}, P: {"dB": JITTER}}, b0_overrides={P: wide})
     check(code == 2 and "family seed gate fired" in log,

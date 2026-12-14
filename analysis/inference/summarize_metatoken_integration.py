@@ -503,12 +503,12 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
         item = contrasts[cid]
         if "B_A0" not in item or not item.get("testable"):
             # The gate serves NO EFFECT, which an untestable primary cannot reach at any seed count (only harm can be
-            # called there): it neither fires nor asks for Phase-2 runs
+            # called there): it neither fires nor asks for Phase-2 runs. Recorded with the contrast (calibration.tsv
+            # gate_skipped) also for a primary without a qualifying stratum
             gates[claim] = {"extend_to_5_seeds": False,
                             "skipped": f"not testable: {untestable_cause(item)}; NO EFFECT is out of reach at any "
                                        "seed count"}
-            if "B_A0" in item:
-                item["gate"] = gates[claim]
+            item["gate"] = gates[claim]
             continue
         gates[claim] = md.seed_count_gate(item["B_A0"], item["G"])
         item["gate"] = gates[claim]
