@@ -407,6 +407,9 @@ def check_registry_seeds(registry: dict):
 
 
 def calibrate(args, registry: dict, runs: list[dict]) -> int:
+    # The readings of the read lock (a malformed lock refuses before anything is written)
+    lock_path = Path(args.mi_root) / "summary" / "verdict_lock.json"
+    readings = lock_readings(lock_path)
     store = Store(registry, args.mi_root, runs, allowed_arms=("A0",))
     seeds = arm_seeds(registry, "A0")
     md.check_seeds(seeds)
@@ -563,8 +566,6 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
                 "the family gate FIRED: extend runs.seeds and metatoken_decision.REGISTERED_SEEDS to [1000, 2000, "
                 "3000, 4000, 5000] (Phase-2 runs of no_metatk and metatoken_dropout; re-calibrate), or record the "
                 "user's reason in gate_override")
-    lock_path = out_dir / "verdict_lock.json"
-    readings = lock_readings(lock_path)
     read_before = bool(readings) and sha not in [r.get("calibration_sha256") for r in readings]
     print(f"r2:\n  calibration_sha256: {sha}\n  gate: {{{r2_gates}, family: "
           f"{str(family['extend_to_5_seeds']).lower()}}}\n  seeds_decision: \"{decision}\"\n  gate_override: null\n"

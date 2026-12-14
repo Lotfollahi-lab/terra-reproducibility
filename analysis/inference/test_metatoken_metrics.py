@@ -1712,6 +1712,21 @@ def test_registration_pins(root: Path):
           and "NOTE: this calibration is reading 1 of 3" in out and f"[3] calibration {sha3[:12]}" in out,
           "a verdict on the first calibration again is a rerun of reading 1 (no label; the later readings are noted, "
           "the lock is unchanged)")
+    # A read lock without its readings (here one of the first lock format) refuses calibrate before it writes anything,
+    # and the verdict
+    cal_path = summary / "calibration.json"
+    cal_bytes = cal_path.read_bytes()
+    lock_path.write_text(json.dumps({"format": "terra_metatoken_verdict_lock_v1", "calibration_sha256": sha}))
+    cal_path.unlink()
+    w.set_registry(status="registered", r2={})
+    code, out, err = in_process(smi.main, w.summary_argv("calibrate"))
+    check(code == 2 and "is not a read lock of format terra_metatoken_verdict_lock_v2" in err and not cal_path.exists(),
+          "calibrate refuses a read lock without its readings before it writes calibration.json")
+    cal_path.write_bytes(cal_bytes)
+    w.set_registry(status="calibrated", r2={"calibration_sha256": sha, "gate_override": None})
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    check(code == 2 and "is not a read lock of format" in err, "the verdict refuses a read lock without its readings")
+    lock_path.write_bytes(third)
 
 
 # ----------------------------------------------------------------------------------------------------------------------
