@@ -812,19 +812,30 @@ FAKE_FAULTS = {
     'borrow': 'the borrowed slot 1022_batch40 is trained in metatoken_dropout rep1',
     'labels': 'the silver sample name of 1000_batch2 differs from the table',
     'rows': '1009_batch3 stores the value of 1009_batch4',
-    'regions': 'the H2 primary section 1009_batch0 holds a second acquisition region in its frame (with the other '
-               'cases of FAKE_REGION_SCENARIOS)',
+    'regions': 'the H2 primary section 1009_batch0 holds a second acquisition region in its frame, and the H2 primary '
+               '1000_batch6 a second Xenium output that only its repeated cell ids show (with the other cases of '
+               'FAKE_REGION_SCENARIOS)',
 }
 # The cases of the regions check (P0-13) planted in the faults tree: section -> (kind, expected outcome). The silver
-# obs names follow the Xenium output folder (<cell>-1_output-XETG<n>__<slide>__<region>__<date>__<time>) and carry the
-# acquisition columns of the farm's silver files (xhs1000/1010/1011: xenium_id, Xenium slide number, Xenium region
-# number2; xhs1009: slide_id, section_id, slide_and_section_id and an anatomical-like slide hint `region`)
+# obs names follow the Xenium output folder (<cell id>_output-XETG<n>__<slide>__<region>__<date>__<time>), except
+# xhs1000's '<cell id>_<sample>' (no output folder, as the farm's bronze object); every file carries original_cell_id
+# (Xenium-like ids, numbered from the start in every output) and the acquisition columns of the farm's silver files
+# (xhs1000/1010/1011: xenium_id, Xenium slide number, Xenium region number2, one value per sample like a sample sheet;
+# xhs1009: slide_id, section_id, slide_and_section_id and an anatomical-like slide hint `region`)
 FAKE_REGION_SCENARIOS = {
     '1022_batch30': ('overlay', 'WARN: xhs1022 reference (TG4) with a region of another slide in its frame (the farm '
                                 'defect); cells on a grid (distance ties) and 10 duplicate coordinates'),
     '1009_batch0': ('overlay', 'FAIL: H2 primary with a second region (slide_id, section_id, obs_names)'),
     '1000_batch5': ('overlay_columns', 'WARN: T-own primary (SWAP token of 1000_batch18) whose obs names lack XETG: '
                                        'two regions by Xenium slide number + Xenium region number2'),
+    '1000_batch6': ('dup_ids', 'FAIL: H2 primary holding a second Xenium output in its frame with the same sample-sheet '
+                               'values: only the repeated cell ids show it (as the 11 xhs1000 samples with duplicate '
+                               'obs names in the bronze object)'),
+    '1000_batch22': ('dup_rows', 'INFO: h2 descriptive (embed_cap 0) with 200 rows duplicated (copies at the same '
+                                 'position: duplicated rows)'),
+    '1000_batch32': ('ids_apart', 'clean: a second output side by side, half of its ids repeating ids of the first '
+                                  '(copy groups apart: INFO repeated cell ids)'),
+    '1009_batch3': ('touch', 'clean: H2 primary whose two section_id values touch edge to edge (border contact, INFO)'),
     '1011_batch20': ('overlay', 'INFO: a section without a testbed role'),
     '1022_batch50': ('overlay', 'INFO: an excluded validation section (embed_cap 0, no contrast)'),
     '1022_batch26': ('pieces', 'clean: one region, two tissue pieces far apart'),
@@ -837,6 +848,12 @@ FAKE_REGION_SCENARIOS = {
 def _read_tsv(path):
     with open(path, newline='') as fh:
         return list(csv.DictReader(fh, delimiter='\t'))
+
+
+def fake_xenium_id(i: int) -> str:
+    """A Xenium-like cell id ('aaaabikm-1': 8 letters a-p encoding i, then '-1'). Every output numbers its cells from
+    the start, so two outputs filed under one section repeat ids."""
+    return ''.join('abcdefghijklmnop'[(i >> (4 * k)) & 15] for k in range(7, -1, -1)) + '-1'
 
 
 def fake_token_dictionary() -> dict:
@@ -1001,8 +1018,8 @@ def build_fake_farm(out: Path, tables_dir: Path, repo_root: Path, faults: bool =
     # Region folder of each section's Xenium output (obs names), and the acquisition columns of the farm's silver files
     region = {s: f"R{s.split('_')[0]}-{s.split('batch')[1]}" for s in sections_}
 
-    def cell_names(prefix, slide_, region_, n):
-        return [f'{prefix}{i:05d}-1_output-{slide_}__{region_}__20250710__120000' for i in range(n)]
+    def cell_names(slide_, region_, ids):
+        return [f'{i}_output-{slide_}__{region_}__20250710__120000' for i in ids]
 
     def set_acquisition(obs, d, slide_, region_, region_number):
         """The acquisition columns of a section's cells in one region (xhs1009: slide / section ids; the others:
@@ -1024,8 +1041,11 @@ def build_fake_farm(out: Path, tables_dir: Path, repo_root: Path, faults: bool =
         sample = r.get('sample_name', f'{d}_sample{b}')
         if faults and s == '1000_batch2':
             sample = 'BK21_Week 12'
-        obs = pd.DataFrame(index=cell_names(f'c{d}{b:02d}', slide[s], region[s], n))
+        ids = [fake_xenium_id(i) for i in range(n)]
+        # xhs1000: '<cell id>_<sample>' (the farm's bronze names carry no output folder); the others the Xenium folder
+        obs = pd.DataFrame(index=[f'{i}_{sample}' for i in ids] if d == 1000 else cell_names(slide[s], region[s], ids))
         obs['sample' if d in (1000, 1009, 1010) else 'sample_id'] = pd.Categorical([sample] * n)
+        obs['original_cell_id'] = ids
         if d in (1000, 1009):
             labels = FAKE_NICHE_NAMES + (FAKE_NICHE_256_ONLY if d == 1009 else [])
             col = pd.Categorical(gen.choice(labels, n))
@@ -1069,23 +1089,42 @@ def build_fake_farm(out: Path, tables_dir: Path, repo_root: Path, faults: bool =
         d, b = int(s.split('_')[0]), int(s.split('batch')[1])
         g = np.random.default_rng(7000 + d + b)
         n = len(obs)
-        if kind in ('overlay', 'overlay_columns'):
-            # A second region of another slide (and region folder) in the same frame, as 1022_batch30 on the farm
-            m = 260 if s == '1022_batch30' else 300 if s == '1000_batch5' else 200
+        if kind in ('overlay', 'overlay_columns', 'dup_ids'):
+            # A second region of another slide (and region folder) in the same frame, as 1022_batch30 on the farm; its
+            # cell ids start again (Xenium numbers every output from the start)
+            m = 260 if s == '1022_batch30' else 300 if s in ('1000_batch5', '1000_batch6') else 200
             other_slide = 'XETG00200__0033333' if d == 1022 else 'XETG00099__0022222'
             other_region = f'R{d}-{b}x' if s != '1022_batch30' else 'R1022-37'
             extra = make_obs(s, m, gen=g)
-            extra.index = cell_names(f'o{d}{b:02d}', other_slide, other_region, m)
+            if d != 1000:  # xhs1000 names hold no output folder: '<cell id>_<sample>' as the section's own cells
+                extra.index = cell_names(other_slide, other_region, extra['original_cell_id'])
             extra['cell_id'] = [f'{s}_{n + i}' for i in range(m)]
-            set_acquisition(extra, d, other_slide, other_region, (b + 1) % 4 + 1)
+            if kind != 'dup_ids':  # dup_ids: the sample sheet's values, the same for both outputs
+                set_acquisition(extra, d, other_slide, other_region, (b + 1) % 4 + 1)
             if s == '1022_batch30':  # the section's own region on a grid (distance ties)
                 xy = np.array([(125.0 + 250 * (i % 20), 166.0 + 333 * (i // 20)) for i in range(n)])
             xy_extra = g.uniform(0, 5000, size=(m, 2)).round(1)
             xy_extra[:10] = xy[:10]  # duplicate coordinates across the two regions
             obs, xy = pd.concat([obs, extra]), np.vstack([xy, xy_extra])
-            if kind == 'overlay_columns':  # obs names without XETG (as 1000_batch29 on the farm), no xenium_id
-                obs.index = [f'cell{i}' for i in range(len(obs))]
+            if kind == 'overlay_columns':  # no xenium_id: Xenium slide number + Xenium region number2 decide
                 obs = obs.drop(columns=['xenium_id'])
+        elif kind == 'dup_rows':  # 200 rows written twice (the same cells at the same position)
+            obs, xy = pd.concat([obs, obs.iloc[:200]]), np.vstack([xy, xy[:200]])
+        elif kind == 'ids_apart':  # a second output side by side, half of its ids repeating ids of the first
+            m = 300
+            extra = make_obs(s, m, gen=g)
+            extra['original_cell_id'] = [fake_xenium_id(i if i % 2 == 0 else 10000 + i) for i in range(m)]
+            extra.index = [f"{i}_{extra['sample'].iloc[0]}" for i in extra['original_cell_id']]
+            extra['cell_id'] = [f'{s}_{n + i}' for i in range(m)]
+            xy = np.column_stack([g.uniform(0, 2000, n), g.uniform(0, 5000, n)]).round(1)
+            xy_extra = np.column_stack([g.uniform(3000, 5000, m), g.uniform(0, 5000, m)]).round(1)
+            obs, xy = pd.concat([obs, extra]), np.vstack([xy, xy_extra])
+        elif kind == 'touch':  # two section_id values on two strips that touch edge to edge (no overlay)
+            second = np.arange(n) >= n // 2
+            obs['section_id'] = np.where(second, f'sec{region[s]}b', f'sec{region[s]}')
+            obs['slide_and_section_id'] = obs['slide_id'].astype(str) + '_' + obs['section_id'].astype(str)
+            grid = np.array([(12.0 * (i % 30), 12.0 * (i // 30)) for i in range(n)])
+            xy = (grid + g.normal(0, 3, (n, 2))).round(2)
         elif kind == 'pieces':  # one region, two pieces 2 mm apart, cells on a grid
             xy = np.array([(100.0 + 20 * (i % 15) + 3000 * (i >= n // 2), 100.0 + 20 * ((i % (n // 2)) // 15)
                             + 3000 * (i >= n // 2)) for i in range(n)])
@@ -1096,7 +1135,7 @@ def build_fake_farm(out: Path, tables_dir: Path, repo_root: Path, faults: bool =
             xy = np.column_stack([g.uniform(0, 2000, n) + 3000 * second, g.uniform(0, 5000, n)]).round(1)
         elif kind == 'strays':  # 2 cells named after another region of another slide, inside the frame
             extra = make_obs(s, 2, gen=g)
-            extra.index = cell_names(f'o{d}{b:02d}', 'XETG00200__0033333', 'R1022-25', 2)
+            extra.index = cell_names('XETG00200__0033333', 'R1022-25', extra['original_cell_id'])
             extra['cell_id'] = [f'{s}_{n + i}' for i in range(2)]
             obs, xy = pd.concat([obs, extra]), np.vstack([xy, [[2500.0, 2500.0], [2600.0, 2400.0]]])
         elif kind == 'no_key':  # obs names without XETG and no acquisition column (the slide hint stays)
@@ -1123,7 +1162,7 @@ def build_fake_farm(out: Path, tables_dir: Path, repo_root: Path, faults: bool =
             src = make_obs('1011_batch12' if b in (0, 2) else '1011_batch13', 600)
             half = slice(0, 300) if b in (0, 1) else slice(300, 600)
             obs.index = src.index[half]
-            for c in ('x_centroid', 'y_centroid', 'transcript_counts', 'cell_area'):
+            for c in ('x_centroid', 'y_centroid', 'transcript_counts', 'cell_area', 'original_cell_id'):
                 obs[c] = src[c].to_numpy()[half]
             xy = (xy_12 if b in (0, 2) else xy_13)[half]
             if faults:  # a re-processed object: renamed cells, shifted coordinates; only the fingerprint is kept

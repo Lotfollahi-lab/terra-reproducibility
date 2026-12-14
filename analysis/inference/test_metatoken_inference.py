@@ -1203,10 +1203,14 @@ def test_farm_checks(root: Path):
            'regions'} <= gos,
           'clean tree: GO for terra (I-1), runs (I-2), dictionaries (I-3), composition, tokens, borrow (C0), labels, '
           'corpus, rows, regions (P0-13)')
+    go_regions = [text for status, name, text in lines if status == 'GO' and name == 'regions']
     check(not [line for line in lines if line[1] == 'regions' and line[0] != 'GO']
-          and json.loads(report.read_text())['regions']['n_sections'] == 159,
+          and json.loads(report.read_text())['regions']['n_sections'] == 159
+          and go_regions and go_regions[0].startswith('159 of 159 sections audited (the output folder in the obs names '
+                                                      '120, metadata columns + repeated cell ids 39)')
+          and '39 of them without an output folder in the obs names' in go_regions[0],
           'clean tree: regions audits the 159 skin sections, no FAIL or WARN (the anatomical slide hint of xhs1009 '
-          'never decides)')
+          'never decides); the GO line says that the 39 xhs1000 sections rest on metadata columns + repeated cell ids')
     data = json.loads(report.read_text())
     proposals = data['proposals']
     check(data['format'] == 'terra_metatoken_farm_checks_v1' and proposals['ref_list'] == ['1011_batch14',
@@ -1251,7 +1255,9 @@ def test_farm_checks(root: Path):
 def test_farm_check_regions(root: Path, tree: dict):
     """P0-13 regions alone (--checks regions) on the faults tree, whose silver sections carry the cases of
     metatoken_fixture.FAKE_REGION_SCENARIOS (the 1022_batch30 overlay, an H2 primary overlay, a key from Xenium slide
-    number + Xenium region number2, two pieces of one region, two disjoint key values, strays, no usable key)."""
+    number + Xenium region number2, a second output seen only in repeated cell ids, duplicated rows, two outputs side
+    by side, touching sections, two pieces of one region, two disjoint key values, strays, no usable key); the rules
+    themselves on small files (test_region_rules)."""
     import metatoken_farm_checks as fc
     # TERRA's graph: 16 neighbours without the cell itself, also where duplicate coordinates and distance ties abound
     rng = np.random.default_rng(0)
@@ -1263,6 +1269,7 @@ def test_farm_check_regions(root: Path, tree: dict):
           and fc.knn_neighbours(xy[:1]).shape == (1, 0) and fc.knn_neighbours(xy[:6]).shape == (6, 5),
           'regions: 16 distinct neighbours per cell without the cell itself (30 cells at one point, a grid of ties); '
           'fewer cells: all others')
+    test_region_rules(root / 'region_rules')
     report = root / 'farm_report_regions.json'
     result = subprocess.run([sys.executable, '-B', str(HERE / 'metatoken_farm_checks.py'), *farm_check_args(tree),
                              '--checks', 'regions', '--report_json', str(report)], capture_output=True, text=True)
@@ -1275,9 +1282,9 @@ def test_farm_check_regions(root: Path, tree: dict):
           f'regions alone: only the regions check runs (no runs, corpus scan or other check; {block["seconds"]} s), '
           'audits the 159 skin sections and writes its block into --report_json')
     flagged = {e['section']: e['severity'] for e in block['flagged']}
-    check(flagged == {'1022_batch30': 'WARN', '1009_batch0': 'FAIL', '1000_batch5': 'WARN', '1011_batch20': 'INFO',
-                      '1022_batch50': 'INFO'},
-          f'regions: flagged = the overlaid cases (WARN reference / T-own, FAIL H2 primary, INFO training or '
+    check(flagged == {'1022_batch30': 'WARN', '1009_batch0': 'FAIL', '1000_batch5': 'WARN', '1000_batch6': 'FAIL',
+                      '1011_batch20': 'INFO', '1022_batch50': 'INFO', '1000_batch22': 'INFO'},
+          f'regions: flagged = the overlaid cases (WARN reference / T-own, FAIL H2 primaries, INFO training or '
           f'excluded): {flagged}')
     sections = block['sections']
     s30 = sections['1022_batch30']
@@ -1285,52 +1292,261 @@ def test_farm_check_regions(root: Path, tree: dict):
     check(s30['key'] == 'obs_names' and s30['foreign_mean'] > 0.3 and s30['foreign_share'] > 0.5
           and [r['n'] for r in names['regions']] == [300, 260] and names['overlap'][0][2] > 0.8
           and {r['value'] for r in names['regions']} == {'XETG00200:0044444:R1022-30', 'XETG00200:0033333:R1022-37'}
-          and set(s30['labels']) == {r['value'] for r in names['regions']},
+          and set(s30['labels']) == {r['value'] for r in names['regions']}
+          and s30['keys']['cell ids']['contaminated'] and s30['keys']['cell ids']['repeated_ids'] == 260,
           f"regions: 1022_batch30 (two regions of two slides in one frame, grid ties, duplicate coordinates): foreign "
-          f"fraction {s30['foreign_mean']}, bbox overlap {names['overlap'][0][2]}, labels per region")
+          f"fraction {s30['foreign_mean']}, bbox overlap {names['overlap'][0][2]}, labels per region; its repeated "
+          "cell ids show the overlay too, the obs names decide")
     exclusions = {e['section']: e['action'] for e in block['proposed_exclusions']}
-    check(set(exclusions) == {'1022_batch30', '1000_batch5', '1009_batch0'}
+    check(set(exclusions) == {'1022_batch30', '1000_batch5', '1000_batch6', '1009_batch0'}
           and 'embed_cap 0 in xhs1022_sections.tsv' in exclusions['1022_batch30']
           and 'drop it from xhs1022_tg4' in exclusions['1022_batch30']
           and 'replace it as swap_token_section of 1000_batch18' in exclusions['1000_batch5']
-          and 'h2_5k_vs_256' in exclusions['1009_batch0'],
+          and 'h2_5k_vs_256' in exclusions['1009_batch0'] and 'h2_5k_vs_256' in exclusions['1000_batch6'],
           f"regions: R1 exclusion proposals (1022_batch30: {exclusions.get('1022_batch30')})")
-    s5 = sections['1000_batch5']
+    s5, s6, s22, s32 = (sections[s] for s in ('1000_batch5', '1000_batch6', '1000_batch22', '1000_batch32'))
     check(s5['key'] == 'Xenium slide number+Xenium region number2' and not s5['keys']['obs_names']['usable']
           and 'xenium_id' not in s5['keys'] and s5['foreign_mean'] > 0.3,
-          'regions: an xhs1000-style section without XETG obs names is flagged by Xenium slide number + Xenium region '
-          'number2')
-    s26, s2, s23, s1 = (sections[s] for s in ('1022_batch26', '1009_batch2', '1022_batch23', '1009_batch1'))
+          'regions: an xhs1000 section (obs names <cell id>_<sample>, no output folder) is flagged by Xenium slide '
+          'number + Xenium region number2 where they differ')
+    ids6 = s6['keys']['cell ids']
+    check(s6['key'] == 'cell ids' and s6['severity'] == 'FAIL' and s6['basis'] == 'columns+ids'
+          and s6['usable_keys'] == ['xenium_id', 'Xenium slide number+Xenium region number2'] and s6['n_regions'] == 1
+          and ids6['columns'] == ['original_cell_id'] and ids6['repeated_ids'] == 300
+          and ids6['copies'] == 'several outputs' and ids6['twin_distance_median'] > 100 and ids6['overlay'] > 0.8
+          and ids6['foreign_mean'] > 0.3,
+          f"regions: a second Xenium output under an H2 primary whose sheet columns hold one value is caught by its "
+          f"repeated cell ids (FAIL; copies a median {ids6['twin_distance_median']} apart, foreign "
+          f"{ids6['foreign_mean']})")
+    ids22, ids32 = s22['keys']['cell ids'], s32['keys']['cell ids']
+    check(s22['key'] == 'cell ids' and s22['severity'] == 'INFO' and ids22['copies'] == 'duplicated rows'
+          and ids22['twin_distance_median'] == 0.0 and ids22['repeated_ids'] == 200,
+          'regions: 200 duplicated rows (copies at the same position) are told apart from a second output (INFO: '
+          'h2 descriptive, embed_cap 0)')
+    check(s32['severity'] == 'CLEAN' and not s32['contaminated'] and ids32['repeated_ids'] == 150
+          and len(ids32['regions']) == 2 and ids32['foreign_mean'] < 0.01 and ids32['overlay'] < 0.3,
+          f"regions: two outputs side by side whose ids repeat in part are not an overlay (the cells with a unique id "
+          f"stay out of the copy groups: foreign {ids32['foreign_mean']})")
+    s26, s2, s3, s23, s1 = (sections[s] for s in ('1022_batch26', '1009_batch2', '1009_batch3', '1022_batch23',
+                                                  '1009_batch1'))
     check(s26['severity'] == 'CLEAN' and s26['n_regions'] == 1 and 'graph' not in s26,
           'regions: one region in two tissue pieces is clean (no graph needed)')
     disjoint = s2['keys']['slide_id+section_id']
     check(s2['severity'] == 'CLEAN' and len(disjoint['regions']) == 2 and disjoint['foreign_mean'] < 0.01
           and s2['n_regions'] == 2 and len(s2['keys']['obs_names']['regions']) == 1,
           f"regions: two disjoint key values are reported (2 regions) and clean (foreign {disjoint['foreign_mean']})")
-    check(s23['severity'] == 'CLEAN' and s23['n_strays'] == 2 and block['strays'] == {'1022_batch23': 2},
-          'regions: 2 stray cells of another region are strays (INFO), not a region')
+    touch = s3['keys']['slide_id+section_id']
+    check(s3['severity'] == 'CLEAN' and touch['contact'] and touch['foreign_mean'] >= 0.01 and touch['overlay'] < 0.3
+          and 'slide_id+section_id' in block['contacts']['1009_batch3'],
+          f"regions: an H2 primary whose two sections touch edge to edge is border contact, not an overlay (foreign "
+          f"{touch['foreign_mean']}, core-box overlap {touch['overlay']})")
+    check(s23['severity'] == 'CLEAN' and s23['n_strays'] == 2 and block['strays'] == {'1022_batch23': 2}
+          and s23['repeated_ids'] == 2,
+          'regions: 2 stray cells of another region are strays (INFO), not a region (their 2 repeated ids too)')
     check(s1['severity'] == 'CLEAN' and s1['keys']['region']['kind'] == 'hint'
           and s1['keys']['region']['foreign_mean'] > 0.3,
           f"regions: an anatomical slide hint (xhs1009 region, foreign {s1['keys']['region']['foreign_mean']}) never "
           'decides')
     unauditable = {u['section'] for u in block['unauditable']}
     check('1010_batch5' in unauditable and sections['1010_batch5']['severity'] == 'UNAUDITABLE'
+          and 'repeated cell ids (original_cell_id): 0' in sections['1010_batch5']['unauditable']
           and unauditable <= {'1010_batch5', '1022_batch0', '1022_batch1', '1022_batch2', '1022_batch3'},
           f'regions: sections without a usable acquisition key are unauditable ({sorted(unauditable)}; the renamed '
           '1022 halves of the faults tree too)')
+    x1000 = block['datasets']['1000']
+    check(x1000['keys_used'].get('obs_names') is None and x1000['audit_basis'] == {'columns+ids': 39}
+          and x1000['cell_id_source'] == {'original_cell_id': 39}
+          and set(x1000['repeated_id_sections']) == {'1000_batch5', '1000_batch6', '1000_batch22', '1000_batch32'},
+          f"regions: xhs1000 (no output folder in its obs names) is audited by metadata columns + repeated cell ids "
+          f"({x1000['audit_basis']})")
     summary = result.stdout.split('=== SUMMARY', 1)[1]
     lines = [line.split(None, 2) for line in summary.splitlines()[1:] if line.strip()]
     by_status = {status: [text for st, name, text in lines if st == status and name == 'regions']
                  for status in ('FAIL', 'WARN', 'GO', 'INFO')}
-    check(len(by_status['FAIL']) == 1 and by_status['FAIL'][0].startswith('1009_batch0 (H2 primary, claim P)')
+    check(sorted(t.split()[0] for t in by_status['FAIL']) == ['1000_batch6', '1009_batch0']
+          and any(t.startswith('1009_batch0 (H2 primary, claim P)') for t in by_status['FAIL'])
+          and any(t.startswith('1000_batch6 (H2 primary, claim P): 300 cell ids twice (original_cell_id') and
+                  'a second Xenium output in one frame' in t for t in by_status['FAIL'])
           and sorted(t.split()[0] for t in by_status['WARN'] if t[0].isdigit() and '_batch' in t.split()[0])
           == ['1000_batch5', '1022_batch30']
           and any('cannot be audited' in t and '1010_batch5' in t for t in by_status['WARN']) and not by_status['GO']
-          and any('1011_batch20' in t and '1022_batch50' in t for t in by_status['INFO'])
+          and any('1011_batch20' in t and '1022_batch50' in t and '1000_batch22' in t for t in by_status['INFO'])
           and any(t.startswith('stray cells') and '1022_batch23' in t for t in by_status['INFO'])
+          and any(t.startswith('regions that touch') and '1009_batch3' in t for t in by_status['INFO'])
+          and any(t.startswith('repeated cell ids without an overlay') and '1000_batch32' in t and '1022_batch23' in t
+                  for t in by_status['INFO'])
           and 'R1 proposal (P0-13): 1022_batch30: exclude: ' in result.stdout,
-          'regions: SUMMARY FAIL 1009_batch0, WARN 1022_batch30 / 1000_batch5 / unauditable 1010_batch5, INFO for the '
-          'sections outside the testbeds and the strays; the R1 proposal line')
+          'regions: SUMMARY FAIL 1009_batch0 / 1000_batch6, WARN 1022_batch30 / 1000_batch5 / unauditable 1010_batch5, '
+          'INFO for the sections outside the testbeds, border contact, repeated ids without an overlay and strays; '
+          'the R1 proposal line')
+    hint = next((t for t in by_status['INFO'] if t.startswith('slide-hint columns')), '')
+    check('region in 17 sections' in hint and 'testbed sections with foreign >= 0.01: 1009_batch0' in hint
+          and '(h2 primary' in hint and re.search(r'^  1009_batch1 CLEAN .*\n(      .*\n)*      slide hint \(reported '
+                                                  r'only\) region: 2 regions', result.stdout, flags=re.M),
+          'regions: a slide hint that splits sections names the testbed sections with their roles (INFO) and prints '
+          'a detail line per section')
+    check('the 12 Cervilla sections (claim X) are not in this silver index: prepare_cervilla_data.py builds each from '
+          'one source' in result.stdout and '11 sources), so each holds one acquisition frame' in result.stdout
+          and 'step 5 is another test' in result.stdout,
+          'regions: the Cervilla line names the real reason (one source per section), not the corpus-overlap check')
+
+
+def test_region_rules(folder: Path):
+    """The rules of the regions check on small silver-like files, one rule per case (audit_regions directly): strays
+    out of the foreign fraction, the fragmented-key, coverage, placeholder and region-size rules, the contamination
+    threshold with the overlay rule (and the smaller-box denominator), border contact, filter_pass, the centroid
+    fallback, degenerate and missing coordinates, the deciding key (the highest fraction), and the repeated cell ids
+    (a second output, duplicated rows, two outputs side by side, the obs-name fallback)."""
+    import warnings
+    import anndata as ad
+    import metatoken_farm_checks as fc
+    folder.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(11)
+
+    def box(n, x0, x1, y0, y1):
+        return np.column_stack([rng.uniform(x0, x1, n), rng.uniform(y0, y1, n)]).round(2)
+
+    def xetg(regions, ids=None, slide='0011111'):
+        ids = ids if ids is not None else [f'c{i:06d}-1' for i in range(len(regions))]
+        return [f'{i}_output-XETG00001__{slide}__{r}__20250101__000000' for i, r in zip(ids, regions)]
+
+    def audit(name, xy, columns=None, names=None, ids=None, spatial=True, centroids=False):
+        xy = np.asarray(xy, dtype=float)
+        n = len(xy)
+        obs = pd.DataFrame(dict(columns or {}), index=names if names is not None else xetg(['R1'] * n))
+        obs['original_cell_id'] = ids if ids is not None else [f'id{i}' for i in range(n)]
+        if centroids:
+            obs['x_centroid'], obs['y_centroid'] = xy[:, 0], xy[:, 1]
+        with warnings.catch_warnings():  # repeated ids: obs names that are not unique (as the farm's xhs1000)
+            warnings.simplefilter('ignore')
+            a = ad.AnnData(X=np.zeros((n, 1), dtype=np.float32), obs=obs, var=pd.DataFrame(index=['g1']))
+            if spatial:
+                a.obsm['spatial'] = xy
+            a.write_h5ad(folder / f'{name}.h5ad')
+        return fc.audit_regions(str(folder / f'{name}.h5ad'))
+
+    check(fc.bbox_overlap([0, 10, 0, 10], [2, 4, 2, 4]) == 1.0 and fc.bbox_overlap([0, 10, 0, 10], [10, 20, 0, 10]) == 0
+          and list(fc.key_values(np.array(['1', 'nan', '', 'None', ' MISSING', 'NaN', 'n/a', 'x', None],
+                                          dtype=object)).fillna('-')) == ['1', '-', '-', '-', '-', '-', '-', 'x', '-'],
+          'region rules: bbox overlap over the smaller box; placeholders (nan, None, MISSING, n/a, any case) are missing')
+    # Strays: two regions apart and 40 stray cells inside the first; strays stay out of the foreign fraction
+    xy = np.vstack([box(500, 0, 1000, 0, 1000), box(500, 3000, 4000, 0, 1000), box(40, 0, 1000, 0, 1000)])
+    f = audit('strays', xy, names=xetg(['RA'] * 500 + ['RB'] * 500 + ['RS'] * 40))
+    k = f['keys']['obs_names']
+    check(len(k['regions']) == 2 and k['n_strays'] == 40 and k['usable'] and k['foreign_mean'] < 0.002
+          and not f['contaminated'] and f['n_strays'] == 40,
+          f"region rules: 40 strays inside a region do not count as foreign neighbours (foreign {k['foreign_mean']})")
+    # A key with a per-cell suffix is fragmented, a key with values for 90 % of the cells (placeholders) is not usable,
+    # a key of placeholders only neither
+    n = 400
+    f = audit('fragmented', box(n, 0, 1000, 0, 1000), names=[f'c{i}' for i in range(n)],
+              columns={'xenium_id': [f'R1_{i}' for i in range(n)]})
+    check(not f['keys']['xenium_id']['usable'] and f['keys']['xenium_id']['reason'].startswith('fragmented: 400 values')
+          and f['unauditable'].startswith('no usable acquisition key'),
+          'region rules: a key with a per-cell suffix is fragmented (not usable): the section is unauditable')
+    f = audit('coverage', box(n, 0, 1000, 0, 1000),
+              columns={'xenium_id': ['X1'] * 360 + ['nan'] * 40, 'Xenium slide number': ['nan'] * n,
+                       'Xenium region number2': ['MISSING'] * n})
+    sheet = f['keys']['Xenium slide number+Xenium region number2']
+    check(not f['keys']['xenium_id']['usable']
+          and f['keys']['xenium_id']['reason'] == "values for 90.0% of the cells (placeholders {'nan': 40} count as "
+                                                  'missing)'
+          and not sheet['usable'] and sheet['coverage'] == 0.0 and f['usable_keys'] == ['obs_names'],
+          "region rules: a key with values for 90 % of the cells is not usable; one of placeholders ('nan' + 'MISSING') "
+          'neither')
+    # A 2 % overlaid region inside the first one's box: a region (>= 50 cells, >= 0.5 %), contaminated at a fraction of
+    # a few percent; its core box lies inside the other's (overlap over the smaller box: 1)
+    xy = np.vstack([box(4000, 0, 4000, 0, 4000), box(80, 1000, 1800, 1000, 1800)])
+    f = audit('small_overlay', xy, names=xetg(['RA'] * 4000 + ['RB'] * 80))
+    k = f['keys']['obs_names']
+    check([r['n'] for r in k['regions']] == [4000, 80] and f['contaminated'] and f['key'] == 'obs_names'
+          and 0.01 < k['foreign_mean'] < 0.1 and k['overlay'] > 0.95,
+          f"region rules: a 2 % region overlaid on a section is a region and contaminates it (foreign "
+          f"{k['foreign_mean']}, core-box overlap {k['overlay']})")
+    # Two pieces that touch edge to edge (no overlay), the second with 5 debris cells far off: border contact above the
+    # fraction threshold, not contaminated (the debris stretch its bounding box over the first piece, not its core box)
+    gx, gy = np.meshgrid(np.arange(0, 3000, 12.0), np.arange(0, 300, 12.0))
+    strip = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0, 3.6, (gx.size, 2))
+    xy = np.vstack([strip, strip + [0, 300], [[1500.0 + 100 * i, -2000.0] for i in range(5)]])
+    f = audit('touch', xy, names=xetg(['RA'] * len(strip) + ['RB'] * (len(strip) + 5)))
+    k = f['keys']['obs_names']
+    check(k['foreign_mean'] >= 0.01 and k['overlay'] < 0.3 and k['contact'] and not f['contaminated']
+          and f['contacts'] == ['obs_names'] and 'unauditable' not in f
+          and fc.bbox_overlap(k['regions'][0]['bbox'], k['regions'][1]['bbox']) > 0.9,
+          f"region rules: two strips touching edge to edge are border contact (foreign {k['foreign_mean']}, core-box "
+          f"overlap {k['overlay']}; far debris cells stretch only the bounding box), not an overlay")
+    # TERRA's cells only: a second region of filter_pass 0 cells is left out
+    xy = box(500, 0, 1000, 0, 1000)
+    f = audit('filter_pass', xy, names=xetg(['RA'] * 300 + ['RB'] * 200),
+              columns={'filter_pass': [1] * 300 + [0] * 200})
+    check(f['n'] == 300 and not f['contaminated'] and len(f['keys']['obs_names']['regions']) == 1
+          and 'filter_pass: 200 cells left out (as TERRA filter_cells)' in f['notes'],
+          'region rules: cells with filter_pass 0 are left out as TERRA filter_cells does (one region left)')
+    two = xetg(['RA'] * 300 + ['RB'] * 200)
+    f = audit('centroids', xy, names=two, spatial=False, centroids=True)
+    check(f['coordinates'] == 'x_centroid/y_centroid (no obsm spatial)' and f['contaminated'],
+          'region rules: without obsm spatial the x/y_centroid columns are the coordinates')
+    f = audit('degenerate', np.zeros((500, 2)), names=two)
+    check(f['coordinates'] == 'obsm spatial (degenerate: not used)'
+          and f.get('unauditable', '').startswith('several regions under obs_names but no usable coordinates')
+          and not f['contaminated'] and 'graph' not in f,
+          'region rules: degenerate coordinates (all cells at one point) build no graph: unauditable')
+    f = audit('no_coordinates', xy, names=two, spatial=False)
+    check(f['coordinates'] == 'none' and f.get('unauditable', '').startswith(
+        'several regions under obs_names but no usable coordinates (none)'),
+          'region rules: several regions without coordinates: unauditable')
+    # The deciding key is the one with the highest fraction (obs names: one region; xenium_id: a small overlay in a
+    # corner; the Xenium slide + region numbers: two overlaid halves)
+    xy = np.vstack([box(440, 0, 1000, 0, 1000), box(60, 0, 300, 0, 300)])
+    halves = rng.permutation([1] * 300 + [2] * 200)
+    f = audit('max_key', xy, columns={'xenium_id': ['XA'] * 440 + ['XB'] * 60, 'Xenium slide number': halves,
+                                      'Xenium region number2': [1] * 500})
+    keys = f['keys']
+    check(f['key'] == 'Xenium slide number+Xenium region number2' and f['contaminated'] and keys['xenium_id']['contaminated']
+          and keys['xenium_id']['foreign_mean'] < keys['Xenium slide number+Xenium region number2']['foreign_mean']
+          and keys['obs_names']['foreign_mean'] == 0.0,
+          f"region rules: the deciding key is the one with the highest fraction ({f['key']} {f['foreign_mean']} over "
+          f"xenium_id {keys['xenium_id']['foreign_mean']} and obs_names 0)")
+    # Repeated cell ids. A second output in the frame, ids numbered from the start, obs names <cell id>_<sample> and
+    # one sample-sheet value: only the copies show it
+    ids = [f'id{i}' for i in range(400)] + [f'id{i}' for i in range(300)]
+    sheet = {'xenium_id': ['BK21-S4-B1'] * 700, 'Xenium slide number': [11111] * 700, 'Xenium region number2': [2] * 700}
+    xy = box(700, 0, 2000, 0, 2000)
+    f = audit('second_output', xy, columns=sheet, names=[f'{i}_BK21_Lesional Baseline' for i in ids], ids=ids)
+    k = f['keys']['cell ids']
+    check(f['contaminated'] and f['key'] == 'cell ids' and f['basis'] == 'columns+ids' and f['n_regions'] == 1
+          and k['repeated_ids'] == 300 and [r['n'] for r in k['regions']] == [300, 300]
+          and k['copies'] == 'several outputs' and k['foreign_mean'] > 0.3 and k['overlay'] > 0.8,
+          f"region rules: a second output under one sample (sheet columns: one value) is caught by its repeated cell "
+          f"ids (foreign {k['foreign_mean']}, copies a median {k['twin_distance_median']} apart)")
+    f = audit('duplicated_rows', np.vstack([xy[:400], xy[:200]]), columns={c: v[:600] for c, v in sheet.items()},
+              names=[f'{i}_BK21_Lesional Baseline' for i in ids[:400] + ids[:200]], ids=ids[:400] + ids[:200])
+    k = f['keys']['cell ids']
+    check(f['contaminated'] and k['copies'] == 'duplicated rows' and k['twin_distance_median'] == 0.0
+          and k['twins_same_position'] == 1.0,
+          'region rules: rows written twice (copies at the same position) are duplicated rows')
+    side = np.vstack([box(400, 0, 2000, 0, 2000), box(300, 3000, 5000, 0, 2000)])
+    ids = [f'id{i}' for i in range(400)] + [f'id{i}' if i % 2 == 0 else f'new{i}' for i in range(300)]
+    f = audit('side_by_side', side, columns={c: v for c, v in sheet.items()}, ids=ids,
+              names=[f'{i}_BK21_Lesional Baseline' for i in ids])
+    k = f['keys']['cell ids']
+    check(not f['contaminated'] and k['repeated_ids'] == 150 and len(k['regions']) == 2 and k['foreign_mean'] < 0.01
+          and k['overlay'] < 0.3,
+          f"region rules: two outputs side by side whose ids repeat in part are no overlay (unique ids stay out of "
+          f"the copy groups; foreign {k['foreign_mean']})")
+    ids = [f'c{i:06d}-1' for i in range(300)] + [f'c{i:06d}-1' for i in range(200)]
+    f = audit('names_fallback', box(500, 0, 1000, 0, 1000), ids=['x'] * 500,
+              names=xetg(['RA'] * 300 + ['RA'] * 200, ids=ids),
+              columns={'cell_id': [f'1022_batch30_{i}' for i in range(500)]})
+    check(f['keys']['cell ids']['columns'] == ['obs names'] and f['keys']['cell ids']['repeated_ids'] == 200
+          and f['contaminated'] and f['key'] == 'cell ids',
+          'region rules: without a usable id column (a constant one, the silver cell_id) the ids come from the obs '
+          'names before _output-')
+    f = audit('no_ids', box(500, 0, 1000, 0, 1000), ids=['x'] * 500, names=[f'BK21_cell{i % 4}' for i in range(500)])
+    check(not f['keys']['cell ids']['usable'] and f['keys']['cell ids']['reason'].startswith('not per-cell ids: 1 '
+                                                                                             'distinct values')
+          and f['repeated_ids'] == 0 and not f['contaminated'],
+          'region rules: an obs-name prefix that is no cell id (one value for all cells) is not used as cell ids')
 
 
 # ------------------------------------------------------------------------------------- shell scripts
