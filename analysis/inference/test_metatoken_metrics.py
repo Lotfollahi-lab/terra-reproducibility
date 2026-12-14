@@ -5,11 +5,13 @@ vectors, uint64 order, the nesting rule against rows in the schema of rows.parqu
 MI_ROOT written in the on-disk schemas of the design's section 6 (cell sets, embedding folders and records, job records,
 a registry, section tables and a manifest of 9 runs: 3 arms x 3 seeds, planted batch effects):
 metatoken_integration_metrics.py (stages a0 / 1a / 1b, markers, blinding of the token runs, refusals, Harmony without
-harmonypy, the strata report), summarize_metatoken_integration.py (calibrate, verdict, its refusals, planted HELPS /
-NO_EFFECT / HURTS / OVER_MIXING / INVALID / UNTESTABLE scenarios, the guard margins, the verdicts.tsv columns),
-the claims rules of calibrate and verdict, unscorable contrasts as calibration inputs, partly scored comparisons, the
-inputs behind the embedding records (job record checks, checkpoint, training genes, a stale cell set), mechanism.json
-after an amendment, plot_metatoken_integration.py, submit_metatoken_metrics.sh with stand-ins for bsub and bjobs, and
+harmonypy, the space of the registered offset control with centring and with a harmonypy stand-in, the strata report),
+summarize_metatoken_integration.py (calibrate, verdict, its refusals, planted HELPS / NO_EFFECT / HURTS / OVER_MIXING /
+INVALID / UNTESTABLE scenarios, the offset control at the B floor of A0 and of the anchor, the guard margins, the
+verdicts.tsv columns, the pins of calibration.json and the read lock), the claims rules of calibrate and verdict,
+unscorable contrasts as calibration inputs, partly scored comparisons, the inputs behind the embedding records (job
+record checks, checkpoint, training genes, a stale cell set), mechanism.json after an amendment,
+plot_metatoken_integration.py, submit_metatoken_metrics.sh with stand-ins for bsub and bjobs, and
 metatoken_integration_baselines.py on synthetic silver files. Needs numpy, pandas, pyarrow, pyyaml, scikit-learn,
 scib-metrics, scanpy, anndata and matplotlib (no TERRA, no GPU); about 8 minutes.
 
@@ -22,6 +24,7 @@ import argparse
 import contextlib
 import copy
 import hashlib
+import importlib
 import io
 import json
 import os
@@ -177,30 +180,91 @@ def test_controls_and_correction():
           f"noise raises B ({noi['B']:.3f}) and lowers F ({base['F']:.3f} -> {noi['F']:.3f})")
 
 
-def test_controls_through_the_registered_rule():
+def control_readings(offset: float, noise: bool = False, own_norm: bool = False) -> dict:
+    """B and F per seed (3 synthetic testbeds, seeds 10-12) of A0, the offset on A0, the centred space (the anchor:
+    centring stands in for Harmony, which needs harmonypy), the A0 offset on the centred space (A0 norm; the registered
+    offset control), as the a0 metric job computes them; noise=True adds the noise control, own_norm=True the offset
+    whose norm is measured on the centred space instead."""
     batches = ("cosmx", "xenium_mt")
-    vals = {k: {"B": [], "F": []} for k in ("A0", "offset", "noise", "centring")}
+    vals = {k: {"B": [], "F": []} for k in ("A0", "offset", "centring", "offset_anchor")
+            + (("noise",) if noise else ()) + (("own_norm",) if own_norm else ())}
     rel = None
     for s in range(3):
-        obs, X = synthetic_testbed(offset=1.0, seed=10 + s)
+        obs, X = synthetic_testbed(offset=offset, seed=10 + s)
         strata, scored, Z, _ = prepare(obs, X)
         batch = obs["batch"].to_numpy()
-        if rel is None:
-            rel, _ = mc.calibrate_noise(Z, strata)
-        for k, Zk in (("A0", Z), ("offset", mc.offset_control(Z, strata, batch)[0]),
-                      ("noise", mc.noise_control(Z, rel)),
-                      ("centring", mc.center_space(Z, scored, obs["unit"].to_numpy(), batch))):
+        Zo, norm = mc.offset_control(Z, strata, batch)
+        Zc = mc.center_space(Z, scored, obs["unit"].to_numpy(), batch)
+        spaces = {"A0": Z, "offset": Zo, "centring": Zc,
+                  "offset_anchor": mc.offset_control(Zc, strata, batch, norm=norm)[0]}
+        if noise:
+            if rel is None:
+                rel, _ = mc.calibrate_noise(Z, strata)
+            spaces["noise"] = mc.noise_control(Z, rel)
+        if own_norm:
+            spaces["own_norm"] = mc.offset_control(Zc, strata, batch)[0]
+        for k, Zk in spaces.items():
             r = mc.score_embedding(Zk, strata, batches, secondary=False)[0]
             vals[k]["B"].append(r["B"])
             vals[k]["F"].append(r["F"])
-    G = np.mean(vals["centring"]["B"]) - np.mean(vals["A0"]["B"])
-    ok_off, v_off = md.control_verdict("offset", vals["offset"]["B"], vals["A0"]["B"], vals["offset"]["F"],
-                                       vals["A0"]["F"], G)
+    vals["G"] = float(np.mean(vals["centring"]["B"]) - np.mean(vals["A0"]["B"]))
+    return vals
+
+
+def offset_readings(vals: dict) -> dict:
+    """control_verdict('offset') of the registered control (the A0 offset on the anchor space vs the anchor), of the
+    offset on A0 vs A0 (offset_at_floor) and, if computed, of the offset whose norm was measured on the anchor space."""
+    pairs = [("registered", "offset_anchor", "centring"), ("on_A0", "offset", "A0"),
+             ("own_norm", "own_norm", "centring")]
+    return {name: md.control_verdict("offset", vals[ctrl]["B"], vals[ref]["B"], vals[ctrl]["F"], vals[ref]["F"],
+                                     vals["G"]) for name, ctrl, ref in pairs if ctrl in vals}
+
+
+def test_controls_through_the_registered_rule():
+    vals = control_readings(1.0, noise=True)
+    read = offset_readings(vals)
     ok_noi, v_noi = md.control_verdict("noise", vals["noise"]["B"], vals["A0"]["B"], vals["noise"]["F"],
-                                       vals["A0"]["F"], G)
-    check(ok_off and v_off == "HURTS_BATCH", f"the offset control reads {v_off} through the registered rule")
+                                       vals["A0"]["F"], vals["G"])
+    check(read["registered"] == (True, "HURTS_BATCH") and read["on_A0"] == (True, "HURTS_BATCH"),
+          f"the offset control reads {read['registered'][1]} through the registered rule (the A0 offset on the centred "
+          f"space vs the centred space; on A0 itself {read['on_A0'][1]})")
     check(ok_noi and v_noi in ("OVER_MIXING", "HURTS_BIOLOGY", "HURTS_BOTH"),
-          f"the noise control reads {v_noi} through the registered rule (G {G:.3f})")
+          f"the noise control reads {v_noi} through the registered rule (G {vals['G']:.3f})")
+
+
+def test_offset_control_at_the_floor():
+    # A strong batch effect that the anchor closes: B >= 0, so the offset on A0 falls by at most B(A0), which is below
+    # dB; added to the anchor space (B about 1), the same offset falls far
+    vals = control_readings(2.0, own_norm=True)
+    read = offset_readings(vals)
+    b_a0, dB = float(np.mean(vals["A0"]["B"])), md.sesoi_b(vals["G"])
+    check(b_a0 < dB and read["on_A0"][0] is False and read["registered"] == (True, "HURTS_BATCH"),
+          f"offset control at the floor (B_A0 {b_a0:.3f} < dB {dB:.3f}): on A0 itself it reads {read['on_A0'][1]} "
+          f"(B {np.mean(vals['offset']['B']):.4f}), the registered control (A0 offset on the anchor space, B "
+          f"{np.mean(vals['centring']['B']):.3f} -> {np.mean(vals['offset_anchor']['B']):.3f}) passes")
+    check(read["own_norm"][0] is False,
+          f"the offset norm is A0's: measured on the anchor space it is about 0 and the control reads "
+          f"{read['own_norm'][1]} (B {np.mean(vals['own_norm']['B']):.3f})")
+
+
+def test_pseudo_batch_reference():
+    # A reference group whose batch is the section (xhs1022_tg3 / tg4: batch_key == section_key == 'section'): the
+    # column list of pseudo_batch_B held 'section' twice and raised 'Cannot index with multidimensional key'
+    sections = ("1022_batch22", "1022_batch25")
+    obs, X = synthetic_testbed(n_units=1, n_labels=4, cells_per_section=2000, offset=0.5, seed=4,
+                               batch_names=sections)
+    obs = obs.rename(columns={"unit": "tech_group", "label": "niche_type"})
+    obs["section"] = obs["batch"]
+    _, scored = mc.balanced_strata(obs, "tech_group", "niche_type", "section", sections, require_all=False)
+    Z, _ = mc.pca_space(X, scored)
+    xy = obs[["x", "y"]].to_numpy()
+    same = mc.pseudo_batch_B(Z, obs, "tech_group", "niche_type", "section", "section", sections, xy)
+    twin = mc.pseudo_batch_B(Z, obs.assign(section_copy=obs["section"]), "tech_group", "niche_type", "section_copy",
+                             "section", sections, xy)
+    check(np.isfinite(same["B_pseudo"]) and set(same["B_pseudo_per_batch"]) == set(sections)
+          and all(np.isfinite(v) for v in same["B_pseudo_per_batch"].values()) and same == twin,
+          f"pseudo-batch reference with batch == section (TG3 / TG4): B_pseudo {same['B_pseudo']:.3f} per section, the "
+          "value of a copy of the section column as the batch")
 
 
 def test_mechanism_readouts():
@@ -818,6 +882,75 @@ def in_process(main, argv) -> tuple[int, str, str]:
     return code, out.getvalue(), err.getvalue()
 
 
+# A harmonypy stand-in for the tests (harmonypy is not installed here): a Harmony-like partial correction that moves
+# each batch 90 % of the way to the global mean, so its space differs from the per-(unit x batch) centring anchor
+HARMONY_STUB = '''"""harmonypy stand-in of test_metatoken_metrics.py (written to its scratch folder, not installed)."""
+import numpy as np
+
+__version__ = "0.0.0+test-stub"
+
+
+class _Out:
+    def __init__(self, Z):
+        self.Z_corr = Z
+
+
+def run_harmony(data_mat, meta_data, vars_use, random_state=0, **kwargs):
+    Z = np.asarray(data_mat, float).copy()
+    batch = meta_data[vars_use[0]].astype(str).to_numpy()
+    mean = Z.mean(0)
+    for b in np.unique(batch):
+        Z[batch == b] -= 0.9 * (Z[batch == b].mean(0) - mean)
+    return _Out(Z.T)
+'''
+
+
+@contextlib.contextmanager
+def harmonypy_stub(folder: Path):
+    """harmonypy is the stub (HARMONY_STUB) inside the block; an installed harmonypy is shadowed and restored."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "harmonypy.py").write_text(HARMONY_STUB)
+    saved = sys.modules.pop("harmonypy", None)
+    sys.path.insert(0, str(folder))
+    importlib.invalidate_caches()
+    try:
+        yield
+    finally:
+        sys.path.remove(str(folder))
+        sys.modules.pop("harmonypy", None)
+        if saved is not None:
+            sys.modules["harmonypy"] = saved
+        importlib.invalidate_caches()
+
+
+def registered_offset_control(w: World, run: dict, cid: str, registry_path: Path) -> dict:
+    """B and F of the registered offset control recomputed from the stored A0 embedding (neighbourhood, PCA-50 of the
+    scored cells), as the a0 metric job's controls.json should hold them: the offset whose norm is measured on A0
+    (directions of seed 0) added to the registry's anchor space, Harmony of A0 or its centring."""
+    import metatoken_integration_metrics as mim
+
+    registry = mim.load_registry(registry_path)
+    entry = registry["contrasts"][cid]
+    cell_set = entry["cell_set"]
+    record = mim.cellset_record(w.mi_root, cell_set)
+    rows = mim.load_rows(w.mi_root, cell_set, record)
+    info = mim.prepare_contrasts(registry, registry_path, cell_set, [cid], rows, record)[cid]
+    folder = mim.embedding_dir(w.mi_root, run["run_id"], cell_set, "NONE")
+    X, _ = mim.load_embedding(folder, mim.EMBEDDINGS["neighborhood"], json.loads((folder / "record.json").read_text()),
+                              len(rows))
+    strata, scored = info["strata"], info["scored"]
+    batch = rows[entry["batch_key"]].to_numpy(dtype=object)
+    Z, _ = mc.pca_space(X, scored)
+    norm = mc.offset_control(Z, strata, batch, seed=0)[1]
+    if mim.anchor_of(registry) == "harmony":
+        anchor = mc.harmony_space(Z, scored, batch, random_state=0)[0]
+    else:
+        anchor = mc.center_space(Z, scored, rows[entry["unit_key"]].to_numpy(dtype=object), batch)
+    res = mc.score_embedding(mc.offset_control(anchor, strata, batch, seed=0, norm=norm)[0], strata,
+                             tuple(entry["batches"]), secondary=False)[0]
+    return {"B": float(res["B"]), "F": float(res["F"]), "norm": norm}
+
+
 VALUE_PATTERN = re.compile(r"\b(?:B|F|CBNR|NMI)\s+-?\d\.\d{3}")
 
 
@@ -872,6 +1005,24 @@ def test_end_to_end(root: Path):
               "--test_without_harmonypy: Harmony skipped with a clear message (harmony null in controls.json)")
     else:
         print("NOTE harmonypy is installed here: the refusal without it is not exercised")
+    # The Harmony branch of the registered offset control (a harmonypy stand-in): the A0 offset is added to the Harmony
+    # space, not to A0 or to the centred space (centring stands in below; the summary refuses an offset_anchor made for
+    # another anchor)
+    with harmonypy_stub(root / "harmonypy_stub"):
+        code, out, err = in_process(mim.main, w.metric_argv(w.run("A0", 1000), "a0", "--contrasts", "h2_5k_vs_256",
+                                                            registry=harmony))
+        stub_controls = json.loads((w.mi_root / "metrics" / w.run("A0", 1000)["run_id"] / "h2_5k_vs_256" /
+                                    "controls.json").read_text()) if code == 0 else {}
+        expected = registered_offset_control(w, w.run("A0", 1000), "h2_5k_vs_256", harmony) if code == 0 else {}
+    on_harmony = stub_controls.get("offset_anchor") or {}
+    check(code == 0 and (stub_controls.get("harmony") or {}).get("version") == "0.0.0+test-stub"
+          and on_harmony.get("anchor") == "harmony" and on_harmony.get("norm") == stub_controls["offset"]["norm"]
+          and (on_harmony.get("B"), on_harmony.get("F")) == (expected.get("B"), expected.get("F"))
+          and on_harmony["B"] < stub_controls["harmony"]["B"] - 0.1 and on_harmony["B"] != stub_controls["offset"]["B"],
+          f"Harmony anchor (harmonypy stand-in): controls.json offset_anchor is the A0 offset (A0 norm) added to the "
+          f"Harmony space, as recomputed from the A0 embedding (B {on_harmony.get('B', float('nan')):.3f}, Harmony "
+          f"{(stub_controls.get('harmony') or {}).get('B', float('nan')):.3f}, the offset on A0 "
+          f"{(stub_controls.get('offset') or {}).get('B', float('nan')):.3f})")
     # Stage a0 for the 3 A0 runs (registered anchor: centring)
     logs = {}
     for seed in SEEDS:
@@ -910,12 +1061,29 @@ def test_end_to_end(root: Path):
           and "asw_label" in xk["descriptive"],
           "xhs1022: descriptive k-means of the whole set (NMI / ARI, k = labels) and the label-conditioned ASW")
     controls = json.loads((run_root / "cervilla_cosmx_vs_mt" / "controls.json").read_text())
-    check({"harmony", "centring", "offset", "noise", "pseudo_batch", "nmi_random", "A0"} <= set(controls)
+    check({"harmony", "centring", "offset", "offset_anchor", "noise", "pseudo_batch", "nmi_random", "A0"}
+          <= set(controls)
           and controls["offset"]["B"] < controls["A0"]["B"] < controls["centring"]["B"]
+          and controls["offset_anchor"]["anchor"] == "centring"
+          and controls["offset_anchor"]["norm"] == controls["offset"]["norm"] > 0
+          and controls["offset_anchor"]["B"] < controls["centring"]["B"] - 0.1
           and abs(controls["noise"]["nmi_drop"] - 0.05) < 0.02
           and controls["nmi_random"] < controls["A0"]["NMI_within"],
-          "controls.json (schema 6.7): offset lowers B, centring raises it, noise calibrated to an NMI drop of ~0.05, "
-          "nmi_random below A0")
+          "controls.json (schema 6.7): offset lowers B, centring raises it, the A0 offset on the registered anchor "
+          "(centring) lowers the anchor's B, noise calibrated to an NMI drop of ~0.05, nmi_random below A0")
+    # The space the registered offset control is added to: the centred space, not A0 (an offset_anchor computed on A0
+    # would equal the offset on A0 and, judged against the anchor, pass without any offset)
+    every = [json.loads((w.mi_root / "metrics" / w.run("A0", s)["run_id"] / cid / "controls.json").read_text())
+             for s in SEEDS for cid in w.contrasts]
+    gap = min(c["offset_anchor"]["B"] - c["offset"]["B"] for c in every)
+    on_centring = json.loads((run_root / "h2_5k_vs_256" / "controls.json").read_text())["offset_anchor"]
+    expected = registered_offset_control(w, w.run("A0", 1000), "h2_5k_vs_256", w.registry_path)
+    check(all(c["offset_anchor"]["anchor"] == "centring" for c in every) and gap > 0.03
+          and (on_centring["B"], on_centring["F"]) == (expected["B"], expected["F"])
+          and on_centring["B"] != on_harmony.get("B"),
+          f"the registered offset control on the centred space (every contrast and seed: B at least {gap:.3f} above "
+          "the same offset on A0; h2 seed 1000 equal to the recomputation from the A0 embedding, and not the Harmony "
+          "space's value)")
     check(set(marker["contrasts"]) == set(w.contrasts) and marker["stage"] == "a0" and marker["files"]
           and all(k.endswith("/NONE") for k in marker["inputs"]),
           "complete_a0.json: contrasts, inputs (embedding records) and files")
@@ -1056,8 +1224,12 @@ def test_end_to_end(root: Path):
           and list(x_primary["interval"]) == ["pooled"],
           "verdict --claims P answers P alone (X listed as not evaluated; X's primary row keeps the pooled interval)")
     code, out, err = in_process(smi.main, w.summary_argv("verdict"))
-    check(code == 0 and {"X", "P"} <= set(json.loads((summary / "claims.json").read_text())),
-          "verdict without --claims answers both claims again")
+    readings = json.loads((summary / "verdict_lock.json").read_text())["readings"]
+    check(code == 0 and {"X", "P"} <= set(json.loads((summary / "claims.json").read_text()))
+          and len(readings) == 1 and readings[0]["calibration_sha256"] == sha1
+          and set(readings[0]["claims"]) == {"X", "P"},
+          "verdict without --claims answers both claims again (the read lock keeps the one reading of the first "
+          "verdict: same calibration)")
     print(f"     (end to end: {time.time() - t0:.0f} s)")
     return w
 
@@ -1075,6 +1247,7 @@ def plant(w: World, cid: str, sides: dict, controls: dict, units=("u1", "u2")):
 
     entry = w.registry["contrasts"][cid]
     definition = mim.definition_sha256(entry)
+    anchor = mim.anchor_of(w.registry)
     hashes = {"scored_cells_sha256": hashlib.sha256(cid.encode()).hexdigest(),
               "strata_sha256": hashlib.sha256(cid[::-1].encode()).hexdigest()}
     for (arm, mode), (B, F) in sides.items():
@@ -1105,28 +1278,45 @@ def plant(w: World, cid: str, sides: dict, controls: dict, units=("u1", "u2")):
             out[kind] = {"B": a0["B"] + dB[i] if np.ndim(dB) else a0["B"] + dB,
                          "F": a0["F"] + dF[i] if np.ndim(dF) else a0["F"] + dF, "rel_sd": 1.0, "nmi_drop": 0.05,
                          "norm": 1.0}
+            if kind == "offset_anchor":
+                out[kind]["anchor"] = anchor
         write_json(w.mi_root / "metrics" / run["run_id"] / cid / "controls.json", out)
 
 
-GOOD_CONTROLS = {"centring": (0.4, 0.0), "harmony": (0.4, 0.0), "offset": (-0.3, 0.0),
+# Control - A0 per kind (B, F); offset_anchor (the registered offset control, the A0 offset added to the anchor space)
+# is 0.3 below the anchor (+0.4)
+GOOD_CONTROLS = {"centring": (0.4, 0.0), "harmony": (0.4, 0.0), "offset": (-0.3, 0.0), "offset_anchor": (0.1, 0.0),
                  "noise": (0.3 + JITTER, -0.1 + JITTER)}
 
 
 def planted_claims(w: World, plan: dict, override=None, b0_overrides=None) -> tuple[int, dict, str]:
-    """Plant the primary contrasts' metrics, calibrate, register R2, run the verdict; returns (code, claims, err)."""
+    """Plant the primary contrasts' metrics, calibrate, register R2, run the verdict; returns (code, claims, err).
+    plan: contrast -> {dB, dF, controls, units, refs (also A1 REF-<r> of every REF row, B + 0.06), F0 (per-seed F of
+    A0, default F0)} (planted), or {unscorable: reason} (no metric file; the a0 markers give the reason, as stage a0
+    does for a contrast without a qualifying stratum)."""
     import summarize_metatoken_integration as smi
 
     for folder in ("metrics", "summary"):
         shutil.rmtree(w.mi_root / folder, ignore_errors=True)
     w.set_registry(status="registered", r2={})
+    unscorable = {}
     for cid, spec in plan.items():
         if cid.startswith("_"):
             continue
-        b0 = (b0_overrides or {}).get(cid, B0)
-        sides = {("A0", "NONE"): (b0, F0), ("A2", "PAD"): (b0 + spec["dB"], F0 + spec.get("dF", 0.0)),
-                 ("A1", "PAD"): (b0 + 0.02 + JITTER, F0)}
-        plant(w, cid, sides, spec.get("controls", GOOD_CONTROLS))
+        if spec.get("unscorable"):
+            unscorable[cid] = spec["unscorable"]
+            continue
+        b0, f0 = (b0_overrides or {}).get(cid, B0), np.asarray(spec.get("F0", F0), float)
+        sides = {("A0", "NONE"): (b0, f0), ("A2", "PAD"): (b0 + spec["dB"], f0 + spec.get("dF", 0.0)),
+                 ("A1", "PAD"): (b0 + 0.02 + JITTER, f0)}
+        for ref in w.ref_list if spec.get("refs") else ():
+            sides[("A1", f"REF-{ref}")] = (b0 + 0.06 + JITTER, f0)
+        plant(w, cid, sides, spec.get("controls", GOOD_CONTROLS), units=spec.get("units", ("u1", "u2")))
+    for seed in SEEDS if unscorable else ():
+        write_json(w.mi_root / "metrics" / w.run("A0", seed)["run_id"] / "complete_a0.json",
+                   {"stage": "a0", "unscorable_contrasts": unscorable})
     code, out, err = in_process(smi.main, w.summary_argv("calibrate"))
+    w.calibrate_log = out + err
     if code != 0:
         return code, {}, err
     sha = hashlib.sha256((w.mi_root / "summary" / "calibration.json").read_bytes()).hexdigest()
@@ -1139,6 +1329,8 @@ def planted_claims(w: World, plan: dict, override=None, b0_overrides=None) -> tu
 
 
 def test_summary_scenarios(root: Path):
+    import summarize_metatoken_integration as smi
+
     w = World(root / "planted", contrasts=["cervilla_cosmx_vs_mt", "h2_5k_vs_256"])
     X, P = "cervilla_cosmx_vs_mt", "h2_5k_vs_256"
     code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER}, P: {"dB": JITTER}})
@@ -1146,9 +1338,22 @@ def test_summary_scenarios(root: Path):
           and claims["P"]["verdict"] == "NO_EFFECT"
           and "Equivalent to the token-free model" in claims["P"]["answer_text"],
           "planted: X B +0.10 (dB 0.08) -> HELPS / YES; P B +-0.003 -> NO_EFFECT (TOST)")
+    # Answer texts: only claim X carries the manuscript's cross-assay credit (MS ¶51, ¶95; SI ¶7, ¶29)
+    check("cross-batch label transfer non-inferior (ΔF = " in claims["X"]["answer_text"]
+          and "not reduced" not in claims["X"]["answer_text"]
+          and claims["P"]["answer_text"].endswith("No within-Xenium cross-panel benefit; this does not bear on the "
+                                                  "cross-assay credit (claim X).")
+          and "¶" not in claims["P"]["answer_text"] and "Remove" not in claims["P"]["answer_text"],
+          "answer texts: X HELPS states the transfer as non-inferior (with its bound); P's NO EFFECT is a "
+          "within-Xenium finding that leaves the cross-assay credit (MS ¶51/¶95, SI ¶7/¶29) to claim X")
+    code, claims, log = planted_claims(w, {X: {"dB": JITTER}, P: {"dB": 0.10 + JITTER}})
+    check(code == 0 and claims["X"]["verdict"] == "NO_EFFECT" and claims["P"]["verdict"] == "HELPS"
+          and claims["X"]["answer_text"].endswith("Remove the integration credit (MS ¶51, ¶95; SI ¶7, ¶29).")
+          and "increased within-label mixing across gene panels" in claims["P"]["answer_text"],
+          "answer texts: X NO EFFECT removes the cross-assay integration credit (MS ¶51, ¶95; SI ¶7, ¶29)")
     verdicts = pd.read_csv(w.mi_root / "summary" / "verdicts.tsv", sep="\t", dtype=str, keep_default_na=False)
     c1 = verdicts[(verdicts["contrast"] == X) & (verdicts["comparison"] == "C1")].iloc[0]
-    check(list(verdicts.columns) == __import__("summarize_metatoken_integration").VERDICT_COLUMNS
+    check(list(verdicts.columns) == smi.VERDICT_COLUMNS
           and c1["interval"] == "paired" and c1["arm"] == "A1 PAD" and c1["reference"] == "A0 NONE"
           and "C3 on" in " ".join(claims["not_scored"]),
           "verdicts.tsv columns; C1 with the paired interval; the unscored Phase-1b comparisons are listed, not "
@@ -1157,6 +1362,95 @@ def test_summary_scenarios(root: Path):
     check(code == 0 and claims["X"]["verdict"] == "HURTS_BATCH" and claims["X"]["class"] == "NO"
           and claims["P"]["verdict"] == "OVER_MIXING" and claims["P"]["class"] == "NO",
           "planted: X B -0.10 -> HURTS_BATCH / NO; P B +0.10 with F -0.10 -> OVER_MIXING / NO")
+    check(claims["X"]["answer_text"].startswith("Remove the credit and report the harm: HURTS_BATCH")
+          and claims["P"]["answer_text"].startswith("The token harms within-Xenium cross-panel integration: report it: "
+                                                    "OVER_MIXING")
+          and "credit" not in claims["P"]["answer_text"],
+          "answer texts: X NO removes the credit and reports the harm; P NO reports the within-Xenium harm only")
+    # The offset control at the floor: A0 far from mixed (B 0.05 < dB 0.11), the anchor +0.55; the offset on A0 itself
+    # can only fall to 0 (NO_EFFECT, descriptive), the A0 offset on the anchor space falls 0.5 below the anchor
+    b0_floor = np.array([0.050, 0.055, 0.045])
+    floor = dict(GOOD_CONTROLS, centring=(0.55, 0.0), harmony=(0.55, 0.0), offset=(0.001 - b0_floor, 0.0),
+                 offset_anchor=(0.05, 0.0))
+    code, claims, log = planted_claims(w, {X: {"dB": 0.30 + JITTER, "controls": floor}, P: {"dB": JITTER}},
+                                       b0_overrides={X: b0_floor})
+    cal = json.loads((w.mi_root / "summary" / "calibration.json").read_text()) if code == 0 else {}
+    cal_tsv = pd.read_csv(w.mi_root / "summary" / "calibration.tsv", sep="\t", dtype=str,
+                          keep_default_na=False) if code == 0 else None
+    x_row = cal_tsv[cal_tsv["contrast"] == X].iloc[0] if code == 0 else {}
+    check(code == 0 and claims["X"]["verdict"] == "HELPS"
+          and cal["contrasts"][X]["offset"] == {"ok": True, "verdict": "HURTS_BATCH", "reference": "centring",
+                                                "norm": [1.0, 1.0, 1.0], "anchor_at_floor": False}
+          and cal["contrasts"][X]["offset_at_floor"] == {"verdict": "NO_EFFECT", "ok": False, "at_floor": True}
+          and x_row["offset_ok"] == "True" and x_row["offset_at_floor"] == "NO_EFFECT (B_A0 <= dB)",
+          "planted: B_A0 0.05 below dB 0.11 -> the registered offset control (A0 offset on the anchor space) passes "
+          "and X reads HELPS (the offset on A0 itself, NO_EFFECT at the floor, is reported as offset_at_floor only)")
+    up = dict(GOOD_CONTROLS, offset_anchor=(0.4 + 0.1 + JITTER, 0.0))
+    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER, "controls": up}, P: {"dB": JITTER}})
+    check(code == 0 and claims["X"]["verdict"] == "INVALID" and "offset_control" in claims["X"]["answer_text"]
+          and claims["P"]["verdict"] == "NO_EFFECT",
+          "planted: an offset control that raises B above the anchor fails -> X INVALID (P unaffected)")
+    w.set_registry(r1=dict(w.registry["r1"], sesoi_anchor="harmony"))   # the planted controls are for centring
+    code, out, err = in_process(smi.main, w.summary_argv("calibrate"))
+    check(code == 2 and "no offset control on the harmony anchor" in err,
+          "calibrate refuses an offset control made on another space than the registered anchor (rerun stage a0)")
+    # Harmony anchor: the offset control is 0.3 below the Harmony space; against centring it would read a rise
+    harmony_offset = dict(GOOD_CONTROLS, harmony=(0.6, 0.0), centring=(0.1, 0.0), offset_anchor=(0.3, 0.0))
+    code, claims, log = planted_claims(w, {X: {"dB": 0.20 + JITTER, "controls": harmony_offset}, P: {"dB": JITTER}})
+    cal = json.loads((w.mi_root / "summary" / "calibration.json").read_text()) if code == 0 else {}
+    w.set_registry(r1=dict(w.registry["r1"], sesoi_anchor="centring"))
+    check(code == 0 and claims["X"]["verdict"] == "HELPS"
+          and cal["contrasts"][X]["offset"]["reference"] == "harmony" and cal["contrasts"][X]["offset"]["ok"],
+          "with the harmony anchor the offset control is judged against the Harmony space")
+    stale = {k: v for k, v in GOOD_CONTROLS.items() if k != "offset_anchor"}
+    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER, "controls": stale}, P: {"dB": JITTER}})
+    check(code == 2 and "no offset control on the centring anchor" in log,
+          "calibrate refuses controls.json without the registered offset control (offset_anchor): rerun stage a0")
+    # The anchor's own B floor: the anchor barely mixes (B 0.014 <= dB 0.02; G 0.012, untestable), so the offset
+    # control reads UNTESTABLE however far B falls. It is waived for the verdicts without a B call: X reads UNTESTABLE
+    # for its Harmony gap (it read INVALID), and a B call on the contrast (PADcost, whose A1 REF has room) stays INVALID
+    b0_low = np.array([0.002, 0.003, 0.001])
+    at_floor = dict(GOOD_CONTROLS, centring=(0.012, 0.0), harmony=(0.012, 0.0), offset=(-b0_low, 0.0),
+                    offset_anchor=(-b0_low, 0.0))
+    code, claims, log = planted_claims(w, {X: {"dB": 0.30 + JITTER, "controls": at_floor, "refs": True},
+                                           P: {"dB": JITTER}}, b0_overrides={X: b0_low})
+    cal = json.loads((w.mi_root / "summary" / "calibration.json").read_text()) if code == 0 else {}
+    cal_tsv = pd.read_csv(w.mi_root / "summary" / "calibration.tsv", sep="\t", dtype=str,
+                          keep_default_na=False) if code == 0 else None
+    verdicts = pd.read_csv(w.mi_root / "summary" / "verdicts.tsv", sep="\t", dtype=str,
+                           keep_default_na=False) if code == 0 else None
+    on_x = verdicts[verdicts["contrast"] == X].set_index("comparison") if code == 0 else None
+    waived = "offset_control_waived_at_floor"
+    check(code == 0 and claims["X"]["verdict"] == "UNTESTABLE"
+          and claims["X"]["answer"] == md.CLAIM_ANSWER["UNTESTABLE"]
+          and waived in claims["X"]["flags"] and claims["P"]["verdict"] == "NO_EFFECT"
+          and cal["contrasts"][X]["offset"] == {"ok": False, "verdict": "UNTESTABLE", "reference": "centring",
+                                                "norm": [1.0, 1.0, 1.0], "anchor_at_floor": True}
+          and cal_tsv.loc[cal_tsv["contrast"] == X, "offset_verdict"].iloc[0] == "UNTESTABLE (B_anchor <= dB)",
+          "planted: an anchor at its B floor (B 0.014 <= dB 0.02) -> the offset control cannot pass (UNTESTABLE, "
+          "flagged B_anchor <= dB in calibration.tsv) and is waived: X reads UNTESTABLE for its Harmony gap, not "
+          "INVALID")
+    no_b_call = on_x.loc[["C2", "C1", "C3"]] if code == 0 else None
+    check(code == 0 and len(no_b_call) == 5 and set(no_b_call["verdict"]) == {"UNTESTABLE"}
+          and all(waived in f for f in no_b_call["flags"]) and on_x.loc["PADcost", "verdict"] == "INVALID"
+          and on_x.loc["PADcost", "answer"] == md.CLAIM_ANSWER["INVALID"],
+          "planted: at the anchor's floor the waiver covers the verdicts without a B call (C2 in 3 embedding x space "
+          "combinations, C1, C3), not a B call (PADcost HURTS_BATCH, whose A1 REF has room: INVALID)")
+    code, claims, log = planted_claims(w, {X: {"dB": 0.30 + JITTER, "dF": -0.10 + JITTER, "controls": at_floor},
+                                           P: {"dB": JITTER}}, b0_overrides={X: b0_low})
+    check(code == 0 and claims["X"]["verdict"] == "HURTS_BIOLOGY" and claims["X"]["class"] == "NO"
+          and waived in claims["X"]["flags"],
+          "planted: at the anchor's floor a shown loss of label transfer (no B call) still reads HURTS_BIOLOGY / NO")
+    # Off the floor the offset control is not waived: an anchor with room (B 0.53) whose offset does not lower B fails
+    # on an untestable contrast too (G 0.03), and X reads INVALID
+    deaf_offset = dict(GOOD_CONTROLS, centring=(0.03, 0.0), harmony=(0.03, 0.0), offset_anchor=(0.03, 0.0))
+    code, claims, log = planted_claims(w, {X: {"dB": 0.30 + JITTER, "controls": deaf_offset}, P: {"dB": JITTER}})
+    cal = json.loads((w.mi_root / "summary" / "calibration.json").read_text()) if code == 0 else {}
+    check(code == 0 and claims["X"]["verdict"] == "INVALID" and "offset_control" in claims["X"]["answer_text"]
+          and cal["contrasts"][X]["offset"]["verdict"] == "UNTESTABLE"
+          and cal["contrasts"][X]["offset"]["anchor_at_floor"] is False,
+          "planted: an offset control that does not lower an anchor with room (B 0.53) fails also on an untestable "
+          "contrast -> X INVALID (no waiver off the floor)")
 
     job = sorted((w.mi_root / "embeddings" / w.run("A2", 2000)["run_id"]).glob("job_*.json"))[0]
     job_bytes = job.read_bytes()      # the Phase-1a job record of A2 seed 2000 (restored after its scenario)
@@ -1178,20 +1472,85 @@ def test_summary_scenarios(root: Path):
           "the noise-control downgrade)")
     job.write_bytes(job_bytes)
     code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER}, P: {"dB": 0.10 + JITTER, "controls": deaf_noise}})
+    text = claims["P"]["answer_text"] if code == 0 else ""
     check(code == 0 and claims["X"]["verdict"] == "HELPS"
           and claims["P"]["verdict"] == "HELPS_GUARD_INCONCLUSIVE" and "guard_insensitive" in claims["P"]["flags"]
-          and claims["P"]["class"] == "YES" and "(transfer not shown non-inferior)" in claims["P"]["answer_text"],
-          "planted: a noise control the guard misses downgrades P's HELPS to HELPS_GUARD_INCONCLUSIVE (still YES, with "
-          "the caveat); X keeps HELPS")
-    # G 0.03 puts dB at its 0.02 floor, below 2.5 x SD(B_A0) = 0.025: the registered gate fires for this primary too
-    weak = dict(GOOD_CONTROLS, centring=(0.03, 0.0), harmony=(0.03, 0.0))
-    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER, "controls": weak}, P: {"dB": JITTER}},
-                                       override="test: keep 3 seeds")
+          and claims["P"]["class"] == "YES" and claims["P"]["answer"] == md.GUARD_INSENSITIVE_ANSWER
+          and "cross-batch label transfer non-inferior (" in text and "failed its noise control" in text
+          and "not reduced" not in text and "not shown" not in text,
+          "planted: a noise control the guard misses downgrades P's HELPS to HELPS_GUARD_INCONCLUSIVE (still YES); "
+          "its answer and text say the transfer was non-inferior but the guard insensitive; X keeps HELPS")
+    # HELPS_GUARD_INCONCLUSIVE of F: dF -0.06 with an F seed SD of 0.05 (dF margin 0.125): no loss shown, and
+    # non-inferiority not shown (lower 90 % bound -0.147); the text never says 'not reduced'
+    f_wide = np.array([0.70, 0.75, 0.65])
+    sharp_noise = dict(GOOD_CONTROLS, noise=(0.3 + JITTER, -0.3 + JITTER))
+    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER},
+                                           P: {"dB": 0.10 + JITTER, "dF": -0.06, "F0": f_wide,
+                                               "controls": sharp_noise}})
+    text = claims["P"]["answer_text"] if code == 0 else ""
+    check(code == 0 and claims["P"]["verdict"] == "HELPS_GUARD_INCONCLUSIVE" and claims["P"]["class"] == "YES"
+          and claims["P"]["answer"] == md.CLAIM_ANSWER["HELPS_GUARD_INCONCLUSIVE"]
+          and "guard_insensitive" not in claims["P"]["flags"]
+          and "with no loss of cross-batch label transfer shown but its non-inferiority not shown either (ΔF = -0.060, "
+              "lower 90 % bound -0.147, margin -dF = -0.125)." in text
+          and "not reduced" not in text and "noise control" not in text,
+          "planted: F non-inferiority not shown -> HELPS_GUARD_INCONCLUSIVE whose text reports the transfer bound "
+          "against the margin instead of 'transfer not reduced'")
+    # G 0.03 puts dB at its 0.02 floor, below 2.5 x SD(B_A0) = 0.025, which would fire the gate; but X is untestable,
+    # so NO EFFECT, which the gate serves, is out of reach at any seed count: the gate is skipped (no override needed)
+    weak = dict(GOOD_CONTROLS, centring=(0.03, 0.0), harmony=(0.03, 0.0), offset_anchor=(0.03 - 0.3, 0.0))
+    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER, "controls": weak}, P: {"dB": JITTER}})
+    gate_x = claims["family"]["gate"]["per_claim"]["X"] if code == 0 else {}
+    cal_tsv = pd.read_csv(w.mi_root / "summary" / "calibration.tsv", sep="\t", dtype=str,
+                          keep_default_na=False) if code == 0 else None
     check(code == 0 and claims["X"]["verdict"] == "UNTESTABLE" and claims["X"]["class"] == "UNTESTABLE"
-          and claims["family"]["gate"]["per_claim"]["X"]["extend_to_5_seeds"] is True
-          and claims["X"]["answer_text"].startswith("No claim either way"),
-          "planted: Harmony gap G 0.03 -> X UNTESTABLE although B rose (no claim either way); its dB floor fires "
-          "the gate")
+          and claims["X"]["answer_text"].startswith("No claim either way")
+          and gate_x["extend_to_5_seeds"] is False and "Harmony gap G 0.0300 < 0.05" in gate_x["skipped"]
+          and claims["family"]["gate"]["family"]["extend_to_5_seeds"] is False
+          and claims["family"]["gate_override"] is None
+          and "X skipped (not testable: Harmony gap G 0.0300 < 0.05" in w.calibrate_log
+          and "X: {extend_to_5_seeds: false, skipped: not testable}" in w.calibrate_log
+          and cal_tsv.loc[cal_tsv["contrast"] == X, "gate_skipped"].iloc[0].startswith("not testable"),
+          "planted: Harmony gap G 0.03 -> X UNTESTABLE although B rose (no claim either way); its seed gate is skipped "
+          "with the reason printed (dB at the floor would fire it), so the verdict needs no override")
+    # UNTESTABLE for too few units (G 0.4 is testable): the answer names the units, never the Harmony gap; every
+    # comparison on the primary contrast follows the units rule, not only the primary one
+    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER, "units": ("u1",), "refs": True},
+                                           P: {"dB": JITTER}})
+    verdicts = pd.read_csv(w.mi_root / "summary" / "verdicts.tsv", sep="\t", dtype=str,
+                           keep_default_na=False) if code == 0 else None
+    on_x = verdicts[verdicts["contrast"] == X] if code == 0 else None
+    c3_flags = on_x.loc[on_x["comparison"] == "C3", "flags"].iloc[0].split(";") if code == 0 else []
+    check(code == 0 and claims["X"]["verdict"] == "UNTESTABLE"
+          and claims["X"]["answer"] == f"UNTESTABLE - fewer than {md.MIN_UNITS_PRIMARY} units with a qualifying "
+                                       "stratum; no harm shown"
+          and "Harmony gap" not in claims["X"]["answer_text"] and "units" in claims["X"]["answer_text"],
+          "planted: X on 1 qualifying unit -> UNTESTABLE, and claims.json's answer names the units (not 'Harmony gap "
+          "G < 0.05' at G 0.4)")
+    check(code == 0 and set(on_x["comparison"]) == {"C2", "C1", "C3", "PADcost"} and len(on_x) == 6
+          and set(on_x["testable"]) == {"False"} and set(on_x["verdict"]) == {"UNTESTABLE"}
+          and {f for f in c3_flags if f.startswith("C3[")} == {f"C3[REF-{r}]=UNTESTABLE" for r in REF_LIST},
+          "planted: on a primary contrast with too few units every comparison (C2 in the three embedding x space "
+          "combinations, C1, C3 and its per-REF flags, PADcost) is untestable, not only the primary one")
+    reason = "no stratum has >= 100 cells in the contrast's batches"
+    code, claims, log = planted_claims(w, {X: {"unscorable": reason}, P: {"dB": JITTER}})
+    verdicts = pd.read_csv(w.mi_root / "summary" / "verdicts.tsv", sep="\t", dtype=str,
+                           keep_default_na=False) if code == 0 else None
+    answer = f"UNTESTABLE - fewer than {md.MIN_UNITS_PRIMARY} units with a qualifying stratum ({reason}); no harm shown"
+    check(code == 0 and claims["X"]["verdict"] == "UNTESTABLE" and claims["X"]["answer"] == answer
+          and claims["X"]["answer_text"] == f"No claim either way ({answer})." and answer in log
+          and list(verdicts.loc[verdicts["contrast"] == X, "answer"]) == [answer],
+          "planted: a primary without a qualifying stratum -> UNTESTABLE whose answer (claims.json, verdicts.tsv, the "
+          "printed text) names the missing strata, not the Harmony gap")
+    cal_tsv = pd.read_csv(w.mi_root / "summary" / "calibration.tsv", sep="\t", dtype=str,
+                          keep_default_na=False) if code == 0 else None
+    x_row = cal_tsv[cal_tsv["contrast"] == X].iloc[0] if code == 0 else {}
+    skipped = f"not testable: no qualifying stratum ({reason}); NO EFFECT is out of reach at any seed count"
+    check(code == 0 and x_row["gate_skipped"] == skipped and x_row["extend_to_5_seeds"] == "False"
+          and claims["family"]["gate"]["per_claim"]["X"]["skipped"] == skipped
+          and f"X skipped ({skipped})" in w.calibrate_log,
+          "planted: the seed gate of a primary without a qualifying stratum is skipped, with its reason in "
+          "calibration.tsv (gate_skipped) as in calibration.json and the printed gate line")
     wide = np.array([0.40, 0.50, 0.60])
     code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER}, P: {"dB": JITTER}}, b0_overrides={P: wide})
     check(code == 2 and "family seed gate fired" in log,
@@ -1201,6 +1560,175 @@ def test_summary_scenarios(root: Path):
     check(code == 0 and claims["family"]["gate_override"] == "user decision: keep 3 seeds (test)"
           and claims["family"]["gate"]["family"]["extend_to_5_seeds"] is True,
           "with r2.gate_override the verdict proceeds and records the override")
+
+
+def test_registration_pins(root: Path):
+    """The calibration pins the decision rule, the summary and the registry (all but status and r2); the read lock keeps
+    every reading and refuses a registration after reading that is unlabelled or reuses a label (design section
+    10.4)."""
+    import metatoken_integration_metrics as mim
+    import summarize_metatoken_integration as smi
+
+    w = World(root / "pins", contrasts=["cervilla_cosmx_vs_mt", "h2_5k_vs_256"])
+    X, P = "cervilla_cosmx_vs_mt", "h2_5k_vs_256"
+    summary = w.mi_root / "summary"
+    lock_path = summary / "verdict_lock.json"
+    code, claims, log = planted_claims(w, {X: {"dB": np.array([0.05, 0.01, 0.09])}, P: {"dB": JITTER}})
+    sha = mim.sha256_file(summary / "calibration.json")
+    cal = json.loads((summary / "calibration.json").read_text())
+    lock = json.loads(lock_path.read_text()) if lock_path.is_file() else {}
+    check(code == 0 and claims["X"]["verdict"] == "INCONCLUSIVE"
+          and cal["rule_sha1"] == mim.sha1_file(HERE / "metatoken_decision.py")
+          and cal["summary_sha1"] == mim.sha1_file(HERE / "summarize_metatoken_integration.py")
+          and cal["registry_rules_sha256"] == smi.registry_rules_sha256(mim.load_registry(w.registry_path)),
+          "calibration.json pins the decision rule (sha1 of metatoken_decision.py), the summary (sha1 of "
+          "summarize_metatoken_integration.py) and the registry without status and r2")
+    first = (lock.get("readings") or [{}])[0]
+    check(lock.get("format") == smi.LOCK_FORMAT and len(lock["readings"]) == 1 and first["calibration_sha256"] == sha
+          and first["seeds"] == list(SEEDS)
+          and first["claims"]["X"] == {"verdict": "INCONCLUSIVE", "class": "INCONCLUSIVE"}
+          and first["post_reading_registration"] is None and claims["read_lock"]["readings"] == lock["readings"]
+          and claims["read_lock"]["this_reading"] == 1 and claims["post_reading_registration"] is None
+          and "verdict_lock.json (reading 1: first reading of calibration" in log,
+          "the first verdict writes summary/verdict_lock.json with one reading (its calibration sha256, seeds and "
+          "answers; X read INCONCLUSIVE)")
+    # A rule changed after the calibration (here SESOI_B_FRACTION 0.2 -> 1.0) and a registry changed beyond status
+    # and r2 (r1.ref_list cut to 2 REF rows) are refused
+    changed = root / "pins" / "metatoken_decision_changed.py"
+    changed.write_text((HERE / "metatoken_decision.py").read_text().replace("SESOI_B_FRACTION = 0.2",
+                                                                          "SESOI_B_FRACTION = 1.0"))
+    registered_rule = smi.RULE_FILE
+    smi.RULE_FILE = changed
+    try:
+        code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    finally:
+        smi.RULE_FILE = registered_rule
+    check(code == 2 and "is not the decision rule the registered calibration was made with" in err,
+          "the verdict refuses a metatoken_decision.py changed after the calibration (SESOI_B_FRACTION 0.2 -> 1.0)")
+    # The summary holds verdict-stage rules (the units rule on every comparison, dF of the secondaries) and the
+    # registered answer texts: a summary changed after the calibration (here claim P's NO EFFECT text) is refused too
+    changed_summary = root / "pins" / "summarize_changed.py"
+    text = (HERE / "summarize_metatoken_integration.py").read_text()
+    changed_summary.write_text(text.replace('"P": "No within-Xenium cross-panel benefit;',
+                                            '"P": "No within-Xenium gain;'))
+    registered_summary = smi.SUMMARY_FILE
+    smi.SUMMARY_FILE = changed_summary
+    try:
+        code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    finally:
+        smi.SUMMARY_FILE = registered_summary
+    check(changed_summary.read_text() != text and code == 2
+          and "is not the summary the registered calibration was made with" in err,
+          "the verdict refuses a summarize_metatoken_integration.py changed after the calibration (an answer text)")
+    w.set_registry(r1=dict(w.registry["r1"], ref_list=REF_LIST[:2]))
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    w.set_registry(r1=dict(w.registry["r1"], ref_list=list(REF_LIST)))
+    check(code == 2 and "the registry changed after the registered calibration" in err,
+          "the verdict refuses a registry changed after the calibration beyond status and r2 (r1.ref_list cut)")
+    before = lock_path.read_bytes()
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    check(code == 0 and lock_path.read_bytes() == before and "POST-READING" not in out,
+          "a rerun of the verdict on the same calibration (the step-12 rerun after Phase 1b) passes the lock, which "
+          "is unchanged")
+    # Seeds added after the INCONCLUSIVE reading (new A0 values here), calibrated and registered again
+    w.set_registry(status="registered", r2={})
+    b0 = B0 + np.array([0.004, -0.002, 0.001])
+    for cid, dB in ((X, np.array([0.08, 0.09, 0.10])), (P, JITTER)):
+        plant(w, cid, {("A0", "NONE"): (b0, F0), ("A2", "PAD"): (b0 + dB, F0), ("A1", "PAD"): (b0 + 0.02 + JITTER, F0)},
+              GOOD_CONTROLS)
+    code, out, err = in_process(smi.main, w.summary_argv("calibrate"))
+    sha2 = mim.sha256_file(summary / "calibration.json")
+    check(code == 0 and sha2 != sha and "NOTE: a verdict was already read with calibration" in out
+          and "  post_reading_registration: " in out,
+          "calibrate after a reading: the new calibration notes the earlier reading and its R2 block holds "
+          "post_reading_registration")
+    w.set_registry(status="calibrated", r2={"calibration_sha256": sha2, "gate_override": None})
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    check(code == 2 and "a verdict was already read with calibration" in err and lock_path.read_bytes() == before,
+          "the verdict refuses a new calibration after a reading (optional stopping) without "
+          "r2.post_reading_registration")
+    label = "test: seeds added after an INCONCLUSIVE reading"
+    w.set_registry(r2={"calibration_sha256": sha2, "gate_override": None, "post_reading_registration": label})
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    claims = json.loads((summary / "claims.json").read_text()) if code == 0 else {}
+    readings = json.loads(lock_path.read_text())["readings"]
+    reading_1 = f"[1] calibration {sha[:12]} ({first['created']}: X INCONCLUSIVE, P NO_EFFECT)"
+    note = f"[POST-READING REGISTRATION: {label}; not the pre-registered answer; earlier readings: {reading_1}.]"
+    check(code == 0 and claims["post_reading_registration"] == label
+          and all(claims[c]["answer_text"].endswith(note) for c in ("X", "P"))
+          and out.count(f"POST-READING REGISTRATION: {label}") == 3
+          and claims["read_lock"]["first_reading"] == first and claims["read_lock"]["this_reading"] == 2
+          and len(readings) == 2 and readings[0] == first and readings[1]["calibration_sha256"] == sha2
+          and readings[1]["post_reading_registration"] == label and claims["read_lock"]["readings"] == readings,
+          "with r2.post_reading_registration the new verdict runs: the label and the earlier reading's answers are "
+          "stored in claims.json and printed with every answer text; the lock keeps the first reading and adds the "
+          "second")
+    second = lock_path.read_bytes()
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    claims = json.loads((summary / "claims.json").read_text()) if code == 0 else {}
+    check(code == 0 and lock_path.read_bytes() == second and claims["post_reading_registration"] == label
+          and claims["X"]["answer_text"].endswith(note),
+          "a rerun on the second reading's calibration passes with its label; the lock is unchanged")
+    # A third registration after reading must not reuse a label: every post-reading registration is separately labelled
+    w.set_registry(status="registered", r2={})
+    b0 = B0 + np.array([-0.003, 0.002, 0.004])
+    for cid, dB in ((X, np.array([0.07, 0.09, 0.11])), (P, JITTER)):
+        plant(w, cid, {("A0", "NONE"): (b0, F0), ("A2", "PAD"): (b0 + dB, F0), ("A1", "PAD"): (b0 + 0.02 + JITTER, F0)},
+              GOOD_CONTROLS)
+    code, out, err = in_process(smi.main, w.summary_argv("calibrate"))
+    sha3 = mim.sha256_file(summary / "calibration.json")
+    check(code == 0 and sha3 not in (sha, sha2) and f"calibration {sha2[:12]}" in out and f"(not {label!r}" in out,
+          "calibrate after two readings lists both and the label already used")
+    w.set_registry(status="calibrated", r2={"calibration_sha256": sha3, "gate_override": None,
+                                            "post_reading_registration": label})
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    check(code == 2 and "already labels an earlier reading" in err and lock_path.read_bytes() == second,
+          "the verdict refuses a third calibration that reuses the second reading's label (the lock is unchanged)")
+    label3 = "test: a third registration after reading"
+    w.set_registry(r2={"calibration_sha256": sha3, "gate_override": None, "post_reading_registration": label3})
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    claims = json.loads((summary / "claims.json").read_text()) if code == 0 else {}
+    readings = json.loads(lock_path.read_text())["readings"]
+    reading_2 = (f"[2] calibration {sha2[:12]} ({readings[1]['created']}, labelled {label!r}: X "
+                 f"{readings[1]['claims']['X']['verdict']}, P NO_EFFECT)")
+    check(code == 0 and len(readings) == 3 and readings[2]["post_reading_registration"] == label3
+          and all(claims[c]["answer_text"].endswith(f"[POST-READING REGISTRATION: {label3}; not the pre-registered "
+                                                    f"answer; earlier readings: {reading_1}; {reading_2}.]")
+                  for c in ("X", "P")) and claims["read_lock"]["this_reading"] == 3,
+          "with a label of its own the third registration runs; every answer text lists both earlier readings")
+    # Back to the first calibration (its A0 values planted again: the same calibration sha256): a rerun of reading 1,
+    # unlabelled, which notes the later readings
+    w.set_registry(status="registered", r2={})
+    for cid, dB in ((X, np.array([0.05, 0.01, 0.09])), (P, JITTER)):
+        plant(w, cid, {("A0", "NONE"): (B0, F0), ("A2", "PAD"): (B0 + dB, F0), ("A1", "PAD"): (B0 + 0.02 + JITTER, F0)},
+              GOOD_CONTROLS)
+    code, out, err = in_process(smi.main, w.summary_argv("calibrate"))
+    calibrated_again = mim.sha256_file(summary / "calibration.json")
+    w.set_registry(status="calibrated", r2={"calibration_sha256": calibrated_again, "gate_override": None})
+    third = lock_path.read_bytes()
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    claims = json.loads((summary / "claims.json").read_text()) if code == 0 else {}
+    check(calibrated_again == sha and code == 0 and claims["X"]["verdict"] == "INCONCLUSIVE"
+          and claims["post_reading_registration"] is None and "POST-READING" not in out
+          and lock_path.read_bytes() == third and claims["read_lock"]["this_reading"] == 1
+          and "NOTE: this calibration is reading 1 of 3" in out and f"[3] calibration {sha3[:12]}" in out,
+          "a verdict on the first calibration again is a rerun of reading 1 (no label; the later readings are noted, "
+          "the lock is unchanged)")
+    # A read lock without its readings (here one of the first lock format) refuses calibrate before it writes anything,
+    # and the verdict
+    cal_path = summary / "calibration.json"
+    cal_bytes = cal_path.read_bytes()
+    lock_path.write_text(json.dumps({"format": "terra_metatoken_verdict_lock_v1", "calibration_sha256": sha}))
+    cal_path.unlink()
+    w.set_registry(status="registered", r2={})
+    code, out, err = in_process(smi.main, w.summary_argv("calibrate"))
+    check(code == 2 and "is not a read lock of format terra_metatoken_verdict_lock_v2" in err and not cal_path.exists(),
+          "calibrate refuses a read lock without its readings before it writes calibration.json")
+    cal_path.write_bytes(cal_bytes)
+    w.set_registry(status="calibrated", r2={"calibration_sha256": sha, "gate_override": None})
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    check(code == 2 and "is not a read lock of format" in err, "the verdict refuses a read lock without its readings")
+    lock_path.write_bytes(third)
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -1570,10 +2098,19 @@ def test_baselines(root: Path, w: World):
     adata = ad.read_h5ad(silver)
     adata.obsm["spatial"] = adata.obsm["spatial"] + 5.0
     adata.write_h5ad(silver)
+    shutil.rmtree(folder / "cervilla_cosmx_vs_mt")
+    code, out, err = in_process(mib.main, ["--registry", str(w.registry_path), "--mi_root", str(w.mi_root),
+                                           "--contrasts", "h2_5k_vs_256", "cervilla_cosmx_vs_mt", "--overwrite"])
+    check(code == 2 and "REFUSED: h2_5k_vs_256: silver coordinates differ" in err
+          and all((folder / "cervilla_cosmx_vs_mt" / f"{b}.json").is_file() for b in mib.BASELINES)
+          and "Refused contrasts: h2_5k_vs_256; baselines done (written or kept) for: cervilla_cosmx_vs_mt" in err,
+          "baselines refuse silver files whose coordinates are not the rows' (another file than the cell set's); the "
+          "refused contrast does not stop the next one (cervilla written after h2 was refused; exit 2)")
     code, out, err = in_process(mib.main, ["--registry", str(w.registry_path), "--mi_root", str(w.mi_root),
                                            "--contrasts", "h2_5k_vs_256", "--overwrite"])
-    check(code == 2 and "silver coordinates differ" in err,
-          "baselines refuse silver files whose coordinates are not the rows' (another file than the cell set's)")
+    check(code == 2 and "Refused contrasts: h2_5k_vs_256; baselines done (written or kept) for: none" in err
+          and "were written" not in err,
+          "baselines whose every contrast is refused end with 'done ... for: none' (exit 2)")
 
 
 def main():
@@ -1591,12 +2128,15 @@ def main():
     test_multi_section_reference_group()
     test_controls_and_correction()
     test_controls_through_the_registered_rule()
+    test_offset_control_at_the_floor()
+    test_pseudo_batch_reference()
     test_mechanism_readouts()
     test_decision_rule_examples()
     test_selection_keys(root)
     test_nested_selection()
     world = test_end_to_end(root)
     test_summary_scenarios(root)
+    test_registration_pins(root)
     test_claims_and_inputs(root)
     test_submit(root / "submit", world)
     test_baselines(root, world)

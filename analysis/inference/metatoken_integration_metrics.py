@@ -6,7 +6,8 @@ strata the contrast's rows give (MI_ROOT/cellsets/<cell set>/rows.parquet, built
 
 Stages (registry runs.arms: A0 no_metatk, A1 base, A2 metatoken_dropout):
 - a0: an A0 run, mode NONE; also the controls of every contrast (controls.json: Harmony, per-(unit x batch) centring,
-  a synthetic batch offset, isotropic noise calibrated to lower NMI_within by 0.05, the pseudo-batch reference and
+  a synthetic batch offset on A0 and the same offset added to the registered anchor space (offset_anchor, the
+  registered offset control), isotropic noise calibrated to lower NMI_within by 0.05, the pseudo-batch reference and
   nmi_random), the inputs of the summary's calibration (SESOI, testability, control checks, seed gate);
 - 1a: a token run (A1 / A2), mode PAD;
 - 1b: a token run, the Phase-1b modes (REF-<section> for every registered REF row, OWN and SWAP on town, MATCH on h2
@@ -97,6 +98,9 @@ SCORINGS = (("neighborhood", "pca50", True), ("neighborhood", "raw", False), ("c
 TOKEN_FREE_MODES = ("NONE", "PAD")
 LOOKUP_KEYS = ("section", "spv_key", "stored", "fed", "fed_key")
 KMEANS_GLOBAL_SETS = ("xhs1022",)
+# The registered offset control (controls.json offset_anchor): recorded in the controls' inputs, so that a controls.json
+# written without it is not current and a rerun of stage a0 recomputes it
+OFFSET_CONTROL = "A0 offset (A0 norm) added to the anchor space, judged against the anchor"
 VERSION_PACKAGES = ("numpy", "scipy", "sklearn", "scib_metrics", "jax", "pynndescent", "harmonypy", "pandas")
 MANIFEST_COLUMNS = ("index", "run_id", "run_name", "variant", "replicate", "seed", "run_folder_path", "source")
 
@@ -884,7 +888,8 @@ def a0_controls(ctx: Context, cid: str, info: dict, rows: pd.DataFrame, X: np.nd
 
     path = ctx.out_root / cid / "controls.json"
     harmony_ok = harmonypy_available()
-    control_inputs = dict(inputs, harmonypy=harmony_ok, anchor=anchor_of(ctx.registry))
+    anchor = anchor_of(ctx.registry)
+    control_inputs = dict(inputs, harmonypy=harmony_ok, anchor=anchor, offset_control=OFFSET_CONTROL)
     if not ctx.args.overwrite and output_current(path, control_inputs, info["definition"]):
         ctx.kept(path)
         return
@@ -902,7 +907,7 @@ def a0_controls(ctx: Context, cid: str, info: dict, rows: pd.DataFrame, X: np.nd
     a0 = dict(bf(Z), NMI_within=mc.within_batch_structure(Z, strata)["NMI_within"])
     out = {"format": CONTROLS_FORMAT, **{k: v for k, v in identity(ctx, cid, entry, "NONE", EMBEDDINGS["neighborhood"],
                                                                     "pca50").items() if k != "format"},
-           "pca_explained_variance": explained, "anchor": anchor_of(ctx.registry)}
+           "pca_explained_variance": explained, "anchor": anchor}
     Zh, version = mc.harmony_space(Z, scored, batch_all, random_state=0)
     if Zh is None:
         out["harmony"] = None
@@ -911,9 +916,16 @@ def a0_controls(ctx: Context, cid: str, info: dict, rows: pd.DataFrame, X: np.nd
     else:
         out["harmony"] = dict(bf(Zh), NMI_within=mc.within_batch_structure(Zh, strata)["NMI_within"],
                               version=version)
-    out["centring"] = bf(mc.center_space(Z, scored, unit_all, batch_all))
+    Zc = mc.center_space(Z, scored, unit_all, batch_all)
+    out["centring"] = bf(Zc)
+    # The offset on A0 itself (descriptive: B >= 0 caps its fall at B(A0), below the SESOI once A0 is far from mixed)
     Zo, norm = mc.offset_control(Z, strata, batch_all, seed=0)
     out["offset"] = dict(norm=norm, **bf(Zo))
+    # The registered offset control: the same offset (directions and A0 norm) added to the anchor space, where B has
+    # room to fall; the summary judges it against the anchor
+    Za = Zc if anchor == "centring" else Zh
+    out["offset_anchor"] = None if Za is None else dict(
+        norm=norm, anchor=anchor, **bf(mc.offset_control(Za, strata, batch_all, seed=0, norm=norm)[0]))
     rel_sd, drop = mc.calibrate_noise(Z, strata)
     out["noise"] = dict(rel_sd=rel_sd, nmi_drop=drop, **bf(mc.noise_control(Z, rel_sd)))
     if xy_all is not None:
@@ -933,10 +945,12 @@ def a0_controls(ctx: Context, cid: str, info: dict, rows: pd.DataFrame, X: np.nd
     write_json(path, out)
     ctx.wrote(path, time.time() - t0)
     harmony = out["harmony"]["B"] if out["harmony"] else float("nan")
+    on_anchor = out["offset_anchor"] or {"B": float("nan"), "F": float("nan")}
     ctx.values(f"  {cid} controls: A0 B {a0['B']:.4f} F {a0['F']:.4f} NMI {a0['NMI_within']:.4f} | harmony B "
                f"{harmony:.4f} | centring B {out['centring']['B']:.4f} | offset B {out['offset']['B']:.4f} F "
-               f"{out['offset']['F']:.4f} | noise B {out['noise']['B']:.4f} F {out['noise']['F']:.4f} (rel_sd "
-               f"{rel_sd:.3f}, NMI drop {drop:.4f}) | nmi_random {out['nmi_random']:.4f}")
+               f"{out['offset']['F']:.4f} | offset on {anchor} B {on_anchor['B']:.4f} F {on_anchor['F']:.4f} | noise "
+               f"B {out['noise']['B']:.4f} F {out['noise']['F']:.4f} (rel_sd {rel_sd:.3f}, NMI drop {drop:.4f}) | "
+               f"nmi_random {out['nmi_random']:.4f}")
 
 
 def current_metric_B(path: Path, inputs: dict, info: dict) -> float | None:

@@ -13,7 +13,9 @@ Counts come from the silver files the cell set was built from (split.pkl.json se
 are the intersection of the two batches' panels (the genes of every silver file of the contrast). Cells are found by
 cell_id within their own section's silver file (Cervilla ids are never joined to corpus data). The silver coordinates
 of the scored cells are checked against rows.parquet (x_um, y_um). scVI is deferred (design D2).
-Writes MI_ROOT/baselines/<contrast>/{pca_expr,harmony_expr,pca_expr_nn10}.json (format terra_metatoken_baseline_v1).
+Writes MI_ROOT/baselines/<contrast>/{pca_expr,harmony_expr,pca_expr_nn10}.json (format terra_metatoken_baseline_v1). A
+refused contrast (no qualifying stratum, a silver file, gene or coordinate problem) is reported and does not stop the
+others; the job then exits 2.
 
 Usage:
     python metatoken_integration_baselines.py --registry metatoken_testbeds/registry.yaml --mi_root $MI_ROOT \\
@@ -193,10 +195,23 @@ def main(argv=None) -> int:
         unknown = [c for c in contrasts if c not in registry["contrasts"]]
         if unknown:
             raise Refusal(f"unknown contrasts {unknown}")
-        for cid in contrasts:
-            contrast_baselines(registry, args.mi_root, cid, args.overwrite)
     except Refusal as error:
         print(f"REFUSED: {error}", file=sys.stderr)
+        return 2
+    # A refused contrast (e.g. a primary without a qualifying stratum, a registered UNTESTABLE outcome) does not stop
+    # the others; the job still exits 2
+    refused = []
+    for cid in contrasts:
+        try:
+            contrast_baselines(registry, args.mi_root, cid, args.overwrite)
+        except Refusal as error:
+            print(f"REFUSED: {error}" if str(error).startswith(cid) else f"REFUSED: {cid}: {error}", file=sys.stderr,
+                  flush=True)
+            refused.append(cid)
+    if refused:
+        done = [cid for cid in contrasts if cid not in refused]
+        print(f"Refused contrasts: {', '.join(refused)}; baselines done (written or kept) for: "
+              f"{', '.join(done) if done else 'none'}", file=sys.stderr)
         return 2
     return 0
 

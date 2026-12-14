@@ -189,8 +189,17 @@ def test_preconditions_and_controls():
     check(out["verdict"] == "INVALID" and "nmi_vs_random" in out["reason"], "NMI_within not above random -> INVALID")
     out = md.apply_preconditions(helps, offset_ok=True, noise_ok=False)
     check(out["verdict"] == "HELPS_GUARD_INCONCLUSIVE" and "guard_insensitive" in out["flags"]
-          and md.CLAIM_CLASS[out["verdict"]] == "YES",
-          "a failed noise control downgrades HELPS to HELPS_GUARD_INCONCLUSIVE (flag guard_insensitive)")
+          and md.CLAIM_CLASS[out["verdict"]] == "YES" and out["answer"] == md.GUARD_INSENSITIVE_ANSWER
+          and out["answer"] != md.CLAIM_ANSWER["HELPS_GUARD_INCONCLUSIVE"] and out["F_noninferior"],
+          "a failed noise control downgrades HELPS to HELPS_GUARD_INCONCLUSIVE (flag guard_insensitive) with its own "
+          "answer (F non-inferior, the guard insensitive), not 'not shown non-inferior'")
+    f_wide = np.array([0.70, 0.75, 0.65])
+    hgi = verdict(np.array(b0) + 0.06, b0, f_wide - 0.06, f_wide)
+    out = md.apply_preconditions(hgi, offset_ok=True, noise_ok=False)
+    check(hgi["verdict"] == out["verdict"] == "HELPS_GUARD_INCONCLUSIVE" and not out["F_noninferior"]
+          and out["answer"] == md.CLAIM_ANSWER["HELPS_GUARD_INCONCLUSIVE"] and "guard_insensitive" in out["flags"],
+          "a HELPS_GUARD_INCONCLUSIVE of F (non-inferiority not shown) keeps its answer under a failed noise control "
+          "(flagged)")
     no_effect = verdict([0.401, 0.409, 0.392], b0, f0, f0)
     out = md.apply_preconditions(no_effect, offset_ok=True, noise_ok=False)
     check(out["verdict"] == "NO_EFFECT" and "guard_insensitive" in out["flags"],
@@ -217,10 +226,57 @@ def test_preconditions_and_controls():
     check(ok and v == "HURTS_BIOLOGY", "noise control reading HURTS_BIOLOGY passes")
     ok, v = md.control_verdict("offset", [0.401, 0.409, 0.392], b0, f0, f0, 0.2)
     check(not ok and v == "NO_EFFECT", "an offset control the endpoint misses fails")
+    ok, v = md.control_verdict("offset", [0.50, 0.51, 0.49], b0, f0, f0, 0.2)
+    check(not ok and v == "HELPS", "an offset control that raises B fails")
+    # B >= 0: an offset on an A0 far from mixed (mean B 0.011 < dB 0.12 at G 0.6) falls by at most 0.011 and reads
+    # NO_EFFECT however strong it is; the registered control adds the A0 offset to the anchor space (B 0.61 here)
+    b_floor = np.array([0.010, 0.012, 0.011])
+    ok_a0, v_a0 = md.control_verdict("offset", [0.0, 0.0001, 0.0], b_floor, f0, f0, 0.6)
+    ok, v = md.control_verdict("offset", b_floor + 0.02, b_floor + 0.6, f0, f0, 0.6)
+    check(not ok_a0 and v_a0 == "NO_EFFECT" and ok and v == "HURTS_BATCH",
+          "offset control at the floor: on A0 itself (B_A0 0.011 < dB 0.12) it cannot pass (NO_EFFECT); the A0 offset "
+          "on the anchor space (B 0.61 -> 0.03) reads HURTS_BATCH")
     ok, v = md.control_verdict("noise", [0.60, 0.61, 0.59], b0, f0, f0, 0.2)
     check(not ok and v == "HELPS", "a noise control the guard misses (reads HELPS) fails")
     ok, v = md.control_verdict("noise", [0.60, 0.61, 0.59], b0, np.array(f0) - 0.05, f0, 0.03)
     check(ok and v == "HURTS_BIOLOGY", "on an untestable contrast the noise control reads HURTS_BIOLOGY: passes")
+    # The anchor's B floor: an anchor that barely mixes (mean B 0.014 <= dB 0.02 at G 0.012) leaves the offset no room
+    # to fall by dB, so the control reads UNTESTABLE however strong the offset is; it is then waived for a verdict that
+    # makes no B call, never for a B call
+    a0_floor, anchor = np.array([0.002, 0.003, 0.001]), np.array([0.014, 0.015, 0.013])
+    gap = float(np.mean(anchor - a0_floor))
+    ok, v = md.control_verdict("offset", [0.0, 0.0, 0.0], anchor, f0, f0, gap)
+    check(not ok and v == "UNTESTABLE" and md.offset_control_at_floor(anchor, gap)
+          and not md.offset_control_at_floor([0.53, 0.54, 0.52], 0.03)
+          and not md.offset_control_at_floor(anchor + 0.01, gap),
+          "offset control at the anchor's floor (mean B 0.014 <= dB 0.02): it reads UNTESTABLE even with B taken to 0 "
+          "(offset_control_at_floor True; False for an anchor at B 0.53 or at 0.024)")
+    rng = np.random.default_rng(3)
+    cases = [(rng.uniform(0, 0.1, 3), rng.uniform(0, 0.1, 3)) for _ in range(5000)]
+    floor = [(a, h) for a, h in cases if md.offset_control_at_floor(h, float(np.mean(h - a)))]
+    check(len(floor) > 50 and not any(md.testable(float(np.mean(h - a))) for a, h in floor),
+          f"an anchor at its B floor makes the testbed untestable ({len(floor)} random floor cases, none testable)")
+    untestable = verdict([0.30, 0.31, 0.29], a0_floor, f0, f0, G=gap)
+    harm_f = verdict([0.30, 0.31, 0.29], a0_floor, np.array(f0) - 0.1, f0, G=gap)
+    harm_b = verdict([0.10, 0.11, 0.09], [0.50, 0.51, 0.49], f0, f0, G=gap)
+    out_u = md.apply_preconditions(untestable, offset_ok=False, noise_ok=True, anchor_at_floor=True)
+    out_f = md.apply_preconditions(harm_f, offset_ok=False, noise_ok=True, anchor_at_floor=True)
+    out_b = md.apply_preconditions(harm_b, offset_ok=False, noise_ok=True, anchor_at_floor=True)
+    waived = "offset_control_waived_at_floor"
+    check(untestable["verdict"] == out_u["verdict"] == "UNTESTABLE" and out_u["answer"] == untestable["answer"]
+          and waived in out_u["flags"] and out_u["verdict_with_paired_interval"] == "UNTESTABLE"
+          and harm_f["verdict"] == out_f["verdict"] == "HURTS_BIOLOGY" and waived in out_f["flags"]
+          and harm_b["verdict"] == "HURTS_BATCH" and out_b["verdict"] == "INVALID"
+          and out_b["verdict_with_paired_interval"] == "INVALID" and "offset_control" in out_b["reason"],
+          "at the anchor's floor a failed offset control is waived for UNTESTABLE and HURTS_BIOLOGY (flagged), not for "
+          "a B call (HURTS_BATCH -> INVALID)")
+    out = md.apply_preconditions(untestable, offset_ok=False, noise_ok=True)
+    out_h = md.apply_preconditions(untestable, offset_ok=False, noise_ok=True, hook_ok=False, anchor_at_floor=True)
+    out_ok = md.apply_preconditions(untestable, offset_ok=True, noise_ok=True, anchor_at_floor=True)
+    check(out["verdict"] == "INVALID" and out_h["verdict"] == "INVALID" and out_h["reason"].endswith("['hook']")
+          and out_ok["verdict"] == "UNTESTABLE" and waived not in out_ok["flags"],
+          "off the floor a failed offset control still makes UNTESTABLE INVALID; the floor waives the offset control "
+          "only (a failed hook check stays INVALID); a passing control needs no waiver")
 
 
 def toy_embeddings(mech, r, seed, dim=32, n_labels=6, n=300):

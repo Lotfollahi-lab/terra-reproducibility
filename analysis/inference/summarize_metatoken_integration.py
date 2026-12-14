@@ -16,29 +16,42 @@ Stage calibrate (after the A0 metric jobs, before the registration R2; reads A0 
 contrast the Harmony gap G per seed (B of the registered anchor, r1.sesoi_anchor or harmony, minus B of A0 in the
 neighbourhood PCA-50) and its mean, the SESOI dB = sesoi_b(G), testability (G >= 0.05, and for a primary contrast at
 least 2 units with a qualifying stratum), the offset and noise controls through the registered rule
-(metatoken_decision.control_verdict), the pseudo-batch reference, nmi_random and, for the xhs1022 technical groups,
-their inclusion (G_g >= min_harmony_gap); for the primary contrast of each active claim the seed-count gate, then the
-family gate. Every active claim is calibrated and gated together: a --claims list that leaves one out is refused.
+(metatoken_decision.control_verdict: the offset control is the A0 offset added to the anchor space, judged against the
+anchor, since B >= 0 caps the fall of an offset on A0 itself at B(A0); that A0-based reading is reported as
+offset_at_floor, descriptive; an anchor whose mean B is at most dB is at the floor itself, anchor_at_floor: the control
+cannot pass there and the verdict stage waives it for a verdict without a B call; the noise control is judged against
+A0), the pseudo-batch reference, nmi_random and, for the xhs1022 technical groups, their inclusion
+(G_g >= min_harmony_gap); for the primary contrast of each active claim the seed-count gate (skipped, with the reason
+printed, for a primary that is not testable: only harm can be called there and NO EFFECT, which the gate serves, is out
+of reach at any seed count), then the family gate. Every active claim is calibrated and gated together: a --claims list
+that leaves one out is refused.
 Writes calibration.json (deterministic: rerunning on the same inputs gives the same sha256; its inputs are the metric,
-control and record files read, plus the unscorable-contrast reasons of the a0 markers) and calibration.tsv, and
+control and record files read, plus the unscorable-contrast reasons of the a0 markers; it pins the sha1 of
+metatoken_decision.py and of this script and the sha256 of the registry without status and r2) and calibration.tsv, and
 prints the R2 block to commit (calibration sha256, gates, seeds decision). An active claim whose primary contrast has no
 A0 metrics is refused (record claims.<claim>.status not_tested first if its data cannot be prepared).
 
 Stage verdict (needs registry status calibrated, r2.calibration_sha256 == sha256(calibration.json), the calibration's
-inputs unchanged and its claims the registry's active claims; if the family gate fired and the registry still has 3
-seeds, a reason in r2.gate_override; --claims restricts the claims answered, the others are listed as not evaluated):
-the primary test of each claim, C2 = A2 PAD - A0 NONE on its primary contrast (neighbourhood PCA-50, pooled interval);
-secondary comparisons with the paired interval, with the primary test's guard margin dF on a claim's primary contrast
-(in every embedding x space) and dF from A0 NONE and A2 PAD of the contrast itself elsewhere: C1 = A1 PAD - A0, C3 =
-mean over the REF rows of A1 REF - A0 (per-REF verdicts as flags), PADcost = A1 PAD - A1 REF_mean, A2 REF_mean - A0
-(descriptive), MATCH - REF_mean for A1 and A2 (cell sets with MATCH), C2 on every other contrast, the xhs1022 combined
-contrast (technical groups with G_g >= 0.05) plus each group, and C2 in cell_emb_layer_3 x PCA-50 and
-neighborhood_emb_layer_3 x raw on the primary contrasts. Preconditions (metatoken_decision.apply_preconditions): offset
-control, hook (expected_output_ok of every record used, MONCHECK of the PAD / NONE job, IDCHECK of the keep-mode job)
-and NMI_within of every arm above nmi_random; a failed noise control downgrades HELPS. The mechanism of each token arm
-on town_pairs (metatoken_decision.mechanism_call; ABSORPTION = an identity code and the claim's answer YES). The claim
-answer is the primary verdict; secondaries only add flags. Writes verdicts.tsv, claims.json, mechanism.tsv and
-summary_record.json (last), and prints the registered answer texts.
+inputs unchanged, its claims the registry's active claims, and the decision rule, this script and the registry it pins
+unchanged: the sha1 of metatoken_decision.py and of this script (its verdict rules and answer texts) and the sha256 of
+the registry without status and r2; if the family gate fired and the registry still has 3 seeds, a reason in
+r2.gate_override; --claims restricts the claims answered, the others are listed as not evaluated; read lock, design
+section 10.4: summary/verdict_lock.json keeps one reading per calibration a verdict was read with (its calibration
+sha256, seeds, answers and label), the first verdict writes it, and a verdict on a calibration not read before, a
+registration after reading, is refused unless r2.post_reading_registration labels it with a label no earlier reading
+used, which claims.json then stores and every answer text prints with the earlier readings): the primary test of each
+claim, C2 = A2 PAD - A0 NONE on its primary contrast (neighbourhood PCA-50, pooled interval); secondary comparisons with
+the paired interval, with the primary test's guard margin dF on a claim's primary contrast (in every embedding x space)
+and dF from A0 NONE and A2 PAD of the contrast itself elsewhere: C1 = A1 PAD - A0, C3 = mean over the REF rows of A1
+REF - A0 (per-REF verdicts as flags), PADcost = A1 PAD - A1 REF_mean, A2 REF_mean - A0 (descriptive), MATCH - REF_mean
+for A1 and A2 (cell sets with MATCH), C2 on every other contrast, the xhs1022 combined contrast (technical groups with
+G_g >= 0.05) plus each group, and C2 in cell_emb_layer_3 x PCA-50 and neighborhood_emb_layer_3 x raw on the primary
+contrasts. Preconditions (metatoken_decision.apply_preconditions): offset control (at the anchor's B floor waived for a
+verdict without a B call: UNTESTABLE, HURTS_BIOLOGY), hook (expected_output_ok of every record used, MONCHECK of the
+PAD / NONE job, IDCHECK of the keep-mode job) and NMI_within of every arm above nmi_random; a failed noise control
+downgrades HELPS. The mechanism of each token arm on town_pairs (metatoken_decision.mechanism_call; ABSORPTION = an
+identity code and the claim's answer YES). The claim answer is the primary verdict; secondaries only add flags. Writes
+verdicts.tsv, claims.json, mechanism.tsv and summary_record.json (last), and prints the registered answer texts.
 
 Usage:
     python summarize_metatoken_integration.py --registry metatoken_testbeds/registry.yaml --mi_root $MI_ROOT \\
@@ -67,16 +80,30 @@ from metatoken_integration_metrics import (EMBEDDINGS, Refusal, anchor_of, arm_s
 
 CALIBRATION_FORMAT = "terra_metatoken_calibration_v1"
 SUMMARY_FORMAT = "terra_metatoken_summary_v1"
+LOCK_FORMAT = "terra_metatoken_verdict_lock_v2"
+# The registered decision rule and this summary (its verdict-stage rules and answer texts): calibration.json records
+# their sha1, the verdict stage refuses another one
+RULE_FILE = HERE / "metatoken_decision.py"
+SUMMARY_FILE = Path(__file__).resolve()
 PRIMARY_SCORING = ("neighborhood", "pca50")
 VARIANT_SCORINGS = (("cell", "pca50"), ("neighborhood", "raw"))
 BATCH_WORDS = {"X": "platforms", "P": "gene panels"}
+# Manuscript actions of the registered answer texts: only claim X (cross-assay) bears on the paper's integration credit
+# (MS ¶51, ¶95; SI ¶7, ¶29); claim P (within Xenium, across gene panels) can neither support nor refute it (critique
+# issue 1), so its NO EFFECT and NO texts state the within-Xenium finding only
+NO_EFFECT_ACTION = {"X": "Remove the integration credit (MS ¶51, ¶95; SI ¶7, ¶29).",
+                    "P": "No within-Xenium cross-panel benefit; this does not bear on the cross-assay credit "
+                         "(claim X)."}
+NO_ACTION = {"X": "Remove the credit and report the harm",
+             "P": "The token harms within-Xenium cross-panel integration: report it"}
 VERDICT_COLUMNS = ["claim", "contrast", "comparison", "arm", "reference", "embedding", "space", "interval", "seeds",
                    "G", "testable", "dB", "dF", "mean_dB", "ci95_dB_lo", "ci95_dB_hi", "ci90_dB_lo", "ci90_dB_hi",
                    "mean_dF", "ci95_dF_lo", "ci95_dF_hi", "ci90_dF_lo", "ci90_dF_hi", "per_seed_dB", "per_seed_dF",
                    "verdict", "answer", "paired_verdict", "flags"]
 CALIBRATION_COLUMNS = ["contrast", "role", "claim", "seeds", "units", "G", "G_per_seed", "dB", "testable",
-                       "offset_verdict", "offset_ok", "noise_verdict", "noise_ok", "B_A0_mean", "B_pseudo",
-                       "nmi_random", "included", "extend_to_5_seeds", "sd_B_a0", "gate_ratio"]
+                       "offset_verdict", "offset_ok", "offset_at_floor", "noise_verdict", "noise_ok", "B_A0_mean",
+                       "B_pseudo", "nmi_random", "included", "extend_to_5_seeds", "sd_B_a0", "gate_ratio",
+                       "gate_skipped"]
 # Comparisons that feed a claim's secondary_disagreement flags (descriptive and within-model ones do not)
 FLAG_COMPARISONS = ("C2", "C1", "C3", "C2_combined")
 CANNOT_BE_SUPPORTED = ("own tokens for new data (held-out rows are untrained)",
@@ -344,6 +371,34 @@ def check_claims(registry: dict):
                           f"primary and claim {claim}")
 
 
+def untestable_cause(item: dict) -> str:
+    """Why a calibrated contrast is not testable: no qualifying stratum (the a0 markers' reason), a Harmony gap below
+    HARMONY_GAP_MIN, too few qualifying units."""
+    if item.get("untestable_reason"):
+        return f"no qualifying stratum ({item['untestable_reason']})"
+    causes = []
+    if "G" in item and not bool(md.testable(item["G"])):
+        causes.append(f"Harmony gap G {item['G']:.4f} < {md.HARMONY_GAP_MIN}")
+    if not item.get("enough_units", True):
+        causes.append(f"{item.get('units')} qualifying unit(s) < {md.MIN_UNITS_PRIMARY}")
+    return "; ".join(causes) or "not testable"
+
+
+def gate_text(claim: str, gate: dict) -> str:
+    """One primary's seed gate as printed by calibrate."""
+    if gate.get("skipped"):
+        return f"{claim} skipped ({gate['skipped']})"
+    return (f"{claim} {'FIRES' if gate.get('extend_to_5_seeds') else 'does not fire'} (dB {gate['delta_B']:.4f}, SD "
+            f"{gate['sd_B_a0']:.4f}, ratio {gate['ratio']:.2f})")
+
+
+def registry_rules_sha256(registry: dict) -> str:
+    """sha256 of the registry without status and r2 (canonical JSON of the loaded registry): the rules, runs, cell sets,
+    contrasts, claims and R1 outcomes a calibration is made under. R2 adds only status and r2, so the verdict stage
+    refuses any other change made after the calibration."""
+    return definition_sha256({key: value for key, value in registry.items() if key not in ("status", "r2")})
+
+
 def check_registry_seeds(registry: dict):
     seeds = tuple(int(s) for s in registry["runs"].get("seeds") or [])
     if seeds != tuple(md.REGISTERED_SEEDS):
@@ -352,6 +407,9 @@ def check_registry_seeds(registry: dict):
 
 
 def calibrate(args, registry: dict, runs: list[dict]) -> int:
+    # The readings of the read lock (a malformed lock refuses before anything is written)
+    lock_path = Path(args.mi_root) / "summary" / "verdict_lock.json"
+    readings = lock_readings(lock_path)
     store = Store(registry, args.mi_root, runs, allowed_arms=("A0",))
     seeds = arm_seeds(registry, "A0")
     md.check_seeds(seeds)
@@ -389,6 +447,12 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
             if c.get(anchor) is None:
                 raise Refusal(f"contrast {cid}: controls.json of {m['run_id']} has no {anchor} control (the registered "
                               f"anchor; {c.get('harmony_skipped', 'harmonypy missing?')})")
+            on_anchor = c.get("offset_anchor") or {}
+            a0_norm = np.isclose(float(on_anchor.get("norm", np.nan)), float(c["offset"]["norm"]), rtol=1e-9, atol=0)
+            if on_anchor.get("anchor") != anchor or not a0_norm:
+                raise Refusal(f"contrast {cid}: controls.json of {m['run_id']} has no offset control on the {anchor} "
+                              f"anchor with the A0 offset norm (offset_anchor {c.get('offset_anchor')!r}): rerun the "
+                              "a0 metric job")
         B_a0 = np.array([m["endpoints"]["B"] for m in metrics], float)
         F_a0 = np.array([m["endpoints"]["F"] for m in metrics], float)
         G_per_seed = np.array([c[anchor]["B"] - c["A0"]["B"] for c in controls], float)
@@ -404,17 +468,26 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
                 "scored_cells_sha256": metrics[0]["scored_cells_sha256"], "strata_sha256": metrics[0]["strata_sha256"],
                 "contrast_definition_sha256": metrics[0]["contrast_definition_sha256"]}
         per_control = {}
-        for kind in ("harmony", "centring", "offset", "noise"):
+        for kind in ("harmony", "centring", "offset", "offset_anchor", "noise"):
             values = [c.get(kind) for c in controls]
             per_control[kind] = None if any(v is None for v in values) else {
                 "B": [float(v["B"]) for v in values], "F": [float(v["F"]) for v in values]}
         item["controls"] = per_control
-        for kind in ("offset", "noise"):
-            ok, verdict = md.control_verdict(kind, per_control[kind]["B"], B_a0, per_control[kind]["F"], F_a0, G)
-            item[kind] = {"ok": bool(ok), "verdict": verdict}
-        item["noise"].update(rel_sd=[c["noise"].get("rel_sd") for c in controls],
-                             nmi_drop=[c["noise"].get("nmi_drop") for c in controls])
-        item["offset"]["norm"] = [c["offset"].get("norm") for c in controls]
+        # The registered offset control: the A0 offset on the anchor space against the anchor (B has room to fall there)
+        ok, verdict = md.control_verdict("offset", per_control["offset_anchor"]["B"], per_control[anchor]["B"],
+                                         per_control["offset_anchor"]["F"], per_control[anchor]["F"], G)
+        item["offset"] = {"ok": bool(ok), "verdict": verdict, "reference": anchor,
+                          "norm": [c["offset"].get("norm") for c in controls],
+                          "anchor_at_floor": md.offset_control_at_floor(per_control[anchor]["B"], G)}
+        ok, verdict = md.control_verdict("noise", per_control["noise"]["B"], B_a0, per_control["noise"]["F"], F_a0, G)
+        item["noise"] = {"ok": bool(ok), "verdict": verdict, "rel_sd": [c["noise"].get("rel_sd") for c in controls],
+                         "nmi_drop": [c["noise"].get("nmi_drop") for c in controls]}
+        # Descriptive: the offset on A0 itself against A0. B >= 0, so it falls by at most mean B(A0) and cannot read
+        # HURTS_BATCH once mean B(A0) <= dB ('at floor')
+        ok, verdict = md.control_verdict("offset", per_control["offset"]["B"], B_a0, per_control["offset"]["F"], F_a0,
+                                         G)
+        item["offset_at_floor"] = {"verdict": verdict, "ok": bool(ok),
+                                   "at_floor": bool(float(B_a0.mean()) <= md.sesoi_b(G))}
         pseudo = [(c.get("pseudo_batch") or {}).get("B_pseudo") for c in controls]
         item["pseudo_batch"] = {"B_pseudo": pseudo,
                                 "mean": float(np.mean(pseudo)) if all(p is not None for p in pseudo) else None}
@@ -431,13 +504,21 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
     gates = {}
     for cid, claim in primaries.items():
         item = contrasts[cid]
-        if "B_A0" not in item:
-            gates[claim] = {"extend_to_5_seeds": False, "skipped": item.get("untestable_reason")}
+        if "B_A0" not in item or not item.get("testable"):
+            # The gate serves NO EFFECT, which an untestable primary cannot reach at any seed count (only harm can be
+            # called there): it neither fires nor asks for Phase-2 runs. Recorded with the contrast (calibration.tsv
+            # gate_skipped) also for a primary without a qualifying stratum
+            gates[claim] = {"extend_to_5_seeds": False,
+                            "skipped": f"not testable: {untestable_cause(item)}; NO EFFECT is out of reach at any "
+                                       "seed count"}
+            item["gate"] = gates[claim]
             continue
         gates[claim] = md.seed_count_gate(item["B_A0"], item["G"])
         item["gate"] = gates[claim]
     family = md.family_seed_gate(gates) if gates else {"extend_to_5_seeds": False, "per_testbed": {}}
     calibration = {"format": CALIBRATION_FORMAT, "anchor": anchor, "seeds": seeds,
+                   "rule_sha1": sha1_file(RULE_FILE), "summary_sha1": sha1_file(SUMMARY_FILE),
+                   "registry_rules_sha256": registry_rules_sha256(registry),
                    "runs": {str(s): store.run("A0", s)["run_id"] for s in seeds}, "claims": claims,
                    "primary_contrasts": {c: registry["claims"][c]["primary_contrast"] for c in claims},
                    "contrasts": contrasts, "not_scored": not_scored,
@@ -452,40 +533,51 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
     rows = []
     for cid, item in contrasts.items():
         gate = item.get("gate") or {}
+        floor = item.get("offset_at_floor") or {}
         rows.append({"contrast": cid, "role": item.get("role"), "claim": item.get("claim") or "",
                      "seeds": ",".join(map(str, item.get("seeds", []))), "units": item.get("units"),
                      "G": fmt(item.get("G")), "G_per_seed": ",".join(fmt(v) for v in item.get("G_per_seed", [])),
                      "dB": fmt(item.get("delta_B")), "testable": item.get("testable"),
-                     "offset_verdict": (item.get("offset") or {}).get("verdict", ""),
+                     "offset_verdict": (item.get("offset") or {}).get("verdict", "")
+                     + (" (B_anchor <= dB)" if (item.get("offset") or {}).get("anchor_at_floor") else ""),
                      "offset_ok": (item.get("offset") or {}).get("ok", ""),
+                     "offset_at_floor": floor.get("verdict", "") + (" (B_A0 <= dB)" if floor.get("at_floor") else ""),
                      "noise_verdict": (item.get("noise") or {}).get("verdict", ""),
                      "noise_ok": (item.get("noise") or {}).get("ok", ""),
                      "B_A0_mean": fmt(np.mean(item["B_A0"])) if "B_A0" in item else "",
                      "B_pseudo": fmt((item.get("pseudo_batch") or {}).get("mean")),
                      "nmi_random": fmt(item.get("nmi_random")), "included": item.get("included", ""),
                      "extend_to_5_seeds": gate.get("extend_to_5_seeds", ""), "sd_B_a0": fmt(gate.get("sd_B_a0")),
-                     "gate_ratio": fmt(gate.get("ratio"))})
+                     "gate_ratio": fmt(gate.get("ratio")), "gate_skipped": gate.get("skipped", "")})
     write_text_atomic(out_dir / "calibration.tsv", tsv(rows, CALIBRATION_COLUMNS))
     sha = sha256_file(path)
     print(tsv(rows, CALIBRATION_COLUMNS))
     for cid, reason in not_scored.items():
         print(f"not calibrated: {cid} ({reason})")
     print(f"Wrote {path} (sha256 {sha}) and calibration.tsv.")
-    print(f"Seed gate (dB < {md.POWER_GATE_RATIO} x SD(B over the A0 seeds) on either primary): "
-          + ", ".join(f"{c} {'FIRES' if g.get('extend_to_5_seeds') else 'does not fire'}"
-                      + (f" (dB {g['delta_B']:.4f}, SD {g['sd_B_a0']:.4f}, ratio {g['ratio']:.2f})"
-                         if "delta_B" in g else "") for c, g in gates.items())
+    print(f"Seed gate (dB < {md.POWER_GATE_RATIO} x SD(B over the A0 seeds) on either testable primary): "
+          + ", ".join(gate_text(c, g) for c, g in gates.items())
           + f" -> family: {'EXTEND to 5 seeds' if family['extend_to_5_seeds'] else '3 seeds'}")
     print("\nR2 block to commit in metatoken_testbeds/registry.yaml (before any token arm is read):")
-    gate_text = ", ".join(f"{c}: {{extend_to_5_seeds: {str(g.get('extend_to_5_seeds')).lower()}"
-                          + (f", ratio: {g['ratio']:.3f}" if "ratio" in g else "") + "}" for c, g in gates.items())
+    r2_gates = ", ".join(f"{c}: {{extend_to_5_seeds: {str(g.get('extend_to_5_seeds')).lower()}"
+                         + (f", ratio: {g['ratio']:.3f}" if "ratio" in g else "")
+                         + (", skipped: not testable" if g.get("skipped") else "") + "}" for c, g in gates.items())
     decision = ("3 seeds (the family gate did not fire)" if not family["extend_to_5_seeds"] else
                 "the family gate FIRED: extend runs.seeds and metatoken_decision.REGISTERED_SEEDS to [1000, 2000, "
                 "3000, 4000, 5000] (Phase-2 runs of no_metatk and metatoken_dropout; re-calibrate), or record the "
                 "user's reason in gate_override")
-    print(f"r2:\n  calibration_sha256: {sha}\n  gate: {{{gate_text}, family: "
+    read_before = bool(readings) and sha not in [r.get("calibration_sha256") for r in readings]
+    print(f"r2:\n  calibration_sha256: {sha}\n  gate: {{{r2_gates}, family: "
           f"{str(family['extend_to_5_seeds']).lower()}}}\n  seeds_decision: \"{decision}\"\n  gate_override: null\n"
-          "status: calibrated")
+          + ("  post_reading_registration: \"<why this registration follows a verdict reading>\"\n" if read_before
+             else "") + "status: calibrated")
+    if read_before:
+        used = [r["post_reading_registration"] for r in readings if r.get("post_reading_registration")]
+        print(f"\nNOTE: a verdict was already read with {'; '.join(reading_text(r) for r in readings)} ({lock_path}). "
+              "This calibration is a new registration after reading (adding seeds after reading is optional "
+              "stopping): the verdict stage refuses it unless r2.post_reading_registration labels it with a label of "
+              "its own" + (f" (not {', '.join(map(repr, used))}, already used)" if used else "")
+              + ", and then prints the label and the earlier readings with every answer.")
     return 0
 
 
@@ -555,15 +647,18 @@ class Verdicts:
                     flags.append(f"nmi_not_above_random:{arm}:{mode}")
         flags += [f"hook:{p}" for p in hook_problems]
         return {"offset_ok": bool(cal["offset"]["ok"]), "noise_ok": bool(cal["noise"]["ok"]),
-                "hook_ok": not hook_problems, "nmi_above_random": nmi_ok}, flags
+                "hook_ok": not hook_problems, "nmi_above_random": nmi_ok,
+                "anchor_at_floor": bool(cal["offset"].get("anchor_at_floor", False))}, flags
 
     def compare(self, claim, cid, comparison, arm, arm_mode, ref_arm, ref_mode, stem="neighborhood", space="pca50",
                 interval=md.SECONDARY_INTERVAL, primary=False, extra_flags=None) -> dict | None:
         """One comparison (arm, mode) - (reference arm, mode) on a contrast; None if not scored yet."""
         if cid not in self.cal or "G" not in self.cal[cid]:
             if cid in self.cal and self.cal[cid].get("untestable_reason") and primary:
-                record = {"verdict": "UNTESTABLE", "answer": md.CLAIM_ANSWER["UNTESTABLE"],
-                          "reason": self.cal[cid]["untestable_reason"], "flags": ["no_qualifying_stratum"]}
+                reason = self.cal[cid]["untestable_reason"]
+                record = {"verdict": "UNTESTABLE", "reason": reason, "flags": ["no_qualifying_stratum"],
+                          "answer": (f"UNTESTABLE - fewer than {md.MIN_UNITS_PRIMARY} units with a qualifying stratum "
+                                     f"({reason}); no harm shown")}
                 self.rows.append(verdict_row(claim, cid, comparison, f"{arm} {arm_mode}", f"{ref_arm} {ref_mode}",
                                              stem, space, interval, self.seeds_of(arm), record))
                 self.records[(cid, comparison, stem, space)] = record
@@ -589,9 +684,9 @@ class Verdicts:
             self.not_scored.append(f"{comparison} on {cid} ({stem}.{space}): no guard margin (A0 NONE / A2 PAD)")
             return None
         registered = self.base_seeds if (arm == "A1" or ref_arm == "A1") else md.REGISTERED_SEEDS
+        # The too-few-units rule of a primary contrast holds for every comparison on it, not only the primary one
         record = md.contrast_verdict(a["B"], r["B"], a["F"], r["F"], cal["G"], interval=interval, delta_F=delta_F,
-                                     seeds=seeds, registered=registered,
-                                     enough_units=cal.get("enough_units", True) if primary else True)
+                                     seeds=seeds, registered=registered, enough_units=cal.get("enough_units", True))
         pre, flags = self.preconditions(cid, ((arm, a), (ref_arm, r)), (seeds, seeds))
         record = md.apply_preconditions(record, **pre)
         record["flags"] = sorted(set(record.get("flags", []) + flags + list(extra_flags or [])))
@@ -629,7 +724,8 @@ class Verdicts:
             if a is None or r is None:
                 continue
             rec = md.contrast_verdict(a["B"], r["B"], a["F"], r["F"], self.cal[cid]["G"], interval="paired",
-                                      delta_F=delta_F, seeds=self.base_seeds, registered=self.base_seeds)
+                                      delta_F=delta_F, seeds=self.base_seeds, registered=self.base_seeds,
+                                      enough_units=self.cal[cid].get("enough_units", True))
             flags.append(f"C3[{mode}]={rec['verdict']}")
         return flags
 
@@ -688,6 +784,7 @@ class Verdicts:
 
 
 def answer_text(claim: str, record: dict, n_seeds: int) -> str:
+    """The registered answer text of a claim from its primary record (design section 10.5, as amended before R0)."""
     verdict = record["verdict"]
     cls = md.CLAIM_CLASS[verdict]
     G = record.get("harmony_gap")
@@ -695,24 +792,66 @@ def answer_text(claim: str, record: dict, n_seeds: int) -> str:
         share = f"{100 * record['mean_dB'] / G:.0f} % of the Harmony gap" if G else "Harmony gap unknown"
         text = (f"At reduced scale (0.1 % corpus, 3-layer TERRA, 64 genes per segment, {n_seeds} seeds), training "
                 "with a per-section batch token with dropout and padding it at inference increased within-label mixing "
-                f"across {BATCH_WORDS.get(claim, 'batches')} by ΔB = {record['mean_dB']:.3f} ({share}), with "
-                "cross-batch label transfer not reduced.")
-        if verdict == "HELPS_GUARD_INCONCLUSIVE":
-            text += " (transfer not shown non-inferior)"
+                f"across {BATCH_WORDS.get(claim, 'batches')} by ΔB = {record['mean_dB']:.3f} ({share}), ")
+        transfer = (f"ΔF = {record['mean_dF']:+.3f}, lower 90 % bound {(record.get('ci90_dF') or (np.nan,))[0]:+.3f}, "
+                    f"margin -dF = -{record['delta_F']:.3f}")
+        guard_failed = "guard_insensitive" in (record.get("flags") or [])
+        # HELPS_GUARD_INCONCLUSIVE never claims 'not reduced': F non-inferiority was either not shown, or shown by a
+        # guard that failed its noise control
+        if record.get("F_noninferior"):
+            text += f"with cross-batch label transfer non-inferior ({transfer})."
+            if guard_failed:
+                text += (" The transfer guard failed its noise control (it did not catch noise-made mixing), so this "
+                         "non-inferiority does not show that label transfer is kept.")
+        else:
+            text += (f"with no loss of cross-batch label transfer shown but its non-inferiority not shown either "
+                     f"({transfer}).")
+            if guard_failed:
+                text += " The transfer guard also failed its noise control (it did not catch noise-made mixing)."
         return text
     if cls == "NO_EFFECT":
         share = f"{100 * record['delta_B'] / G:.0f} % of the Harmony gap" if G else "Harmony gap unknown"
-        return (f"Equivalent to the token-free model within ±{record['delta_B']:.3f} ({share}). Remove the "
-                "integration credit (MS ¶51, ¶95; SI ¶7, ¶29).")
+        return (f"Equivalent to the token-free model within ±{record['delta_B']:.3f} ({share}). "
+                + NO_EFFECT_ACTION.get(claim, "No integration benefit on this testbed."))
     if cls == "NO":
-        return (f"Remove the credit and report the harm: {verdict} (ΔB = {record.get('mean_dB', float('nan')):.3f}"
-                f", ΔF = {record.get('mean_dF', float('nan')):.3f}).")
+        lead = NO_ACTION.get(claim, "The token harms integration on this testbed: report it")
+        return (f"{lead}: {verdict} (ΔB = {record.get('mean_dB', float('nan')):.3f}, ΔF = "
+                f"{record.get('mean_dF', float('nan')):.3f}).")
     if cls == "UNTESTABLE":
         return f"No claim either way ({record.get('answer', 'UNTESTABLE')})."
     if cls == "INCONCLUSIVE":
         return ("INCONCLUSIVE at the registered seeds; reported as such (adding seeds now would be optional stopping "
                 "and needs a new, separately labelled registration).")
     return f"INVALID: {record.get('reason', 'a registered precondition failed')}."
+
+
+def lock_readings(lock_path: Path) -> list[dict]:
+    """The readings of the read lock summary/verdict_lock.json (design section 10.4): one entry per distinct
+    calibration a verdict was read with, in reading order ([] before the first verdict)."""
+    if not lock_path.is_file():
+        return []
+    lock = read_json(lock_path)
+    readings = lock.get("readings")
+    if lock.get("format") != LOCK_FORMAT or not isinstance(readings, list) or not readings:
+        raise Refusal(f"{lock_path} is not a read lock of format {LOCK_FORMAT} with its readings: report it (a read "
+                      "lock is never edited or deleted)")
+    return readings
+
+
+def reading_text(reading: dict) -> str:
+    """One reading of the read lock as printed: calibration, time, label and the answers read."""
+    answers = ", ".join(f"{c} {v.get('verdict')}" for c, v in (reading.get("claims") or {}).items())
+    label = reading.get("post_reading_registration")
+    return (f"calibration {str(reading.get('calibration_sha256'))[:12]} ({reading.get('created')}"
+            + (f", labelled {label!r}" if label else "") + (f": {answers}" if answers else "") + ")")
+
+
+def post_reading_note(label: str, earlier: list[dict]) -> str:
+    """The label of a registration made after a verdict was read (r2.post_reading_registration), printed with every
+    answer text, with every earlier reading of the read lock."""
+    listed = "; ".join(f"[{i}] {reading_text(r)}" for i, r in enumerate(earlier, start=1))
+    return (f"POST-READING REGISTRATION: {label}; not the pre-registered answer"
+            + (f"; earlier readings: {listed}" if listed else ""))
 
 
 def verdict(args, registry: dict, runs: list[dict]) -> int:
@@ -743,11 +882,46 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
     if sorted(active) != sorted(calibration.get("claims") or []):
         raise Refusal(f"the registry's active claims {active} are not the calibrated ones {calibration.get('claims')} "
                       "(a claim status changed after the calibration): re-calibrate and register R2 again")
+    # R2 pins the calibration, the calibration pins the decision rule, this summary and the registry (all but status
+    # and r2)
+    rule_sha1 = sha1_file(RULE_FILE)
+    if calibration.get("rule_sha1") != rule_sha1:
+        raise Refusal(f"metatoken_decision.py (sha1 {rule_sha1}) is not the decision rule the registered calibration "
+                      f"was made with (sha1 {calibration.get('rule_sha1')}): the rule changes only in a registration "
+                      "commit made before reading; re-calibrate and register R2 again")
+    summary_sha1 = sha1_file(SUMMARY_FILE)
+    if calibration.get("summary_sha1") != summary_sha1:
+        raise Refusal(f"summarize_metatoken_integration.py (sha1 {summary_sha1}) is not the summary the registered "
+                      f"calibration was made with (sha1 {calibration.get('summary_sha1')}): its verdict rules and "
+                      "answer texts change only in a registration commit made before reading; re-calibrate and "
+                      "register R2 again")
+    if calibration.get("registry_rules_sha256") != registry_rules_sha256(registry):
+        raise Refusal("the registry changed after the registered calibration (beyond status and r2: the rules, runs, "
+                      "cell sets, contrasts, claims or r1): re-calibrate and register R2 again")
     family = calibration["gates"]["family"]
     override = str(registry["r2"].get("gate_override") or "").strip()
     if family.get("extend_to_5_seeds") and len(seeds) == 3 and not override:
         raise Refusal("the family seed gate fired at calibration and the registry still has 3 seeds: extend to 5 "
                       "seeds (R2) or record the user's reason in r2.gate_override")
+    # Read lock (design section 10.4): every verdict on a calibration not read before adds a reading; once a verdict was
+    # read, such a calibration (e.g. seeds added after an INCONCLUSIVE reading) is a new registration after reading and
+    # needs a label of its own
+    lock_path = out_dir / "verdict_lock.json"
+    readings = lock_readings(lock_path)
+    label = str(registry["r2"].get("post_reading_registration") or "").strip() or None
+    index = next((i for i, r in enumerate(readings) if r.get("calibration_sha256") == cal_sha), None)
+    if index is None and readings:
+        read = "; ".join(reading_text(r) for r in readings)
+        if label is None:
+            raise Refusal(f"a verdict was already read with {read} ({lock_path}); this calibration ({cal_sha}) is a "
+                          "new registration after reading (adding seeds after reading is optional stopping): label it "
+                          "in r2.post_reading_registration, which is then printed with every answer")
+        if label in [r.get("post_reading_registration") for r in readings]:
+            raise Refusal(f"r2.post_reading_registration {label!r} already labels an earlier reading ({read}; "
+                          f"{lock_path}): each registration after reading needs a label of its own (design section "
+                          "10.4)")
+    post_label = readings[index].get("post_reading_registration") if index is not None else label
+    earlier = readings[:index] if index is not None else list(readings)
     claims = selected_claims(registry, args.claims)
     primary_of = {c: registry["claims"][c]["primary_contrast"] for c in active}
     primaries = set(primary_of.values())
@@ -795,8 +969,15 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
                 continue
             secondary[f"{comparison}:{c}:{stem}.{space}"] = rec
         cv = md.claim_verdict(claim, primary, secondary)
+        # The primary record's answer names the cause (e.g. an UNTESTABLE for too few units, not G < 0.05, or the noise
+        # control's downgrade of HELPS); it always belongs to the record's verdict (contrast_verdict and
+        # apply_preconditions set them together)
+        cv["answer"] = primary.get("answer") or cv["answer"]
         cv["flags"] = sorted(set(cv["flags"] + [f for f in primary.get("flags", []) if f]))
         cv["answer_text"] = answer_text(claim, primary, len(seeds))
+        if post_label:
+            cv["answer_text"] += f" [{post_reading_note(post_label, earlier)}.]"
+        cv["post_reading_registration"] = post_label
         cv["primary_contrast"] = cid
         cv["primary_record"] = primary
         cv["secondary_verdicts"] = {k: v["verdict"] for k, v in secondary.items()}
@@ -883,10 +1064,24 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
                   "seeds": seeds, "base_seeds": V.base_seeds, "gate_override": override or None,
                   "any_yes": any(v["class"] == "YES" for v in claims_out.values()),
                   "all_no_effect": bool(claims_out) and all(v["class"] == "NO_EFFECT" for v in claims_out.values())}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    new_reading = index is None
+    if new_reading:
+        readings = readings + [{
+            "calibration_sha256": cal_sha, "created": datetime.now().isoformat(timespec="seconds"), "seeds": seeds,
+            "base_seeds": V.base_seeds, "registry_sha256": sha256_file(args.registry), "rule_sha1": rule_sha1,
+            "summary_sha1": summary_sha1,
+            "claims": {c: {"verdict": v["verdict"], "class": v["class"]} for c, v in claims_out.items()},
+            "post_reading_registration": post_label}]
+        index = len(readings) - 1
+        write_json(lock_path, {"format": LOCK_FORMAT, "readings": readings})
+    later = readings[index + 1:]
     claims_json = {**claims_out, "family": family_out, "mechanism": mech_out,
                    "mechanism_contrast": mech_reg.get("contrast"), "PADcost": padcost,
-                   "not_scored": V.not_scored, "cannot_be_supported": list(CANNOT_BE_SUPPORTED)}
-    out_dir.mkdir(parents=True, exist_ok=True)
+                   "not_scored": V.not_scored, "cannot_be_supported": list(CANNOT_BE_SUPPORTED),
+                   "post_reading_registration": post_label,
+                   "read_lock": {"path": str(lock_path), "this_reading": index + 1, "new_reading": new_reading,
+                                 "first_reading": readings[0], "readings": readings}}
     write_text_atomic(out_dir / "verdicts.tsv", tsv(V.rows, VERDICT_COLUMNS))
     write_json(out_dir / "claims.json", claims_json)
     mech_columns = list(dict.fromkeys(k for row in mech_rows for k in row)) or ["arm", "call"]
@@ -896,17 +1091,27 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
     record = {"format": SUMMARY_FORMAT, "created": datetime.now().isoformat(timespec="seconds"),
               "registry_sha256": sha256_file(args.registry), "calibration_sha256": cal_sha,
               "repro_commit": repro_commit(),
-              "code": {"summarize_metatoken_integration.py": sha1_file(Path(__file__)),
-                       "metatoken_decision.py": sha1_file(HERE / "metatoken_decision.py")},
+              "code": {"summarize_metatoken_integration.py": summary_sha1, "metatoken_decision.py": rule_sha1},
               "metric_code_versions": [json.loads(c) for c in metric_codes],
               "embedding_repro_commits": embed_commits,
               "mixed_metric_code": len(metric_codes) > 1, "mixed_embedding_commits": len(embed_commits) > 1,
+              "verdict_lock_sha256": sha256_file(lock_path), "post_reading_registration": post_label,
               **common, "inputs": dict(sorted(store.read.items())), "seconds": round(time.time() - t0, 1)}
     write_json(out_dir / "summary_record.json", record)
 
-    print(f"Wrote {out_dir}/verdicts.tsv ({len(V.rows)} rows), claims.json, mechanism.tsv, summary_record.json.")
+    print(f"Wrote {out_dir}/verdicts.tsv ({len(V.rows)} rows), claims.json, mechanism.tsv, summary_record.json"
+          + (f" and {lock_path.name} (reading {index + 1}: {'first reading' if index == 0 else 'new reading'} of "
+             f"calibration {cal_sha[:12]})." if new_reading else "."))
     if record["mixed_metric_code"] or record["mixed_embedding_commits"]:
         print(f"NOTE: mixed code versions (metric code {len(metric_codes)}, embedding commits {embed_commits}).")
+    if post_label:
+        print(f"\n{post_reading_note(post_label, earlier)}.")
+    if label and label != post_label:
+        print(f"NOTE: r2.post_reading_registration ({label!r}) is not applied: this calibration was read before, as "
+              f"reading {index + 1} of {lock_path} ({reading_text(readings[index])}).")
+    if later:
+        print(f"NOTE: this calibration is reading {index + 1} of {len(readings)} in {lock_path}; later readings: "
+              + "; ".join(f"[{i}] {reading_text(r)}" for i, r in enumerate(later, start=index + 2)) + ".")
     for item in V.not_scored:
         print(f"not scored: {item}")
     for claim, cv in claims_out.items():
