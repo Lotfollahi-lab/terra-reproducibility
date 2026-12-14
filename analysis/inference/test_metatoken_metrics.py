@@ -1184,9 +1184,9 @@ GOOD_CONTROLS = {"centring": (0.4, 0.0), "harmony": (0.4, 0.0), "offset": (-0.3,
 
 def planted_claims(w: World, plan: dict, override=None, b0_overrides=None) -> tuple[int, dict, str]:
     """Plant the primary contrasts' metrics, calibrate, register R2, run the verdict; returns (code, claims, err).
-    plan: contrast -> {dB, dF, controls, units, refs (also A1 REF-<r> of every REF row, B + 0.06)} (planted), or
-    {unscorable: reason} (no metric file; the a0 markers give the reason, as stage a0 does for a contrast without a
-    qualifying stratum)."""
+    plan: contrast -> {dB, dF, controls, units, refs (also A1 REF-<r> of every REF row, B + 0.06), F0 (per-seed F of
+    A0, default F0)} (planted), or {unscorable: reason} (no metric file; the a0 markers give the reason, as stage a0
+    does for a contrast without a qualifying stratum)."""
     import summarize_metatoken_integration as smi
 
     for folder in ("metrics", "summary"):
@@ -1199,11 +1199,11 @@ def planted_claims(w: World, plan: dict, override=None, b0_overrides=None) -> tu
         if spec.get("unscorable"):
             unscorable[cid] = spec["unscorable"]
             continue
-        b0 = (b0_overrides or {}).get(cid, B0)
-        sides = {("A0", "NONE"): (b0, F0), ("A2", "PAD"): (b0 + spec["dB"], F0 + spec.get("dF", 0.0)),
-                 ("A1", "PAD"): (b0 + 0.02 + JITTER, F0)}
+        b0, f0 = (b0_overrides or {}).get(cid, B0), np.asarray(spec.get("F0", F0), float)
+        sides = {("A0", "NONE"): (b0, f0), ("A2", "PAD"): (b0 + spec["dB"], f0 + spec.get("dF", 0.0)),
+                 ("A1", "PAD"): (b0 + 0.02 + JITTER, f0)}
         for ref in w.ref_list if spec.get("refs") else ():
-            sides[("A1", f"REF-{ref}")] = (b0 + 0.06 + JITTER, F0)
+            sides[("A1", f"REF-{ref}")] = (b0 + 0.06 + JITTER, f0)
         plant(w, cid, sides, spec.get("controls", GOOD_CONTROLS), units=spec.get("units", ("u1", "u2")))
     for seed in SEEDS if unscorable else ():
         write_json(w.mi_root / "metrics" / w.run("A0", seed)["run_id"] / "complete_a0.json",
@@ -1231,6 +1231,19 @@ def test_summary_scenarios(root: Path):
           and claims["P"]["verdict"] == "NO_EFFECT"
           and "Equivalent to the token-free model" in claims["P"]["answer_text"],
           "planted: X B +0.10 (dB 0.08) -> HELPS / YES; P B +-0.003 -> NO_EFFECT (TOST)")
+    # Answer texts: only claim X carries the manuscript's cross-assay credit (MS ¶51, ¶95; SI ¶7, ¶29)
+    check("cross-batch label transfer non-inferior (ΔF = " in claims["X"]["answer_text"]
+          and "not reduced" not in claims["X"]["answer_text"]
+          and claims["P"]["answer_text"].endswith("No within-Xenium cross-panel benefit; this does not bear on the "
+                                                  "cross-assay credit (claim X).")
+          and "¶" not in claims["P"]["answer_text"] and "Remove" not in claims["P"]["answer_text"],
+          "answer texts: X HELPS states the transfer as non-inferior (with its bound); P's NO EFFECT is a "
+          "within-Xenium finding that leaves the cross-assay credit (MS ¶51/¶95, SI ¶7/¶29) to claim X")
+    code, claims, log = planted_claims(w, {X: {"dB": JITTER}, P: {"dB": 0.10 + JITTER}})
+    check(code == 0 and claims["X"]["verdict"] == "NO_EFFECT" and claims["P"]["verdict"] == "HELPS"
+          and claims["X"]["answer_text"].endswith("Remove the integration credit (MS ¶51, ¶95; SI ¶7, ¶29).")
+          and "increased within-label mixing across gene panels" in claims["P"]["answer_text"],
+          "answer texts: X NO EFFECT removes the cross-assay integration credit (MS ¶51, ¶95; SI ¶7, ¶29)")
     verdicts = pd.read_csv(w.mi_root / "summary" / "verdicts.tsv", sep="\t", dtype=str, keep_default_na=False)
     c1 = verdicts[(verdicts["contrast"] == X) & (verdicts["comparison"] == "C1")].iloc[0]
     check(list(verdicts.columns) == smi.VERDICT_COLUMNS
@@ -1242,6 +1255,11 @@ def test_summary_scenarios(root: Path):
     check(code == 0 and claims["X"]["verdict"] == "HURTS_BATCH" and claims["X"]["class"] == "NO"
           and claims["P"]["verdict"] == "OVER_MIXING" and claims["P"]["class"] == "NO",
           "planted: X B -0.10 -> HURTS_BATCH / NO; P B +0.10 with F -0.10 -> OVER_MIXING / NO")
+    check(claims["X"]["answer_text"].startswith("Remove the credit and report the harm: HURTS_BATCH")
+          and claims["P"]["answer_text"].startswith("The token harms within-Xenium cross-panel integration: report it: "
+                                                    "OVER_MIXING")
+          and "credit" not in claims["P"]["answer_text"],
+          "answer texts: X NO removes the credit and reports the harm; P NO reports the within-Xenium harm only")
     # The offset control at the floor: A0 far from mixed (B 0.05 < dB 0.11), the anchor +0.55; the offset on A0 itself
     # can only fall to 0 (NO_EFFECT, descriptive), the A0 offset on the anchor space falls 0.5 below the anchor
     b0_floor = np.array([0.050, 0.055, 0.045])
@@ -1302,11 +1320,30 @@ def test_summary_scenarios(root: Path):
           "the noise-control downgrade)")
     job.write_bytes(job_bytes)
     code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER}, P: {"dB": 0.10 + JITTER, "controls": deaf_noise}})
+    text = claims["P"]["answer_text"] if code == 0 else ""
     check(code == 0 and claims["X"]["verdict"] == "HELPS"
           and claims["P"]["verdict"] == "HELPS_GUARD_INCONCLUSIVE" and "guard_insensitive" in claims["P"]["flags"]
-          and claims["P"]["class"] == "YES" and "(transfer not shown non-inferior)" in claims["P"]["answer_text"],
-          "planted: a noise control the guard misses downgrades P's HELPS to HELPS_GUARD_INCONCLUSIVE (still YES, with "
-          "the caveat); X keeps HELPS")
+          and claims["P"]["class"] == "YES" and claims["P"]["answer"] == md.GUARD_INSENSITIVE_ANSWER
+          and "cross-batch label transfer non-inferior (" in text and "failed its noise control" in text
+          and "not reduced" not in text and "not shown" not in text,
+          "planted: a noise control the guard misses downgrades P's HELPS to HELPS_GUARD_INCONCLUSIVE (still YES); "
+          "its answer and text say the transfer was non-inferior but the guard insensitive; X keeps HELPS")
+    # HELPS_GUARD_INCONCLUSIVE of F: dF -0.06 with an F seed SD of 0.05 (dF margin 0.125): no loss shown, and
+    # non-inferiority not shown (lower 90 % bound -0.147); the text never says 'not reduced'
+    f_wide = np.array([0.70, 0.75, 0.65])
+    sharp_noise = dict(GOOD_CONTROLS, noise=(0.3 + JITTER, -0.3 + JITTER))
+    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER},
+                                           P: {"dB": 0.10 + JITTER, "dF": -0.06, "F0": f_wide,
+                                               "controls": sharp_noise}})
+    text = claims["P"]["answer_text"] if code == 0 else ""
+    check(code == 0 and claims["P"]["verdict"] == "HELPS_GUARD_INCONCLUSIVE" and claims["P"]["class"] == "YES"
+          and claims["P"]["answer"] == md.CLAIM_ANSWER["HELPS_GUARD_INCONCLUSIVE"]
+          and "guard_insensitive" not in claims["P"]["flags"]
+          and "with no loss of cross-batch label transfer shown but its non-inferiority not shown either (ΔF = -0.060, "
+              "lower 90 % bound -0.147, margin -dF = -0.125)." in text
+          and "not reduced" not in text and "noise control" not in text,
+          "planted: F non-inferiority not shown -> HELPS_GUARD_INCONCLUSIVE whose text reports the transfer bound "
+          "against the margin instead of 'transfer not reduced'")
     # G 0.03 puts dB at its 0.02 floor, below 2.5 x SD(B_A0) = 0.025, which would fire the gate; but X is untestable,
     # so NO EFFECT, which the gate serves, is out of reach at any seed count: the gate is skipped (no override needed)
     weak = dict(GOOD_CONTROLS, centring=(0.03, 0.0), harmony=(0.03, 0.0), offset_anchor=(0.03 - 0.3, 0.0))

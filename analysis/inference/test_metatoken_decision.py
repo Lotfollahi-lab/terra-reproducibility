@@ -189,8 +189,17 @@ def test_preconditions_and_controls():
     check(out["verdict"] == "INVALID" and "nmi_vs_random" in out["reason"], "NMI_within not above random -> INVALID")
     out = md.apply_preconditions(helps, offset_ok=True, noise_ok=False)
     check(out["verdict"] == "HELPS_GUARD_INCONCLUSIVE" and "guard_insensitive" in out["flags"]
-          and md.CLAIM_CLASS[out["verdict"]] == "YES",
-          "a failed noise control downgrades HELPS to HELPS_GUARD_INCONCLUSIVE (flag guard_insensitive)")
+          and md.CLAIM_CLASS[out["verdict"]] == "YES" and out["answer"] == md.GUARD_INSENSITIVE_ANSWER
+          and out["answer"] != md.CLAIM_ANSWER["HELPS_GUARD_INCONCLUSIVE"] and out["F_noninferior"],
+          "a failed noise control downgrades HELPS to HELPS_GUARD_INCONCLUSIVE (flag guard_insensitive) with its own "
+          "answer (F non-inferior, the guard insensitive), not 'not shown non-inferior'")
+    f_wide = np.array([0.70, 0.75, 0.65])
+    hgi = verdict(np.array(b0) + 0.06, b0, f_wide - 0.06, f_wide)
+    out = md.apply_preconditions(hgi, offset_ok=True, noise_ok=False)
+    check(hgi["verdict"] == out["verdict"] == "HELPS_GUARD_INCONCLUSIVE" and not out["F_noninferior"]
+          and out["answer"] == md.CLAIM_ANSWER["HELPS_GUARD_INCONCLUSIVE"] and "guard_insensitive" in out["flags"],
+          "a HELPS_GUARD_INCONCLUSIVE of F (non-inferiority not shown) keeps its answer under a failed noise control "
+          "(flagged)")
     no_effect = verdict([0.401, 0.409, 0.392], b0, f0, f0)
     out = md.apply_preconditions(no_effect, offset_ok=True, noise_ok=False)
     check(out["verdict"] == "NO_EFFECT" and "guard_insensitive" in out["flags"],

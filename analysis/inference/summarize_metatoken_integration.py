@@ -74,6 +74,14 @@ SUMMARY_FORMAT = "terra_metatoken_summary_v1"
 PRIMARY_SCORING = ("neighborhood", "pca50")
 VARIANT_SCORINGS = (("cell", "pca50"), ("neighborhood", "raw"))
 BATCH_WORDS = {"X": "platforms", "P": "gene panels"}
+# Manuscript actions of the registered answer texts: only claim X (cross-assay) bears on the paper's integration credit
+# (MS ¶51, ¶95; SI ¶7, ¶29); claim P (within Xenium, across gene panels) can neither support nor refute it (critique
+# issue 1), so its NO EFFECT and NO texts state the within-Xenium finding only
+NO_EFFECT_ACTION = {"X": "Remove the integration credit (MS ¶51, ¶95; SI ¶7, ¶29).",
+                    "P": "No within-Xenium cross-panel benefit; this does not bear on the cross-assay credit "
+                         "(claim X)."}
+NO_ACTION = {"X": "Remove the credit and report the harm",
+             "P": "The token harms within-Xenium cross-panel integration: report it"}
 VERDICT_COLUMNS = ["claim", "contrast", "comparison", "arm", "reference", "embedding", "space", "interval", "seeds",
                    "G", "testable", "dB", "dF", "mean_dB", "ci95_dB_lo", "ci95_dB_hi", "ci90_dB_lo", "ci90_dB_hi",
                    "mean_dF", "ci95_dF_lo", "ci95_dF_hi", "ci90_dF_lo", "ci90_dF_hi", "per_seed_dB", "per_seed_dF",
@@ -738,6 +746,7 @@ class Verdicts:
 
 
 def answer_text(claim: str, record: dict, n_seeds: int) -> str:
+    """The registered answer text of a claim from its primary record (design section 10.5, as amended before R0)."""
     verdict = record["verdict"]
     cls = md.CLAIM_CLASS[verdict]
     G = record.get("harmony_gap")
@@ -745,18 +754,31 @@ def answer_text(claim: str, record: dict, n_seeds: int) -> str:
         share = f"{100 * record['mean_dB'] / G:.0f} % of the Harmony gap" if G else "Harmony gap unknown"
         text = (f"At reduced scale (0.1 % corpus, 3-layer TERRA, 64 genes per segment, {n_seeds} seeds), training "
                 "with a per-section batch token with dropout and padding it at inference increased within-label mixing "
-                f"across {BATCH_WORDS.get(claim, 'batches')} by ΔB = {record['mean_dB']:.3f} ({share}), with "
-                "cross-batch label transfer not reduced.")
-        if verdict == "HELPS_GUARD_INCONCLUSIVE":
-            text += " (transfer not shown non-inferior)"
+                f"across {BATCH_WORDS.get(claim, 'batches')} by ΔB = {record['mean_dB']:.3f} ({share}), ")
+        transfer = (f"ΔF = {record['mean_dF']:+.3f}, lower 90 % bound {(record.get('ci90_dF') or (np.nan,))[0]:+.3f}, "
+                    f"margin -dF = -{record['delta_F']:.3f}")
+        guard_failed = "guard_insensitive" in (record.get("flags") or [])
+        # HELPS_GUARD_INCONCLUSIVE never claims 'not reduced': F non-inferiority was either not shown, or shown by a
+        # guard that failed its noise control
+        if record.get("F_noninferior"):
+            text += f"with cross-batch label transfer non-inferior ({transfer})."
+            if guard_failed:
+                text += (" The transfer guard failed its noise control (it did not catch noise-made mixing), so this "
+                         "non-inferiority does not show that label transfer is kept.")
+        else:
+            text += (f"with no loss of cross-batch label transfer shown but its non-inferiority not shown either "
+                     f"({transfer}).")
+            if guard_failed:
+                text += " The transfer guard also failed its noise control (it did not catch noise-made mixing)."
         return text
     if cls == "NO_EFFECT":
         share = f"{100 * record['delta_B'] / G:.0f} % of the Harmony gap" if G else "Harmony gap unknown"
-        return (f"Equivalent to the token-free model within ±{record['delta_B']:.3f} ({share}). Remove the "
-                "integration credit (MS ¶51, ¶95; SI ¶7, ¶29).")
+        return (f"Equivalent to the token-free model within ±{record['delta_B']:.3f} ({share}). "
+                + NO_EFFECT_ACTION.get(claim, "No integration benefit on this testbed."))
     if cls == "NO":
-        return (f"Remove the credit and report the harm: {verdict} (ΔB = {record.get('mean_dB', float('nan')):.3f}"
-                f", ΔF = {record.get('mean_dF', float('nan')):.3f}).")
+        lead = NO_ACTION.get(claim, "The token harms integration on this testbed: report it")
+        return (f"{lead}: {verdict} (ΔB = {record.get('mean_dB', float('nan')):.3f}, ΔF = "
+                f"{record.get('mean_dF', float('nan')):.3f}).")
     if cls == "UNTESTABLE":
         return f"No claim either way ({record.get('answer', 'UNTESTABLE')})."
     if cls == "INCONCLUSIVE":
@@ -845,8 +867,9 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
                 continue
             secondary[f"{comparison}:{c}:{stem}.{space}"] = rec
         cv = md.claim_verdict(claim, primary, secondary)
-        # The primary record's answer names the cause (e.g. an UNTESTABLE for too few units, not G < 0.05); it always
-        # belongs to the record's verdict (contrast_verdict and apply_preconditions set them together)
+        # The primary record's answer names the cause (e.g. an UNTESTABLE for too few units, not G < 0.05, or the noise
+        # control's downgrade of HELPS); it always belongs to the record's verdict (contrast_verdict and
+        # apply_preconditions set them together)
         cv["answer"] = primary.get("answer") or cv["answer"]
         cv["flags"] = sorted(set(cv["flags"] + [f for f in primary.get("flags", []) if f]))
         cv["answer_text"] = answer_text(claim, primary, len(seeds))

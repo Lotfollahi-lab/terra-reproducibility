@@ -84,6 +84,10 @@ CLAIM_ANSWER = {
     "UNTESTABLE": "UNTESTABLE - Harmony gap G < 0.05 (no correctable batch effect); no harm shown",
     "INVALID": "INVALID - a registered precondition failed",
 }
+# The answer of a HELPS that a failed noise control downgrades to HELPS_GUARD_INCONCLUSIVE (apply_preconditions): F was
+# shown non-inferior, but the guard missed noise-made mixing, so that is no evidence that label transfer is kept
+GUARD_INSENSITIVE_ANSWER = ("YES (transfer guard insensitive: non-inferior, but its noise control failed, so this does "
+                            "not show that label transfer is kept)")
 CLAIM_CLASS = {"HELPS": "YES", "HELPS_GUARD_INCONCLUSIVE": "YES", "OVER_MIXING": "NO", "HURTS_BATCH": "NO",
                "HURTS_BIOLOGY": "NO", "HURTS_BOTH": "NO", "NO_EFFECT": "NO_EFFECT", "INCONCLUSIVE": "INCONCLUSIVE",
                "UNTESTABLE": "UNTESTABLE", "INVALID": "INVALID"}
@@ -317,7 +321,8 @@ def apply_preconditions(record: dict, offset_ok: bool, noise_ok: bool, hook_ok: 
     - offset control fails (B does not register an added batch offset), a hook check fails (keep modes), or an arm's
       NMI_within is not above a random embedding's -> INVALID;
     - noise control fails (the guard F does not catch noise-made mixing) -> HELPS becomes HELPS_GUARD_INCONCLUSIVE
-      with flag 'guard_insensitive'; NO_EFFECT / HURTS / INCONCLUSIVE stand.
+      with flag 'guard_insensitive' and its own answer (GUARD_INSENSITIVE_ANSWER: F was shown non-inferior, the guard
+      is what failed); NO_EFFECT / HURTS / INCONCLUSIVE and a HELPS_GUARD_INCONCLUSIVE of F stand (flagged).
     The paired-interval verdict reported next to a primary one (verdict_with_paired_interval) gets the same treatment.
     """
     out = dict(record)
@@ -333,7 +338,7 @@ def apply_preconditions(record: dict, offset_ok: bool, noise_ok: bool, hook_ok: 
     if not noise_ok:
         flags.append("guard_insensitive")
         if out["verdict"] == "HELPS":
-            out.update(verdict="HELPS_GUARD_INCONCLUSIVE", answer=CLAIM_ANSWER["HELPS_GUARD_INCONCLUSIVE"])
+            out.update(verdict="HELPS_GUARD_INCONCLUSIVE", answer=GUARD_INSENSITIVE_ANSWER)
         if paired == "HELPS":
             out["verdict_with_paired_interval"] = "HELPS_GUARD_INCONCLUSIVE"
     out["flags"] = flags
