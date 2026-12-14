@@ -22,6 +22,7 @@ import argparse
 import contextlib
 import copy
 import hashlib
+import importlib
 import io
 import json
 import os
@@ -879,6 +880,75 @@ def in_process(main, argv) -> tuple[int, str, str]:
     return code, out.getvalue(), err.getvalue()
 
 
+# A harmonypy stand-in for the tests (harmonypy is not installed here): a Harmony-like partial correction that moves
+# each batch 90 % of the way to the global mean, so its space differs from the per-(unit x batch) centring anchor
+HARMONY_STUB = '''"""harmonypy stand-in of test_metatoken_metrics.py (written to its scratch folder, not installed)."""
+import numpy as np
+
+__version__ = "0.0.0+test-stub"
+
+
+class _Out:
+    def __init__(self, Z):
+        self.Z_corr = Z
+
+
+def run_harmony(data_mat, meta_data, vars_use, random_state=0, **kwargs):
+    Z = np.asarray(data_mat, float).copy()
+    batch = meta_data[vars_use[0]].astype(str).to_numpy()
+    mean = Z.mean(0)
+    for b in np.unique(batch):
+        Z[batch == b] -= 0.9 * (Z[batch == b].mean(0) - mean)
+    return _Out(Z.T)
+'''
+
+
+@contextlib.contextmanager
+def harmonypy_stub(folder: Path):
+    """harmonypy is the stub (HARMONY_STUB) inside the block; an installed harmonypy is shadowed and restored."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "harmonypy.py").write_text(HARMONY_STUB)
+    saved = sys.modules.pop("harmonypy", None)
+    sys.path.insert(0, str(folder))
+    importlib.invalidate_caches()
+    try:
+        yield
+    finally:
+        sys.path.remove(str(folder))
+        sys.modules.pop("harmonypy", None)
+        if saved is not None:
+            sys.modules["harmonypy"] = saved
+        importlib.invalidate_caches()
+
+
+def registered_offset_control(w: World, run: dict, cid: str, registry_path: Path) -> dict:
+    """B and F of the registered offset control recomputed from the stored A0 embedding (neighbourhood, PCA-50 of the
+    scored cells), as the a0 metric job's controls.json should hold them: the offset whose norm is measured on A0
+    (directions of seed 0) added to the registry's anchor space, Harmony of A0 or its centring."""
+    import metatoken_integration_metrics as mim
+
+    registry = mim.load_registry(registry_path)
+    entry = registry["contrasts"][cid]
+    cell_set = entry["cell_set"]
+    record = mim.cellset_record(w.mi_root, cell_set)
+    rows = mim.load_rows(w.mi_root, cell_set, record)
+    info = mim.prepare_contrasts(registry, registry_path, cell_set, [cid], rows, record)[cid]
+    folder = mim.embedding_dir(w.mi_root, run["run_id"], cell_set, "NONE")
+    X, _ = mim.load_embedding(folder, mim.EMBEDDINGS["neighborhood"], json.loads((folder / "record.json").read_text()),
+                              len(rows))
+    strata, scored = info["strata"], info["scored"]
+    batch = rows[entry["batch_key"]].to_numpy(dtype=object)
+    Z, _ = mc.pca_space(X, scored)
+    norm = mc.offset_control(Z, strata, batch, seed=0)[1]
+    if mim.anchor_of(registry) == "harmony":
+        anchor = mc.harmony_space(Z, scored, batch, random_state=0)[0]
+    else:
+        anchor = mc.center_space(Z, scored, rows[entry["unit_key"]].to_numpy(dtype=object), batch)
+    res = mc.score_embedding(mc.offset_control(anchor, strata, batch, seed=0, norm=norm)[0], strata,
+                             tuple(entry["batches"]), secondary=False)[0]
+    return {"B": float(res["B"]), "F": float(res["F"]), "norm": norm}
+
+
 VALUE_PATTERN = re.compile(r"\b(?:B|F|CBNR|NMI)\s+-?\d\.\d{3}")
 
 
@@ -933,6 +1003,24 @@ def test_end_to_end(root: Path):
               "--test_without_harmonypy: Harmony skipped with a clear message (harmony null in controls.json)")
     else:
         print("NOTE harmonypy is installed here: the refusal without it is not exercised")
+    # The Harmony branch of the registered offset control (a harmonypy stand-in): the A0 offset is added to the Harmony
+    # space, not to A0 or to the centred space (centring stands in below; the summary refuses an offset_anchor made for
+    # another anchor)
+    with harmonypy_stub(root / "harmonypy_stub"):
+        code, out, err = in_process(mim.main, w.metric_argv(w.run("A0", 1000), "a0", "--contrasts", "h2_5k_vs_256",
+                                                            registry=harmony))
+        stub_controls = json.loads((w.mi_root / "metrics" / w.run("A0", 1000)["run_id"] / "h2_5k_vs_256" /
+                                    "controls.json").read_text()) if code == 0 else {}
+        expected = registered_offset_control(w, w.run("A0", 1000), "h2_5k_vs_256", harmony) if code == 0 else {}
+    on_harmony = stub_controls.get("offset_anchor") or {}
+    check(code == 0 and (stub_controls.get("harmony") or {}).get("version") == "0.0.0+test-stub"
+          and on_harmony.get("anchor") == "harmony" and on_harmony.get("norm") == stub_controls["offset"]["norm"]
+          and (on_harmony.get("B"), on_harmony.get("F")) == (expected.get("B"), expected.get("F"))
+          and on_harmony["B"] < stub_controls["harmony"]["B"] - 0.1 and on_harmony["B"] != stub_controls["offset"]["B"],
+          f"Harmony anchor (harmonypy stand-in): controls.json offset_anchor is the A0 offset (A0 norm) added to the "
+          f"Harmony space, as recomputed from the A0 embedding (B {on_harmony.get('B', float('nan')):.3f}, Harmony "
+          f"{(stub_controls.get('harmony') or {}).get('B', float('nan')):.3f}, the offset on A0 "
+          f"{(stub_controls.get('offset') or {}).get('B', float('nan')):.3f})")
     # Stage a0 for the 3 A0 runs (registered anchor: centring)
     logs = {}
     for seed in SEEDS:
@@ -981,6 +1069,19 @@ def test_end_to_end(root: Path):
           and controls["nmi_random"] < controls["A0"]["NMI_within"],
           "controls.json (schema 6.7): offset lowers B, centring raises it, the A0 offset on the registered anchor "
           "(centring) lowers the anchor's B, noise calibrated to an NMI drop of ~0.05, nmi_random below A0")
+    # The space the registered offset control is added to: the centred space, not A0 (an offset_anchor computed on A0
+    # would equal the offset on A0 and, judged against the anchor, pass without any offset)
+    every = [json.loads((w.mi_root / "metrics" / w.run("A0", s)["run_id"] / cid / "controls.json").read_text())
+             for s in SEEDS for cid in w.contrasts]
+    gap = min(c["offset_anchor"]["B"] - c["offset"]["B"] for c in every)
+    on_centring = json.loads((run_root / "h2_5k_vs_256" / "controls.json").read_text())["offset_anchor"]
+    expected = registered_offset_control(w, w.run("A0", 1000), "h2_5k_vs_256", w.registry_path)
+    check(all(c["offset_anchor"]["anchor"] == "centring" for c in every) and gap > 0.03
+          and (on_centring["B"], on_centring["F"]) == (expected["B"], expected["F"])
+          and on_centring["B"] != on_harmony.get("B"),
+          f"the registered offset control on the centred space (every contrast and seed: B at least {gap:.3f} above "
+          "the same offset on A0; h2 seed 1000 equal to the recomputation from the A0 embedding, and not the Harmony "
+          "space's value)")
     check(set(marker["contrasts"]) == set(w.contrasts) and marker["stage"] == "a0" and marker["files"]
           and all(k.endswith("/NONE") for k in marker["inputs"]),
           "complete_a0.json: contrasts, inputs (embedding records) and files")
