@@ -20,8 +20,9 @@ least 2 units with a qualifying stratum), the offset and noise controls through 
 anchor, since B >= 0 caps the fall of an offset on A0 itself at B(A0); that A0-based reading is reported as
 offset_at_floor, descriptive; the noise control is judged against A0), the pseudo-batch reference, nmi_random and, for
 the xhs1022 technical groups, their inclusion (G_g >= min_harmony_gap); for the primary contrast of each active claim
-the seed-count gate, then the family gate. Every active claim is calibrated and gated together: a --claims list that
-leaves one out is refused.
+the seed-count gate (skipped, with the reason printed, for a primary that is not testable: only harm can be called there
+and NO EFFECT, which the gate serves, is out of reach at any seed count), then the family gate. Every active claim is
+calibrated and gated together: a --claims list that leaves one out is refused.
 Writes calibration.json (deterministic: rerunning on the same inputs gives the same sha256; its inputs are the metric,
 control and record files read, plus the unscorable-contrast reasons of the a0 markers) and calibration.tsv, and
 prints the R2 block to commit (calibration sha256, gates, seeds decision). An active claim whose primary contrast has no
@@ -79,7 +80,8 @@ VERDICT_COLUMNS = ["claim", "contrast", "comparison", "arm", "reference", "embed
                    "verdict", "answer", "paired_verdict", "flags"]
 CALIBRATION_COLUMNS = ["contrast", "role", "claim", "seeds", "units", "G", "G_per_seed", "dB", "testable",
                        "offset_verdict", "offset_ok", "offset_at_floor", "noise_verdict", "noise_ok", "B_A0_mean",
-                       "B_pseudo", "nmi_random", "included", "extend_to_5_seeds", "sd_B_a0", "gate_ratio"]
+                       "B_pseudo", "nmi_random", "included", "extend_to_5_seeds", "sd_B_a0", "gate_ratio",
+                       "gate_skipped"]
 # Comparisons that feed a claim's secondary_disagreement flags (descriptive and within-model ones do not)
 FLAG_COMPARISONS = ("C2", "C1", "C3", "C2_combined")
 CANNOT_BE_SUPPORTED = ("own tokens for new data (held-out rows are untrained)",
@@ -347,6 +349,27 @@ def check_claims(registry: dict):
                           f"primary and claim {claim}")
 
 
+def untestable_cause(item: dict) -> str:
+    """Why a calibrated contrast is not testable: no qualifying stratum (the a0 markers' reason), a Harmony gap below
+    HARMONY_GAP_MIN, too few qualifying units."""
+    if item.get("untestable_reason"):
+        return f"no qualifying stratum ({item['untestable_reason']})"
+    causes = []
+    if "G" in item and not bool(md.testable(item["G"])):
+        causes.append(f"Harmony gap G {item['G']:.4f} < {md.HARMONY_GAP_MIN}")
+    if not item.get("enough_units", True):
+        causes.append(f"{item.get('units')} qualifying unit(s) < {md.MIN_UNITS_PRIMARY}")
+    return "; ".join(causes) or "not testable"
+
+
+def gate_text(claim: str, gate: dict) -> str:
+    """One primary's seed gate as printed by calibrate."""
+    if gate.get("skipped"):
+        return f"{claim} skipped ({gate['skipped']})"
+    return (f"{claim} {'FIRES' if gate.get('extend_to_5_seeds') else 'does not fire'} (dB {gate['delta_B']:.4f}, SD "
+            f"{gate['sd_B_a0']:.4f}, ratio {gate['ratio']:.2f})")
+
+
 def check_registry_seeds(registry: dict):
     seeds = tuple(int(s) for s in registry["runs"].get("seeds") or [])
     if seeds != tuple(md.REGISTERED_SEEDS):
@@ -448,8 +471,14 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
     gates = {}
     for cid, claim in primaries.items():
         item = contrasts[cid]
-        if "B_A0" not in item:
-            gates[claim] = {"extend_to_5_seeds": False, "skipped": item.get("untestable_reason")}
+        if "B_A0" not in item or not item.get("testable"):
+            # The gate serves NO EFFECT, which an untestable primary cannot reach at any seed count (only harm can be
+            # called there): it neither fires nor asks for Phase-2 runs
+            gates[claim] = {"extend_to_5_seeds": False,
+                            "skipped": f"not testable: {untestable_cause(item)}; NO EFFECT is out of reach at any "
+                                       "seed count"}
+            if "B_A0" in item:
+                item["gate"] = gates[claim]
             continue
         gates[claim] = md.seed_count_gate(item["B_A0"], item["G"])
         item["gate"] = gates[claim]
@@ -483,26 +512,25 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
                      "B_pseudo": fmt((item.get("pseudo_batch") or {}).get("mean")),
                      "nmi_random": fmt(item.get("nmi_random")), "included": item.get("included", ""),
                      "extend_to_5_seeds": gate.get("extend_to_5_seeds", ""), "sd_B_a0": fmt(gate.get("sd_B_a0")),
-                     "gate_ratio": fmt(gate.get("ratio"))})
+                     "gate_ratio": fmt(gate.get("ratio")), "gate_skipped": gate.get("skipped", "")})
     write_text_atomic(out_dir / "calibration.tsv", tsv(rows, CALIBRATION_COLUMNS))
     sha = sha256_file(path)
     print(tsv(rows, CALIBRATION_COLUMNS))
     for cid, reason in not_scored.items():
         print(f"not calibrated: {cid} ({reason})")
     print(f"Wrote {path} (sha256 {sha}) and calibration.tsv.")
-    print(f"Seed gate (dB < {md.POWER_GATE_RATIO} x SD(B over the A0 seeds) on either primary): "
-          + ", ".join(f"{c} {'FIRES' if g.get('extend_to_5_seeds') else 'does not fire'}"
-                      + (f" (dB {g['delta_B']:.4f}, SD {g['sd_B_a0']:.4f}, ratio {g['ratio']:.2f})"
-                         if "delta_B" in g else "") for c, g in gates.items())
+    print(f"Seed gate (dB < {md.POWER_GATE_RATIO} x SD(B over the A0 seeds) on either testable primary): "
+          + ", ".join(gate_text(c, g) for c, g in gates.items())
           + f" -> family: {'EXTEND to 5 seeds' if family['extend_to_5_seeds'] else '3 seeds'}")
     print("\nR2 block to commit in metatoken_testbeds/registry.yaml (before any token arm is read):")
-    gate_text = ", ".join(f"{c}: {{extend_to_5_seeds: {str(g.get('extend_to_5_seeds')).lower()}"
-                          + (f", ratio: {g['ratio']:.3f}" if "ratio" in g else "") + "}" for c, g in gates.items())
+    r2_gates = ", ".join(f"{c}: {{extend_to_5_seeds: {str(g.get('extend_to_5_seeds')).lower()}"
+                         + (f", ratio: {g['ratio']:.3f}" if "ratio" in g else "")
+                         + (", skipped: not testable" if g.get("skipped") else "") + "}" for c, g in gates.items())
     decision = ("3 seeds (the family gate did not fire)" if not family["extend_to_5_seeds"] else
                 "the family gate FIRED: extend runs.seeds and metatoken_decision.REGISTERED_SEEDS to [1000, 2000, "
                 "3000, 4000, 5000] (Phase-2 runs of no_metatk and metatoken_dropout; re-calibrate), or record the "
                 "user's reason in gate_override")
-    print(f"r2:\n  calibration_sha256: {sha}\n  gate: {{{gate_text}, family: "
+    print(f"r2:\n  calibration_sha256: {sha}\n  gate: {{{r2_gates}, family: "
           f"{str(family['extend_to_5_seeds']).lower()}}}\n  seeds_decision: \"{decision}\"\n  gate_override: null\n"
           "status: calibrated")
     return 0

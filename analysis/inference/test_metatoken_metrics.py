@@ -1209,6 +1209,7 @@ def planted_claims(w: World, plan: dict, override=None, b0_overrides=None) -> tu
         write_json(w.mi_root / "metrics" / w.run("A0", seed)["run_id"] / "complete_a0.json",
                    {"stage": "a0", "unscorable_contrasts": unscorable})
     code, out, err = in_process(smi.main, w.summary_argv("calibrate"))
+    w.calibrate_log = out + err
     if code != 0:
         return code, {}, err
     sha = hashlib.sha256((w.mi_root / "summary" / "calibration.json").read_bytes()).hexdigest()
@@ -1306,15 +1307,23 @@ def test_summary_scenarios(root: Path):
           and claims["P"]["class"] == "YES" and "(transfer not shown non-inferior)" in claims["P"]["answer_text"],
           "planted: a noise control the guard misses downgrades P's HELPS to HELPS_GUARD_INCONCLUSIVE (still YES, with "
           "the caveat); X keeps HELPS")
-    # G 0.03 puts dB at its 0.02 floor, below 2.5 x SD(B_A0) = 0.025: the registered gate fires for this primary too
+    # G 0.03 puts dB at its 0.02 floor, below 2.5 x SD(B_A0) = 0.025, which would fire the gate; but X is untestable,
+    # so NO EFFECT, which the gate serves, is out of reach at any seed count: the gate is skipped (no override needed)
     weak = dict(GOOD_CONTROLS, centring=(0.03, 0.0), harmony=(0.03, 0.0), offset_anchor=(0.03 - 0.3, 0.0))
-    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER, "controls": weak}, P: {"dB": JITTER}},
-                                       override="test: keep 3 seeds")
+    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER, "controls": weak}, P: {"dB": JITTER}})
+    gate_x = claims["family"]["gate"]["per_claim"]["X"] if code == 0 else {}
+    cal_tsv = pd.read_csv(w.mi_root / "summary" / "calibration.tsv", sep="\t", dtype=str,
+                          keep_default_na=False) if code == 0 else None
     check(code == 0 and claims["X"]["verdict"] == "UNTESTABLE" and claims["X"]["class"] == "UNTESTABLE"
-          and claims["family"]["gate"]["per_claim"]["X"]["extend_to_5_seeds"] is True
-          and claims["X"]["answer_text"].startswith("No claim either way"),
-          "planted: Harmony gap G 0.03 -> X UNTESTABLE although B rose (no claim either way); its dB floor fires "
-          "the gate")
+          and claims["X"]["answer_text"].startswith("No claim either way")
+          and gate_x["extend_to_5_seeds"] is False and "Harmony gap G 0.0300 < 0.05" in gate_x["skipped"]
+          and claims["family"]["gate"]["family"]["extend_to_5_seeds"] is False
+          and claims["family"]["gate_override"] is None
+          and "X skipped (not testable: Harmony gap G 0.0300 < 0.05" in w.calibrate_log
+          and "X: {extend_to_5_seeds: false, skipped: not testable}" in w.calibrate_log
+          and cal_tsv.loc[cal_tsv["contrast"] == X, "gate_skipped"].iloc[0].startswith("not testable"),
+          "planted: Harmony gap G 0.03 -> X UNTESTABLE although B rose (no claim either way); its seed gate is skipped "
+          "with the reason printed (dB at the floor would fire it), so the verdict needs no override")
     # UNTESTABLE for too few units (G 0.4 is testable): the answer names the units, never the Harmony gap; every
     # comparison on the primary contrast follows the units rule, not only the primary one
     code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER, "units": ("u1",), "refs": True},

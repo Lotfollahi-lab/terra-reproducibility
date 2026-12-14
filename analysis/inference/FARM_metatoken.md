@@ -229,8 +229,10 @@ dB, testable, the offset control (`offset_verdict`, `offset_ok`: the A0 offset a
 centring, judged against the anchor; it must read HURTS_BATCH or HURTS_BOTH), `offset_at_floor` (the same offset on A0
 itself against A0, descriptive; `(B_A0 <= dB)` marks an A0 so far from mixed that B cannot fall by dB there), the noise
 control, the pseudo-batch reference (also for xhs1022_tg3 / tg4) and nmi_random; the gate result of the two primaries
-and the R2 text to commit. Report `calibration.tsv` and the gate. `REFUSED: ... no offset control on the <anchor>
-anchor` means a controls.json made before the registered offset control or for another anchor: report it.
+(`<claim> skipped (not testable: ...)` for a primary that is not testable: only harm can be called there, so more seeds
+cannot help and its gate never fires) and the R2 text to commit. Report `calibration.tsv` and the gate. `REFUSED: ...
+no offset control on the <anchor> anchor` means a controls.json made before the registered offset control or for another
+anchor: report it.
 
 ## 11. R2, then the Phase 1a metrics and the verdict
 
