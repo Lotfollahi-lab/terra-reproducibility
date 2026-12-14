@@ -36,7 +36,8 @@ COSMX_METADATA_COLUMNS = ["Area", "CenterX_local_px", "CenterY_local_px", "Cente
                           "x_slide_mm", "y_slide_mm"]
 # Tumour of a CosMx cell from its slide position in mm (alignment_cosmx_xenium.R, filter_cosmx: Run_Tissue_name and
 # x_slide_mm / y_slide_mm of the AtoMx TileDB obs). The rules of a slide may overlap; a FOV takes a tumour only if its
-# cells satisfy one rule (assign_cosmx_tumours).
+# cells satisfy one rule (assign_cosmx_tumours). The minimum over all cells that satisfy a rule is the reference of the
+# authors' CosMx shift (cosmx_rule_minima, xenium_in_cosmx_fovs).
 COSMX_TUMOUR_RULES = {
     "Breast": ("CxAms124S1", lambda x, y: y < 6.5),
     "Lung": ("CxAms124S1", lambda x, y: (y > 6) & (x > 7.5)),
@@ -102,10 +103,21 @@ def read_xenium_bundle(folder: Path):
 
 
 def _column(df: pd.DataFrame, candidates, required=True):
-    lower = {c.lower(): c for c in df.columns}
+    """The column of the first candidate, in candidate order: exact names first (an AtoMx metadata file can hold the
+    integer cell_ID and a string cell_id side by side, in either order), then a name that differs only by case, which
+    must be unique (several case variants of a candidate raise a KeyError)."""
     for c in candidates:
-        if c.lower() in lower:
-            return lower[c.lower()]
+        if c in df.columns:
+            return c
+    by_case = {}
+    for column in df.columns:
+        by_case.setdefault(str(column).lower(), []).append(column)
+    for c in candidates:
+        matches = by_case.get(c.lower(), [])
+        if len(matches) > 1:
+            raise KeyError(f"the columns {matches} match {c!r} only up to case (ambiguous)")
+        if matches:
+            return matches[0]
     if required:
         raise KeyError(f"none of {candidates} in the columns {list(df.columns)[:40]}")
     return None
@@ -132,14 +144,17 @@ def read_cosmx_slide(folder: Path, slide: str, chunksize: int = 50_000):
     expr_path = cosmx_slide_file(folder, slide, "exprMat_file")
     meta_path = cosmx_slide_file(folder, slide, "metadata_file")
     blocks, keys, neg, sysc, genes = [], [], [], [], None
-    n_columns, n_zero_rows = 0, 0
+    n_columns, n_zero_rows, id_columns = 0, 0, []
+    id_names = {name.lower() for name in COSMX_ID_COLUMNS}
     for chunk in pd.read_csv(expr_path, chunksize=chunksize):
         fov_c, cell_c = _column(chunk, ["fov"]), _column(chunk, ["cell_ID", "cell_id"])
         n_zero_rows += int((chunk[cell_c] == 0).sum())
         chunk = chunk[chunk[cell_c] != 0]
         if genes is None:
             n_columns = len(chunk.columns)
-            other = [c for c in chunk.columns if c not in (fov_c, cell_c, "cell")]
+            # Identifier columns (fov, cell_ID and string ids such as cell or cell_id, in any case) are not genes
+            id_columns = [c for c in chunk.columns if c in (fov_c, cell_c) or str(c).lower() in id_names]
+            other = [c for c in chunk.columns if c not in id_columns]
             negc = [c for c in other if c.startswith(COSMX_NEGATIVE_PREFIXES)]
             sysc_cols = [c for c in other if c.startswith(COSMX_SYSTEM_PREFIXES)]
             genes = [c for c in other if c not in negc and c not in sysc_cols]
@@ -188,7 +203,9 @@ def read_cosmx_slide(folder: Path, slide: str, chunksize: int = 50_000):
     adata.obsm["spatial"] = (obs[["CenterX_global_px", "CenterY_global_px"]].to_numpy(dtype=np.float64)
                              if "CenterX_global_px" in obs else um / COSMX_UM_PER_PX).astype(np.float32)
     adata.uns["cosmx_columns"] = {"genes": len(genes), "negative_probes": negc, "system_controls": sysc_cols,
-                                  "expression_columns": n_columns, "n_cell_id_0_rows": n_zero_rows,
+                                  "expression_columns": n_columns,
+                                  "expression_id_columns": [str(c) for c in id_columns],
+                                  "metadata_id_columns": [str(m_fov), str(m_cell)], "n_cell_id_0_rows": n_zero_rows,
                                   "combined_gene_names": [g for g in genes if "/" in g or " " in g],
                                   "metadata_columns": [str(c) for c in meta.columns],
                                   "coordinate_source": coordinate_source}
@@ -254,10 +271,46 @@ def cross_fov_duplicates(xy_um: np.ndarray, fov: np.ndarray, total_counts: np.nd
     return drop, len(pairs)
 
 
-def xenium_in_cosmx_fovs(xenium_xy_um: np.ndarray, cosmx_slide_mm: np.ndarray, cosmx_fov: np.ndarray, tumour: str):
+def cosmx_rule_minima(obs: pd.DataFrame, slide: str) -> dict:
+    """The reference of the authors' CosMx shift for each tumour rule of a slide: alignment_cosmx_xenium.R keeps the
+    cells of the slide that satisfy the tumour's rule (filter_cosmx) and min-shifts x_slide_mm and y_slide_mm over them,
+    and its fitted shifts (COSMX_XENIUM_ALIGNMENT) hold relative to that minimum. Computed over every cell of `obs`, the
+    slide as read (before FOV overrides and cross-FOV deduplication). Returns {tumour: {"min_mm": [x, y] (None if no
+    cell satisfies the rule), "n_cells": cells satisfying the rule}}; the elimination tumour has no rule, no entry."""
+    x, y = obs["x_slide_mm"].to_numpy(dtype=np.float64), obs["y_slide_mm"].to_numpy(dtype=np.float64)
+    minima = {}
+    for tumour, (rule_slide, rule) in COSMX_TUMOUR_RULES.items():
+        if rule_slide != slide:
+            continue
+        inside = np.asarray(rule(x, y), dtype=bool)
+        minima[tumour] = {"min_mm": [float(x[inside].min()), float(y[inside].min())] if inside.any() else None,
+                          "n_cells": int(inside.sum())}
+    return minima
+
+
+def shared_area_reference(cosmx_slide_mm: np.ndarray, reference_min_mm) -> dict:
+    """The record of the CosMx shift reference of a tumour (alignment QC, --inspect): the minimum of the tumour's FOV
+    cells (`cosmx_slide_mm`, the FOV boxes), the rule minimum (cosmx_rule_minima; the shift is relative to it) and their
+    offset in um (FOV-set minus rule minimum; non-zero when FOVs straddle the rule boundary or reach into the area of
+    an overlapping rule, e.g. S1 Breast FOVs at 6 < y < 6.5 mm and x > 7.5 mm, or an override)."""
+    fov_set = np.asarray(cosmx_slide_mm, dtype=np.float64).min(axis=0)
+    rule = np.asarray(reference_min_mm, dtype=np.float64)
+    return {"cosmx_fov_set_min_mm": [round(float(v), 6) for v in fov_set],
+            "cosmx_rule_min_mm": [round(float(v), 6) for v in rule],
+            "rule_min_offset_um": [round(float(v), 1) for v in (fov_set - rule) * 1000]}
+
+
+def xenium_in_cosmx_fovs(xenium_xy_um: np.ndarray, cosmx_slide_mm: np.ndarray, cosmx_fov: np.ndarray, tumour: str,
+                         reference_min_mm):
     """The authors' shared area (alignment_cosmx_xenium.R): rotate the Xenium centroids, shift the CosMx slide
-    coordinates, and give each Xenium cell the CosMx FOV whose bounding box (of its shifted cells) contains it ('out'
-    otherwise). Only for the 17986017 Xenium bundles (no multimodal segmentation), with the CosMx cells of one tumour."""
+    coordinates relative to `reference_min_mm` (the tumour's rule minimum, cosmx_rule_minima: the authors' fitted shifts
+    hold relative to it, not to the minimum of the FOV cells), and give each Xenium cell the CosMx FOV whose bounding
+    box (of its shifted cells: the tumour's FOV cells `cosmx_slide_mm`) contains it ('out' otherwise). Only for the
+    17986017 Xenium bundles (no multimodal segmentation), with the CosMx cells of one tumour."""
+    reference = np.asarray(reference_min_mm, dtype=np.float64)  # None gives nan (refused)
+    if reference.shape != (2,) or not np.isfinite(reference).all():
+        raise ValueError(f"{tumour}: reference_min_mm must be the (x, y) slide mm of the tumour's rule minimum "
+                         f"(cosmx_rule_minima), not {reference_min_mm!r}")
     angle, shift_x, shift_y = COSMX_XENIUM_ALIGNMENT[tumour]
     if tumour in ("Bladder", "Colorectal"):
         # The authors' script has extra steps here (Bladder: a second block rotated by 2 degrees; Colorectal: CosMx
@@ -269,7 +322,7 @@ def xenium_in_cosmx_fovs(xenium_xy_um: np.ndarray, cosmx_slide_mm: np.ndarray, c
     xr = xy[:, 0] * np.cos(theta) - xy[:, 1] * np.sin(theta)
     yr = xy[:, 0] * np.sin(theta) + xy[:, 1] * np.cos(theta)
     xr, yr = xr - xr.min(), yr - yr.min()
-    cos_um = (cosmx_slide_mm - cosmx_slide_mm.min(axis=0)) * 1000 + np.array([shift_x, shift_y])
+    cos_um = (cosmx_slide_mm - reference) * 1000 + np.array([shift_x, shift_y])
     out = np.full(len(xr), "out", dtype=object)
     for f in np.unique(cosmx_fov):
         c = cos_um[cosmx_fov == f]

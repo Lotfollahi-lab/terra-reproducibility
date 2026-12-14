@@ -11,10 +11,15 @@ files and a stray hidden partial file) are served by a local HTTP server with ra
 2. --inspect on the synthetic bundles: bytes cell ids decoded, non-gene features dropped, cell_ID 0 rows dropped, the
    px -> mm slope and intercept (problems: another pixel size; global px only), the FOV -> tumour table and its
    problems (a FOV across a tumour boundary; bladder FOVs by elimination) and FOVs to review (partly in the area of an
-   overlapping rule), duplicates, fov_edge, gene checks, the shared-area QC and the corpus CosMx silver ranges;
-3. the 13 reader checks of the reference readers (fake bundles).
-The writers of the synthetic bundles (write_xenium_bundle, write_cosmx_slide, cosmx_layout, aligned_xenium_xy) are
-also used by analysis/ablation/ablation_pipeline/test_prepare_cervilla_data.py.
+   overlapping rule), duplicates, fov_edge, gene checks, the shared-area QC (the CosMx shift relative to the tumour's
+   rule minimum, the authors' reference: FOV 12, a Breast FOV partly in the Lung area, moves the Lung minimum 2 mm
+   below the Lung FOVs) and the corpus CosMx silver ranges;
+3. the 13 reader checks of the reference readers (fake bundles), the rule minima and the refusal of a missing shift
+   reference, and the CosMx column lookup (the integer cell_ID next to a string cell_id in the metadata column orders
+   of real AtoMx exports; identifier columns of the exprMat; case-only matches).
+The writers of the synthetic bundles (write_xenium_bundle, write_cosmx_slide, cosmx_layout, aligned_xenium_xy) and
+rule_min_mm (the authors' reference of the CosMx shift) are also used by
+analysis/ablation/ablation_pipeline/test_prepare_cervilla_data.py.
 
 Needs numpy, pandas, scipy, h5py, pyarrow, anndata (the terra venv has them).
 
@@ -234,15 +239,31 @@ def write_cosmx_slide(folder: Path, slide: str, cells: pd.DataFrame, genes: list
         positions.to_csv(f, index=False)
 
 
-def aligned_xenium_xy(cosmx_slide_mm: np.ndarray, cosmx_fov: np.ndarray, tumour: str, rng, density: float = 1.2,
-                      n_outside: int = 150, offset: float = 3000.0) -> tuple[np.ndarray, np.ndarray]:
-    """Xenium centroids (um) of a serial section aligned with CosMx cells by the authors' transform: `density` x the
-    CosMx cells of each FOV inside its box, `n_outside` cells outside every box and two anchors that put the frame's
-    minimum at 0, mapped back through the rotation. Returns the centroids and the FOV whose box each was drawn in (-1
-    outside every box)."""
+# The tumour rules of the authors' filter_cosmx (alignment_cosmx_xenium.R; the tests' own copy, not the reader's): the
+# CosMx shift of the shared area is relative to the minimum over all cells of the slide that satisfy them
+AUTHORS_TUMOUR_RULES = {"Breast": lambda x, y: y < 6.5, "Lung": lambda x, y: (y > 6) & (x > 7.5),
+                        "Colorectal": lambda x, y: (y > 10) & (x > 8)}
+
+
+def rule_min_mm(cells: pd.DataFrame, tumour: str) -> np.ndarray:
+    """The authors' reference of the CosMx shift: the minimum x/y_slide_mm over all cells of the slide (every FOV, with
+    its cross-FOV duplicates) that satisfy the tumour's rule."""
+    x, y = cells["x_slide_mm"].to_numpy(dtype=np.float64), cells["y_slide_mm"].to_numpy(dtype=np.float64)
+    inside = AUTHORS_TUMOUR_RULES[tumour](x, y)
+    return np.array([x[inside].min(), y[inside].min()])
+
+
+def aligned_xenium_xy(cosmx_slide_mm: np.ndarray, cosmx_fov: np.ndarray, tumour: str, rng, *, reference_min_mm,
+                      density: float = 1.2, n_outside: int = 150,
+                      offset: float = 3000.0) -> tuple[np.ndarray, np.ndarray]:
+    """Xenium centroids (um) of a serial section aligned with CosMx cells by the authors' transform (the CosMx shift
+    relative to `reference_min_mm`, the tumour's rule minimum: rule_min_mm): `density` x the CosMx cells of each FOV
+    inside its box (of the FOV's cells in `cosmx_slide_mm`), `n_outside` cells outside every box and two anchors that
+    put the frame's minimum at 0, mapped back through the rotation. Returns the centroids and the FOV whose box each was
+    drawn in (-1 outside every box)."""
     alignment = {"Breast": (-165, 2150, 725), "Colorectal": (73, 400, 3050), "Lung": (18, 720, 975)}
     angle, shift_x, shift_y = alignment[tumour]
-    cos_um = (cosmx_slide_mm - cosmx_slide_mm.min(axis=0)) * 1000 + np.array([shift_x, shift_y])
+    cos_um = (cosmx_slide_mm - np.asarray(reference_min_mm, dtype=np.float64)) * 1000 + np.array([shift_x, shift_y])
     frame, drawn_in = [], []
     for fov in np.unique(cosmx_fov):
         box = cos_um[cosmx_fov == fov]
@@ -254,6 +275,7 @@ def aligned_xenium_xy(cosmx_slide_mm: np.ndarray, cosmx_fov: np.ndarray, tumour:
     frame.append(np.array([[0.0, top[1] + 2000], [top[0] + 2000, 0.0]]))
     drawn_in += [np.full(n_outside, -1), np.full(2, -1)]
     frame = np.vstack(frame)
+    assert frame.min() >= 0, f"{tumour}: a CosMx box lies below the frame's origin (the anchors must be its minimum)"
     theta = -angle * np.pi / 180
     rotate_back = np.array([[np.cos(theta), np.sin(theta)], [-np.sin(theta), np.cos(theta)]])
     return frame @ rotate_back.T + offset, np.concatenate(drawn_in)
@@ -322,10 +344,13 @@ def build_records(serve: Path, work: Path, rng) -> dict:
     record_folder.mkdir(parents=True)
     cosmx_zip(record_folder / "cosmx_CxAms124S1.zip", "cosmx_CxAms124S1", work / "cosmx_CxAms124S1", "CxAms124S1", rng)
     zips["cosmx_CxAms124S1.zip"] = 17986017
-    rule_mm = cells[["x_slide_mm", "y_slide_mm"]].to_numpy()
+    slide_mm = cells[["x_slide_mm", "y_slide_mm"]].to_numpy()
+    # The xmt1 truth with the authors' reference: the Lung rule minimum includes the cells of FOV 12 (a Breast FOV
+    # partly in the Lung area), 2 mm below the Lung FOVs
     for tumour, fovs in (("Breast", [1, 2, 3, 4]), ("Lung", [5, 6, 7, 8])):
         mask = cells["fov"].isin(fovs).to_numpy() & ~(np.arange(len(cells)) == len(cells) - 1)
-        xy, _ = aligned_xenium_xy(rule_mm[mask], cells["fov"].to_numpy()[mask], tumour, rng)
+        xy, _ = aligned_xenium_xy(slide_mm[mask], cells["fov"].to_numpy()[mask], tumour, rng,
+                                  reference_min_mm=rule_min_mm(cells, tumour))
         stem = f"xenium_{tumour}"
         write_xenium_bundle(work / stem, XENIUM_GENES, poisson_counts(len(xy), len(XENIUM_GENES), rng), xy,
                             "hMulti_v1", rng, segmentation="Nucleus Expansion")
@@ -653,10 +678,32 @@ def test_inspect(root: Path, downloaded: dict):
           and report["label_genes_in_every_section"]["n"] == 4
           and any("15 gene columns (expected 1000" in p for p in report["problems"]),
           "inspect: genes mapped, in the token dictionary, with a finite tie_break_mean, label genes, the UCC list")
-    check(report["shared_area"]["Breast"]["pass"] and report["shared_area"]["Lung"]["pass"]
-          and 1.1 < report["shared_area"]["Breast"]["ratio"] < 1.3 and report["shared_area"]["Breast"]["n_shared_fovs"] == 4
+    check(all(report["shared_area"][tumour]["pass"] and 1.1 < report["shared_area"][tumour]["ratio"] < 1.3
+              and report["shared_area"][tumour]["n_shared_fovs"] == 4 for tumour in ("Breast", "Lung"))
           and report["shared_area"]["Colorectal"].startswith("not computable"),
           "inspect: the shared-area QC per tumour (xmt1 cells in the CosMx FOV boxes after the authors' transform)")
+    # The reference of the CosMx shift is the tumour's rule minimum (the authors' filter_cosmx), not the minimum of the
+    # tumour's FOV cells: FOV 12 (assigned to Breast, partly in the Lung area) puts the Lung rule minimum 2 mm below the
+    # Lung FOVs; the xmt1 Lung truth is built with the rule minimum, so the Lung QC above fails with the FOV-set minimum
+    cells = downloaded["cells"]
+    keep = np.arange(len(cells)) != len(cells) - 1  # the cross-FOV duplicate is not in the FOV boxes
+    expected = {}
+    for tumour, fovs in (("Breast", [1, 2, 3, 4, 12]), ("Lung", [5, 6, 7, 8])):
+        fov_set = cells.loc[keep & cells["fov"].isin(fovs).to_numpy(), ["x_slide_mm", "y_slide_mm"]].to_numpy()
+        expected[tumour] = (fov_set.min(axis=0), rule_min_mm(cells, tumour))
+    x, y = cells["x_slide_mm"].to_numpy(), cells["y_slide_mm"].to_numpy()
+    check(all(np.allclose(report["shared_area"][t]["cosmx_fov_set_min_mm"], fov_set_min, atol=1e-6)
+              and np.allclose(report["shared_area"][t]["cosmx_rule_min_mm"], rule_min, atol=1e-6)
+              and np.allclose(report["shared_area"][t]["rule_min_offset_um"], (fov_set_min - rule_min) * 1000, atol=0.1)
+              and np.allclose(cosmx["rule_minima"][t]["min_mm"], rule_min, atol=1e-9)
+              and cosmx["rule_minima"][t]["n_cells"] == int(AUTHORS_TUMOUR_RULES[t](x, y).sum())
+              for t, (fov_set_min, rule_min) in expected.items())
+          and report["shared_area"]["Breast"]["rule_min_offset_um"] == [0.0, 0.0]
+          and 1900 < report["shared_area"]["Lung"]["rule_min_offset_um"][1] < 2001
+          and rule_min_mm(cells, "Lung")[1] < 6.1 and set(cosmx["rule_minima"]) == {"Breast", "Lung"},
+          "inspect: the CosMx shift is relative to the tumour's rule minimum over every cell of the slide (FOV 12, a "
+          "Breast FOV partly in the Lung area, moves the Lung minimum 2 mm below the Lung FOVs); the FOV-set minimum, "
+          "the rule minimum and their offset are reported")
     ranges = report["corpus_cosmx_silver"]
     check(list(ranges.values()) == [{"n_obs": 5, "x_range": [7.0, 40000.0], "y_range": [9.0, 41000.0]}],
           "inspect: the spatial ranges of the corpus CosMx silver files")
@@ -748,19 +795,98 @@ def test_readers(root: Path):
     edge = R.fov_edge_flags(c.obs)
     check(0 < edge.mean() < 0.1, "readers: CosMx: FOV-edge (barrel band) flags")
 
-    # shared area: Xenium cells = the CosMx Breast cells mapped back through the authors' transform
+    # The rule minimum of each tumour of the slide (the reference of the authors' CosMx shift): over every cell that
+    # satisfies the rule; a rule without cells has none
+    minima = R.cosmx_rule_minima(c.obs, "CxAms124S1")
+    x, y = c.obs["x_slide_mm"].to_numpy(), c.obs["y_slide_mm"].to_numpy()
+    check(set(minima) == {"Breast", "Lung"}
+          and all(np.allclose(minima[t]["min_mm"], rule_min_mm(c.obs, t), atol=1e-12)
+                  and minima[t]["n_cells"] == int(AUTHORS_TUMOUR_RULES[t](x, y).sum()) for t in ("Breast", "Lung"))
+          and R.cosmx_rule_minima(c.obs[c.obs["fov"] <= 4], "CxAms124S1")["Lung"] == {"min_mm": None, "n_cells": 0},
+          "readers: CosMx: the rule minimum of each tumour of the slide (none for a rule without cells)")
+
+    # shared area: Xenium cells = the CosMx Breast cells mapped back through the authors' transform (the CosMx shift
+    # relative to the Breast rule minimum)
     brt = tumour.eq("Breast").to_numpy()
     cos_mm = c.obs.loc[brt, ["x_slide_mm", "y_slide_mm"]].to_numpy()
     angle, sx, sy = R.COSMX_XENIUM_ALIGNMENT["Breast"]
-    cos_um = (cos_mm - cos_mm.min(axis=0)) * 1000 + [sx, sy]
+    cos_um = (cos_mm - rule_min_mm(c.obs, "Breast")) * 1000 + [sx, sy]
     theta = -angle * np.pi / 180
     inv = np.array([[np.cos(theta), np.sin(theta)], [-np.sin(theta), np.cos(theta)]])  # rotation by -theta
     # Xenium cells in the aligned frame: the CosMx cells plus cells outside the FOVs, with frame minimum 0 on both axes
     # (the authors' transform puts the rotated Xenium minimum at the origin)
     frame = np.vstack([cos_um, rng.uniform(0, 8000, (500, 2)), [[0.0, 4000.0], [4000.0, 0.0]]])
     xen_xy = frame @ inv.T + 3000.0
-    fov_of = R.xenium_in_cosmx_fovs(xen_xy, cos_mm, c.obs.loc[brt, "fov"].to_numpy(), "Breast")
+    fov_of = R.xenium_in_cosmx_fovs(xen_xy, cos_mm, c.obs.loc[brt, "fov"].to_numpy(), "Breast",
+                                    minima["Breast"]["min_mm"])
     check((fov_of[:len(cos_um)] != "out").mean() > 0.95, "readers: shared area: Xenium cells under the CosMx FOVs are found")
+    try:
+        R.xenium_in_cosmx_fovs(xen_xy, cos_mm, c.obs.loc[brt, "fov"].to_numpy(), "Breast", None)
+        refused = False
+    except ValueError:
+        refused = True
+    check(refused, "readers: shared area: the CosMx shift needs the tumour's rule minimum (no fallback to the minimum "
+                   "of the FOV cells)")
+
+    # CosMx column lookup: the integer cell_ID next to a string cell_id in the metadata, in the column orders of real
+    # AtoMx exports (NanoString 6K flat files: cell_ID, cell, ..., fov, ..., cell_id; WTx flat files: cell_id before
+    # cell_ID; older files without cell_id): the exact candidate name wins, in candidate order
+    id_cells = cosmx_layout({1: (1.0, 1.0), 2: (1.5, 1.0)}, 5, rng)
+    string_ids = [f"c_1_{f}_{c}" for f, c in zip(id_cells["fov"], id_cells["cell_ID"])]
+    coordinates = ["CenterX_local_px", "CenterY_local_px", "CenterX_global_px", "CenterY_global_px", "x_slide_mm",
+                   "y_slide_mm"]
+    id_values = {"cell_ID": id_cells["cell_ID"].to_numpy(), "cell": string_ids, "cell_id": string_ids,
+                 "fov": id_cells["fov"].to_numpy(), "nCount_RNA": 10, "Area": 100, "Run_Tissue_name": "CxAms124 S1",
+                 **{column: id_cells[column].to_numpy() for column in coordinates}}
+    id_layouts = {"6K (cell_ID, cell, ..., fov, ..., cell_id)": ["cell_ID", "cell", "nCount_RNA", "fov", "Area",
+                                                                  "cell_id", "Run_Tissue_name"] + coordinates,
+                  "WTx (fov, ..., cell_id, ..., cell_ID, ..., cell)": ["fov", "Area", "cell_id", "Run_Tissue_name",
+                                                                       "cell_ID", "nCount_RNA", "cell"] + coordinates,
+                  "older (fov, cell_ID, ...)": ["fov", "cell_ID", "Area"] + coordinates}
+    expression = pd.DataFrame({"fov": [1, 2] + id_cells["fov"].tolist(),
+                               "cell_ID": [0, 0] + id_cells["cell_ID"].tolist(),
+                               "cell": ["c_1_1_0", "c_1_2_0"] + string_ids,
+                               "EPCAM": [9, 9] + rng.integers(1, 5, len(id_cells)).tolist(),
+                               "CD3E": [9, 9] + rng.integers(0, 5, len(id_cells)).tolist()})
+    read_ok = {}
+    for i, (name, order) in enumerate(id_layouts.items()):
+        folder = root / "readers" / f"cosmx_ids_{i}"
+        folder.mkdir(parents=True, exist_ok=True)
+        expression.to_csv(folder / "CxAms124S1_exprMat_file.csv.gz", index=False)
+        meta = pd.DataFrame({column: id_values[column] for column in order})
+        meta.to_csv(folder / "CxAms124S1_metadata_file.csv.gz", index=False)
+        try:
+            a = R.read_cosmx_slide(folder, "CxAms124S1")
+            read_ok[name] = (R._column(meta, ["cell_ID", "cell_id"]) == "cell_ID" and a.n_obs == len(id_cells)
+                             and a.obs["cell_ID"].tolist() == id_cells["cell_ID"].tolist()
+                             and list(a.var_names) == ["EPCAM", "CD3E"]
+                             and a.uns["cosmx_columns"]["metadata_id_columns"] == ["fov", "cell_ID"])
+        except Exception as e:  # noqa: BLE001 (the failure is the result)
+            read_ok[name] = repr(e)
+    if not all(value is True for value in read_ok.values()):
+        print(read_ok)
+    check(all(value is True for value in read_ok.values()),
+          "readers: CosMx: the integer cell_ID is used next to a string cell_id, in the metadata column orders of real "
+          "AtoMx exports (6K: cell_ID first and cell_id later; WTx: cell_id first; older files)")
+    folder = root / "readers" / "cosmx_ids_expression"
+    folder.mkdir(parents=True, exist_ok=True)
+    expression.assign(cell_id=["c_1_1_0", "c_1_2_0"] + string_ids).to_csv(folder / "CxAms124S1_exprMat_file.csv.gz",
+                                                                          index=False)
+    pd.DataFrame({column: id_values[column] for column in id_layouts["older (fov, cell_ID, ...)"]}).to_csv(
+        folder / "CxAms124S1_metadata_file.csv.gz", index=False)
+    a = R.read_cosmx_slide(folder, "CxAms124S1")
+    check(list(a.var_names) == ["EPCAM", "CD3E"] and a.n_obs == len(id_cells)
+          and a.uns["cosmx_columns"]["expression_id_columns"] == ["fov", "cell_ID", "cell", "cell_id"],
+          "readers: CosMx: identifier columns of the exprMat (cell, a string cell_id) are not genes")
+    frame = pd.DataFrame(columns=["FOV", "Cell_ID", "CELL_ID", "Area"])
+    try:
+        R._column(frame, ["cell_ID", "cell_id"])
+        ambiguous = ""
+    except KeyError as e:
+        ambiguous = str(e)
+    check(R._column(frame, ["fov"]) == "FOV" and R._column(frame, ["AREA"]) == "Area" and "ambiguous" in ambiguous
+          and R._column(frame, ["x_slide_mm"], required=False) is None,
+          "readers: CosMx: a column found only up to case must be unique (two case variants of cell_ID are refused)")
 
 
 def main():
