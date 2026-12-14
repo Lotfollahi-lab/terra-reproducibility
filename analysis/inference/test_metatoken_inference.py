@@ -101,6 +101,31 @@ def sha256(path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def embed_lsf_resources() -> dict:
+    """The #BSUB resources of embed_metatoken_modes.lsf, under the names of the EMBED_* values that override them."""
+    bsub = dict(re.findall(r'^#BSUB -([qGnMW]) (\S+)', (HERE / 'embed_metatoken_modes.lsf').read_text(), flags=re.M))
+    return {'EMBED_QUEUE': bsub['q'], 'EMBED_GROUP': bsub['G'], 'EMBED_CORES': bsub['n'], 'EMBED_MEMORY': bsub['M'],
+            'EMBED_RUN_LIMIT': bsub['W']}
+
+
+def embed_defaults(name: str) -> dict:
+    """The EMBED_* defaults of a shell file, from its EMBED_X="${EMBED_X:-default}" assignments."""
+    return dict(re.findall(r'(EMBED_[A-Z_]+)="\$\{\1:-([^}"]*)\}"', (HERE / name).read_text()))
+
+
+def resource_words(memory=None, run_limit=None) -> list:
+    """The bsub resource arguments of submit_metatoken_embeddings.sh: the .lsf's, with memory / run limit if given."""
+    lsf = embed_lsf_resources()
+    memory = memory or lsf['EMBED_MEMORY']
+    return ['-q', lsf['EMBED_QUEUE'], '-G', lsf['EMBED_GROUP'], '-n', lsf['EMBED_CORES'], '-M', memory, '-R',
+            f'select[mem>{memory}] rusage[mem={memory}] span[hosts=1]', '-W', run_limit or lsf['EMBED_RUN_LIMIT']]
+
+
+def shell_words(words) -> str:
+    """Words as the DRY_RUN line prints them (a word with spaces in double quotes)."""
+    return ' '.join(f'"{word}"' if ' ' in word else word for word in words)
+
+
 # ------------------------------------------------------------------------------------------------- unit checks
 
 def test_scripts():
@@ -130,11 +155,24 @@ def test_scripts():
     check('GPU_MODEL=""' in env and f'EXPECTED_TERRA_COMMIT="{COMMIT}"' in env
           and 'terra_f025864e/src' in env and 'corpus_sub0p1pct.env' in env,
           'the env file: GPU_MODEL empty until R1, the eval TERRA export and its commit')
+    # The embedding jobs' resources are in three places that must agree (the submit line overrides the #BSUB lines)
+    lsf = embed_lsf_resources()
+    memory = lsf['EMBED_MEMORY']
+    check(embed_defaults('metatoken_integration.env') == embed_defaults('submit_metatoken_embeddings.sh') == lsf
+          and f'#BSUB -R "select[mem>{memory}] rusage[mem={memory}] span[hosts=1]"'
+          in (HERE / 'embed_metatoken_modes.lsf').read_text(),
+          f'the EMBED_* defaults of the env file and the submit script are the #BSUB values of the embed .lsf: {lsf}')
     # The runbook's commands are pasted as they are: one line each, single spaces, the shared checkout only fetched
-    commands = re.findall(r'```bash\n(.*?)```', (HERE / 'FARM_metatoken.md').read_text(), flags=re.S)
+    farm = (HERE / 'FARM_metatoken.md').read_text()
+    commands = re.findall(r'```bash\n(.*?)```', farm, flags=re.S)
     prefix = 'cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && '
     check(commands and all(c.count('\n') == 1 and c.startswith(prefix) and '  ' not in c for c in commands),
           f'FARM_metatoken.md: its {len(commands)} commands are one line each, single spaces, cd + git fetch first')
+    step_9 = farm.split('\n## 9. ', 1)[1].split('\n## ', 1)[0]
+    check(any(c.endswith(' && EMBED_MEMORY=128G bash submit_metatoken_embeddings.sh metatoken_integration.env 1a\n')
+              for c in re.findall(r'```bash\n(.*?)```', step_9, flags=re.S)) and 'TERM_RUNLIMIT' in step_9
+          and 'EMBED_RUN_LIMIT=12:00' in step_9,
+          'FARM_metatoken.md step 9: the resubmission line after TERM_MEMLIMIT (EMBED_MEMORY=128G; EMBED_RUN_LIMIT)')
 
 
 def test_selection_keys(root: Path):
@@ -1147,15 +1185,16 @@ def test_farm_checks(root: Path):
 # ------------------------------------------------------------------------------------- shell scripts
 
 def fake_lsf(root: Path) -> dict:
-    """Stand-ins for bsub (records its arguments, folder, CELL_SETS of its environment and the first line of its
-    script) and bjobs (prints the states of the jobs of FAKE_BJOBS named by -J; FAKE_BJOBS_FAIL makes it fail)."""
+    """Stand-ins for bsub (records its arguments, joined by spaces (ARGS) and by | (ARGV), its folder, CELL_SETS of its
+    environment and the first line of its script) and bjobs (prints the states of the jobs of FAKE_BJOBS named by -J;
+    FAKE_BJOBS_FAIL makes it fail). EMBED_* values of the calling environment are left out (the tests set them)."""
     folder = root / 'lsfbin'
     folder.mkdir(parents=True, exist_ok=True)
     (folder / 'bsub').write_text(
         '#!/bin/bash\n'
         'n=$(( $(cat "$FAKE_LSF_COUNTER" 2>/dev/null || echo 122) + 1 )); echo "$n" > "$FAKE_LSF_COUNTER"\n'
-        '{ echo "ARGS=$*"; echo "PWD=$(pwd)"; echo "CELL_SETS=${CELL_SETS-unset}"; echo "STDIN=$(head -1)"; '
-        'echo "--"; } >> "$FAKE_LSF_LOG"\n'
+        '{ echo "ARGS=$*"; printf "ARGV="; printf "%s|" "$@"; echo; echo "PWD=$(pwd)"; '
+        'echo "CELL_SETS=${CELL_SETS-unset}"; echo "STDIN=$(head -1)"; echo "--"; } >> "$FAKE_LSF_LOG"\n'
         'echo "Job <$n> is submitted to queue <inference>."\n')
     (folder / 'bjobs').write_text(
         '#!/bin/bash\n'
@@ -1165,12 +1204,14 @@ def fake_lsf(root: Path) -> dict:
         "awk '{print $2}'; else echo \"Job <$name> is not found\" >&2; exit 255; fi\n")
     for name in ('bsub', 'bjobs'):
         (folder / name).chmod(0o755)
-    return {**os.environ, 'PATH': f"{folder}:{os.environ['PATH']}", 'FAKE_LSF_LOG': str(root / 'lsf.log'),
+    environ = {key: value for key, value in os.environ.items() if not key.startswith('EMBED_')}
+    return {**environ, 'PATH': f"{folder}:{os.environ['PATH']}", 'FAKE_LSF_LOG': str(root / 'lsf.log'),
             'FAKE_BJOBS': str(root / 'bjobs.txt'), 'FAKE_LSF_COUNTER': str(root / 'lsf_counter'),
             'PYTHON': sys.executable}
 
 
-def write_env_file(path: Path, fx: dict, built: dict, terra_src: Path, gpu: str = GPU, env_path: str = '/nonexistent'):
+def write_env_file(path: Path, fx: dict, built: dict, terra_src: Path, gpu: str = GPU, env_path: str = '/nonexistent',
+                   extra_lines=()):
     d = fx['dir']
     path.write_text('\n'.join([
         f'MI_ROOT="{built["mi"]}"', f'REGISTRY_FILE_PATH="{built["registry"]}"',
@@ -1181,7 +1222,7 @@ def write_env_file(path: Path, fx: dict, built: dict, terra_src: Path, gpu: str 
         f'COMPOSITION_FILE_PATH="{d / "tokenizer" / COMPOSITION}"',
         f'CERVILLA_DATASET_PATH="{fx["cervilla"]["dataset"]}"',
         f'CERVILLA_SILVER_FOLDER_PATH="{fx["cervilla"]["silver"]}"',
-        f'CERVILLA_SECTIONS_JSON="{fx["cervilla"]["sections_json"]}"']) + '\n')
+        f'CERVILLA_SECTIONS_JSON="{fx["cervilla"]["sections_json"]}"', *extra_lines]) + '\n')
 
 
 def submitted(root: Path) -> list:
@@ -1225,6 +1266,10 @@ def test_submit(root: Path, fx: dict, built: dict, terra_copy: Path):
           and f'-env "all,MI_ENV_FILE_PATH={env_file},RUN_ID={runs["base_rep2"]["run_id"]},PHASE=1a" ' in line
           and line.endswith('< embed_metatoken_modes.lsf'),
           'submit DRY_RUN prints the bsub line (CELL_SETS, job name, pinned gmodel, -env with the run and phase)')
+    defaults = resource_words()
+    check(f' bsub -J mtk_embed_base_rep2_1a {shell_words(defaults)} -gpu "' in line,
+          f'submit DRY_RUN: the job resources are on the line; an env file without EMBED_* gives the #BSUB values of '
+          f'the .lsf ({shell_words(defaults)})')
     (root / 'bjobs.txt').write_text('')
     result = submit('1a', 'base_rep2', CELL_SETS='h2 town')
     jobs = submitted(root)
@@ -1234,6 +1279,8 @@ def test_submit(root: Path, fx: dict, built: dict, terra_copy: Path):
           and (REPO_ROOT / 'logs' / 'inference' / 'metatoken_integration').is_dir(),
           'submit: bsub < embed_metatoken_modes.lsf from the script folder, CELL_SETS in its environment (-env all); '
           'the logs folder is made')
+    check(jobs[0]['ARGV'].startswith('|'.join(['-J', 'mtk_embed_base_rep2_1a', *defaults, '-gpu', ''])),
+          'submit: bsub gets -q -G -n -M -R -W as separate arguments (the -R string as one), before -gpu and -env')
     result = submit('1a', 'base_rep2', FAKE_BJOBS_FAIL='1')
     check(result.returncode == 1 and 'refused' in result.stdout and len(submitted(root)) == 1,
           'submit: a failing bjobs refuses the run')
@@ -1242,6 +1289,32 @@ def test_submit(root: Path, fx: dict, built: dict, terra_copy: Path):
           'submit: phase 1b covers the token runs only')
     result = submit('1c', '')
     check(result.returncode == 1 and 'Usage' in result.stderr, 'submit: the phase must be 1a or 1b')
+    # The resubmission of FARM_metatoken.md step 9 after TERM_MEMLIMIT / TERM_RUNLIMIT: with the EMBED_* lines of the
+    # real env file, a value set in the submitting shell reaches bsub (-M with -R, -W) and the DRY_RUN line
+    embed_lines = [line for line in (HERE / 'metatoken_integration.env').read_text().splitlines()
+                   if line.startswith('EMBED_')]
+    embed_env = root / 'submit_embed.env'
+    write_env_file(embed_env, fx, built, terra_copy / 'src', extra_lines=embed_lines)
+    result = submit('1a', 'base_rep2', env_file=embed_env, DRY_RUN='1')
+    check(result.returncode == 0 and f' bsub -J mtk_embed_base_rep2_1a {shell_words(defaults)} -gpu "' in result.stdout,
+          'submit DRY_RUN with the EMBED_* lines of metatoken_integration.env: their defaults are the .lsf values')
+    bigger = {'EMBED_MEMORY': '128G', 'EMBED_RUN_LIMIT': '12:00'}
+    resubmit = resource_words(memory='128G', run_limit='12:00')
+    result = submit('1a', 'base_rep2', env_file=embed_env, DRY_RUN='1', **bigger)
+    check(result.returncode == 0 and f' bsub -J mtk_embed_base_rep2_1a {shell_words(resubmit)} -gpu "' in result.stdout
+          and len(submitted(root)) == 1,
+          f'submit DRY_RUN: EMBED_MEMORY=128G EMBED_RUN_LIMIT=12:00 of the submitting shell win over the env file '
+          f'({shell_words(resubmit[6:])})')
+    result = submit('1a', 'base_rep2', env_file=embed_env, **bigger)
+    jobs = submitted(root)
+    check(result.returncode == 0 and len(jobs) == 2
+          and jobs[1]['ARGV'].startswith('|'.join(['-J', 'mtk_embed_base_rep2_1a', *resubmit, '-gpu', ''])),
+          'submit: the resubmission passes -M 128G, the -R string of 128G and -W 12:00 to bsub')
+    for name, value in (('EMBED_MEMORY', '128 G'), ('EMBED_RUN_LIMIT', '12h'), ('EMBED_CORES', '0')):
+        result = submit('1a', 'base_rep2', env_file=embed_env, **{name: value})
+        check(result.returncode == 1 and f"{name}='{value}' is not a bsub value" in result.stderr
+              and not result.stdout.strip() and len(submitted(root)) == 2,
+              f'submit: a malformed {name} ({value!r}) is refused before any run is looked at')
 
 
 def test_lsf(root: Path, fx: dict, built: dict, terra_copy: Path):
