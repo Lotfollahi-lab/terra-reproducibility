@@ -287,7 +287,8 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```
 **Expected:** `MI_ROOT/summary/figures/metatoken_integration.{pdf,png}` and `MI_ROOT/baselines/<contrast>/*.json`. A
 contrast the baselines refuse (`REFUSED: <contrast> ...`, e.g. a primary without a qualifying stratum) does not stop the
-others, which are written; the job then ends with exit code 2: report the refused contrasts.
+others, which are written; the job then ends with exit code 2 and `Refused contrasts: ...; baselines done (written or
+kept) for: ...` (`none` if every contrast was refused): report it.
 
 ## 13. Disk and cleanup
 

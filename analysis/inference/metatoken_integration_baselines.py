@@ -209,7 +209,9 @@ def main(argv=None) -> int:
                   flush=True)
             refused.append(cid)
     if refused:
-        print(f"Refused contrasts: {', '.join(refused)} (the others were written)", file=sys.stderr)
+        done = [cid for cid in contrasts if cid not in refused]
+        print(f"Refused contrasts: {', '.join(refused)}; baselines done (written or kept) for: "
+              f"{', '.join(done) if done else 'none'}", file=sys.stderr)
         return 2
     return 0
 
