@@ -225,8 +225,12 @@ Once the 3 A0 jobs have ended (`complete_a0.json` in `MI_ROOT/metrics/<run id>/`
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source ./metatoken_integration.env && M=(); for F in $MANIFEST_FILE_PATHS; do M+=(--manifest_file_path "$F"); done && "$ENV_PATH/bin/python" summarize_metatoken_integration.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" "${M[@]}" --stage calibrate'
 ```
 **Expected:** `calibration.json` / `calibration.tsv` under `MI_ROOT/summary` with, per contrast, G per seed and its mean,
-dB, testable, the offset and noise control verdicts, the pseudo-batch reference and nmi_random; the gate result of the
-two primaries and the R2 text to commit. Report `calibration.tsv` and the gate.
+dB, testable, the offset control (`offset_verdict`, `offset_ok`: the A0 offset added to the anchor space, Harmony or
+centring, judged against the anchor; it must read HURTS_BATCH or HURTS_BOTH), `offset_at_floor` (the same offset on A0
+itself against A0, descriptive; `(B_A0 <= dB)` marks an A0 so far from mixed that B cannot fall by dB there), the noise
+control, the pseudo-batch reference (also for xhs1022_tg3 / tg4) and nmi_random; the gate result of the two primaries
+and the R2 text to commit. Report `calibration.tsv` and the gate. `REFUSED: ... no offset control on the <anchor>
+anchor` means a controls.json made before the registered offset control or for another anchor: report it.
 
 ## 11. R2, then the Phase 1a metrics and the verdict
 

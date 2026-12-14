@@ -16,9 +16,12 @@ Stage calibrate (after the A0 metric jobs, before the registration R2; reads A0 
 contrast the Harmony gap G per seed (B of the registered anchor, r1.sesoi_anchor or harmony, minus B of A0 in the
 neighbourhood PCA-50) and its mean, the SESOI dB = sesoi_b(G), testability (G >= 0.05, and for a primary contrast at
 least 2 units with a qualifying stratum), the offset and noise controls through the registered rule
-(metatoken_decision.control_verdict), the pseudo-batch reference, nmi_random and, for the xhs1022 technical groups,
-their inclusion (G_g >= min_harmony_gap); for the primary contrast of each active claim the seed-count gate, then the
-family gate. Every active claim is calibrated and gated together: a --claims list that leaves one out is refused.
+(metatoken_decision.control_verdict: the offset control is the A0 offset added to the anchor space, judged against the
+anchor, since B >= 0 caps the fall of an offset on A0 itself at B(A0); that A0-based reading is reported as
+offset_at_floor, descriptive; the noise control is judged against A0), the pseudo-batch reference, nmi_random and, for
+the xhs1022 technical groups, their inclusion (G_g >= min_harmony_gap); for the primary contrast of each active claim
+the seed-count gate, then the family gate. Every active claim is calibrated and gated together: a --claims list that
+leaves one out is refused.
 Writes calibration.json (deterministic: rerunning on the same inputs gives the same sha256; its inputs are the metric,
 control and record files read, plus the unscorable-contrast reasons of the a0 markers) and calibration.tsv, and
 prints the R2 block to commit (calibration sha256, gates, seeds decision). An active claim whose primary contrast has no
@@ -75,8 +78,8 @@ VERDICT_COLUMNS = ["claim", "contrast", "comparison", "arm", "reference", "embed
                    "mean_dF", "ci95_dF_lo", "ci95_dF_hi", "ci90_dF_lo", "ci90_dF_hi", "per_seed_dB", "per_seed_dF",
                    "verdict", "answer", "paired_verdict", "flags"]
 CALIBRATION_COLUMNS = ["contrast", "role", "claim", "seeds", "units", "G", "G_per_seed", "dB", "testable",
-                       "offset_verdict", "offset_ok", "noise_verdict", "noise_ok", "B_A0_mean", "B_pseudo",
-                       "nmi_random", "included", "extend_to_5_seeds", "sd_B_a0", "gate_ratio"]
+                       "offset_verdict", "offset_ok", "offset_at_floor", "noise_verdict", "noise_ok", "B_A0_mean",
+                       "B_pseudo", "nmi_random", "included", "extend_to_5_seeds", "sd_B_a0", "gate_ratio"]
 # Comparisons that feed a claim's secondary_disagreement flags (descriptive and within-model ones do not)
 FLAG_COMPARISONS = ("C2", "C1", "C3", "C2_combined")
 CANNOT_BE_SUPPORTED = ("own tokens for new data (held-out rows are untrained)",
@@ -389,6 +392,12 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
             if c.get(anchor) is None:
                 raise Refusal(f"contrast {cid}: controls.json of {m['run_id']} has no {anchor} control (the registered "
                               f"anchor; {c.get('harmony_skipped', 'harmonypy missing?')})")
+            on_anchor = c.get("offset_anchor") or {}
+            a0_norm = np.isclose(float(on_anchor.get("norm", np.nan)), float(c["offset"]["norm"]), rtol=1e-9, atol=0)
+            if on_anchor.get("anchor") != anchor or not a0_norm:
+                raise Refusal(f"contrast {cid}: controls.json of {m['run_id']} has no offset control on the {anchor} "
+                              f"anchor with the A0 offset norm (offset_anchor {c.get('offset_anchor')!r}): rerun the "
+                              "a0 metric job")
         B_a0 = np.array([m["endpoints"]["B"] for m in metrics], float)
         F_a0 = np.array([m["endpoints"]["F"] for m in metrics], float)
         G_per_seed = np.array([c[anchor]["B"] - c["A0"]["B"] for c in controls], float)
@@ -404,17 +413,25 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
                 "scored_cells_sha256": metrics[0]["scored_cells_sha256"], "strata_sha256": metrics[0]["strata_sha256"],
                 "contrast_definition_sha256": metrics[0]["contrast_definition_sha256"]}
         per_control = {}
-        for kind in ("harmony", "centring", "offset", "noise"):
+        for kind in ("harmony", "centring", "offset", "offset_anchor", "noise"):
             values = [c.get(kind) for c in controls]
             per_control[kind] = None if any(v is None for v in values) else {
                 "B": [float(v["B"]) for v in values], "F": [float(v["F"]) for v in values]}
         item["controls"] = per_control
-        for kind in ("offset", "noise"):
-            ok, verdict = md.control_verdict(kind, per_control[kind]["B"], B_a0, per_control[kind]["F"], F_a0, G)
-            item[kind] = {"ok": bool(ok), "verdict": verdict}
-        item["noise"].update(rel_sd=[c["noise"].get("rel_sd") for c in controls],
-                             nmi_drop=[c["noise"].get("nmi_drop") for c in controls])
-        item["offset"]["norm"] = [c["offset"].get("norm") for c in controls]
+        # The registered offset control: the A0 offset on the anchor space against the anchor (B has room to fall there)
+        ok, verdict = md.control_verdict("offset", per_control["offset_anchor"]["B"], per_control[anchor]["B"],
+                                         per_control["offset_anchor"]["F"], per_control[anchor]["F"], G)
+        item["offset"] = {"ok": bool(ok), "verdict": verdict, "reference": anchor,
+                          "norm": [c["offset"].get("norm") for c in controls]}
+        ok, verdict = md.control_verdict("noise", per_control["noise"]["B"], B_a0, per_control["noise"]["F"], F_a0, G)
+        item["noise"] = {"ok": bool(ok), "verdict": verdict, "rel_sd": [c["noise"].get("rel_sd") for c in controls],
+                         "nmi_drop": [c["noise"].get("nmi_drop") for c in controls]}
+        # Descriptive: the offset on A0 itself against A0. B >= 0, so it falls by at most mean B(A0) and cannot read
+        # HURTS_BATCH once mean B(A0) <= dB ('at floor')
+        ok, verdict = md.control_verdict("offset", per_control["offset"]["B"], B_a0, per_control["offset"]["F"], F_a0,
+                                         G)
+        item["offset_at_floor"] = {"verdict": verdict, "ok": bool(ok),
+                                   "at_floor": bool(float(B_a0.mean()) <= md.sesoi_b(G))}
         pseudo = [(c.get("pseudo_batch") or {}).get("B_pseudo") for c in controls]
         item["pseudo_batch"] = {"B_pseudo": pseudo,
                                 "mean": float(np.mean(pseudo)) if all(p is not None for p in pseudo) else None}
@@ -452,12 +469,14 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
     rows = []
     for cid, item in contrasts.items():
         gate = item.get("gate") or {}
+        floor = item.get("offset_at_floor") or {}
         rows.append({"contrast": cid, "role": item.get("role"), "claim": item.get("claim") or "",
                      "seeds": ",".join(map(str, item.get("seeds", []))), "units": item.get("units"),
                      "G": fmt(item.get("G")), "G_per_seed": ",".join(fmt(v) for v in item.get("G_per_seed", [])),
                      "dB": fmt(item.get("delta_B")), "testable": item.get("testable"),
                      "offset_verdict": (item.get("offset") or {}).get("verdict", ""),
                      "offset_ok": (item.get("offset") or {}).get("ok", ""),
+                     "offset_at_floor": floor.get("verdict", "") + (" (B_A0 <= dB)" if floor.get("at_floor") else ""),
                      "noise_verdict": (item.get("noise") or {}).get("verdict", ""),
                      "noise_ok": (item.get("noise") or {}).get("ok", ""),
                      "B_A0_mean": fmt(np.mean(item["B_A0"])) if "B_A0" in item else "",

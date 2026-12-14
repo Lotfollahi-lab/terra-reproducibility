@@ -340,15 +340,20 @@ def apply_preconditions(record: dict, offset_ok: bool, noise_ok: bool, hook_ok: 
     return out
 
 
-def control_verdict(kind: str, B_ctrl, B_a0, F_ctrl, F_a0, harmony_gap) -> tuple[bool, str]:
+def control_verdict(kind: str, B_ctrl, B_ref, F_ctrl, F_ref, harmony_gap) -> tuple[bool, str]:
     """
-    Calibration controls on A0 (same cells, per A0 seed), judged with the primary rule (pooled interval) as
-    control vs A0:
-      offset (per-batch synthetic offset) must read HURTS_BATCH or HURTS_BOTH;
-      noise  (isotropic noise lowering within-batch NMI by ~0.05) must read OVER_MIXING, HURTS_BIOLOGY or HURTS_BOTH.
-    The testbed's primary verdict is INVALID if either control fails (the endpoint or its guard is not sensitive).
+    Calibration controls (same cells, per A0 seed), judged with the primary rule (pooled interval) as control vs
+    reference:
+      offset: the per-batch synthetic offset (length measured on A0) added to the registered anchor space (Harmony of
+              A0, or centring), vs that anchor space; must read HURTS_BATCH or HURTS_BOTH. (B >= 0, so the offset added
+              to A0 itself falls by at most mean B(A0) and could never read HURTS_BATCH once mean B(A0) <= dB; the
+              summary reports that A0-based reading as offset_at_floor, descriptive);
+      noise:  isotropic noise lowering within-batch NMI by ~0.05, added to A0, vs A0; must read OVER_MIXING,
+              HURTS_BIOLOGY or HURTS_BOTH.
+    A failed offset control makes the testbed's verdicts INVALID (the endpoint is not sensitive); a failed noise
+    control downgrades HELPS (the guard is not sensitive; apply_preconditions).
     """
-    rec = contrast_verdict(B_ctrl, B_a0, F_ctrl, F_a0, harmony_gap, interval=PRIMARY_INTERVAL)
+    rec = contrast_verdict(B_ctrl, B_ref, F_ctrl, F_ref, harmony_gap, interval=PRIMARY_INTERVAL)
     ok = {"offset": ("HURTS_BATCH", "HURTS_BOTH"),
           "noise": ("OVER_MIXING", "HURTS_BIOLOGY", "HURTS_BOTH")}[kind]
     return rec["verdict"] in ok, rec["verdict"]

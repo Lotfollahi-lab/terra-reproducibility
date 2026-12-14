@@ -37,9 +37,12 @@ Registered definitions (the constants below are part of the registration R0, met
 - probe (descriptive): per unit, LogisticRegression(max_iter 2000) on the first PROBE_DIM PCA components, GroupKFold
   (PROBE_FOLDS) over spatial blocks (section x PROBE_BLOCK_UM grid), balanced accuracy (0.5 = no batch information).
 - kmeans_global (descriptive, xhs1022 set): k-means of all the set's cells (k = labels, eval_utils.KMEANS_*), NMI / ARI.
-- Controls on A0 (per seed): offset (+v on the second batch, ||v|| = median within-stratum batch-centroid distance,
-  direction N(0, I) seeded), isotropic noise (SD calibrated on each A0 seed's own embedding to lower NMI_within by
-  0.05 +- 0.005), Harmony (harmonypy on the pca50 space, batch = contrast batch) and per-(unit x batch) centring.
+- Controls on A0 (per seed): offset (+v on the second batch, ||v|| = 2 x the median within-stratum distance of the
+  batch centroids to their mean, measured on A0, direction N(0, I) seeded), isotropic noise (SD calibrated on each A0
+  seed's own embedding to lower NMI_within by 0.05 +- 0.005), Harmony (harmonypy on the pca50 space, batch = contrast
+  batch) and per-(unit x batch) centring. The registered offset control adds the A0 offset to the anchor space (Harmony,
+  or centring) and is judged against it (offset_anchor); the offset on A0 itself is descriptive (B >= 0 caps its fall
+  at B(A0)).
 - Pseudo-batch reference: each section split at the median of its first spatial principal axis, B of the halves
   within (unit, batch, label) strata ("no technical effect" reference, descriptive).
 - Mechanism (within-model, raw 768-d): leverage = median ||e1 - e2|| / d15(e2); following = share of the own token's
@@ -537,23 +540,28 @@ def batch_probe(Z: np.ndarray, strata: pd.DataFrame, section: np.ndarray, xy: np
 # ----------------------------------------------------------------------------------------------------------------------
 # Controls
 # ----------------------------------------------------------------------------------------------------------------------
-def offset_control(Z: np.ndarray, strata: pd.DataFrame, batch: np.ndarray, seed: int = 0):
+def offset_control(Z: np.ndarray, strata: pd.DataFrame, batch: np.ndarray, seed: int = 0,
+                   norm: float | None = None):
     """
     Synthetic per-batch offset: every batch but the first of each stratum's batch order gets its own seeded random
-    direction (np.random.default_rng([seed, j])) with norm = the median over strata of the distance between the
-    stratum's batch centroids and their mean; returns (Z + offsets, norm).
+    direction (np.random.default_rng([seed, j])) of length `norm`; norm None = 2 x the median over strata of the
+    distance between the stratum's batch centroids and their mean, measured on Z. Returns (Z + offsets, norm).
+    The registered control measures the norm on A0 and adds the offset to the anchor space (Harmony or centring of
+    A0), where B has room to fall: on A0 itself B >= 0 caps the fall at B(A0), which may be below the SESOI.
     """
-    d = []
-    for _, r in strata.iterrows():
-        cents = np.stack([Z[r["idx"][b]].mean(0) for b in r["batches"]])
-        d += list(np.linalg.norm(cents - cents.mean(0), axis=1))
-    norm = float(np.median(d))
+    if norm is None:
+        d = []
+        for _, r in strata.iterrows():
+            cents = np.stack([Z[r["idx"][b]].mean(0) for b in r["batches"]])
+            d += list(np.linalg.norm(cents - cents.mean(0), axis=1))
+        norm = 2 * float(np.median(d))
+    norm = float(norm)
     order = list(dict.fromkeys(b for bs in strata["batches"] for b in bs))
     out = np.array(Z, dtype=np.float32, copy=True)
     for j, b in enumerate(order[1:], start=1):
         v = np.random.default_rng([seed, j]).standard_normal(Z.shape[1])
-        out[np.asarray(batch) == b] += (v * 2 * norm / np.linalg.norm(v)).astype(np.float32)
-    return out, 2 * norm
+        out[np.asarray(batch) == b] += (v * norm / np.linalg.norm(v)).astype(np.float32)
+    return out, norm
 
 
 def noise_control(Z: np.ndarray, rel_sd: float, seed: int = 0) -> np.ndarray:

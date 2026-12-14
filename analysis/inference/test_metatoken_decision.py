@@ -217,6 +217,16 @@ def test_preconditions_and_controls():
     check(ok and v == "HURTS_BIOLOGY", "noise control reading HURTS_BIOLOGY passes")
     ok, v = md.control_verdict("offset", [0.401, 0.409, 0.392], b0, f0, f0, 0.2)
     check(not ok and v == "NO_EFFECT", "an offset control the endpoint misses fails")
+    ok, v = md.control_verdict("offset", [0.50, 0.51, 0.49], b0, f0, f0, 0.2)
+    check(not ok and v == "HELPS", "an offset control that raises B fails")
+    # B >= 0: an offset on an A0 far from mixed (mean B 0.011 < dB 0.12 at G 0.6) falls by at most 0.011 and reads
+    # NO_EFFECT however strong it is; the registered control adds the A0 offset to the anchor space (B 0.61 here)
+    b_floor = np.array([0.010, 0.012, 0.011])
+    ok_a0, v_a0 = md.control_verdict("offset", [0.0, 0.0001, 0.0], b_floor, f0, f0, 0.6)
+    ok, v = md.control_verdict("offset", b_floor + 0.02, b_floor + 0.6, f0, f0, 0.6)
+    check(not ok_a0 and v_a0 == "NO_EFFECT" and ok and v == "HURTS_BATCH",
+          "offset control at the floor: on A0 itself (B_A0 0.011 < dB 0.12) it cannot pass (NO_EFFECT); the A0 offset "
+          "on the anchor space (B 0.61 -> 0.03) reads HURTS_BATCH")
     ok, v = md.control_verdict("noise", [0.60, 0.61, 0.59], b0, f0, f0, 0.2)
     check(not ok and v == "HELPS", "a noise control the guard misses (reads HELPS) fails")
     ok, v = md.control_verdict("noise", [0.60, 0.61, 0.59], b0, np.array(f0) - 0.05, f0, 0.03)

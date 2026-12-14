@@ -177,30 +177,71 @@ def test_controls_and_correction():
           f"noise raises B ({noi['B']:.3f}) and lowers F ({base['F']:.3f} -> {noi['F']:.3f})")
 
 
-def test_controls_through_the_registered_rule():
+def control_readings(offset: float, noise: bool = False, own_norm: bool = False) -> dict:
+    """B and F per seed (3 synthetic testbeds, seeds 10-12) of A0, the offset on A0, the centred space (the anchor:
+    centring stands in for Harmony, which needs harmonypy), the A0 offset on the centred space (A0 norm; the registered
+    offset control), as the a0 metric job computes them; noise=True adds the noise control, own_norm=True the offset
+    whose norm is measured on the centred space instead."""
     batches = ("cosmx", "xenium_mt")
-    vals = {k: {"B": [], "F": []} for k in ("A0", "offset", "noise", "centring")}
+    vals = {k: {"B": [], "F": []} for k in ("A0", "offset", "centring", "offset_anchor")
+            + (("noise",) if noise else ()) + (("own_norm",) if own_norm else ())}
     rel = None
     for s in range(3):
-        obs, X = synthetic_testbed(offset=1.0, seed=10 + s)
+        obs, X = synthetic_testbed(offset=offset, seed=10 + s)
         strata, scored, Z, _ = prepare(obs, X)
         batch = obs["batch"].to_numpy()
-        if rel is None:
-            rel, _ = mc.calibrate_noise(Z, strata)
-        for k, Zk in (("A0", Z), ("offset", mc.offset_control(Z, strata, batch)[0]),
-                      ("noise", mc.noise_control(Z, rel)),
-                      ("centring", mc.center_space(Z, scored, obs["unit"].to_numpy(), batch))):
+        Zo, norm = mc.offset_control(Z, strata, batch)
+        Zc = mc.center_space(Z, scored, obs["unit"].to_numpy(), batch)
+        spaces = {"A0": Z, "offset": Zo, "centring": Zc,
+                  "offset_anchor": mc.offset_control(Zc, strata, batch, norm=norm)[0]}
+        if noise:
+            if rel is None:
+                rel, _ = mc.calibrate_noise(Z, strata)
+            spaces["noise"] = mc.noise_control(Z, rel)
+        if own_norm:
+            spaces["own_norm"] = mc.offset_control(Zc, strata, batch)[0]
+        for k, Zk in spaces.items():
             r = mc.score_embedding(Zk, strata, batches, secondary=False)[0]
             vals[k]["B"].append(r["B"])
             vals[k]["F"].append(r["F"])
-    G = np.mean(vals["centring"]["B"]) - np.mean(vals["A0"]["B"])
-    ok_off, v_off = md.control_verdict("offset", vals["offset"]["B"], vals["A0"]["B"], vals["offset"]["F"],
-                                       vals["A0"]["F"], G)
+    vals["G"] = float(np.mean(vals["centring"]["B"]) - np.mean(vals["A0"]["B"]))
+    return vals
+
+
+def offset_readings(vals: dict) -> dict:
+    """control_verdict('offset') of the registered control (the A0 offset on the anchor space vs the anchor), of the
+    offset on A0 vs A0 (offset_at_floor) and, if computed, of the offset whose norm was measured on the anchor space."""
+    pairs = [("registered", "offset_anchor", "centring"), ("on_A0", "offset", "A0"),
+             ("own_norm", "own_norm", "centring")]
+    return {name: md.control_verdict("offset", vals[ctrl]["B"], vals[ref]["B"], vals[ctrl]["F"], vals[ref]["F"],
+                                     vals["G"]) for name, ctrl, ref in pairs if ctrl in vals}
+
+
+def test_controls_through_the_registered_rule():
+    vals = control_readings(1.0, noise=True)
+    read = offset_readings(vals)
     ok_noi, v_noi = md.control_verdict("noise", vals["noise"]["B"], vals["A0"]["B"], vals["noise"]["F"],
-                                       vals["A0"]["F"], G)
-    check(ok_off and v_off == "HURTS_BATCH", f"the offset control reads {v_off} through the registered rule")
+                                       vals["A0"]["F"], vals["G"])
+    check(read["registered"] == (True, "HURTS_BATCH") and read["on_A0"] == (True, "HURTS_BATCH"),
+          f"the offset control reads {read['registered'][1]} through the registered rule (the A0 offset on the centred "
+          f"space vs the centred space; on A0 itself {read['on_A0'][1]})")
     check(ok_noi and v_noi in ("OVER_MIXING", "HURTS_BIOLOGY", "HURTS_BOTH"),
-          f"the noise control reads {v_noi} through the registered rule (G {G:.3f})")
+          f"the noise control reads {v_noi} through the registered rule (G {vals['G']:.3f})")
+
+
+def test_offset_control_at_the_floor():
+    # A strong batch effect that the anchor closes: B >= 0, so the offset on A0 falls by at most B(A0), which is below
+    # dB; added to the anchor space (B about 1), the same offset falls far
+    vals = control_readings(2.0, own_norm=True)
+    read = offset_readings(vals)
+    b_a0, dB = float(np.mean(vals["A0"]["B"])), md.sesoi_b(vals["G"])
+    check(b_a0 < dB and read["on_A0"][0] is False and read["registered"] == (True, "HURTS_BATCH"),
+          f"offset control at the floor (B_A0 {b_a0:.3f} < dB {dB:.3f}): on A0 itself it reads {read['on_A0'][1]} "
+          f"(B {np.mean(vals['offset']['B']):.4f}), the registered control (A0 offset on the anchor space, B "
+          f"{np.mean(vals['centring']['B']):.3f} -> {np.mean(vals['offset_anchor']['B']):.3f}) passes")
+    check(read["own_norm"][0] is False,
+          f"the offset norm is A0's: measured on the anchor space it is about 0 and the control reads "
+          f"{read['own_norm'][1]} (B {np.mean(vals['own_norm']['B']):.3f})")
 
 
 def test_pseudo_batch_reference():
@@ -930,12 +971,16 @@ def test_end_to_end(root: Path):
           and "asw_label" in xk["descriptive"],
           "xhs1022: descriptive k-means of the whole set (NMI / ARI, k = labels) and the label-conditioned ASW")
     controls = json.loads((run_root / "cervilla_cosmx_vs_mt" / "controls.json").read_text())
-    check({"harmony", "centring", "offset", "noise", "pseudo_batch", "nmi_random", "A0"} <= set(controls)
+    check({"harmony", "centring", "offset", "offset_anchor", "noise", "pseudo_batch", "nmi_random", "A0"}
+          <= set(controls)
           and controls["offset"]["B"] < controls["A0"]["B"] < controls["centring"]["B"]
+          and controls["offset_anchor"]["anchor"] == "centring"
+          and controls["offset_anchor"]["norm"] == controls["offset"]["norm"] > 0
+          and controls["offset_anchor"]["B"] < controls["centring"]["B"] - 0.1
           and abs(controls["noise"]["nmi_drop"] - 0.05) < 0.02
           and controls["nmi_random"] < controls["A0"]["NMI_within"],
-          "controls.json (schema 6.7): offset lowers B, centring raises it, noise calibrated to an NMI drop of ~0.05, "
-          "nmi_random below A0")
+          "controls.json (schema 6.7): offset lowers B, centring raises it, the A0 offset on the registered anchor "
+          "(centring) lowers the anchor's B, noise calibrated to an NMI drop of ~0.05, nmi_random below A0")
     check(set(marker["contrasts"]) == set(w.contrasts) and marker["stage"] == "a0" and marker["files"]
           and all(k.endswith("/NONE") for k in marker["inputs"]),
           "complete_a0.json: contrasts, inputs (embedding records) and files")
@@ -1095,6 +1140,7 @@ def plant(w: World, cid: str, sides: dict, controls: dict, units=("u1", "u2")):
 
     entry = w.registry["contrasts"][cid]
     definition = mim.definition_sha256(entry)
+    anchor = mim.anchor_of(w.registry)
     hashes = {"scored_cells_sha256": hashlib.sha256(cid.encode()).hexdigest(),
               "strata_sha256": hashlib.sha256(cid[::-1].encode()).hexdigest()}
     for (arm, mode), (B, F) in sides.items():
@@ -1125,10 +1171,14 @@ def plant(w: World, cid: str, sides: dict, controls: dict, units=("u1", "u2")):
             out[kind] = {"B": a0["B"] + dB[i] if np.ndim(dB) else a0["B"] + dB,
                          "F": a0["F"] + dF[i] if np.ndim(dF) else a0["F"] + dF, "rel_sd": 1.0, "nmi_drop": 0.05,
                          "norm": 1.0}
+            if kind == "offset_anchor":
+                out[kind]["anchor"] = anchor
         write_json(w.mi_root / "metrics" / run["run_id"] / cid / "controls.json", out)
 
 
-GOOD_CONTROLS = {"centring": (0.4, 0.0), "harmony": (0.4, 0.0), "offset": (-0.3, 0.0),
+# Control - A0 per kind (B, F); offset_anchor (the registered offset control, the A0 offset added to the anchor space)
+# is 0.3 below the anchor (+0.4)
+GOOD_CONTROLS = {"centring": (0.4, 0.0), "harmony": (0.4, 0.0), "offset": (-0.3, 0.0), "offset_anchor": (0.1, 0.0),
                  "noise": (0.3 + JITTER, -0.1 + JITTER)}
 
 
@@ -1159,6 +1209,8 @@ def planted_claims(w: World, plan: dict, override=None, b0_overrides=None) -> tu
 
 
 def test_summary_scenarios(root: Path):
+    import summarize_metatoken_integration as smi
+
     w = World(root / "planted", contrasts=["cervilla_cosmx_vs_mt", "h2_5k_vs_256"])
     X, P = "cervilla_cosmx_vs_mt", "h2_5k_vs_256"
     code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER}, P: {"dB": JITTER}})
@@ -1168,7 +1220,7 @@ def test_summary_scenarios(root: Path):
           "planted: X B +0.10 (dB 0.08) -> HELPS / YES; P B +-0.003 -> NO_EFFECT (TOST)")
     verdicts = pd.read_csv(w.mi_root / "summary" / "verdicts.tsv", sep="\t", dtype=str, keep_default_na=False)
     c1 = verdicts[(verdicts["contrast"] == X) & (verdicts["comparison"] == "C1")].iloc[0]
-    check(list(verdicts.columns) == __import__("summarize_metatoken_integration").VERDICT_COLUMNS
+    check(list(verdicts.columns) == smi.VERDICT_COLUMNS
           and c1["interval"] == "paired" and c1["arm"] == "A1 PAD" and c1["reference"] == "A0 NONE"
           and "C3 on" in " ".join(claims["not_scored"]),
           "verdicts.tsv columns; C1 with the paired interval; the unscored Phase-1b comparisons are listed, not "
@@ -1177,6 +1229,45 @@ def test_summary_scenarios(root: Path):
     check(code == 0 and claims["X"]["verdict"] == "HURTS_BATCH" and claims["X"]["class"] == "NO"
           and claims["P"]["verdict"] == "OVER_MIXING" and claims["P"]["class"] == "NO",
           "planted: X B -0.10 -> HURTS_BATCH / NO; P B +0.10 with F -0.10 -> OVER_MIXING / NO")
+    # The offset control at the floor: A0 far from mixed (B 0.05 < dB 0.11), the anchor +0.55; the offset on A0 itself
+    # can only fall to 0 (NO_EFFECT, descriptive), the A0 offset on the anchor space falls 0.5 below the anchor
+    b0_floor = np.array([0.050, 0.055, 0.045])
+    floor = dict(GOOD_CONTROLS, centring=(0.55, 0.0), harmony=(0.55, 0.0), offset=(0.001 - b0_floor, 0.0),
+                 offset_anchor=(0.05, 0.0))
+    code, claims, log = planted_claims(w, {X: {"dB": 0.30 + JITTER, "controls": floor}, P: {"dB": JITTER}},
+                                       b0_overrides={X: b0_floor})
+    cal = json.loads((w.mi_root / "summary" / "calibration.json").read_text()) if code == 0 else {}
+    cal_tsv = pd.read_csv(w.mi_root / "summary" / "calibration.tsv", sep="\t", dtype=str,
+                          keep_default_na=False) if code == 0 else None
+    x_row = cal_tsv[cal_tsv["contrast"] == X].iloc[0] if code == 0 else {}
+    check(code == 0 and claims["X"]["verdict"] == "HELPS"
+          and cal["contrasts"][X]["offset"] == {"ok": True, "verdict": "HURTS_BATCH", "reference": "centring",
+                                                "norm": [1.0, 1.0, 1.0]}
+          and cal["contrasts"][X]["offset_at_floor"] == {"verdict": "NO_EFFECT", "ok": False, "at_floor": True}
+          and x_row["offset_ok"] == "True" and x_row["offset_at_floor"] == "NO_EFFECT (B_A0 <= dB)",
+          "planted: B_A0 0.05 below dB 0.11 -> the registered offset control (A0 offset on the anchor space) passes "
+          "and X reads HELPS (the offset on A0 itself, NO_EFFECT at the floor, is reported as offset_at_floor only)")
+    up = dict(GOOD_CONTROLS, offset_anchor=(0.4 + 0.1 + JITTER, 0.0))
+    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER, "controls": up}, P: {"dB": JITTER}})
+    check(code == 0 and claims["X"]["verdict"] == "INVALID" and "offset_control" in claims["X"]["answer_text"]
+          and claims["P"]["verdict"] == "NO_EFFECT",
+          "planted: an offset control that raises B above the anchor fails -> X INVALID (P unaffected)")
+    w.set_registry(r1=dict(w.registry["r1"], sesoi_anchor="harmony"))   # the planted controls are for centring
+    code, out, err = in_process(smi.main, w.summary_argv("calibrate"))
+    check(code == 2 and "no offset control on the harmony anchor" in err,
+          "calibrate refuses an offset control made on another space than the registered anchor (rerun stage a0)")
+    # Harmony anchor: the offset control is 0.3 below the Harmony space; against centring it would read a rise
+    harmony_offset = dict(GOOD_CONTROLS, harmony=(0.6, 0.0), centring=(0.1, 0.0), offset_anchor=(0.3, 0.0))
+    code, claims, log = planted_claims(w, {X: {"dB": 0.20 + JITTER, "controls": harmony_offset}, P: {"dB": JITTER}})
+    cal = json.loads((w.mi_root / "summary" / "calibration.json").read_text()) if code == 0 else {}
+    w.set_registry(r1=dict(w.registry["r1"], sesoi_anchor="centring"))
+    check(code == 0 and claims["X"]["verdict"] == "HELPS"
+          and cal["contrasts"][X]["offset"]["reference"] == "harmony" and cal["contrasts"][X]["offset"]["ok"],
+          "with the harmony anchor the offset control is judged against the Harmony space")
+    stale = {k: v for k, v in GOOD_CONTROLS.items() if k != "offset_anchor"}
+    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER, "controls": stale}, P: {"dB": JITTER}})
+    check(code == 2 and "no offset control on the centring anchor" in log,
+          "calibrate refuses controls.json without the registered offset control (offset_anchor): rerun stage a0")
 
     job = sorted((w.mi_root / "embeddings" / w.run("A2", 2000)["run_id"]).glob("job_*.json"))[0]
     job_bytes = job.read_bytes()      # the Phase-1a job record of A2 seed 2000 (restored after its scenario)
@@ -1204,7 +1295,7 @@ def test_summary_scenarios(root: Path):
           "planted: a noise control the guard misses downgrades P's HELPS to HELPS_GUARD_INCONCLUSIVE (still YES, with "
           "the caveat); X keeps HELPS")
     # G 0.03 puts dB at its 0.02 floor, below 2.5 x SD(B_A0) = 0.025: the registered gate fires for this primary too
-    weak = dict(GOOD_CONTROLS, centring=(0.03, 0.0), harmony=(0.03, 0.0))
+    weak = dict(GOOD_CONTROLS, centring=(0.03, 0.0), harmony=(0.03, 0.0), offset_anchor=(0.03 - 0.3, 0.0))
     code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER, "controls": weak}, P: {"dB": JITTER}},
                                        override="test: keep 3 seeds")
     check(code == 0 and claims["X"]["verdict"] == "UNTESTABLE" and claims["X"]["class"] == "UNTESTABLE"
@@ -1611,6 +1702,7 @@ def main():
     test_multi_section_reference_group()
     test_controls_and_correction()
     test_controls_through_the_registered_rule()
+    test_offset_control_at_the_floor()
     test_pseudo_batch_reference()
     test_mechanism_readouts()
     test_decision_rule_examples()
