@@ -814,8 +814,9 @@ def report_text(report: dict) -> str:
                      f"{entry['fov_problems'] or 'none'}; FOVs to review {entry['fov_notes'] or 'none'}; rule minima "
                      f"(reference of the CosMx shift) {entry['rule_minima']}; cross-FOV duplicates "
                      f"{entry['cross_fov_duplicates_dropped']} ({entry['cross_fov_duplicate_pairs']} pairs); fov_edge "
-                     f"share {entry['fov_edge_share']}; metadata columns {columns['metadata_columns']}; fov positions "
-                     f"{entry['fov_positions']}")
+                     f"share {entry['fov_edge_share']}; id columns: exprMat {columns['expression_id_columns']}, "
+                     f"metadata {columns['metadata_id_columns']}; metadata columns {columns['metadata_columns']}; fov "
+                     f"positions {entry['fov_positions']}")
     lines += ["", "== Genes"]
     for stem, entry in report["genes"].items():
         lines.append(f"{stem}: {json.dumps(entry, default=to_json)}")

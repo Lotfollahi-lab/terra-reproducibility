@@ -103,10 +103,21 @@ def read_xenium_bundle(folder: Path):
 
 
 def _column(df: pd.DataFrame, candidates, required=True):
-    lower = {c.lower(): c for c in df.columns}
+    """The column of the first candidate, in candidate order: exact names first (an AtoMx metadata file can hold the
+    integer cell_ID and a string cell_id side by side, in either order), then a name that differs only by case, which
+    must be unique (several case variants of a candidate raise a KeyError)."""
     for c in candidates:
-        if c.lower() in lower:
-            return lower[c.lower()]
+        if c in df.columns:
+            return c
+    by_case = {}
+    for column in df.columns:
+        by_case.setdefault(str(column).lower(), []).append(column)
+    for c in candidates:
+        matches = by_case.get(c.lower(), [])
+        if len(matches) > 1:
+            raise KeyError(f"the columns {matches} match {c!r} only up to case (ambiguous)")
+        if matches:
+            return matches[0]
     if required:
         raise KeyError(f"none of {candidates} in the columns {list(df.columns)[:40]}")
     return None
@@ -133,14 +144,17 @@ def read_cosmx_slide(folder: Path, slide: str, chunksize: int = 50_000):
     expr_path = cosmx_slide_file(folder, slide, "exprMat_file")
     meta_path = cosmx_slide_file(folder, slide, "metadata_file")
     blocks, keys, neg, sysc, genes = [], [], [], [], None
-    n_columns, n_zero_rows = 0, 0
+    n_columns, n_zero_rows, id_columns = 0, 0, []
+    id_names = {name.lower() for name in COSMX_ID_COLUMNS}
     for chunk in pd.read_csv(expr_path, chunksize=chunksize):
         fov_c, cell_c = _column(chunk, ["fov"]), _column(chunk, ["cell_ID", "cell_id"])
         n_zero_rows += int((chunk[cell_c] == 0).sum())
         chunk = chunk[chunk[cell_c] != 0]
         if genes is None:
             n_columns = len(chunk.columns)
-            other = [c for c in chunk.columns if c not in (fov_c, cell_c, "cell")]
+            # Identifier columns (fov, cell_ID and string ids such as cell or cell_id, in any case) are not genes
+            id_columns = [c for c in chunk.columns if c in (fov_c, cell_c) or str(c).lower() in id_names]
+            other = [c for c in chunk.columns if c not in id_columns]
             negc = [c for c in other if c.startswith(COSMX_NEGATIVE_PREFIXES)]
             sysc_cols = [c for c in other if c.startswith(COSMX_SYSTEM_PREFIXES)]
             genes = [c for c in other if c not in negc and c not in sysc_cols]
@@ -189,7 +203,9 @@ def read_cosmx_slide(folder: Path, slide: str, chunksize: int = 50_000):
     adata.obsm["spatial"] = (obs[["CenterX_global_px", "CenterY_global_px"]].to_numpy(dtype=np.float64)
                              if "CenterX_global_px" in obs else um / COSMX_UM_PER_PX).astype(np.float32)
     adata.uns["cosmx_columns"] = {"genes": len(genes), "negative_probes": negc, "system_controls": sysc_cols,
-                                  "expression_columns": n_columns, "n_cell_id_0_rows": n_zero_rows,
+                                  "expression_columns": n_columns,
+                                  "expression_id_columns": [str(c) for c in id_columns],
+                                  "metadata_id_columns": [str(m_fov), str(m_cell)], "n_cell_id_0_rows": n_zero_rows,
                                   "combined_gene_names": [g for g in genes if "/" in g or " " in g],
                                   "metadata_columns": [str(c) for c in meta.columns],
                                   "coordinate_source": coordinate_source}

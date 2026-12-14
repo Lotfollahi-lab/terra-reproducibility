@@ -15,7 +15,8 @@ files and a stray hidden partial file) are served by a local HTTP server with ra
    rule minimum, the authors' reference: FOV 12, a Breast FOV partly in the Lung area, moves the Lung minimum 2 mm
    below the Lung FOVs) and the corpus CosMx silver ranges;
 3. the 13 reader checks of the reference readers (fake bundles), the rule minima and the refusal of a missing shift
-   reference.
+   reference, and the CosMx column lookup (the integer cell_ID next to a string cell_id in the metadata column orders
+   of real AtoMx exports; identifier columns of the exprMat; case-only matches).
 The writers of the synthetic bundles (write_xenium_bundle, write_cosmx_slide, cosmx_layout, aligned_xenium_xy) and
 rule_min_mm (the authors' reference of the CosMx shift) are also used by
 analysis/ablation/ablation_pipeline/test_prepare_cervilla_data.py.
@@ -826,6 +827,66 @@ def test_readers(root: Path):
         refused = True
     check(refused, "readers: shared area: the CosMx shift needs the tumour's rule minimum (no fallback to the minimum "
                    "of the FOV cells)")
+
+    # CosMx column lookup: the integer cell_ID next to a string cell_id in the metadata, in the column orders of real
+    # AtoMx exports (NanoString 6K flat files: cell_ID, cell, ..., fov, ..., cell_id; WTx flat files: cell_id before
+    # cell_ID; older files without cell_id): the exact candidate name wins, in candidate order
+    id_cells = cosmx_layout({1: (1.0, 1.0), 2: (1.5, 1.0)}, 5, rng)
+    string_ids = [f"c_1_{f}_{c}" for f, c in zip(id_cells["fov"], id_cells["cell_ID"])]
+    coordinates = ["CenterX_local_px", "CenterY_local_px", "CenterX_global_px", "CenterY_global_px", "x_slide_mm",
+                   "y_slide_mm"]
+    id_values = {"cell_ID": id_cells["cell_ID"].to_numpy(), "cell": string_ids, "cell_id": string_ids,
+                 "fov": id_cells["fov"].to_numpy(), "nCount_RNA": 10, "Area": 100, "Run_Tissue_name": "CxAms124 S1",
+                 **{column: id_cells[column].to_numpy() for column in coordinates}}
+    id_layouts = {"6K (cell_ID, cell, ..., fov, ..., cell_id)": ["cell_ID", "cell", "nCount_RNA", "fov", "Area",
+                                                                  "cell_id", "Run_Tissue_name"] + coordinates,
+                  "WTx (fov, ..., cell_id, ..., cell_ID, ..., cell)": ["fov", "Area", "cell_id", "Run_Tissue_name",
+                                                                       "cell_ID", "nCount_RNA", "cell"] + coordinates,
+                  "older (fov, cell_ID, ...)": ["fov", "cell_ID", "Area"] + coordinates}
+    expression = pd.DataFrame({"fov": [1, 2] + id_cells["fov"].tolist(),
+                               "cell_ID": [0, 0] + id_cells["cell_ID"].tolist(),
+                               "cell": ["c_1_1_0", "c_1_2_0"] + string_ids,
+                               "EPCAM": [9, 9] + rng.integers(1, 5, len(id_cells)).tolist(),
+                               "CD3E": [9, 9] + rng.integers(0, 5, len(id_cells)).tolist()})
+    read_ok = {}
+    for i, (name, order) in enumerate(id_layouts.items()):
+        folder = root / "readers" / f"cosmx_ids_{i}"
+        folder.mkdir(parents=True, exist_ok=True)
+        expression.to_csv(folder / "CxAms124S1_exprMat_file.csv.gz", index=False)
+        meta = pd.DataFrame({column: id_values[column] for column in order})
+        meta.to_csv(folder / "CxAms124S1_metadata_file.csv.gz", index=False)
+        try:
+            a = R.read_cosmx_slide(folder, "CxAms124S1")
+            read_ok[name] = (R._column(meta, ["cell_ID", "cell_id"]) == "cell_ID" and a.n_obs == len(id_cells)
+                             and a.obs["cell_ID"].tolist() == id_cells["cell_ID"].tolist()
+                             and list(a.var_names) == ["EPCAM", "CD3E"]
+                             and a.uns["cosmx_columns"]["metadata_id_columns"] == ["fov", "cell_ID"])
+        except Exception as e:  # noqa: BLE001 (the failure is the result)
+            read_ok[name] = repr(e)
+    if not all(value is True for value in read_ok.values()):
+        print(read_ok)
+    check(all(value is True for value in read_ok.values()),
+          "readers: CosMx: the integer cell_ID is used next to a string cell_id, in the metadata column orders of real "
+          "AtoMx exports (6K: cell_ID first and cell_id later; WTx: cell_id first; older files)")
+    folder = root / "readers" / "cosmx_ids_expression"
+    folder.mkdir(parents=True, exist_ok=True)
+    expression.assign(cell_id=["c_1_1_0", "c_1_2_0"] + string_ids).to_csv(folder / "CxAms124S1_exprMat_file.csv.gz",
+                                                                          index=False)
+    pd.DataFrame({column: id_values[column] for column in id_layouts["older (fov, cell_ID, ...)"]}).to_csv(
+        folder / "CxAms124S1_metadata_file.csv.gz", index=False)
+    a = R.read_cosmx_slide(folder, "CxAms124S1")
+    check(list(a.var_names) == ["EPCAM", "CD3E"] and a.n_obs == len(id_cells)
+          and a.uns["cosmx_columns"]["expression_id_columns"] == ["fov", "cell_ID", "cell", "cell_id"],
+          "readers: CosMx: identifier columns of the exprMat (cell, a string cell_id) are not genes")
+    frame = pd.DataFrame(columns=["FOV", "Cell_ID", "CELL_ID", "Area"])
+    try:
+        R._column(frame, ["cell_ID", "cell_id"])
+        ambiguous = ""
+    except KeyError as e:
+        ambiguous = str(e)
+    check(R._column(frame, ["fov"]) == "FOV" and R._column(frame, ["AREA"]) == "Area" and "ambiguous" in ambiguous
+          and R._column(frame, ["x_slide_mm"], required=False) is None,
+          "readers: CosMx: a column found only up to case must be unique (two case variants of cell_ID are refused)")
 
 
 def main():
