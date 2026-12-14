@@ -168,8 +168,10 @@ def test_scripts():
     farm = (HERE / 'FARM_metatoken.md').read_text()
     commands = re.findall(r'```bash\n(.*?)```', farm, flags=re.S)
     prefix = 'cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && '
-    check(commands and all(c.count('\n') == 1 and c.startswith(prefix) and '  ' not in c for c in commands),
-          f'FARM_metatoken.md: its {len(commands)} commands are one line each, single spaces, cd + git fetch first')
+    check(commands and all(c.count('\n') == 1 and c.startswith(prefix) and '  ' not in c for c in commands)
+          and all(subprocess.run(['bash', '-n', '-c', c], capture_output=True).returncode == 0 for c in commands),
+          f'FARM_metatoken.md: its {len(commands)} commands are one line each, single spaces, cd + git fetch first, '
+          'and parse (bash -n)')
     step_9 = farm.split('\n## 9. ', 1)[1].split('\n## ', 1)[0]
     check(any(c.endswith(' && EMBED_MEMORY=128G bash submit_metatoken_embeddings.sh metatoken_integration.env 1a\n')
               for c in re.findall(r'```bash\n(.*?)```', step_9, flags=re.S)) and 'TERM_RUNLIMIT' in step_9
@@ -191,6 +193,46 @@ def test_help():
               and (name != 'metatoken_cellsets.py' or 'The 0.1 % training subset split' in text),
               f'{name} --help exits 0 and prints its usage'
               + (' (with the "0.1 %" of --subset_split_file_path)' if name == 'metatoken_cellsets.py' else ''))
+
+
+def test_runbook_job_check(root: Path):
+    """FARM_metatoken.md step 9: after a submission, bjobs -l of the newest embedding job shows whether LSF took the
+    resources of the bsub line (they override the #BSUB lines of embed_metatoken_modes.lsf, as IBM documents; not yet
+    seen on tiger). The runbook line runs here against a stand-in bjobs."""
+    step_9 = (HERE / 'FARM_metatoken.md').read_text().split('\n## 9. ', 1)[1].split('\n## ', 1)[0]
+    prefix = 'cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && '
+    lines = [c for c in re.findall(r'```bash\n(.*?)```', step_9, flags=re.S) if 'bjobs -l' in c]
+    memory = embed_lsf_resources()['EMBED_MEMORY']
+    text = ' '.join(step_9.split())
+    check(len(lines) == 1 and lines[0].startswith(prefix)
+          and f'`Requested Resources <select[mem>{memory}] rusage[mem={memory}] span[hosts=1]>`' in text
+          and '`RUNLIMIT`' in text and '`MEMLIMIT`' in text and '`MEMLIMIT` 128 G' in text,
+          f'FARM_metatoken.md step 9: a bjobs -l line checks the resources LSF took (Requested Resources of the .lsf '
+          f'values ({memory}), RUNLIMIT, MEMLIMIT; 128 G after the resubmission)')
+    folder = (root / 'runbook_bjobs').resolve()
+    (folder / 'bin').mkdir(parents=True)
+    (folder / 'bin' / 'bjobs').write_text(
+        '#!/bin/bash\n'
+        '{ printf "%s|" "$@"; echo; } >> "$FAKE_BJOBS_CALLS"\n'
+        'if [ "$1" = -l ]; then echo "bjobs -l of job $2"; exit 0; fi\n'
+        'if [ -s "$FAKE_BJOBS_IDS" ]; then cat "$FAKE_BJOBS_IDS"; else echo "No unfinished job found" >&2; fi\n')
+    (folder / 'bin' / 'bjobs').chmod(0o755)
+    (folder / 'mtk_embed_glob_bait').write_text('')  # an unquoted mtk_embed_* would expand to this file's name
+    calls, ids = folder / 'calls.txt', folder / 'ids.txt'
+    env = {**os.environ, 'PATH': f"{folder / 'bin'}:{os.environ['PATH']}", 'FAKE_BJOBS_CALLS': str(calls),
+           'FAKE_BJOBS_IDS': str(ids)}
+    outputs = []
+    for listing in ('977    \n1203   \n98     \n', ''):  # bjobs -o jobid pads the column
+        ids.write_text(listing)
+        calls.write_text('')
+        result = subprocess.run(['bash', '-c', lines[0][len(prefix):] if lines else 'false'], cwd=folder, env=env,
+                                capture_output=True, text=True)
+        LOG.write(f'--- step 9 bjobs line on {listing!r}\n{result.stdout}{result.stderr}')
+        outputs.append((result.returncode, result.stdout.strip(), calls.read_text().splitlines()))
+    check(outputs == [(0, 'bjobs -l of job 1203', ['-o|jobid|-noheader|-J|mtk_embed_*|', '-l|1203|']),
+                      (0, 'no unfinished mtk_embed job', ['-o|jobid|-noheader|-J|mtk_embed_*|'])],
+          'FARM_metatoken.md step 9: the bjobs line shows bjobs -l of the newest unfinished mtk_embed_* job (the '
+          'largest id; the pattern quoted), or says that there is none')
 
 
 def test_selection_keys(root: Path):
@@ -1387,6 +1429,7 @@ def main():
     print(f'Working in {root} (log: {LOG.name})')
     test_scripts()
     test_help()
+    test_runbook_job_check(root)
     test_selection_keys(root)
     test_modes_unit()
     test_lookups_unit()

@@ -204,7 +204,15 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash submit_metatoken_embeddings.sh metatoken_integration.env 1a
 ```
-**Expected:** 9 times `Job <ID> is submitted to queue <inference>.` (UNVERIFIED: 10-30 min per job). Read a job's log:
+**Expected:** 9 times `Job <ID> is submitted to queue <inference>.` (UNVERIFIED: 10-30 min per job). The resources
+of the bsub line override the `#BSUB` lines of the .lsf (IBM documents it; not yet seen on tiger): check them on the
+newest embedding job, now and after a resubmission with other `EMBED_*` values:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && J=$(bjobs -o jobid -noheader -J "mtk_embed_*" | awk '$1 ~ /^[0-9]+$/ {print $1}' | sort -n | tail -n 1) && if [ -n "$J" ]; then bjobs -l "$J"; else echo "no unfinished mtk_embed job"; fi
+```
+**Expected** (UNVERIFIED display): `Requested Resources <select[mem>64G] rusage[mem=64G] span[hosts=1]>`, `RUNLIMIT`
+360.0 min and `MEMLIMIT` 64 G. The `Command <...>` part, like `Your job looked like` in the log, shows the `#BSUB`
+lines of the .lsf unchanged. Other values: `bkill` the new jobs and report the output. Read a job's log:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && L=$(ls -t /nfs/team361/sb75/review_exports/metatoken_integration/logs/inference/metatoken_integration/embed_*.out | head -n 1) && echo "$L" && grep -a -E "^Embedding|^TERRA|MONCHECK|IDCHECK|cells embedded|incomplete:|complete:|wrote|REFUSED|CHECK FAILED|Error|ERROR|Successfully completed|Exited with|Max Memory|Run time" "$L" "${L%.out}.err" | cut -c1-300
 ```
@@ -222,7 +230,8 @@ refused, so only the stopped runs are submitted again (`1b` in step 12):
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && EMBED_MEMORY=128G bash submit_metatoken_embeddings.sh metatoken_integration.env 1a
 ```
 **Expected:** `Job <ID> is submitted to queue <inference>.` per stopped run; with `DRY_RUN=1` in front, its bsub line
-reads `-M 128G -R "select[mem>128G] rusage[mem=128G] span[hosts=1]"`. Once the Cervilla set exists, rerun the submit
+reads `-M 128G -R "select[mem>128G] rusage[mem=128G] span[hosts=1]"`, and the bjobs line above then shows
+`select[mem>128G] rusage[mem=128G] span[hosts=1]` and `MEMLIMIT` 128 G. Once the Cervilla set exists, rerun the submit
 line: only the missing cervilla modes are embedded.
 
 ## 10. A0 metrics and calibration (farm22 head node)
