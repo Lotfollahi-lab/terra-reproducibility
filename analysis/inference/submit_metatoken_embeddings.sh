@@ -12,6 +12,10 @@
 # GPU_MODEL comes from the env file (set by the R1 commit) and must equal registry.yaml inference.gpu_model.
 # Options (environment): CELL_SETS (default "xhs1022 h2 town cervilla"; sets that are not built are skipped by the
 #   job), DRY_RUN=1 (print the bsub lines only), PYTHON (default ${ENV_PATH}/bin/python).
+# Job resources: EMBED_QUEUE, EMBED_GROUP, EMBED_CORES, EMBED_MEMORY and EMBED_RUN_LIMIT of the env file, where a value
+#   set in the submitting shell wins (EMBED_MEMORY=128G after TERM_MEMLIMIT, EMBED_RUN_LIMIT=12:00 after TERM_RUNLIMIT;
+#   FARM_metatoken.md, section 9); unset, the #BSUB values of embed_metatoken_modes.lsf (inference, s10396, 12, 64G,
+#   6:00). They go to bsub as -q, -G, -n, -M with -R, and -W, which override the .lsf's #BSUB lines.
 # Exit status 1 if a run was refused (unfinished job, bjobs or dry run failed).
 
 set -euo pipefail
@@ -37,6 +41,22 @@ if [ "${GPU_MODEL}" != "${REGISTRY_GPU_MODEL}" ]; then
     echo "ERROR: GPU_MODEL '${GPU_MODEL}' of ${ENV_FILE_PATH} differs from registry.yaml inference.gpu_model '${REGISTRY_GPU_MODEL}'." >&2
     exit 1
 fi
+# The job resources (EMBED_* of the env file or the submitting shell; unset, the #BSUB values of the .lsf). A malformed
+# value stops here, before any job is submitted.
+EMBED_QUEUE="${EMBED_QUEUE:-inference}"; EMBED_GROUP="${EMBED_GROUP:-s10396}"; EMBED_CORES="${EMBED_CORES:-12}"
+EMBED_MEMORY="${EMBED_MEMORY:-64G}"; EMBED_RUN_LIMIT="${EMBED_RUN_LIMIT:-6:00}"
+for CHECK in "EMBED_QUEUE ^[A-Za-z0-9_.-]+$" "EMBED_GROUP ^[A-Za-z0-9_.-]+$" "EMBED_CORES ^[1-9][0-9]*$" \
+        "EMBED_MEMORY ^[1-9][0-9]*([KMGTkmgt][Bb]?)?$" "EMBED_RUN_LIMIT ^([0-9]+:)?[0-9]+$"; do
+    NAME="${CHECK%% *}"
+    PATTERN="${CHECK#* }"
+    if ! [[ "${!NAME}" =~ ${PATTERN} ]]; then
+        echo "ERROR: ${NAME}='${!NAME}' is not a bsub value (e.g. EMBED_MEMORY=128G, EMBED_RUN_LIMIT=12:00)." >&2
+        exit 1
+    fi
+done
+RES_REQ="select[mem>${EMBED_MEMORY}] rusage[mem=${EMBED_MEMORY}] span[hosts=1]"
+RESOURCES=(-q "${EMBED_QUEUE}" -G "${EMBED_GROUP}" -n "${EMBED_CORES}" -M "${EMBED_MEMORY}" -R "${RES_REQ}"
+           -W "${EMBED_RUN_LIMIT}")
 
 # The registered runs of the phase ("<run name> <run id>" lines)
 read -ra MANIFESTS <<< "${MANIFEST_FILE_PATHS}"
@@ -105,10 +125,15 @@ while read -r RUN_NAME RUN_ID; do
     ENV_SPEC="all,MI_ENV_FILE_PATH=${ENV_FILE_PATH},RUN_ID=${RUN_ID},PHASE=${PHASE}"
     echo "${RUN_NAME}: ${INCOMPLETE} incomplete (cell set, mode) pairs"
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        printf 'DRY_RUN: CELL_SETS="%s" bsub -J %s -gpu "%s" -env "%s" < embed_metatoken_modes.lsf\n' \
-            "${CELL_SETS}" "${JOB_NAME}" "${GPU_SPEC}" "${ENV_SPEC}"
+        # The bsub line as submitted (the -R value in quotes)
+        printf 'DRY_RUN: CELL_SETS="%s" bsub -J %s' "${CELL_SETS}" "${JOB_NAME}"
+        for WORD in "${RESOURCES[@]}"; do
+            case "${WORD}" in *" "*) printf ' "%s"' "${WORD}" ;; *) printf ' %s' "${WORD}" ;; esac
+        done
+        printf ' -gpu "%s" -env "%s" < embed_metatoken_modes.lsf\n' "${GPU_SPEC}" "${ENV_SPEC}"
     else
-        CELL_SETS="${CELL_SETS}" bsub -J "${JOB_NAME}" -gpu "${GPU_SPEC}" -env "${ENV_SPEC}" < embed_metatoken_modes.lsf
+        CELL_SETS="${CELL_SETS}" bsub -J "${JOB_NAME}" "${RESOURCES[@]}" -gpu "${GPU_SPEC}" -env "${ENV_SPEC}" \
+            < embed_metatoken_modes.lsf
     fi
     SUBMITTED=$((SUBMITTED + 1))
 done <<< "${RUNS}"

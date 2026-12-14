@@ -196,13 +196,23 @@ the dry run (it prints the bsub lines; it imports TERRA once per run that has re
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && DRY_RUN=1 bash submit_metatoken_embeddings.sh metatoken_integration.env 1a
 ```
 **Expected:** per run `<run name>: 3 incomplete (cell set, mode) pairs` (4 once the Cervilla set exists) and a
-`DRY_RUN: CELL_SETS="xhs1022 h2 town cervilla" bsub -J mtk_embed_<run name>_1a -gpu
-"num=1:gmodel=<GPU_MODEL>:mode=exclusive_process:block=yes" -env "all,MI_ENV_FILE_PATH=...,RUN_ID=...,PHASE=1a" < ...` line,
-then `Phase 1a: submitted 9 (DRY_RUN: printed only), complete 0, refused 0`. Then the same line without `DRY_RUN=1`:
+`DRY_RUN: CELL_SETS="xhs1022 h2 town cervilla" bsub -J mtk_embed_<run name>_1a -q inference -G s10396 -n 12 -M 64G -R
+"select[mem>64G] rusage[mem=64G] span[hosts=1]" -W 6:00 -gpu "num=1:gmodel=<GPU_MODEL>:mode=exclusive_process:block=yes"
+-env "all,MI_ENV_FILE_PATH=...,RUN_ID=...,PHASE=1a" < ...` line (the resources are the `EMBED_*` values of
+`metatoken_integration.env`, which override the `#BSUB` lines of `embed_metatoken_modes.lsf`), then
+`Phase 1a: submitted 9 (DRY_RUN: printed only), complete 0, refused 0`. Then the same line without `DRY_RUN=1`:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash submit_metatoken_embeddings.sh metatoken_integration.env 1a
 ```
-**Expected:** 9 times `Job <ID> is submitted to queue <inference>.` (UNVERIFIED: 10-30 min per job). Read a job's log:
+**Expected:** 9 times `Job <ID> is submitted to queue <inference>.` (UNVERIFIED: 10-30 min per job). The resources
+of the bsub line override the `#BSUB` lines of the .lsf (IBM documents it; not yet seen on tiger): check them on the
+newest embedding job, now and after a resubmission with other `EMBED_*` values:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && J=$(bjobs -o jobid -noheader -J "mtk_embed_*" | awk '$1 ~ /^[0-9]+$/ {print $1}' | sort -n | tail -n 1) && if [ -n "$J" ]; then bjobs -l "$J"; else echo "no unfinished mtk_embed job"; fi
+```
+**Expected** (UNVERIFIED display): `Requested Resources <select[mem>64G] rusage[mem=64G] span[hosts=1]>`, `RUNLIMIT`
+360.0 min and `MEMLIMIT` 64 G. The `Command <...>` part, like `Your job looked like` in the log, shows the `#BSUB`
+lines of the .lsf unchanged. Other values: `bkill` the new jobs and report the output. Read a job's log:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && L=$(ls -t /nfs/team361/sb75/review_exports/metatoken_integration/logs/inference/metatoken_integration/embed_*.out | head -n 1) && echo "$L" && grep -a -E "^Embedding|^TERRA|MONCHECK|IDCHECK|cells embedded|incomplete:|complete:|wrote|REFUSED|CHECK FAILED|Error|ERROR|Successfully completed|Exited with|Max Memory|Run time" "$L" "${L%.out}.err" | cut -c1-300
 ```
@@ -212,8 +222,17 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && L=$(ls -t /nfs
 itself (U10). Exit 3 (`CHECK FAILED`) wrote nothing: report it. A job that stops part-way (`TERM_RUNLIMIT`,
 `TERM_MEMLIMIT`, an error after the check) keeps the modes it wrote: their job record `job_<ID>.json` in
 `MI_ROOT/embeddings/<run id>/` holds the passed check (`status` failed, or running after a kill); report the log, then
-rerun the submit line, which embeds only the missing modes. Once the Cervilla set exists, rerun the submit line: only
-the missing cervilla modes are embedded.
+rerun the submit line, which embeds only the missing modes. After `TERM_MEMLIMIT`, rerun it with double memory:
+`EMBED_MEMORY` set on the line wins over the 64G of `metatoken_integration.env` and goes to bsub as `-M` and `-R` (after
+`TERM_RUNLIMIT` likewise `EMBED_RUN_LIMIT=12:00`, as `-W`). Complete runs are skipped and runs with an unfinished job
+refused, so only the stopped runs are submitted again (`1b` in step 12):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && EMBED_MEMORY=128G bash submit_metatoken_embeddings.sh metatoken_integration.env 1a
+```
+**Expected:** `Job <ID> is submitted to queue <inference>.` per stopped run; with `DRY_RUN=1` in front, its bsub line
+reads `-M 128G -R "select[mem>128G] rusage[mem=128G] span[hosts=1]"`, and the bjobs line above then shows
+`select[mem>128G] rusage[mem=128G] span[hosts=1]` and `MEMLIMIT` 128 G. Once the Cervilla set exists, rerun the submit
+line: only the missing cervilla modes are embedded.
 
 ## 10. A0 metrics and calibration (farm22 head node)
 
