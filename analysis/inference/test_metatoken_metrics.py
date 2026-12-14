@@ -1183,19 +1183,31 @@ GOOD_CONTROLS = {"centring": (0.4, 0.0), "harmony": (0.4, 0.0), "offset": (-0.3,
 
 
 def planted_claims(w: World, plan: dict, override=None, b0_overrides=None) -> tuple[int, dict, str]:
-    """Plant the primary contrasts' metrics, calibrate, register R2, run the verdict; returns (code, claims, err)."""
+    """Plant the primary contrasts' metrics, calibrate, register R2, run the verdict; returns (code, claims, err).
+    plan: contrast -> {dB, dF, controls, units, refs (also A1 REF-<r> of every REF row, B + 0.06)} (planted), or
+    {unscorable: reason} (no metric file; the a0 markers give the reason, as stage a0 does for a contrast without a
+    qualifying stratum)."""
     import summarize_metatoken_integration as smi
 
     for folder in ("metrics", "summary"):
         shutil.rmtree(w.mi_root / folder, ignore_errors=True)
     w.set_registry(status="registered", r2={})
+    unscorable = {}
     for cid, spec in plan.items():
         if cid.startswith("_"):
+            continue
+        if spec.get("unscorable"):
+            unscorable[cid] = spec["unscorable"]
             continue
         b0 = (b0_overrides or {}).get(cid, B0)
         sides = {("A0", "NONE"): (b0, F0), ("A2", "PAD"): (b0 + spec["dB"], F0 + spec.get("dF", 0.0)),
                  ("A1", "PAD"): (b0 + 0.02 + JITTER, F0)}
-        plant(w, cid, sides, spec.get("controls", GOOD_CONTROLS))
+        for ref in w.ref_list if spec.get("refs") else ():
+            sides[("A1", f"REF-{ref}")] = (b0 + 0.06 + JITTER, F0)
+        plant(w, cid, sides, spec.get("controls", GOOD_CONTROLS), units=spec.get("units", ("u1", "u2")))
+    for seed in SEEDS if unscorable else ():
+        write_json(w.mi_root / "metrics" / w.run("A0", seed)["run_id"] / "complete_a0.json",
+                   {"stage": "a0", "unscorable_contrasts": unscorable})
     code, out, err = in_process(smi.main, w.summary_argv("calibrate"))
     if code != 0:
         return code, {}, err
@@ -1303,6 +1315,35 @@ def test_summary_scenarios(root: Path):
           and claims["X"]["answer_text"].startswith("No claim either way"),
           "planted: Harmony gap G 0.03 -> X UNTESTABLE although B rose (no claim either way); its dB floor fires "
           "the gate")
+    # UNTESTABLE for too few units (G 0.4 is testable): the answer names the units, never the Harmony gap; every
+    # comparison on the primary contrast follows the units rule, not only the primary one
+    code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER, "units": ("u1",), "refs": True},
+                                           P: {"dB": JITTER}})
+    verdicts = pd.read_csv(w.mi_root / "summary" / "verdicts.tsv", sep="\t", dtype=str,
+                           keep_default_na=False) if code == 0 else None
+    on_x = verdicts[verdicts["contrast"] == X] if code == 0 else None
+    c3_flags = on_x.loc[on_x["comparison"] == "C3", "flags"].iloc[0].split(";") if code == 0 else []
+    check(code == 0 and claims["X"]["verdict"] == "UNTESTABLE"
+          and claims["X"]["answer"] == f"UNTESTABLE - fewer than {md.MIN_UNITS_PRIMARY} units with a qualifying "
+                                       "stratum; no harm shown"
+          and "Harmony gap" not in claims["X"]["answer_text"] and "units" in claims["X"]["answer_text"],
+          "planted: X on 1 qualifying unit -> UNTESTABLE, and claims.json's answer names the units (not 'Harmony gap "
+          "G < 0.05' at G 0.4)")
+    check(code == 0 and set(on_x["comparison"]) == {"C2", "C1", "C3", "PADcost"} and len(on_x) == 6
+          and set(on_x["testable"]) == {"False"} and set(on_x["verdict"]) == {"UNTESTABLE"}
+          and {f for f in c3_flags if f.startswith("C3[")} == {f"C3[REF-{r}]=UNTESTABLE" for r in REF_LIST},
+          "planted: on a primary contrast with too few units every comparison (C2 in the three embedding x space "
+          "combinations, C1, C3 and its per-REF flags, PADcost) is untestable, not only the primary one")
+    reason = "no stratum has >= 100 cells in the contrast's batches"
+    code, claims, log = planted_claims(w, {X: {"unscorable": reason}, P: {"dB": JITTER}})
+    verdicts = pd.read_csv(w.mi_root / "summary" / "verdicts.tsv", sep="\t", dtype=str,
+                           keep_default_na=False) if code == 0 else None
+    answer = f"UNTESTABLE - fewer than {md.MIN_UNITS_PRIMARY} units with a qualifying stratum ({reason}); no harm shown"
+    check(code == 0 and claims["X"]["verdict"] == "UNTESTABLE" and claims["X"]["answer"] == answer
+          and claims["X"]["answer_text"] == f"No claim either way ({answer})." and answer in log
+          and list(verdicts.loc[verdicts["contrast"] == X, "answer"]) == [answer],
+          "planted: a primary without a qualifying stratum -> UNTESTABLE whose answer (claims.json, verdicts.tsv, the "
+          "printed text) names the missing strata, not the Harmony gap")
     wide = np.array([0.40, 0.50, 0.60])
     code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER}, P: {"dB": JITTER}}, b0_overrides={P: wide})
     check(code == 2 and "family seed gate fired" in log,

@@ -581,8 +581,10 @@ class Verdicts:
         """One comparison (arm, mode) - (reference arm, mode) on a contrast; None if not scored yet."""
         if cid not in self.cal or "G" not in self.cal[cid]:
             if cid in self.cal and self.cal[cid].get("untestable_reason") and primary:
-                record = {"verdict": "UNTESTABLE", "answer": md.CLAIM_ANSWER["UNTESTABLE"],
-                          "reason": self.cal[cid]["untestable_reason"], "flags": ["no_qualifying_stratum"]}
+                reason = self.cal[cid]["untestable_reason"]
+                record = {"verdict": "UNTESTABLE", "reason": reason, "flags": ["no_qualifying_stratum"],
+                          "answer": (f"UNTESTABLE - fewer than {md.MIN_UNITS_PRIMARY} units with a qualifying stratum "
+                                     f"({reason}); no harm shown")}
                 self.rows.append(verdict_row(claim, cid, comparison, f"{arm} {arm_mode}", f"{ref_arm} {ref_mode}",
                                              stem, space, interval, self.seeds_of(arm), record))
                 self.records[(cid, comparison, stem, space)] = record
@@ -608,9 +610,9 @@ class Verdicts:
             self.not_scored.append(f"{comparison} on {cid} ({stem}.{space}): no guard margin (A0 NONE / A2 PAD)")
             return None
         registered = self.base_seeds if (arm == "A1" or ref_arm == "A1") else md.REGISTERED_SEEDS
+        # The too-few-units rule of a primary contrast holds for every comparison on it, not only the primary one
         record = md.contrast_verdict(a["B"], r["B"], a["F"], r["F"], cal["G"], interval=interval, delta_F=delta_F,
-                                     seeds=seeds, registered=registered,
-                                     enough_units=cal.get("enough_units", True) if primary else True)
+                                     seeds=seeds, registered=registered, enough_units=cal.get("enough_units", True))
         pre, flags = self.preconditions(cid, ((arm, a), (ref_arm, r)), (seeds, seeds))
         record = md.apply_preconditions(record, **pre)
         record["flags"] = sorted(set(record.get("flags", []) + flags + list(extra_flags or [])))
@@ -648,7 +650,8 @@ class Verdicts:
             if a is None or r is None:
                 continue
             rec = md.contrast_verdict(a["B"], r["B"], a["F"], r["F"], self.cal[cid]["G"], interval="paired",
-                                      delta_F=delta_F, seeds=self.base_seeds, registered=self.base_seeds)
+                                      delta_F=delta_F, seeds=self.base_seeds, registered=self.base_seeds,
+                                      enough_units=self.cal[cid].get("enough_units", True))
             flags.append(f"C3[{mode}]={rec['verdict']}")
         return flags
 
@@ -814,6 +817,9 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
                 continue
             secondary[f"{comparison}:{c}:{stem}.{space}"] = rec
         cv = md.claim_verdict(claim, primary, secondary)
+        # The primary record's answer names the cause (e.g. an UNTESTABLE for too few units, not G < 0.05); it always
+        # belongs to the record's verdict (contrast_verdict and apply_preconditions set them together)
+        cv["answer"] = primary.get("answer") or cv["answer"]
         cv["flags"] = sorted(set(cv["flags"] + [f for f in primary.get("flags", []) if f]))
         cv["answer_text"] = answer_text(claim, primary, len(seeds))
         cv["primary_contrast"] = cid
