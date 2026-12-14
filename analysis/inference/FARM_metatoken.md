@@ -256,10 +256,13 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```
 **Expected:** `verdicts.tsv`, `claims.json`, `summary_record.json` and the registered answer text of claims X and P
 (primary C2 = A2 PAD - A0 NONE) and C1. The first verdict also writes `summary/verdict_lock.json` (`... and
-verdict_lock.json (first reading of calibration ...)`): its calibration sha256, seeds and answers. A verdict on another
-calibration later (e.g. seeds added after an INCONCLUSIVE reading: optional stopping, design section 10.4) is refused
-(`REFUSED: a verdict was already read with calibration ...`) unless that new registration carries
-`r2.post_reading_registration: "<why>"`; the verdict then prints `POST-READING REGISTRATION: ...` with every answer.
+verdict_lock.json (reading 1: first reading of calibration ...)`), which keeps one reading per calibration a verdict
+was read with: its calibration sha256, seeds, answers and label. A verdict on a calibration not read before (e.g. seeds
+added after an INCONCLUSIVE reading: optional stopping, design section 10.4) is refused (`REFUSED: a verdict was already
+read with calibration ...`) unless that new registration carries `r2.post_reading_registration: "<why>"` with a label
+no earlier reading used (`REFUSED: ... already labels an earlier reading ...` otherwise); the verdict then adds the
+reading and prints `POST-READING REGISTRATION: <why>; not the pre-registered answer; earlier readings: ...` with every
+answer.
 
 ## 12. Phase 1b (keep modes), its metrics, the verdict again, the figure
 
@@ -271,9 +274,9 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 then the same line without `DRY_RUN=1`. **Expected** per job: `IDCHECK pass (bitwise; 2048 rows of town; ...)`, one
 line per (set, mode) and `Successfully completed.`. A `REFUSED: ... target ... is untrained` or `... held-out section
 ... is trained` line means a lookup breaks the registered trainedness rules: report it. Then (farm22 head node)
-`bash submit_metatoken_metrics.sh metatoken_integration.env 1b`, the verdict line of step 11 again (the same
-calibration as the first reading: the read lock passes and is unchanged; the primary answers stay those of step 11), the
-figure and, optionally, the descriptive baselines:
+`bash submit_metatoken_metrics.sh metatoken_integration.env 1b`, the verdict line of step 11 again (the calibration of
+the step-11 reading: the read lock passes and is unchanged; the primary answers stay those of step 11), the figure and,
+optionally, the descriptive baselines:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source ./metatoken_integration.env && "$ENV_PATH/bin/python" plot_metatoken_integration.py --mi_root "$MI_ROOT"'
 ```

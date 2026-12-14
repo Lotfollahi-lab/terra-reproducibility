@@ -34,21 +34,22 @@ inputs unchanged, its claims the registry's active claims, and the decision rule
 unchanged: the sha1 of metatoken_decision.py and of this script (its verdict rules and answer texts) and the sha256 of
 the registry without status and r2; if the family gate fired and the registry still has 3 seeds, a reason in
 r2.gate_override; --claims restricts the claims answered, the others are listed as not evaluated; read lock, design
-section 10.4: the first verdict writes summary/verdict_lock.json with its calibration sha256, seeds and answers, and a
-later verdict on another calibration, a registration after reading, is refused unless r2.post_reading_registration
-labels it, which claims.json then stores and every answer text prints): the primary test of each claim, C2 = A2 PAD - A0
-NONE on its primary contrast (neighbourhood PCA-50, pooled interval); secondary comparisons with the paired interval,
-with the primary test's guard margin dF on a claim's primary contrast (in every embedding x space) and dF from A0 NONE
-and A2 PAD of the contrast itself elsewhere: C1 = A1 PAD - A0, C3 = mean over the REF rows of A1 REF - A0 (per-REF
-verdicts as flags), PADcost = A1 PAD - A1 REF_mean, A2 REF_mean - A0 (descriptive), MATCH - REF_mean for A1 and A2 (cell
-sets with MATCH), C2 on every other contrast, the xhs1022 combined contrast (technical groups with G_g >= 0.05) plus
-each group, and C2 in cell_emb_layer_3 x PCA-50 and neighborhood_emb_layer_3 x raw on the primary contrasts.
-Preconditions (metatoken_decision.apply_preconditions): offset control, hook (expected_output_ok of every record used,
-MONCHECK of the PAD / NONE job, IDCHECK of the keep-mode job) and NMI_within of every arm above nmi_random; a failed
-noise control downgrades HELPS. The mechanism of each token arm on town_pairs (metatoken_decision.mechanism_call;
-ABSORPTION = an identity code and the claim's answer YES). The claim answer is the primary verdict; secondaries only add
-flags. Writes verdicts.tsv, claims.json, mechanism.tsv and summary_record.json (last), and prints the registered answer
-texts.
+section 10.4: summary/verdict_lock.json keeps one reading per calibration a verdict was read with (its calibration
+sha256, seeds, answers and label), the first verdict writes it, and a verdict on a calibration not read before, a
+registration after reading, is refused unless r2.post_reading_registration labels it with a label no earlier reading
+used, which claims.json then stores and every answer text prints with the earlier readings): the primary test of each
+claim, C2 = A2 PAD - A0 NONE on its primary contrast (neighbourhood PCA-50, pooled interval); secondary comparisons with
+the paired interval, with the primary test's guard margin dF on a claim's primary contrast (in every embedding x space)
+and dF from A0 NONE and A2 PAD of the contrast itself elsewhere: C1 = A1 PAD - A0, C3 = mean over the REF rows of A1
+REF - A0 (per-REF verdicts as flags), PADcost = A1 PAD - A1 REF_mean, A2 REF_mean - A0 (descriptive), MATCH - REF_mean
+for A1 and A2 (cell sets with MATCH), C2 on every other contrast, the xhs1022 combined contrast (technical groups with
+G_g >= 0.05) plus each group, and C2 in cell_emb_layer_3 x PCA-50 and neighborhood_emb_layer_3 x raw on the primary
+contrasts. Preconditions (metatoken_decision.apply_preconditions): offset control, hook (expected_output_ok of every
+record used, MONCHECK of the PAD / NONE job, IDCHECK of the keep-mode job) and NMI_within of every arm above nmi_random;
+a failed noise control downgrades HELPS. The mechanism of each token arm on town_pairs
+(metatoken_decision.mechanism_call; ABSORPTION = an identity code and the claim's answer YES). The claim answer is the
+primary verdict; secondaries only add flags. Writes verdicts.tsv, claims.json, mechanism.tsv and summary_record.json
+(last), and prints the registered answer texts.
 
 Usage:
     python summarize_metatoken_integration.py --registry metatoken_testbeds/registry.yaml --mi_root $MI_ROOT \\
@@ -77,7 +78,7 @@ from metatoken_integration_metrics import (EMBEDDINGS, Refusal, anchor_of, arm_s
 
 CALIBRATION_FORMAT = "terra_metatoken_calibration_v1"
 SUMMARY_FORMAT = "terra_metatoken_summary_v1"
-LOCK_FORMAT = "terra_metatoken_verdict_lock_v1"
+LOCK_FORMAT = "terra_metatoken_verdict_lock_v2"
 # The registered decision rule and this summary (its verdict-stage rules and answer texts): calibration.json records
 # their sha1, the verdict stage refuses another one
 RULE_FILE = HERE / "metatoken_decision.py"
@@ -559,17 +560,19 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
                 "3000, 4000, 5000] (Phase-2 runs of no_metatk and metatoken_dropout; re-calibrate), or record the "
                 "user's reason in gate_override")
     lock_path = out_dir / "verdict_lock.json"
-    lock = read_json(lock_path) if lock_path.is_file() else None
-    read_before = lock is not None and lock.get("calibration_sha256") != sha
+    readings = lock_readings(lock_path)
+    read_before = bool(readings) and sha not in [r.get("calibration_sha256") for r in readings]
     print(f"r2:\n  calibration_sha256: {sha}\n  gate: {{{r2_gates}, family: "
           f"{str(family['extend_to_5_seeds']).lower()}}}\n  seeds_decision: \"{decision}\"\n  gate_override: null\n"
           + ("  post_reading_registration: \"<why this registration follows a verdict reading>\"\n" if read_before
              else "") + "status: calibrated")
     if read_before:
-        print(f"\nNOTE: a verdict was already read with calibration {lock.get('calibration_sha256')} "
-              f"({lock.get('created')}; {lock_path}). This calibration is a new registration after reading (adding "
-              "seeds after reading is optional stopping): the verdict stage refuses it unless "
-              "r2.post_reading_registration labels it, and then prints the label with every answer.")
+        used = [r["post_reading_registration"] for r in readings if r.get("post_reading_registration")]
+        print(f"\nNOTE: a verdict was already read with {'; '.join(reading_text(r) for r in readings)} ({lock_path}). "
+              "This calibration is a new registration after reading (adding seeds after reading is optional "
+              "stopping): the verdict stage refuses it unless r2.post_reading_registration labels it with a label of "
+              "its own" + (f" (not {', '.join(map(repr, used))}, already used)" if used else "")
+              + ", and then prints the label and the earlier readings with every answer.")
     return 0
 
 
@@ -816,15 +819,33 @@ def answer_text(claim: str, record: dict, n_seeds: int) -> str:
     return f"INVALID: {record.get('reason', 'a registered precondition failed')}."
 
 
-def post_reading_note(label: str, lock: dict | None, cal_sha: str) -> str:
+def lock_readings(lock_path: Path) -> list[dict]:
+    """The readings of the read lock summary/verdict_lock.json (design section 10.4): one entry per distinct
+    calibration a verdict was read with, in reading order ([] before the first verdict)."""
+    if not lock_path.is_file():
+        return []
+    lock = read_json(lock_path)
+    readings = lock.get("readings")
+    if lock.get("format") != LOCK_FORMAT or not isinstance(readings, list) or not readings:
+        raise Refusal(f"{lock_path} is not a read lock of format {LOCK_FORMAT} with its readings: report it (a read "
+                      "lock is never edited or deleted)")
+    return readings
+
+
+def reading_text(reading: dict) -> str:
+    """One reading of the read lock as printed: calibration, time, label and the answers read."""
+    answers = ", ".join(f"{c} {v.get('verdict')}" for c, v in (reading.get("claims") or {}).items())
+    label = reading.get("post_reading_registration")
+    return (f"calibration {str(reading.get('calibration_sha256'))[:12]} ({reading.get('created')}"
+            + (f", labelled {label!r}" if label else "") + (f": {answers}" if answers else "") + ")")
+
+
+def post_reading_note(label: str, earlier: list[dict]) -> str:
     """The label of a registration made after a verdict was read (r2.post_reading_registration), printed with every
-    answer text, with the first reading of the read lock when that used another calibration."""
-    first = ""
-    if lock is not None and lock.get("calibration_sha256") != cal_sha:
-        read = ", ".join(f"{c} {v.get('verdict')}" for c, v in (lock.get("claims") or {}).items())
-        first = (f"; the first reading used calibration {str(lock.get('calibration_sha256'))[:12]} "
-                 f"({lock.get('created')}{': ' + read if read else ''})")
-    return f"POST-READING REGISTRATION: {label}{first}; not the pre-registered answer"
+    answer text, with every earlier reading of the read lock."""
+    listed = "; ".join(f"[{i}] {reading_text(r)}" for i, r in enumerate(earlier, start=1))
+    return (f"POST-READING REGISTRATION: {label}; not the pre-registered answer"
+            + (f"; earlier readings: {listed}" if listed else ""))
 
 
 def verdict(args, registry: dict, runs: list[dict]) -> int:
@@ -876,18 +897,25 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
     if family.get("extend_to_5_seeds") and len(seeds) == 3 and not override:
         raise Refusal("the family seed gate fired at calibration and the registry still has 3 seeds: extend to 5 "
                       "seeds (R2) or record the user's reason in r2.gate_override")
-    # Read lock (design section 10.4): the first verdict records its calibration; a verdict on another calibration
-    # (e.g. seeds added after an INCONCLUSIVE reading) is a new registration after reading and must be labelled
+    # Read lock (design section 10.4): every verdict on a calibration not read before adds a reading; once a verdict was
+    # read, such a calibration (e.g. seeds added after an INCONCLUSIVE reading) is a new registration after reading and
+    # needs a label of its own
     lock_path = out_dir / "verdict_lock.json"
-    lock = read_json(lock_path) if lock_path.is_file() else None
+    readings = lock_readings(lock_path)
     label = str(registry["r2"].get("post_reading_registration") or "").strip() or None
-    same_calibration = lock is not None and lock.get("calibration_sha256") == cal_sha
-    if lock is not None and not same_calibration and label is None:
-        raise Refusal(f"a verdict was already read with calibration {lock.get('calibration_sha256')} "
-                      f"({lock.get('created')}, seeds {lock.get('seeds')}; {lock_path}); this calibration ({cal_sha}) "
-                      "is a new registration after reading (adding seeds after reading is optional stopping): label it "
-                      "in r2.post_reading_registration, which is then printed with every answer")
-    post_label = lock.get("post_reading_registration") if same_calibration else label
+    index = next((i for i, r in enumerate(readings) if r.get("calibration_sha256") == cal_sha), None)
+    if index is None and readings:
+        read = "; ".join(reading_text(r) for r in readings)
+        if label is None:
+            raise Refusal(f"a verdict was already read with {read} ({lock_path}); this calibration ({cal_sha}) is a "
+                          "new registration after reading (adding seeds after reading is optional stopping): label it "
+                          "in r2.post_reading_registration, which is then printed with every answer")
+        if label in [r.get("post_reading_registration") for r in readings]:
+            raise Refusal(f"r2.post_reading_registration {label!r} already labels an earlier reading ({read}; "
+                          f"{lock_path}): each registration after reading needs a label of its own (design section "
+                          "10.4)")
+    post_label = readings[index].get("post_reading_registration") if index is not None else label
+    earlier = readings[:index] if index is not None else list(readings)
     claims = selected_claims(registry, args.claims)
     primary_of = {c: registry["claims"][c]["primary_contrast"] for c in active}
     primaries = set(primary_of.values())
@@ -942,7 +970,7 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
         cv["flags"] = sorted(set(cv["flags"] + [f for f in primary.get("flags", []) if f]))
         cv["answer_text"] = answer_text(claim, primary, len(seeds))
         if post_label:
-            cv["answer_text"] += f" [{post_reading_note(post_label, lock, cal_sha)}.]"
+            cv["answer_text"] += f" [{post_reading_note(post_label, earlier)}.]"
         cv["post_reading_registration"] = post_label
         cv["primary_contrast"] = cid
         cv["primary_record"] = primary
@@ -1031,20 +1059,23 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
                   "any_yes": any(v["class"] == "YES" for v in claims_out.values()),
                   "all_no_effect": bool(claims_out) and all(v["class"] == "NO_EFFECT" for v in claims_out.values())}
     out_dir.mkdir(parents=True, exist_ok=True)
-    first_reading = lock is None
-    if first_reading:
-        lock = {"format": LOCK_FORMAT, "created": datetime.now().isoformat(timespec="seconds"),
-                "calibration_sha256": cal_sha, "seeds": seeds, "base_seeds": V.base_seeds,
-                "registry_sha256": sha256_file(args.registry), "rule_sha1": rule_sha1, "summary_sha1": summary_sha1,
-                "claims": {c: {"verdict": v["verdict"], "class": v["class"]} for c, v in claims_out.items()},
-                "post_reading_registration": post_label}
-        write_json(lock_path, lock)
+    new_reading = index is None
+    if new_reading:
+        readings = readings + [{
+            "calibration_sha256": cal_sha, "created": datetime.now().isoformat(timespec="seconds"), "seeds": seeds,
+            "base_seeds": V.base_seeds, "registry_sha256": sha256_file(args.registry), "rule_sha1": rule_sha1,
+            "summary_sha1": summary_sha1,
+            "claims": {c: {"verdict": v["verdict"], "class": v["class"]} for c, v in claims_out.items()},
+            "post_reading_registration": post_label}]
+        index = len(readings) - 1
+        write_json(lock_path, {"format": LOCK_FORMAT, "readings": readings})
+    later = readings[index + 1:]
     claims_json = {**claims_out, "family": family_out, "mechanism": mech_out,
                    "mechanism_contrast": mech_reg.get("contrast"), "PADcost": padcost,
                    "not_scored": V.not_scored, "cannot_be_supported": list(CANNOT_BE_SUPPORTED),
                    "post_reading_registration": post_label,
-                   "read_lock": {"path": str(lock_path), "first_reading": lock,
-                                 "same_calibration_as_first_reading": same_calibration or first_reading}}
+                   "read_lock": {"path": str(lock_path), "this_reading": index + 1, "new_reading": new_reading,
+                                 "first_reading": readings[0], "readings": readings}}
     write_text_atomic(out_dir / "verdicts.tsv", tsv(V.rows, VERDICT_COLUMNS))
     write_json(out_dir / "claims.json", claims_json)
     mech_columns = list(dict.fromkeys(k for row in mech_rows for k in row)) or ["arm", "call"]
@@ -1063,14 +1094,18 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
     write_json(out_dir / "summary_record.json", record)
 
     print(f"Wrote {out_dir}/verdicts.tsv ({len(V.rows)} rows), claims.json, mechanism.tsv, summary_record.json"
-          + (f" and {lock_path.name} (first reading of calibration {cal_sha[:12]})." if first_reading else "."))
+          + (f" and {lock_path.name} (reading {index + 1}: {'first reading' if index == 0 else 'new reading'} of "
+             f"calibration {cal_sha[:12]})." if new_reading else "."))
     if record["mixed_metric_code"] or record["mixed_embedding_commits"]:
         print(f"NOTE: mixed code versions (metric code {len(metric_codes)}, embedding commits {embed_commits}).")
     if post_label:
-        print(f"\n{post_reading_note(post_label, lock, cal_sha)}.")
-    elif label:
-        print(f"NOTE: r2.post_reading_registration ({label!r}) is not applied: this calibration is the one of the "
-              f"first reading ({lock_path}).")
+        print(f"\n{post_reading_note(post_label, earlier)}.")
+    if label and label != post_label:
+        print(f"NOTE: r2.post_reading_registration ({label!r}) is not applied: this calibration was read before, as "
+              f"reading {index + 1} of {lock_path} ({reading_text(readings[index])}).")
+    if later:
+        print(f"NOTE: this calibration is reading {index + 1} of {len(readings)} in {lock_path}; later readings: "
+              + "; ".join(f"[{i}] {reading_text(r)}" for i, r in enumerate(later, start=index + 2)) + ".")
     for item in V.not_scored:
         print(f"not scored: {item}")
     for claim, cv in claims_out.items():

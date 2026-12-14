@@ -1222,10 +1222,12 @@ def test_end_to_end(root: Path):
           and list(x_primary["interval"]) == ["pooled"],
           "verdict --claims P answers P alone (X listed as not evaluated; X's primary row keeps the pooled interval)")
     code, out, err = in_process(smi.main, w.summary_argv("verdict"))
-    lock = json.loads((summary / "verdict_lock.json").read_text())
+    readings = json.loads((summary / "verdict_lock.json").read_text())["readings"]
     check(code == 0 and {"X", "P"} <= set(json.loads((summary / "claims.json").read_text()))
-          and lock["calibration_sha256"] == sha1 and set(lock["claims"]) == {"X", "P"},
-          "verdict without --claims answers both claims again (the read lock of the first verdict, same calibration)")
+          and len(readings) == 1 and readings[0]["calibration_sha256"] == sha1
+          and set(readings[0]["claims"]) == {"X", "P"},
+          "verdict without --claims answers both claims again (the read lock keeps the one reading of the first "
+          "verdict: same calibration)")
     print(f"     (end to end: {time.time() - t0:.0f} s)")
     return w
 
@@ -1505,8 +1507,9 @@ def test_summary_scenarios(root: Path):
 
 
 def test_registration_pins(root: Path):
-    """The calibration pins the decision rule and the registry (all but status and r2); the first verdict's read lock
-    refuses an unlabelled registration after reading (design section 10.4)."""
+    """The calibration pins the decision rule, the summary and the registry (all but status and r2); the read lock keeps
+    every reading and refuses a registration after reading that is unlabelled or reuses a label (design section
+    10.4)."""
     import metatoken_integration_metrics as mim
     import summarize_metatoken_integration as smi
 
@@ -1524,12 +1527,15 @@ def test_registration_pins(root: Path):
           and cal["registry_rules_sha256"] == smi.registry_rules_sha256(mim.load_registry(w.registry_path)),
           "calibration.json pins the decision rule (sha1 of metatoken_decision.py), the summary (sha1 of "
           "summarize_metatoken_integration.py) and the registry without status and r2")
-    check(lock.get("calibration_sha256") == sha and lock["seeds"] == list(SEEDS)
-          and lock["claims"]["X"] == {"verdict": "INCONCLUSIVE", "class": "INCONCLUSIVE"}
-          and lock["post_reading_registration"] is None and claims["read_lock"]["first_reading"] == lock
-          and claims["post_reading_registration"] is None and "verdict_lock.json (first reading" in log,
-          "the first verdict writes summary/verdict_lock.json (its calibration sha256, seeds and answers; X read "
-          "INCONCLUSIVE)")
+    first = (lock.get("readings") or [{}])[0]
+    check(lock.get("format") == smi.LOCK_FORMAT and len(lock["readings"]) == 1 and first["calibration_sha256"] == sha
+          and first["seeds"] == list(SEEDS)
+          and first["claims"]["X"] == {"verdict": "INCONCLUSIVE", "class": "INCONCLUSIVE"}
+          and first["post_reading_registration"] is None and claims["read_lock"]["readings"] == lock["readings"]
+          and claims["read_lock"]["this_reading"] == 1 and claims["post_reading_registration"] is None
+          and "verdict_lock.json (reading 1: first reading of calibration" in log,
+          "the first verdict writes summary/verdict_lock.json with one reading (its calibration sha256, seeds and "
+          "answers; X read INCONCLUSIVE)")
     # A rule changed after the calibration (here SESOI_B_FRACTION 0.2 -> 1.0) and a registry changed beyond status
     # and r2 (r1.ref_list cut to 2 REF rows) are refused
     changed = root / "pins" / "metatoken_decision_changed.py"
@@ -1589,14 +1595,69 @@ def test_registration_pins(root: Path):
     w.set_registry(r2={"calibration_sha256": sha2, "gate_override": None, "post_reading_registration": label})
     code, out, err = in_process(smi.main, w.summary_argv("verdict"))
     claims = json.loads((summary / "claims.json").read_text()) if code == 0 else {}
-    note = (f"[POST-READING REGISTRATION: {label}; the first reading used calibration {sha[:12]} ({lock['created']}: "
-            "X INCONCLUSIVE, P NO_EFFECT); not the pre-registered answer.]")
+    readings = json.loads(lock_path.read_text())["readings"]
+    reading_1 = f"[1] calibration {sha[:12]} ({first['created']}: X INCONCLUSIVE, P NO_EFFECT)"
+    note = f"[POST-READING REGISTRATION: {label}; not the pre-registered answer; earlier readings: {reading_1}.]"
     check(code == 0 and claims["post_reading_registration"] == label
           and all(claims[c]["answer_text"].endswith(note) for c in ("X", "P"))
           and out.count(f"POST-READING REGISTRATION: {label}") == 3
-          and claims["read_lock"]["first_reading"]["calibration_sha256"] == sha and lock_path.read_bytes() == before,
-          "with r2.post_reading_registration the new verdict runs: the label and the first reading's answers are "
-          "stored in claims.json and printed with every answer text; the lock keeps the first reading")
+          and claims["read_lock"]["first_reading"] == first and claims["read_lock"]["this_reading"] == 2
+          and len(readings) == 2 and readings[0] == first and readings[1]["calibration_sha256"] == sha2
+          and readings[1]["post_reading_registration"] == label and claims["read_lock"]["readings"] == readings,
+          "with r2.post_reading_registration the new verdict runs: the label and the earlier reading's answers are "
+          "stored in claims.json and printed with every answer text; the lock keeps the first reading and adds the "
+          "second")
+    second = lock_path.read_bytes()
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    claims = json.loads((summary / "claims.json").read_text()) if code == 0 else {}
+    check(code == 0 and lock_path.read_bytes() == second and claims["post_reading_registration"] == label
+          and claims["X"]["answer_text"].endswith(note),
+          "a rerun on the second reading's calibration passes with its label; the lock is unchanged")
+    # A third registration after reading must not reuse a label: every post-reading registration is separately labelled
+    w.set_registry(status="registered", r2={})
+    b0 = B0 + np.array([-0.003, 0.002, 0.004])
+    for cid, dB in ((X, np.array([0.07, 0.09, 0.11])), (P, JITTER)):
+        plant(w, cid, {("A0", "NONE"): (b0, F0), ("A2", "PAD"): (b0 + dB, F0), ("A1", "PAD"): (b0 + 0.02 + JITTER, F0)},
+              GOOD_CONTROLS)
+    code, out, err = in_process(smi.main, w.summary_argv("calibrate"))
+    sha3 = mim.sha256_file(summary / "calibration.json")
+    check(code == 0 and sha3 not in (sha, sha2) and f"calibration {sha2[:12]}" in out and f"(not {label!r}" in out,
+          "calibrate after two readings lists both and the label already used")
+    w.set_registry(status="calibrated", r2={"calibration_sha256": sha3, "gate_override": None,
+                                            "post_reading_registration": label})
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    check(code == 2 and "already labels an earlier reading" in err and lock_path.read_bytes() == second,
+          "the verdict refuses a third calibration that reuses the second reading's label (the lock is unchanged)")
+    label3 = "test: a third registration after reading"
+    w.set_registry(r2={"calibration_sha256": sha3, "gate_override": None, "post_reading_registration": label3})
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    claims = json.loads((summary / "claims.json").read_text()) if code == 0 else {}
+    readings = json.loads(lock_path.read_text())["readings"]
+    reading_2 = (f"[2] calibration {sha2[:12]} ({readings[1]['created']}, labelled {label!r}: X "
+                 f"{readings[1]['claims']['X']['verdict']}, P NO_EFFECT)")
+    check(code == 0 and len(readings) == 3 and readings[2]["post_reading_registration"] == label3
+          and all(claims[c]["answer_text"].endswith(f"[POST-READING REGISTRATION: {label3}; not the pre-registered "
+                                                    f"answer; earlier readings: {reading_1}; {reading_2}.]")
+                  for c in ("X", "P")) and claims["read_lock"]["this_reading"] == 3,
+          "with a label of its own the third registration runs; every answer text lists both earlier readings")
+    # Back to the first calibration (its A0 values planted again: the same calibration sha256): a rerun of reading 1,
+    # unlabelled, which notes the later readings
+    w.set_registry(status="registered", r2={})
+    for cid, dB in ((X, np.array([0.05, 0.01, 0.09])), (P, JITTER)):
+        plant(w, cid, {("A0", "NONE"): (B0, F0), ("A2", "PAD"): (B0 + dB, F0), ("A1", "PAD"): (B0 + 0.02 + JITTER, F0)},
+              GOOD_CONTROLS)
+    code, out, err = in_process(smi.main, w.summary_argv("calibrate"))
+    calibrated_again = mim.sha256_file(summary / "calibration.json")
+    w.set_registry(status="calibrated", r2={"calibration_sha256": calibrated_again, "gate_override": None})
+    third = lock_path.read_bytes()
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    claims = json.loads((summary / "claims.json").read_text()) if code == 0 else {}
+    check(calibrated_again == sha and code == 0 and claims["X"]["verdict"] == "INCONCLUSIVE"
+          and claims["post_reading_registration"] is None and "POST-READING" not in out
+          and lock_path.read_bytes() == third and claims["read_lock"]["this_reading"] == 1
+          and "NOTE: this calibration is reading 1 of 3" in out and f"[3] calibration {sha3[:12]}" in out,
+          "a verdict on the first calibration again is a rerun of reading 1 (no label; the later readings are noted, "
+          "the lock is unchanged)")
 
 
 # ----------------------------------------------------------------------------------------------------------------------
