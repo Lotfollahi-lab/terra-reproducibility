@@ -6,18 +6,21 @@ token dictionary, the corpus factors, the packaged corpus run and the export com
 test_corpus_eval.py. Checked:
 1. labels: the 23 checks of the reference labels (cervilla_labels.py; synthetic sections of three noise levels);
 2. the preparation: the silver obs, uns and obsm; cell ids 1022_batch<38+k>_<i> with the slots of the table; the CosMx
-   FOVs (a FOV across a tumour boundary stops the script until --cosmx_fov_overrides names it; bladder FOVs stay
-   unassigned; a FOV partly in the area of an overlapping rule is recorded for review, not blocking), cross-FOV
-   duplicates removed and fov_edge set; genes without a finite tie_break_mean dropped; the labels (accuracy, the label
-   genes present in every section); in_shared_area and the alignment QC (a failing QC, and shared_area_applied only if
-   every tumour passes); the corpus-overlap check (the dataset's own silver folder excluded, decoys compared and not
-   flagged, a planted copy of a section, shifted and in px at 0.18 um/px, flagged with exit 1 and no .done, an
-   unreadable file flagged, a dangling link listed, --overlap_only; linked folders followed: a copy rotated by 180
-   degrees behind a linked folder outside the roots flagged, a link loop ended; a copy of the dataset's own silver file
-   excluded); a job that ends during the overlap check leaves the sections JSON (overlap check pending) and
-   --overlap_only completes it; no foreign files; the sections JSON and label QC; .done last; refusals (slots of the
-   table, marker table, an override of an unknown slide, a special value missing from the token dictionary, bronze
-   manifest);
+   FOVs (FOVs across a tumour boundary stop the script until --cosmx_fov_overrides names them: one is left out, one
+   assigned to Lung; bladder FOVs stay unassigned; a FOV partly in the area of an overlapping rule is recorded for
+   review, not blocking), cross-FOV duplicates removed and fov_edge set; genes without a finite tie_break_mean dropped;
+   the labels (accuracy, the label genes present in every section); in_shared_area and the alignment QC (the CosMx
+   shift relative to the tumour's rule minimum over every cell of the slide, taken before the overrides, with which
+   the xmt1 truth is built: the straddling FOV overridden to Lung puts the Lung FOV cells 200 um below it, and the
+   xmt1 Lung cells of the FOV boxes are the shared area; the QC records both minima and their offset; a section whose
+   rule no cell satisfies is refused; a failing QC, and shared_area_applied only if every tumour passes); the
+   corpus-overlap check (the dataset's own silver folder excluded, decoys compared and not flagged, a planted copy of a
+   section, shifted and in px at 0.18 um/px, flagged with exit 1 and no .done, an unreadable file flagged, a dangling
+   link listed, --overlap_only; linked folders followed: a copy rotated by 180 degrees behind a linked folder outside
+   the roots flagged, a link loop ended; a copy of the dataset's own silver file excluded); a job that ends during the
+   overlap check leaves the sections JSON (overlap check pending) and --overlap_only completes it; no foreign files;
+   the sections JSON and label QC; .done last; refusals (slots of the table, marker table, an override of an unknown
+   slide, a special value missing from the token dictionary, bronze manifest);
 3. end to end with the campaign's pinned TERRA: tokenize_corpus_eval_data.lsf (create_tokenized_dataset.py with the
    Cervilla config, then check_corpus_eval_dataset.py --include_special_tokens true) passes on the prepared silver files
    and writes corpus_eval_check.json; a planted wrong batch_value fails check (f).
@@ -98,11 +101,17 @@ PATCHES = {
     "mixed": {"epithelial": 0.3, "stromal": 0.25, "endothelial": 0.1, "T_NK": 0.15, "myeloid": 0.15, "B": 0.05},
 }
 # CosMx slide S1: Breast FOVs 1-4 (y < 6.5 mm), Lung FOVs 5-8 (y > 6, x > 7.5), bladder FOVs 9-10 (no rule: by
-# elimination), FOV 11 across the Breast boundary y = 6.5 mm (a problem until overridden); the patch of each FOV
+# elimination), FOV 11 across the Breast boundary y = 6.5 mm (a problem until overridden: left out) and FOV 12 across
+# the Lung boundary x = 7.5 mm (a problem until overridden: assigned to Lung, so the Lung FOV cells reach 200 um below
+# the Lung rule minimum in x, the authors' reference of the CosMx shift); the patch of each FOV
 S1_FOVS = {1: ((1.0, 1.0), "tumour"), 2: ((1.5, 1.0), "stroma"), 3: ((1.0, 1.5), "immune"), 4: ((1.5, 1.5), "mixed"),
            5: ((9.0, 8.0), "immune"), 6: ((9.5, 8.0), "tumour"), 7: ((9.0, 8.5), "stroma"), 8: ((9.5, 8.5), "mixed"),
-           9: ((2.0, 8.0), "mixed"), 10: ((2.5, 8.0), "mixed"), 11: ((4.0, 6.3), "mixed")}
-CELLS_PER_FOV = {"Breast": 200, "Lung": 160, None: 100}
+           9: ((2.0, 8.0), "mixed"), 10: ((2.5, 8.0), "mixed"), 11: ((4.0, 6.3), "mixed"), 12: ((7.3, 8.0), "stroma")}
+# The CosMx section of each FOV (12 by the override) and the cells per FOV (the Lung section keeps > 5 % fewer cells
+# than the Breast one, so that a copy of one CosMx section is not compared with the other by the r and KS tests)
+FOV_TUMOURS = {1: "Breast", 2: "Breast", 3: "Breast", 4: "Breast", 5: "Lung", 6: "Lung", 7: "Lung", 8: "Lung",
+               12: "Lung"}
+CELLS_PER_FOV = {1: 200, 2: 200, 3: 200, 4: 200, 5: 160, 6: 160, 7: 160, 8: 160, 9: 100, 10: 100, 11: 100, 12: 100}
 N_DUPLICATES = 3
 
 
@@ -216,8 +225,7 @@ def build_bronze(root: Path, table: pd.DataFrame, rng) -> dict:
     # CosMx slide S1 (both tumours, the bladder and the problem FOVs) with cross-FOV duplicates
     frames = []
     for fov, (origin, patch) in S1_FOVS.items():
-        tumour = "Breast" if fov <= 4 else "Lung" if fov <= 8 else None
-        cells = platform.cosmx_layout({fov: origin}, CELLS_PER_FOV[tumour], rng)
+        cells = platform.cosmx_layout({fov: origin}, CELLS_PER_FOV[fov], rng)
         cells["patch"] = patch
         frames.append(cells)
     cells = pd.concat(frames, ignore_index=True)
@@ -233,11 +241,14 @@ def build_bronze(root: Path, table: pd.DataFrame, rng) -> dict:
     counts[cells["duplicate"].to_numpy(), 0] = 1
     platform.write_cosmx_slide(extracted / "cosmx_CxAms124S1", "CxAms124S1", cells, COSMX_PANEL, counts, rng)
     truth["cosmx"] = dict(zip([f"CxAms124S1_{f}_{c}" for f, c in zip(cells["fov"], cells["cell_ID"])], classes))
-    # xmt1: serial sections aligned with the CosMx FOVs (authors' transform)
-    for tumour, fovs in (("Breast", [1, 2, 3, 4]), ("Lung", [5, 6, 7, 8])):
+    # xmt1: serial sections aligned with the CosMx FOVs of each section by the authors' transform (the CosMx shift
+    # relative to the tumour's rule minimum over every cell of the slide; the FOV boxes from the section's FOV cells)
+    for tumour in ("Breast", "Lung"):
+        fovs = [fov for fov, fov_tumour in FOV_TUMOURS.items() if fov_tumour == tumour]
         mask = cells["fov"].isin(fovs).to_numpy() & ~cells["duplicate"].to_numpy()
         xy, drawn_in = platform.aligned_xenium_xy(cells.loc[mask, ["x_slide_mm", "y_slide_mm"]].to_numpy(),
-                                                  cells.loc[mask, "fov"].to_numpy(), tumour, rng)
+                                                  cells.loc[mask, "fov"].to_numpy(), tumour, rng,
+                                                  reference_min_mm=platform.rule_min_mm(cells, tumour))
         patch_of_fov = {fov: patch for fov, (_, patch) in S1_FOVS.items()}
         xenium_classes = draw_classes([patch_of_fov.get(fov, "mixed") for fov in drawn_in], rng)
         barcodes = platform.write_xenium_bundle(extracted / f"xenium_{tumour}", MT_PANEL,
@@ -350,12 +361,13 @@ def test_preparation(root: Path, campaign: dict) -> dict:
     (paths["silver"] / "notes.txt").unlink()
     outcome, _ = run_prepare(paths)
     check(isinstance(outcome, ValueError) and "FOVs with a problem" in str(outcome) and "'11'" in str(outcome)
-          and "--cosmx_fov_overrides" in str(outcome) and not out["done"].exists(),
+          and "'12'" in str(outcome) and "--cosmx_fov_overrides" in str(outcome) and not out["done"].exists(),
           "prep: a CosMx FOV across a tumour boundary stops the script until an override names it")
 
-    # The preparation (FOV 11 left out by the override; a stale file of an earlier section list is removed)
+    # The preparation (FOV 11 left out and FOV 12 assigned to Lung by the overrides; a stale file of an earlier section
+    # list is removed)
     overrides = root / "fov_overrides.tsv"
-    overrides.write_text("slide\tfov\ttumour\nCxAms124S1\t11\tnone\n")
+    overrides.write_text("slide\tfov\ttumour\nCxAms124S1\t11\tnone\nCxAms124S1\t12\tLung\n")
     stale = paths["silver"] / f"{DATASET}_cosmx_ovarian.h5ad"
     shutil.copy(paths["decoys"] / "xhl_far-1b_1p" / "xhl_far_batch0.h5ad", stale)
     outcome, log = run_prepare(paths, overrides=overrides)
@@ -411,12 +423,13 @@ def test_preparation(root: Path, campaign: dict) -> dict:
           and summary["sections"][0]["preparation"]["cosmx_slide"]["n_duplicates_removed"] == N_DUPLICATES,
           f"prep: CosMx cross-FOV duplicates removed ({N_DUPLICATES}) and fov_edge set (False for Xenium)")
     lung = adatas["cosmx_lung"]
-    check(set(cosmx.obs["fov"]) == {1, 2, 3, 4} and set(lung.obs["fov"]) == {5, 6, 7, 8}
+    check(set(cosmx.obs["fov"]) == {1, 2, 3, 4} and set(lung.obs["fov"]) == {5, 6, 7, 8, 12}
           and summary["sections"][0]["preparation"]["cosmx_slide"]["fovs_per_tumour"]
-          == {"Breast": 4, "Lung": 4, "Bladder": 2}
-          and summary["sections"][0]["preparation"]["cosmx_slide"]["overridden_fovs"] == {"11": "none"}
+          == {"Breast": 4, "Lung": 5, "Bladder": 2}
+          and summary["sections"][0]["preparation"]["cosmx_slide"]["overridden_fovs"] == {"11": "none", "12": "Lung"}
           and summary["sections"][0]["preparation"]["cosmx_slide"]["fovs_to_review"] == {},
-          "prep: CosMx cells split by FOV into tumours; bladder FOVs and the overridden FOV are in no section")
+          "prep: CosMx cells split by FOV into tumours; bladder FOVs and the FOV overridden to none are in no section, "
+          "the FOV overridden to Lung is in cosmx_lung")
     # A FOV assigned to Breast but partly in the Lung area (the rules overlap at 6 < y < 6.5, x > 7.5): recorded for
     # review, not blocking; an override can change it
     review_cells = platform.cosmx_layout({1: (1.0, 1.0), 2: (9.0, 5.8), 3: (9.0, 8.0)}, 60, rng)
@@ -434,6 +447,29 @@ def test_preparation(root: Path, campaign: dict) -> dict:
           and set(overridden.obs.loc[overridden.obs["fov"] == 2, "tumour"]) == {"Lung"},
           "prep: a CosMx FOV assigned to one rule but partly in the area of an overlapping rule is recorded for review "
           "(not blocking); an override changes it")
+    # The rule minimum of each tumour (the reference of the CosMx shift) is taken over every cell of the slide that
+    # satisfies the rule, before the overrides: the Lung minimum lies in the Breast FOV 2 (6 < y < 6.5 mm), 2 mm below
+    # the Lung FOV 3, with or without the override that moves FOV 2 to Lung
+    lung_min = platform.rule_min_mm(review_cells, "Lung")
+    check(np.allclose(review_info["rule_minima"]["Lung"]["min_mm"], lung_min, atol=1e-9) and lung_min[1] < 6.1
+          and np.allclose(review_info["rule_minima"]["Breast"]["min_mm"], platform.rule_min_mm(review_cells, "Breast"),
+                          atol=1e-9)
+          and override_info["rule_minima"] == review_info["rule_minima"],
+          "prep: the rule minimum of each tumour is taken over every cell of the slide that satisfies the rule (a "
+          "Breast FOV partly in the Lung area moves the Lung minimum), before the overrides")
+    lung_row = types.SimpleNamespace(section="cosmx_lung", tumour="Lung", cosmx_slide="CxAms124S1")
+    refusals = []
+    for rule_minima in ({"Lung": {"min_mm": None, "n_cells": 0}}, {"Breast": {"min_mm": [1.0, 1.0], "n_cells": 9}}):
+        try:
+            prepare.cosmx_shared_area_input(overridden, {"rule_minima": rule_minima}, lung_row)
+            refusals.append("")
+        except ValueError as e:
+            refusals.append(str(e))
+    given = prepare.cosmx_shared_area_input(overridden, override_info, lung_row)
+    check(all("satisfies the Lung rule" in refusal for refusal in refusals)
+          and given["reference_min_mm"] == review_info["rule_minima"]["Lung"]["min_mm"],
+          "prep: a CosMx section whose tumour rule no cell of the slide satisfies is refused (no reference of the "
+          "CosMx shift; never the minimum of the FOV cells)")
     check(np.allclose(cosmx.obsm["spatial"], cosmx.obs[["CenterX_global_px", "CenterY_global_px"]].to_numpy(), atol=0.01)
           and np.allclose(cosmx.obsm["spatial_um"], cosmx.obs[["x_slide_mm", "y_slide_mm"]].to_numpy() * 1000,
                           atol=0.05)
@@ -482,21 +518,47 @@ def test_preparation(root: Path, campaign: dict) -> dict:
     qc = summary["alignment_qc"]
     xmt1 = adatas["xmt1_breast"]
     drawn_in = xmt1.obs["original_cell_id"].astype(str).map(built["fov_truth"]["xmt1_breast"]).to_numpy()
-    check(set(qc) == set(TUMOURS) and all(entry["pass"] and 1.1 < entry["ratio"] < 1.3 and entry["n_shared_fovs"] == 4
-                                          for entry in qc.values()) and summary["shared_area_applied"] is True
+    check(set(qc) == set(TUMOURS) and all(entry["pass"] and 1.1 < entry["ratio"] < 1.3 for entry in qc.values())
+          and qc["Breast"]["n_shared_fovs"] == 4 and qc["Lung"]["n_shared_fovs"] == 5
+          and summary["shared_area_applied"] is True
           and np.array_equal(xmt1.obs["in_shared_area"].to_numpy(), drawn_in != -1)
           and set(xmt1.obs.loc[drawn_in == -1, "cosmx_fov"].astype(str)) == {"out"}
           and cosmx.obs["in_shared_area"].all() and cosmx.obs["fov_has_xenium"].all()
           and not adatas["xmt2_breast"].obs["in_shared_area"].any()
           and set(adatas["x5k_breast"].obs["cosmx_fov"].astype(str)) == {""},
           "prep: in_shared_area of the xmt1 and CosMx cells and the alignment QC per tumour (ratio about 1.2: pass)")
+    # The straddling FOV 12, overridden to Lung, puts the Lung FOV cells 200 um below the Lung rule minimum in x: the
+    # CosMx shift is relative to the rule minimum (the authors' reference, with which the xmt1 truth is built), so every
+    # xmt1 Lung cell drawn in a FOV box is in the shared area and the cells of FOV 12's box (which overlaps no other;
+    # the boxes of adjacent FOVs share a 12 um band) get FOV 12 (with the minimum of the FOV cells, about 40 % of them
+    # would fall outside every box)
+    xmt1_lung = adatas["xmt1_lung"]
+    drawn_lung = xmt1_lung.obs["original_cell_id"].astype(str).map(built["fov_truth"]["xmt1_lung"]).to_numpy()
+    lung_fov = xmt1_lung.obs["cosmx_fov"].astype(str).to_numpy()
+    lung_fov_set = cells.loc[cells["fov"].isin([5, 6, 7, 8, 12]), ["x_slide_mm", "y_slide_mm"]].to_numpy().min(axis=0)
+    lung_rule = platform.rule_min_mm(cells, "Lung")
+    breast_rule = platform.rule_min_mm(cells, "Breast")
+    check(np.array_equal(xmt1_lung.obs["in_shared_area"].to_numpy(), drawn_lung != -1)
+          and set(lung_fov[drawn_lung == -1]) == {"out"} and (drawn_lung == 12).sum() > 50
+          and np.array_equal(lung_fov == "12", drawn_lung == 12)
+          and np.allclose(qc["Lung"]["cosmx_rule_min_mm"], lung_rule, atol=1e-6)
+          and np.allclose(qc["Lung"]["cosmx_fov_set_min_mm"], lung_fov_set, atol=1e-6)
+          and np.allclose(qc["Lung"]["rule_min_offset_um"], (lung_fov_set - lung_rule) * 1000, atol=0.1)
+          and qc["Lung"]["rule_min_offset_um"][0] < -150
+          and np.allclose(qc["Breast"]["cosmx_rule_min_mm"], breast_rule, atol=1e-6)
+          and qc["Breast"]["rule_min_offset_um"] == [0.0, 0.0]
+          and np.allclose(summary["sections"][0]["preparation"]["cosmx_slide"]["rule_minima"]["Lung"]["min_mm"],
+                          lung_rule, atol=1e-9),
+          "prep: the CosMx shift of the shared area is relative to the tumour's rule minimum, not to the minimum of "
+          "the FOV cells (a straddling FOV overridden to Lung): the xmt1 Lung cells drawn in a FOV box are the shared "
+          "area, FOV 12's get FOV 12; the alignment QC records the FOV-set minimum, the rule minimum and their offset")
     small = {"cosmx_breast": ad.AnnData(obs=pd.DataFrame({"fov": [1] * 60 + [2] * 60}, index=[f"c{i}" for i in
                                                                                               range(120)])),
              "xmt1_breast": ad.AnnData(obs=pd.DataFrame({"original_cell_id": [f"x{i}" for i in range(100)]},
                                                         index=[f"x{i}" for i in range(100)]))}
     small_raw = {"cosmx_breast": {"slide_mm": np.vstack([rng.uniform([1, 1], [1.5, 1.5], (60, 2)),
                                                          rng.uniform([1.5, 1], [2, 1.5], (60, 2))]),
-                                  "fov": np.array([1] * 60 + [2] * 60)},
+                                  "fov": np.array([1] * 60 + [2] * 60), "reference_min_mm": [1.0, 1.0]},
                  "xmt1_breast": {"xy_um": rng.uniform(0, 50000, (100, 2)),
                                  "original_cell_id": np.array([f"x{i}" for i in range(100)])}}
     small_table = test_table[test_table["section"].isin(["cosmx_breast", "xmt1_breast"])]

@@ -39,12 +39,15 @@ extracted again).
   problem to review if the metadata has global px only: the tumour rules then assume zero offset), the FOV -> tumour
   table of cervilla_readers.assign_cosmx_tumours (expected 40-58 FOVs per tumour; problems listed, and, not blocking,
   the FOVs to review: assigned to one rule but partly in the area of an overlapping one; the user reviews the table and,
-  if needed, writes the --cosmx_fov_overrides TSV of prepare_cervilla_data.py), cross-FOV duplicates and the fov_edge
-  share;
+  if needed, writes the --cosmx_fov_overrides TSV of prepare_cervilla_data.py), the rule minimum of each tumour (the
+  reference of the authors' CosMx shift: every cell of the slide that satisfies the tumour's rule), cross-FOV duplicates
+  and the fov_edge share;
 - per section, the genes: mapped to Ensembl ids (corpus gene map), in the token dictionary, with a finite
   tie_break_mean in the corpus norm factors, the 91 label genes present (cervilla_labels.LABEL_GENES); for CosMx the
   number of gene columns (expected 1000, the UCC list; compared name by name with `--ucc_list_file_path`);
-- the shared-area QC per tumour (xmt1 cells in the CosMx FOV boxes after the authors' transform; rule R1-d);
+- the shared-area QC per tumour (xmt1 cells in the CosMx FOV boxes after the authors' transform, the CosMx shift
+  relative to the tumour's rule minimum as in the preparation; rule R1-d), with the minimum of the tumour's FOV cells,
+  the rule minimum and their offset;
 - the spatial ranges of the corpus CosMx silver files (chl59, chc61; global px expected).
 
 Usage (on the farm with download_cervilla_platform_data.lsf, then the --inspect line of FARM_metatoken.md):
@@ -579,7 +582,10 @@ def inspect_cosmx(folder: Path, slide: str, problems: list) -> tuple[dict, objec
     columns = adata.uns["cosmx_columns"]
     result = {"columns": columns, "n_cells": int(adata.n_obs), "n_cell_id_0_rows": columns["n_cell_id_0_rows"],
               "coordinate_source": columns["coordinate_source"],
-              **px_to_mm(obs, columns["coordinate_source"], slide, problems)}
+              **px_to_mm(obs, columns["coordinate_source"], slide, problems),
+              # The reference of the authors' CosMx shift per tumour (the shared area): every cell of the slide that
+              # satisfies the tumour's rule, before the deduplication (alignment_cosmx_xenium.R filter_cosmx)
+              "rule_minima": R.cosmx_rule_minima(obs, slide)}
     tumour, table = R.assign_cosmx_tumours(obs, slide)
     adata.obs["tumour"] = tumour.to_numpy()
     result["fovs_per_tumour"] = {str(k): int(v) for k, v in table["tumour"].value_counts().items()}
@@ -747,7 +753,8 @@ def inspect(args):
                     cells = keep & (adata.obs["tumour"].to_numpy() == tumour)
                     if cells.any():
                         cosmx_cells[tumour] = (adata.obs.loc[cells, ["x_slide_mm", "y_slide_mm"]]
-                                               .to_numpy(dtype=np.float64), adata.obs.loc[cells, "fov"].to_numpy())
+                                               .to_numpy(dtype=np.float64), adata.obs.loc[cells, "fov"].to_numpy(),
+                                               result["rule_minima"][tumour]["min_mm"])
             del adata
         except Exception as e:  # noqa: BLE001 (informational; reported)
             problems.append(f"{name}: inspection failed: {e!r}")
@@ -757,9 +764,13 @@ def inspect(args):
                                               "missing": sorted(set(all_label_genes) - set(common))}
     for tumour in DESIGN_TUMOURS:
         if tumour in xmt1_xy and tumour in cosmx_cells:
-            slide_mm, fov = cosmx_cells[tumour]
-            xenium_fov = R.xenium_in_cosmx_fovs(xmt1_xy[tumour], slide_mm, fov, tumour)
-            report["shared_area"][tumour] = R.shared_area(xenium_fov, fov)["qc"]
+            # The authors' transform as in prepare_cervilla_data.py: the CosMx shift relative to the tumour's rule
+            # minimum (never None here: a FOV takes a tumour only if its cells satisfy the rule), the FOV boxes from the
+            # tumour's FOV cells
+            slide_mm, fov, reference = cosmx_cells[tumour]
+            xenium_fov = R.xenium_in_cosmx_fovs(xmt1_xy[tumour], slide_mm, fov, tumour, reference)
+            report["shared_area"][tumour] = {**R.shared_area(xenium_fov, fov)["qc"],
+                                             **R.shared_area_reference(slide_mm, reference)}
             if not report["shared_area"][tumour]["pass"]:
                 problems.append(f"shared area {tumour}: alignment QC fails ({report['shared_area'][tumour]})")
         else:
@@ -800,10 +811,11 @@ def report_text(report: dict) -> str:
                      f"{entry['px_to_mm_intercept_mm']} mm; FOVs per tumour "
                      f"{entry['fovs_per_tumour']} (expected {EXPECTED_FOVS_PER_TUMOUR[0]}-"
                      f"{EXPECTED_FOVS_PER_TUMOUR[1]}); cells per tumour {entry['cells_per_tumour']}; FOV problems "
-                     f"{entry['fov_problems'] or 'none'}; FOVs to review {entry['fov_notes'] or 'none'}; cross-FOV "
-                     f"duplicates {entry['cross_fov_duplicates_dropped']} "
-                     f"({entry['cross_fov_duplicate_pairs']} pairs); fov_edge share {entry['fov_edge_share']}; metadata "
-                     f"columns {columns['metadata_columns']}; fov positions {entry['fov_positions']}")
+                     f"{entry['fov_problems'] or 'none'}; FOVs to review {entry['fov_notes'] or 'none'}; rule minima "
+                     f"(reference of the CosMx shift) {entry['rule_minima']}; cross-FOV duplicates "
+                     f"{entry['cross_fov_duplicates_dropped']} ({entry['cross_fov_duplicate_pairs']} pairs); fov_edge "
+                     f"share {entry['fov_edge_share']}; metadata columns {columns['metadata_columns']}; fov positions "
+                     f"{entry['fov_positions']}")
     lines += ["", "== Genes"]
     for stem, entry in report["genes"].items():
         lines.append(f"{stem}: {json.dumps(entry, default=to_json)}")

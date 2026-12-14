@@ -29,9 +29,12 @@ Per section, in this order:
    genes present in every section.
 8. Shared area (rule R1-d; cervilla_readers.shared_area) of each tumour's xmt1 and CosMx sections: the xmt1 cells in the
    CosMx FOV boxes after the authors' transform (computed on all bundle cells and all CosMx cells of the tumour, before
-   steps 4-6), the CosMx FOVs whose box holds >= 50 xmt1 cells; obs `cosmx_fov`, `fov_has_xenium`, `in_shared_area`;
-   the alignment QC passes if xmt1 / CosMx cells in these FOVs lie in [0.8, 1.6] (the paper's shared-area ratio), and
-   `shared_area_applied` is true only if it passes for every tumour of the table (shared_area_rule).
+   steps 4-6; the CosMx slide coordinates are shifted relative to the tumour's rule minimum, the minimum over all cells
+   of the slide that satisfy the tumour's rule, taken at step 1 before the overrides and the deduplication as the
+   authors' filter_cosmx: their fitted shifts hold relative to it), the CosMx FOVs whose box holds >= 50 xmt1 cells;
+   obs `cosmx_fov`, `fov_has_xenium`, `in_shared_area`; the alignment QC passes if xmt1 / CosMx cells in these FOVs lie
+   in [0.8, 1.6] (the paper's shared-area ratio) and records the minimum of the tumour's FOV cells, the rule minimum
+   and their offset; `shared_area_applied` is true only if it passes for every tumour of the table (shared_area_rule).
 9. The slots are asserted (at the start, with their special values in the token dictionary): held out
    (heldout_batch_ids.py), not 1022 batches 0-37, distinct.
 10. The corpus-overlap check: every corpus silver file under --overlap_silver_roots (linked folders followed; each
@@ -267,8 +270,11 @@ def load_tie_break(norm_factor_file_path: Path) -> dict:
 
 def prepare_cosmx_slide(folder: Path, slide: str, overrides: dict):
     """Steps 1-3 for a CosMx slide: read it, assign the FOVs to tumours (with the overrides), remove cross-FOV
-    duplicates and set fov_edge. Returns the slide's cells and a record."""
+    duplicates and set fov_edge. Returns the slide's cells and a record (with the rule minimum of each tumour, the
+    reference of the authors' CosMx shift in step 8: computed on the slide as read, before the overrides and the
+    deduplication, as the authors' filter_cosmx)."""
     adata = readers.read_cosmx_slide(folder, slide)
+    rule_minima = readers.cosmx_rule_minima(adata.obs, slide)
     _, table = readers.assign_cosmx_tumours(adata.obs, slide)
     table["override"] = None
     fov_names = table["fov"].astype(str)
@@ -302,6 +308,7 @@ def prepare_cosmx_slide(folder: Path, slide: str, overrides: dict):
             "fovs_per_tumour": {str(t): int(n) for t, n in pd.Series(final, dtype=object).value_counts().items()},
             "overridden_fovs": {f: o for f, o in zip(fov_names, table["override"]) if o is not None},
             "fovs_to_review": dict(zip(review["fov"].astype(str), review["note"])),
+            "rule_minima": rule_minima,
             "coordinate_source": adata.uns["cosmx_columns"]["coordinate_source"],
             "fov_table": json.loads(table.to_json(orient="records"))}
     print(f"{slide}: {adata.n_obs} cells after removing {info['n_duplicates_removed']} cross-FOV duplicates; FOVs per "
@@ -384,9 +391,23 @@ def check_token_dictionary(sections: list, token_dict: dict, n_special_values: i
 
 # ---------------------------------------------------------------- step 8
 
+def cosmx_shared_area_input(adata: ad.AnnData, slide_info: dict, row) -> dict:
+    """What step 8 needs of a CosMx section (before steps 4-6): the slide mm and FOV of its cells (the FOV boxes) and
+    the rule minimum of its tumour on its slide (prepare_cosmx_slide; the reference of the authors' CosMx shift)."""
+    reference = slide_info["rule_minima"].get(row.tumour, {}).get("min_mm")
+    if reference is None:
+        raise ValueError(f"{row.section}: no cell of {row.cosmx_slide} satisfies the {row.tumour} rule "
+                         f"(COSMX_TUMOUR_RULES), so the authors' CosMx shift (step 8) has no reference; check the "
+                         f"slide coordinates (--inspect) and --cosmx_fov_overrides")
+    return {"slide_mm": adata.obs[["x_slide_mm", "y_slide_mm"]].to_numpy(dtype=np.float64),
+            "fov": adata.obs["fov"].to_numpy(), "reference_min_mm": reference}
+
+
 def apply_shared_area(sections: dict, table: pd.DataFrame, raw: dict) -> dict:
     """Step 8: the shared-area columns of every section and the alignment QC of each tumour with an xmt1 and a CosMx
-    section. `raw` holds, per section, the coordinates the FOV boxes are computed from (before steps 4-6)."""
+    section. `raw` holds, per section, the coordinates the FOV boxes are computed from (before steps 4-6) and, for
+    CosMx, the tumour's rule minimum (`reference_min_mm`, the reference of the authors' shift); the alignment QC also
+    records the minimum of the FOV cells, the rule minimum and their offset."""
     for adata in sections.values():
         adata.obs["cosmx_fov"] = ""
         adata.obs["fov_has_xenium"] = False
@@ -400,11 +421,13 @@ def apply_shared_area(sections: dict, table: pd.DataFrame, raw: dict) -> dict:
             continue
         xenium, cosmx_adata = sections[xmt1[0]], sections[cosmx[0]]
         boxes = raw[cosmx[0]]
-        raw_fov = readers.xenium_in_cosmx_fovs(raw[xmt1[0]]["xy_um"], boxes["slide_mm"], boxes["fov"], tumour)
+        raw_fov = readers.xenium_in_cosmx_fovs(raw[xmt1[0]]["xy_um"], boxes["slide_mm"], boxes["fov"], tumour,
+                                               boxes["reference_min_mm"])
         fov_of = dict(zip(raw[xmt1[0]]["original_cell_id"], raw_fov))
         xenium_fov = xenium.obs["original_cell_id"].astype(str).map(fov_of).to_numpy()
         cosmx_fov = cosmx_adata.obs["fov"].to_numpy()
         result = readers.shared_area(xenium_fov, cosmx_fov)
+        result["qc"].update(readers.shared_area_reference(boxes["slide_mm"], boxes["reference_min_mm"]))
         alignment_qc[tumour] = result["qc"]
         xenium.obs["cosmx_fov"] = np.asarray(xenium_fov, dtype=str)
         xenium.obs["fov_has_xenium"] = result["xenium_in"]
@@ -894,8 +917,7 @@ def main(args):
             adata = slide_adata[slide_adata.obs["tumour"].to_numpy() == row.tumour].copy()
             if adata.n_obs == 0:
                 raise ValueError(f"{row.section}: no CosMx cells of {row.tumour} on {row.cosmx_slide}")
-            raw[row.section] = {"slide_mm": adata.obs[["x_slide_mm", "y_slide_mm"]].to_numpy(dtype=np.float64),
-                                "fov": adata.obs["fov"].to_numpy()}
+            raw[row.section] = cosmx_shared_area_input(adata, slide_info, row)
             info = {"cosmx_slide": slide_info}
         else:
             adata = readers.read_xenium_bundle(folder)
