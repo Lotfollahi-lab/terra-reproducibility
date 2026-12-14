@@ -56,6 +56,8 @@ SUBSET_SPLIT = 'mi_fixture_corpus_precomputed_split_train_sub50pct.pkl'
 COMPOSITION = 'mi_fixture_corpus_subsample_train_sub50pct_composition.tsv'
 TABLES = ['xhs1022_sections.tsv', 'h2_sections.tsv', 'town_sections.tsv', 'ref_candidates.tsv',
           'dataset_label_keys.tsv']
+ENTRY_POINTS = ['metatoken_cellsets.py', 'embed_metatoken_modes.py', 'metatoken_farm_checks.py', 'metatoken_fixture.py',
+                'metatoken_testbeds/build_section_tables.py']
 
 
 def check(condition, message):
@@ -173,6 +175,22 @@ def test_scripts():
               for c in re.findall(r'```bash\n(.*?)```', step_9, flags=re.S)) and 'TERM_RUNLIMIT' in step_9
           and 'EMBED_RUN_LIMIT=12:00' in step_9,
           'FARM_metatoken.md step 9: the resubmission line after TERM_MEMLIMIT (EMBED_MEMORY=128G; EMBED_RUN_LIMIT)')
+
+
+def test_help():
+    """--help of every entry point: argparse %-formats each help string, so a bare % (the '0.1 %' of
+    metatoken_cellsets.py --subset_split_file_path) made --help raise ValueError."""
+    found = [name for name in NEW_FILES
+             if name != 'test_metatoken_inference.py' and "if __name__ == '__main__':" in (HERE / name).read_text()]
+    check(sorted(found) == sorted(ENTRY_POINTS), f'the entry points of the new files are {ENTRY_POINTS}')
+    for name in ENTRY_POINTS:
+        result = subprocess.run([sys.executable, '-B', str(HERE / name), '--help'], capture_output=True, text=True)
+        LOG.write(f'--- {name} --help (exit {result.returncode})\n{result.stdout}{result.stderr}')
+        text = ' '.join(result.stdout.split())
+        check(result.returncode == 0 and text.startswith(f'usage: {Path(name).name} [-h]')
+              and (name != 'metatoken_cellsets.py' or 'The 0.1 % training subset split' in text),
+              f'{name} --help exits 0 and prints its usage'
+              + (' (with the "0.1 %" of --subset_split_file_path)' if name == 'metatoken_cellsets.py' else ''))
 
 
 def test_selection_keys(root: Path):
@@ -1368,6 +1386,7 @@ def main():
     LOG = open(root / 'test.log', 'w')
     print(f'Working in {root} (log: {LOG.name})')
     test_scripts()
+    test_help()
     test_selection_keys(root)
     test_modes_unit()
     test_lookups_unit()

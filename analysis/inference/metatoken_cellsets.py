@@ -715,7 +715,7 @@ def parse_args(argv=None):
     parser.add_argument('--corpus_dataset_path', required=True,
                         help="The tokenized corpus (must be the runs' data.tokenized_data_folder_path).")
     parser.add_argument('--subset_split_file_path', required=True,
-                        help='The 0.1 % training subset split (SUBSET_SPLIT_FILE_PATH): index rows.')
+                        help='The 0.1 %% training subset split (SUBSET_SPLIT_FILE_PATH): index rows.')
     parser.add_argument('--composition_file_path', required=True, help="The subset's composition table.")
     parser.add_argument('--silver_folder_path', default=None,
                         help="Silver folder of the corpus sections (default: the runs' data.raw_data_folder_path).")
