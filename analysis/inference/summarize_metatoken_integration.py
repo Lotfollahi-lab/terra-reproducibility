@@ -25,29 +25,30 @@ and NO EFFECT, which the gate serves, is out of reach at any seed count), then t
 calibrated and gated together: a --claims list that leaves one out is refused.
 Writes calibration.json (deterministic: rerunning on the same inputs gives the same sha256; its inputs are the metric,
 control and record files read, plus the unscorable-contrast reasons of the a0 markers; it pins the sha1 of
-metatoken_decision.py and the sha256 of the registry without status and r2) and calibration.tsv, and
+metatoken_decision.py and of this script and the sha256 of the registry without status and r2) and calibration.tsv, and
 prints the R2 block to commit (calibration sha256, gates, seeds decision). An active claim whose primary contrast has no
 A0 metrics is refused (record claims.<claim>.status not_tested first if its data cannot be prepared).
 
 Stage verdict (needs registry status calibrated, r2.calibration_sha256 == sha256(calibration.json), the calibration's
-inputs unchanged, its claims the registry's active claims, and the decision rule and registry it pins unchanged: the
-sha1 of metatoken_decision.py and the sha256 of the registry without status and r2; if the family gate fired and the
-registry still has 3 seeds, a reason in r2.gate_override; --claims restricts the claims answered, the others are listed
-as not evaluated; read lock, design section 10.4: the first verdict writes summary/verdict_lock.json with its
-calibration sha256, seeds and answers, and a later verdict on another calibration, a registration after reading, is
-refused unless r2.post_reading_registration labels it, which claims.json then stores and every answer text prints):
-the primary test of each claim, C2 = A2 PAD - A0 NONE on its primary contrast (neighbourhood PCA-50, pooled interval);
-secondary comparisons with the paired interval, with the primary test's guard margin dF on a claim's primary contrast
-(in every embedding x space) and dF from A0 NONE and A2 PAD of the contrast itself elsewhere: C1 = A1 PAD - A0, C3 =
-mean over the REF rows of A1 REF - A0 (per-REF verdicts as flags), PADcost = A1 PAD - A1 REF_mean, A2 REF_mean - A0
-(descriptive), MATCH - REF_mean for A1 and A2 (cell sets with MATCH), C2 on every other contrast, the xhs1022 combined
-contrast (technical groups with G_g >= 0.05) plus each group, and C2 in cell_emb_layer_3 x PCA-50 and
-neighborhood_emb_layer_3 x raw on the primary contrasts. Preconditions (metatoken_decision.apply_preconditions): offset
-control, hook (expected_output_ok of every record used, MONCHECK of the PAD / NONE job, IDCHECK of the keep-mode job)
-and NMI_within of every arm above nmi_random; a failed noise control downgrades HELPS. The mechanism of each token arm
-on town_pairs (metatoken_decision.mechanism_call; ABSORPTION = an identity code and the claim's answer YES). The claim
-answer is the primary verdict; secondaries only add flags. Writes verdicts.tsv, claims.json, mechanism.tsv and
-summary_record.json (last), and prints the registered answer texts.
+inputs unchanged, its claims the registry's active claims, and the decision rule, this script and the registry it pins
+unchanged: the sha1 of metatoken_decision.py and of this script (its verdict rules and answer texts) and the sha256 of
+the registry without status and r2; if the family gate fired and the registry still has 3 seeds, a reason in
+r2.gate_override; --claims restricts the claims answered, the others are listed as not evaluated; read lock, design
+section 10.4: the first verdict writes summary/verdict_lock.json with its calibration sha256, seeds and answers, and a
+later verdict on another calibration, a registration after reading, is refused unless r2.post_reading_registration
+labels it, which claims.json then stores and every answer text prints): the primary test of each claim, C2 = A2 PAD - A0
+NONE on its primary contrast (neighbourhood PCA-50, pooled interval); secondary comparisons with the paired interval,
+with the primary test's guard margin dF on a claim's primary contrast (in every embedding x space) and dF from A0 NONE
+and A2 PAD of the contrast itself elsewhere: C1 = A1 PAD - A0, C3 = mean over the REF rows of A1 REF - A0 (per-REF
+verdicts as flags), PADcost = A1 PAD - A1 REF_mean, A2 REF_mean - A0 (descriptive), MATCH - REF_mean for A1 and A2 (cell
+sets with MATCH), C2 on every other contrast, the xhs1022 combined contrast (technical groups with G_g >= 0.05) plus
+each group, and C2 in cell_emb_layer_3 x PCA-50 and neighborhood_emb_layer_3 x raw on the primary contrasts.
+Preconditions (metatoken_decision.apply_preconditions): offset control, hook (expected_output_ok of every record used,
+MONCHECK of the PAD / NONE job, IDCHECK of the keep-mode job) and NMI_within of every arm above nmi_random; a failed
+noise control downgrades HELPS. The mechanism of each token arm on town_pairs (metatoken_decision.mechanism_call;
+ABSORPTION = an identity code and the claim's answer YES). The claim answer is the primary verdict; secondaries only add
+flags. Writes verdicts.tsv, claims.json, mechanism.tsv and summary_record.json (last), and prints the registered answer
+texts.
 
 Usage:
     python summarize_metatoken_integration.py --registry metatoken_testbeds/registry.yaml --mi_root $MI_ROOT \\
@@ -77,8 +78,10 @@ from metatoken_integration_metrics import (EMBEDDINGS, Refusal, anchor_of, arm_s
 CALIBRATION_FORMAT = "terra_metatoken_calibration_v1"
 SUMMARY_FORMAT = "terra_metatoken_summary_v1"
 LOCK_FORMAT = "terra_metatoken_verdict_lock_v1"
-# The registered decision rule: calibration.json records its sha1, the verdict stage refuses another one
+# The registered decision rule and this summary (its verdict-stage rules and answer texts): calibration.json records
+# their sha1, the verdict stage refuses another one
 RULE_FILE = HERE / "metatoken_decision.py"
+SUMMARY_FILE = Path(__file__).resolve()
 PRIMARY_SCORING = ("neighborhood", "pca50")
 VARIANT_SCORINGS = (("cell", "pca50"), ("neighborhood", "raw"))
 BATCH_WORDS = {"X": "platforms", "P": "gene panels"}
@@ -507,7 +510,8 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
         item["gate"] = gates[claim]
     family = md.family_seed_gate(gates) if gates else {"extend_to_5_seeds": False, "per_testbed": {}}
     calibration = {"format": CALIBRATION_FORMAT, "anchor": anchor, "seeds": seeds,
-                   "rule_sha1": sha1_file(RULE_FILE), "registry_rules_sha256": registry_rules_sha256(registry),
+                   "rule_sha1": sha1_file(RULE_FILE), "summary_sha1": sha1_file(SUMMARY_FILE),
+                   "registry_rules_sha256": registry_rules_sha256(registry),
                    "runs": {str(s): store.run("A0", s)["run_id"] for s in seeds}, "claims": claims,
                    "primary_contrasts": {c: registry["claims"][c]["primary_contrast"] for c in claims},
                    "contrasts": contrasts, "not_scored": not_scored,
@@ -851,12 +855,19 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
     if sorted(active) != sorted(calibration.get("claims") or []):
         raise Refusal(f"the registry's active claims {active} are not the calibrated ones {calibration.get('claims')} "
                       "(a claim status changed after the calibration): re-calibrate and register R2 again")
-    # R2 pins the calibration, the calibration pins the decision rule and the registry (all but status and r2)
+    # R2 pins the calibration, the calibration pins the decision rule, this summary and the registry (all but status
+    # and r2)
     rule_sha1 = sha1_file(RULE_FILE)
     if calibration.get("rule_sha1") != rule_sha1:
         raise Refusal(f"metatoken_decision.py (sha1 {rule_sha1}) is not the decision rule the registered calibration "
                       f"was made with (sha1 {calibration.get('rule_sha1')}): the rule changes only in a registration "
                       "commit made before reading; re-calibrate and register R2 again")
+    summary_sha1 = sha1_file(SUMMARY_FILE)
+    if calibration.get("summary_sha1") != summary_sha1:
+        raise Refusal(f"summarize_metatoken_integration.py (sha1 {summary_sha1}) is not the summary the registered "
+                      f"calibration was made with (sha1 {calibration.get('summary_sha1')}): its verdict rules and "
+                      "answer texts change only in a registration commit made before reading; re-calibrate and "
+                      "register R2 again")
     if calibration.get("registry_rules_sha256") != registry_rules_sha256(registry):
         raise Refusal("the registry changed after the registered calibration (beyond status and r2: the rules, runs, "
                       "cell sets, contrasts, claims or r1): re-calibrate and register R2 again")
@@ -1024,7 +1035,7 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
     if first_reading:
         lock = {"format": LOCK_FORMAT, "created": datetime.now().isoformat(timespec="seconds"),
                 "calibration_sha256": cal_sha, "seeds": seeds, "base_seeds": V.base_seeds,
-                "registry_sha256": sha256_file(args.registry), "rule_sha1": rule_sha1,
+                "registry_sha256": sha256_file(args.registry), "rule_sha1": rule_sha1, "summary_sha1": summary_sha1,
                 "claims": {c: {"verdict": v["verdict"], "class": v["class"]} for c, v in claims_out.items()},
                 "post_reading_registration": post_label}
         write_json(lock_path, lock)
@@ -1043,8 +1054,7 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
     record = {"format": SUMMARY_FORMAT, "created": datetime.now().isoformat(timespec="seconds"),
               "registry_sha256": sha256_file(args.registry), "calibration_sha256": cal_sha,
               "repro_commit": repro_commit(),
-              "code": {"summarize_metatoken_integration.py": sha1_file(Path(__file__)),
-                       "metatoken_decision.py": rule_sha1},
+              "code": {"summarize_metatoken_integration.py": summary_sha1, "metatoken_decision.py": rule_sha1},
               "metric_code_versions": [json.loads(c) for c in metric_codes],
               "embedding_repro_commits": embed_commits,
               "mixed_metric_code": len(metric_codes) > 1, "mixed_embedding_commits": len(embed_commits) > 1,

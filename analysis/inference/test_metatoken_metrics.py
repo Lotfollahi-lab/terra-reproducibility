@@ -1520,9 +1520,10 @@ def test_registration_pins(root: Path):
     lock = json.loads(lock_path.read_text()) if lock_path.is_file() else {}
     check(code == 0 and claims["X"]["verdict"] == "INCONCLUSIVE"
           and cal["rule_sha1"] == mim.sha1_file(HERE / "metatoken_decision.py")
+          and cal["summary_sha1"] == mim.sha1_file(HERE / "summarize_metatoken_integration.py")
           and cal["registry_rules_sha256"] == smi.registry_rules_sha256(mim.load_registry(w.registry_path)),
-          "calibration.json pins the decision rule (sha1 of metatoken_decision.py) and the registry without status "
-          "and r2")
+          "calibration.json pins the decision rule (sha1 of metatoken_decision.py), the summary (sha1 of "
+          "summarize_metatoken_integration.py) and the registry without status and r2")
     check(lock.get("calibration_sha256") == sha and lock["seeds"] == list(SEEDS)
           and lock["claims"]["X"] == {"verdict": "INCONCLUSIVE", "class": "INCONCLUSIVE"}
           and lock["post_reading_registration"] is None and claims["read_lock"]["first_reading"] == lock
@@ -1542,6 +1543,21 @@ def test_registration_pins(root: Path):
         smi.RULE_FILE = registered_rule
     check(code == 2 and "is not the decision rule the registered calibration was made with" in err,
           "the verdict refuses a metatoken_decision.py changed after the calibration (SESOI_B_FRACTION 0.2 -> 1.0)")
+    # The summary holds verdict-stage rules (the units rule on every comparison, dF of the secondaries) and the
+    # registered answer texts: a summary changed after the calibration (here claim P's NO EFFECT text) is refused too
+    changed_summary = root / "pins" / "summarize_changed.py"
+    text = (HERE / "summarize_metatoken_integration.py").read_text()
+    changed_summary.write_text(text.replace('"P": "No within-Xenium cross-panel benefit;',
+                                            '"P": "No within-Xenium gain;'))
+    registered_summary = smi.SUMMARY_FILE
+    smi.SUMMARY_FILE = changed_summary
+    try:
+        code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    finally:
+        smi.SUMMARY_FILE = registered_summary
+    check(changed_summary.read_text() != text and code == 2
+          and "is not the summary the registered calibration was made with" in err,
+          "the verdict refuses a summarize_metatoken_integration.py changed after the calibration (an answer text)")
     w.set_registry(r1=dict(w.registry["r1"], ref_list=REF_LIST[:2]))
     code, out, err = in_process(smi.main, w.summary_argv("verdict"))
     w.set_registry(r1=dict(w.registry["r1"], ref_list=list(REF_LIST)))
