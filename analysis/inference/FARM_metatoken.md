@@ -226,21 +226,25 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```
 **Expected:** `calibration.json` / `calibration.tsv` under `MI_ROOT/summary` with, per contrast, G per seed and its mean,
 dB, testable, the offset control (`offset_verdict`, `offset_ok`: the A0 offset added to the anchor space, Harmony or
-centring, judged against the anchor; it must read HURTS_BATCH or HURTS_BOTH), `offset_at_floor` (the same offset on A0
-itself against A0, descriptive; `(B_A0 <= dB)` marks an A0 so far from mixed that B cannot fall by dB there), the noise
-control, the pseudo-batch reference (also for xhs1022_tg3 / tg4) and nmi_random; the gate result of the two primaries
-(`<claim> skipped (not testable: ...)` for a primary that is not testable: only harm can be called there, so more seeds
-cannot help and its gate never fires) and the R2 text to commit. Report `calibration.tsv` and the gate. `REFUSED: ...
-no offset control on the <anchor> anchor` means a controls.json made before the registered offset control or for another
-anchor: report it.
+centring, controls.json `offset_anchor`, judged against the anchor; it must read HURTS_BATCH or HURTS_BOTH),
+`offset_at_floor` (the same offset on A0 itself against A0, descriptive; `(B_A0 <= dB)` marks an A0 so far from mixed
+that B cannot fall by dB there), the noise control, the pseudo-batch reference (also for xhs1022_tg3 / tg4) and
+nmi_random; the gate result of the two primaries (`<claim> skipped (not testable: ...)` for a primary that is not
+testable: only harm can be called there, so more seeds cannot help and its gate never fires) and the R2 text to commit.
+`calibration.json` also pins `rule_sha1` (metatoken_decision.py) and `registry_rules_sha256` (the registry without
+status and r2) for the verdict. Report `calibration.tsv` and the gate. `REFUSED: ... no offset control on the <anchor>
+anchor` means a controls.json made before the registered offset control or for another anchor: report it.
 
 ## 11. R2, then the Phase 1a metrics and the verdict
 
 R2: I commit r2 (the calibration sha256, the seeds decision or the user's gate override) with `status: calibrated` and
-push it; re-export (step 0). If the seed gate extends to seeds 4000/5000, the 4 extra no_metatk and metatoken_dropout
-runs need a separate plan and manifest (not on this branch yet; I add it then), and before the verdict their Phase 1a
-embeddings, for the dropout runs also Phase 1b (step 12), and their a0 / 1a / 1b metrics, so that every A2 contrast is
-scored on all 5 seeds. Then (farm22 head node):
+push it; re-export (step 0). R2 changes nothing else: `calibration.json` pins `metatoken_decision.py` (`rule_sha1`) and
+the registry without status and r2 (`registry_rules_sha256`), and the verdict refuses a change of either (`REFUSED: ...
+is not the decision rule ...` or `... the registry changed after the registered calibration ...`: report it). If the
+seed gate extends to seeds 4000/5000, the 4 extra no_metatk and metatoken_dropout runs need a separate plan and manifest
+(not on this branch yet; I add it then), and before the verdict their Phase 1a embeddings, for the dropout runs also
+Phase 1b (step 12), and their a0 / 1a / 1b metrics, so that every A2 contrast is scored on all 5 seeds. Then (farm22
+head node):
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash submit_metatoken_metrics.sh metatoken_integration.env 1a
 ```
@@ -248,7 +252,11 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source ./metatoken_integration.env && M=(); for F in $MANIFEST_FILE_PATHS; do M+=(--manifest_file_path "$F"); done && "$ENV_PATH/bin/python" summarize_metatoken_integration.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" "${M[@]}" --stage verdict'
 ```
 **Expected:** `verdicts.tsv`, `claims.json`, `summary_record.json` and the registered answer text of claims X and P
-(primary C2 = A2 PAD - A0 NONE) and C1.
+(primary C2 = A2 PAD - A0 NONE) and C1. The first verdict also writes `summary/verdict_lock.json` (`... and
+verdict_lock.json (first reading of calibration ...)`): its calibration sha256, seeds and answers. A verdict on another
+calibration later (e.g. seeds added after an INCONCLUSIVE reading: optional stopping, design section 10.4) is refused
+(`REFUSED: a verdict was already read with calibration ...`) unless that new registration carries
+`r2.post_reading_registration: "<why>"`; the verdict then prints `POST-READING REGISTRATION: ...` with every answer.
 
 ## 12. Phase 1b (keep modes), its metrics, the verdict again, the figure
 
@@ -260,8 +268,9 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 then the same line without `DRY_RUN=1`. **Expected** per job: `IDCHECK pass (bitwise; 2048 rows of town; ...)`, one
 line per (set, mode) and `Successfully completed.`. A `REFUSED: ... target ... is untrained` or `... held-out section
 ... is trained` line means a lookup breaks the registered trainedness rules: report it. Then (farm22 head node)
-`bash submit_metatoken_metrics.sh metatoken_integration.env 1b`, the verdict line of step 11 again, the figure and,
-optionally, the descriptive baselines:
+`bash submit_metatoken_metrics.sh metatoken_integration.env 1b`, the verdict line of step 11 again (the same
+calibration as the first reading: the read lock passes and is unchanged; the primary answers stay those of step 11), the
+figure and, optionally, the descriptive baselines:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source ./metatoken_integration.env && "$ENV_PATH/bin/python" plot_metatoken_integration.py --mi_root "$MI_ROOT"'
 ```

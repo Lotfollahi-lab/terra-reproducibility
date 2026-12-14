@@ -24,13 +24,18 @@ the seed-count gate (skipped, with the reason printed, for a primary that is not
 and NO EFFECT, which the gate serves, is out of reach at any seed count), then the family gate. Every active claim is
 calibrated and gated together: a --claims list that leaves one out is refused.
 Writes calibration.json (deterministic: rerunning on the same inputs gives the same sha256; its inputs are the metric,
-control and record files read, plus the unscorable-contrast reasons of the a0 markers) and calibration.tsv, and
+control and record files read, plus the unscorable-contrast reasons of the a0 markers; it pins the sha1 of
+metatoken_decision.py and the sha256 of the registry without status and r2) and calibration.tsv, and
 prints the R2 block to commit (calibration sha256, gates, seeds decision). An active claim whose primary contrast has no
 A0 metrics is refused (record claims.<claim>.status not_tested first if its data cannot be prepared).
 
 Stage verdict (needs registry status calibrated, r2.calibration_sha256 == sha256(calibration.json), the calibration's
-inputs unchanged and its claims the registry's active claims; if the family gate fired and the registry still has 3
-seeds, a reason in r2.gate_override; --claims restricts the claims answered, the others are listed as not evaluated):
+inputs unchanged, its claims the registry's active claims, and the decision rule and registry it pins unchanged: the
+sha1 of metatoken_decision.py and the sha256 of the registry without status and r2; if the family gate fired and the
+registry still has 3 seeds, a reason in r2.gate_override; --claims restricts the claims answered, the others are listed
+as not evaluated; read lock, design section 10.4: the first verdict writes summary/verdict_lock.json with its
+calibration sha256, seeds and answers, and a later verdict on another calibration, a registration after reading, is
+refused unless r2.post_reading_registration labels it, which claims.json then stores and every answer text prints):
 the primary test of each claim, C2 = A2 PAD - A0 NONE on its primary contrast (neighbourhood PCA-50, pooled interval);
 secondary comparisons with the paired interval, with the primary test's guard margin dF on a claim's primary contrast
 (in every embedding x space) and dF from A0 NONE and A2 PAD of the contrast itself elsewhere: C1 = A1 PAD - A0, C3 =
@@ -71,6 +76,9 @@ from metatoken_integration_metrics import (EMBEDDINGS, Refusal, anchor_of, arm_s
 
 CALIBRATION_FORMAT = "terra_metatoken_calibration_v1"
 SUMMARY_FORMAT = "terra_metatoken_summary_v1"
+LOCK_FORMAT = "terra_metatoken_verdict_lock_v1"
+# The registered decision rule: calibration.json records its sha1, the verdict stage refuses another one
+RULE_FILE = HERE / "metatoken_decision.py"
 PRIMARY_SCORING = ("neighborhood", "pca50")
 VARIANT_SCORINGS = (("cell", "pca50"), ("neighborhood", "raw"))
 BATCH_WORDS = {"X": "platforms", "P": "gene panels"}
@@ -378,6 +386,13 @@ def gate_text(claim: str, gate: dict) -> str:
             f"{gate['sd_B_a0']:.4f}, ratio {gate['ratio']:.2f})")
 
 
+def registry_rules_sha256(registry: dict) -> str:
+    """sha256 of the registry without status and r2 (canonical JSON of the loaded registry): the rules, runs, cell sets,
+    contrasts, claims and R1 outcomes a calibration is made under. R2 adds only status and r2, so the verdict stage
+    refuses any other change made after the calibration."""
+    return definition_sha256({key: value for key, value in registry.items() if key not in ("status", "r2")})
+
+
 def check_registry_seeds(registry: dict):
     seeds = tuple(int(s) for s in registry["runs"].get("seeds") or [])
     if seeds != tuple(md.REGISTERED_SEEDS):
@@ -492,6 +507,7 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
         item["gate"] = gates[claim]
     family = md.family_seed_gate(gates) if gates else {"extend_to_5_seeds": False, "per_testbed": {}}
     calibration = {"format": CALIBRATION_FORMAT, "anchor": anchor, "seeds": seeds,
+                   "rule_sha1": sha1_file(RULE_FILE), "registry_rules_sha256": registry_rules_sha256(registry),
                    "runs": {str(s): store.run("A0", s)["run_id"] for s in seeds}, "claims": claims,
                    "primary_contrasts": {c: registry["claims"][c]["primary_contrast"] for c in claims},
                    "contrasts": contrasts, "not_scored": not_scored,
@@ -538,9 +554,18 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
                 "the family gate FIRED: extend runs.seeds and metatoken_decision.REGISTERED_SEEDS to [1000, 2000, "
                 "3000, 4000, 5000] (Phase-2 runs of no_metatk and metatoken_dropout; re-calibrate), or record the "
                 "user's reason in gate_override")
+    lock_path = out_dir / "verdict_lock.json"
+    lock = read_json(lock_path) if lock_path.is_file() else None
+    read_before = lock is not None and lock.get("calibration_sha256") != sha
     print(f"r2:\n  calibration_sha256: {sha}\n  gate: {{{r2_gates}, family: "
           f"{str(family['extend_to_5_seeds']).lower()}}}\n  seeds_decision: \"{decision}\"\n  gate_override: null\n"
-          "status: calibrated")
+          + ("  post_reading_registration: \"<why this registration follows a verdict reading>\"\n" if read_before
+             else "") + "status: calibrated")
+    if read_before:
+        print(f"\nNOTE: a verdict was already read with calibration {lock.get('calibration_sha256')} "
+              f"({lock.get('created')}; {lock_path}). This calibration is a new registration after reading (adding "
+              "seeds after reading is optional stopping): the verdict stage refuses it unless "
+              "r2.post_reading_registration labels it, and then prints the label with every answer.")
     return 0
 
 
@@ -787,6 +812,17 @@ def answer_text(claim: str, record: dict, n_seeds: int) -> str:
     return f"INVALID: {record.get('reason', 'a registered precondition failed')}."
 
 
+def post_reading_note(label: str, lock: dict | None, cal_sha: str) -> str:
+    """The label of a registration made after a verdict was read (r2.post_reading_registration), printed with every
+    answer text, with the first reading of the read lock when that used another calibration."""
+    first = ""
+    if lock is not None and lock.get("calibration_sha256") != cal_sha:
+        read = ", ".join(f"{c} {v.get('verdict')}" for c, v in (lock.get("claims") or {}).items())
+        first = (f"; the first reading used calibration {str(lock.get('calibration_sha256'))[:12]} "
+                 f"({lock.get('created')}{': ' + read if read else ''})")
+    return f"POST-READING REGISTRATION: {label}{first}; not the pre-registered answer"
+
+
 def verdict(args, registry: dict, runs: list[dict]) -> int:
     t0 = time.time()
     if registry.get("status") != "calibrated":
@@ -815,11 +851,32 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
     if sorted(active) != sorted(calibration.get("claims") or []):
         raise Refusal(f"the registry's active claims {active} are not the calibrated ones {calibration.get('claims')} "
                       "(a claim status changed after the calibration): re-calibrate and register R2 again")
+    # R2 pins the calibration, the calibration pins the decision rule and the registry (all but status and r2)
+    rule_sha1 = sha1_file(RULE_FILE)
+    if calibration.get("rule_sha1") != rule_sha1:
+        raise Refusal(f"metatoken_decision.py (sha1 {rule_sha1}) is not the decision rule the registered calibration "
+                      f"was made with (sha1 {calibration.get('rule_sha1')}): the rule changes only in a registration "
+                      "commit made before reading; re-calibrate and register R2 again")
+    if calibration.get("registry_rules_sha256") != registry_rules_sha256(registry):
+        raise Refusal("the registry changed after the registered calibration (beyond status and r2: the rules, runs, "
+                      "cell sets, contrasts, claims or r1): re-calibrate and register R2 again")
     family = calibration["gates"]["family"]
     override = str(registry["r2"].get("gate_override") or "").strip()
     if family.get("extend_to_5_seeds") and len(seeds) == 3 and not override:
         raise Refusal("the family seed gate fired at calibration and the registry still has 3 seeds: extend to 5 "
                       "seeds (R2) or record the user's reason in r2.gate_override")
+    # Read lock (design section 10.4): the first verdict records its calibration; a verdict on another calibration
+    # (e.g. seeds added after an INCONCLUSIVE reading) is a new registration after reading and must be labelled
+    lock_path = out_dir / "verdict_lock.json"
+    lock = read_json(lock_path) if lock_path.is_file() else None
+    label = str(registry["r2"].get("post_reading_registration") or "").strip() or None
+    same_calibration = lock is not None and lock.get("calibration_sha256") == cal_sha
+    if lock is not None and not same_calibration and label is None:
+        raise Refusal(f"a verdict was already read with calibration {lock.get('calibration_sha256')} "
+                      f"({lock.get('created')}, seeds {lock.get('seeds')}; {lock_path}); this calibration ({cal_sha}) "
+                      "is a new registration after reading (adding seeds after reading is optional stopping): label it "
+                      "in r2.post_reading_registration, which is then printed with every answer")
+    post_label = lock.get("post_reading_registration") if same_calibration else label
     claims = selected_claims(registry, args.claims)
     primary_of = {c: registry["claims"][c]["primary_contrast"] for c in active}
     primaries = set(primary_of.values())
@@ -873,6 +930,9 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
         cv["answer"] = primary.get("answer") or cv["answer"]
         cv["flags"] = sorted(set(cv["flags"] + [f for f in primary.get("flags", []) if f]))
         cv["answer_text"] = answer_text(claim, primary, len(seeds))
+        if post_label:
+            cv["answer_text"] += f" [{post_reading_note(post_label, lock, cal_sha)}.]"
+        cv["post_reading_registration"] = post_label
         cv["primary_contrast"] = cid
         cv["primary_record"] = primary
         cv["secondary_verdicts"] = {k: v["verdict"] for k, v in secondary.items()}
@@ -959,10 +1019,21 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
                   "seeds": seeds, "base_seeds": V.base_seeds, "gate_override": override or None,
                   "any_yes": any(v["class"] == "YES" for v in claims_out.values()),
                   "all_no_effect": bool(claims_out) and all(v["class"] == "NO_EFFECT" for v in claims_out.values())}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    first_reading = lock is None
+    if first_reading:
+        lock = {"format": LOCK_FORMAT, "created": datetime.now().isoformat(timespec="seconds"),
+                "calibration_sha256": cal_sha, "seeds": seeds, "base_seeds": V.base_seeds,
+                "registry_sha256": sha256_file(args.registry), "rule_sha1": rule_sha1,
+                "claims": {c: {"verdict": v["verdict"], "class": v["class"]} for c, v in claims_out.items()},
+                "post_reading_registration": post_label}
+        write_json(lock_path, lock)
     claims_json = {**claims_out, "family": family_out, "mechanism": mech_out,
                    "mechanism_contrast": mech_reg.get("contrast"), "PADcost": padcost,
-                   "not_scored": V.not_scored, "cannot_be_supported": list(CANNOT_BE_SUPPORTED)}
-    out_dir.mkdir(parents=True, exist_ok=True)
+                   "not_scored": V.not_scored, "cannot_be_supported": list(CANNOT_BE_SUPPORTED),
+                   "post_reading_registration": post_label,
+                   "read_lock": {"path": str(lock_path), "first_reading": lock,
+                                 "same_calibration_as_first_reading": same_calibration or first_reading}}
     write_text_atomic(out_dir / "verdicts.tsv", tsv(V.rows, VERDICT_COLUMNS))
     write_json(out_dir / "claims.json", claims_json)
     mech_columns = list(dict.fromkeys(k for row in mech_rows for k in row)) or ["arm", "call"]
@@ -973,16 +1044,23 @@ def verdict(args, registry: dict, runs: list[dict]) -> int:
               "registry_sha256": sha256_file(args.registry), "calibration_sha256": cal_sha,
               "repro_commit": repro_commit(),
               "code": {"summarize_metatoken_integration.py": sha1_file(Path(__file__)),
-                       "metatoken_decision.py": sha1_file(HERE / "metatoken_decision.py")},
+                       "metatoken_decision.py": rule_sha1},
               "metric_code_versions": [json.loads(c) for c in metric_codes],
               "embedding_repro_commits": embed_commits,
               "mixed_metric_code": len(metric_codes) > 1, "mixed_embedding_commits": len(embed_commits) > 1,
+              "verdict_lock_sha256": sha256_file(lock_path), "post_reading_registration": post_label,
               **common, "inputs": dict(sorted(store.read.items())), "seconds": round(time.time() - t0, 1)}
     write_json(out_dir / "summary_record.json", record)
 
-    print(f"Wrote {out_dir}/verdicts.tsv ({len(V.rows)} rows), claims.json, mechanism.tsv, summary_record.json.")
+    print(f"Wrote {out_dir}/verdicts.tsv ({len(V.rows)} rows), claims.json, mechanism.tsv, summary_record.json"
+          + (f" and {lock_path.name} (first reading of calibration {cal_sha[:12]})." if first_reading else "."))
     if record["mixed_metric_code"] or record["mixed_embedding_commits"]:
         print(f"NOTE: mixed code versions (metric code {len(metric_codes)}, embedding commits {embed_commits}).")
+    if post_label:
+        print(f"\n{post_reading_note(post_label, lock, cal_sha)}.")
+    elif label:
+        print(f"NOTE: r2.post_reading_registration ({label!r}) is not applied: this calibration is the one of the "
+              f"first reading ({lock_path}).")
     for item in V.not_scored:
         print(f"not scored: {item}")
     for claim, cv in claims_out.items():

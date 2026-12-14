@@ -1121,8 +1121,10 @@ def test_end_to_end(root: Path):
           and list(x_primary["interval"]) == ["pooled"],
           "verdict --claims P answers P alone (X listed as not evaluated; X's primary row keeps the pooled interval)")
     code, out, err = in_process(smi.main, w.summary_argv("verdict"))
-    check(code == 0 and {"X", "P"} <= set(json.loads((summary / "claims.json").read_text())),
-          "verdict without --claims answers both claims again")
+    lock = json.loads((summary / "verdict_lock.json").read_text())
+    check(code == 0 and {"X", "P"} <= set(json.loads((summary / "claims.json").read_text()))
+          and lock["calibration_sha256"] == sha1 and set(lock["claims"]) == {"X", "P"},
+          "verdict without --claims answers both claims again (the read lock of the first verdict, same calibration)")
     print(f"     (end to end: {time.time() - t0:.0f} s)")
     return w
 
@@ -1399,6 +1401,85 @@ def test_summary_scenarios(root: Path):
     check(code == 0 and claims["family"]["gate_override"] == "user decision: keep 3 seeds (test)"
           and claims["family"]["gate"]["family"]["extend_to_5_seeds"] is True,
           "with r2.gate_override the verdict proceeds and records the override")
+
+
+def test_registration_pins(root: Path):
+    """The calibration pins the decision rule and the registry (all but status and r2); the first verdict's read lock
+    refuses an unlabelled registration after reading (design section 10.4)."""
+    import metatoken_integration_metrics as mim
+    import summarize_metatoken_integration as smi
+
+    w = World(root / "pins", contrasts=["cervilla_cosmx_vs_mt", "h2_5k_vs_256"])
+    X, P = "cervilla_cosmx_vs_mt", "h2_5k_vs_256"
+    summary = w.mi_root / "summary"
+    lock_path = summary / "verdict_lock.json"
+    code, claims, log = planted_claims(w, {X: {"dB": np.array([0.05, 0.01, 0.09])}, P: {"dB": JITTER}})
+    sha = mim.sha256_file(summary / "calibration.json")
+    cal = json.loads((summary / "calibration.json").read_text())
+    lock = json.loads(lock_path.read_text()) if lock_path.is_file() else {}
+    check(code == 0 and claims["X"]["verdict"] == "INCONCLUSIVE"
+          and cal["rule_sha1"] == mim.sha1_file(HERE / "metatoken_decision.py")
+          and cal["registry_rules_sha256"] == smi.registry_rules_sha256(mim.load_registry(w.registry_path)),
+          "calibration.json pins the decision rule (sha1 of metatoken_decision.py) and the registry without status "
+          "and r2")
+    check(lock.get("calibration_sha256") == sha and lock["seeds"] == list(SEEDS)
+          and lock["claims"]["X"] == {"verdict": "INCONCLUSIVE", "class": "INCONCLUSIVE"}
+          and lock["post_reading_registration"] is None and claims["read_lock"]["first_reading"] == lock
+          and claims["post_reading_registration"] is None and "verdict_lock.json (first reading" in log,
+          "the first verdict writes summary/verdict_lock.json (its calibration sha256, seeds and answers; X read "
+          "INCONCLUSIVE)")
+    # A rule changed after the calibration (here SESOI_B_FRACTION 0.2 -> 1.0) and a registry changed beyond status
+    # and r2 (r1.ref_list cut to 2 REF rows) are refused
+    changed = root / "pins" / "metatoken_decision_changed.py"
+    changed.write_text((HERE / "metatoken_decision.py").read_text().replace("SESOI_B_FRACTION = 0.2",
+                                                                          "SESOI_B_FRACTION = 1.0"))
+    registered_rule = smi.RULE_FILE
+    smi.RULE_FILE = changed
+    try:
+        code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    finally:
+        smi.RULE_FILE = registered_rule
+    check(code == 2 and "is not the decision rule the registered calibration was made with" in err,
+          "the verdict refuses a metatoken_decision.py changed after the calibration (SESOI_B_FRACTION 0.2 -> 1.0)")
+    w.set_registry(r1=dict(w.registry["r1"], ref_list=REF_LIST[:2]))
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    w.set_registry(r1=dict(w.registry["r1"], ref_list=list(REF_LIST)))
+    check(code == 2 and "the registry changed after the registered calibration" in err,
+          "the verdict refuses a registry changed after the calibration beyond status and r2 (r1.ref_list cut)")
+    before = lock_path.read_bytes()
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    check(code == 0 and lock_path.read_bytes() == before and "POST-READING" not in out,
+          "a rerun of the verdict on the same calibration (the step-12 rerun after Phase 1b) passes the lock, which "
+          "is unchanged")
+    # Seeds added after the INCONCLUSIVE reading (new A0 values here), calibrated and registered again
+    w.set_registry(status="registered", r2={})
+    b0 = B0 + np.array([0.004, -0.002, 0.001])
+    for cid, dB in ((X, np.array([0.08, 0.09, 0.10])), (P, JITTER)):
+        plant(w, cid, {("A0", "NONE"): (b0, F0), ("A2", "PAD"): (b0 + dB, F0), ("A1", "PAD"): (b0 + 0.02 + JITTER, F0)},
+              GOOD_CONTROLS)
+    code, out, err = in_process(smi.main, w.summary_argv("calibrate"))
+    sha2 = mim.sha256_file(summary / "calibration.json")
+    check(code == 0 and sha2 != sha and "NOTE: a verdict was already read with calibration" in out
+          and "  post_reading_registration: " in out,
+          "calibrate after a reading: the new calibration notes the earlier reading and its R2 block holds "
+          "post_reading_registration")
+    w.set_registry(status="calibrated", r2={"calibration_sha256": sha2, "gate_override": None})
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    check(code == 2 and "a verdict was already read with calibration" in err and lock_path.read_bytes() == before,
+          "the verdict refuses a new calibration after a reading (optional stopping) without "
+          "r2.post_reading_registration")
+    label = "test: seeds added after an INCONCLUSIVE reading"
+    w.set_registry(r2={"calibration_sha256": sha2, "gate_override": None, "post_reading_registration": label})
+    code, out, err = in_process(smi.main, w.summary_argv("verdict"))
+    claims = json.loads((summary / "claims.json").read_text()) if code == 0 else {}
+    note = (f"[POST-READING REGISTRATION: {label}; the first reading used calibration {sha[:12]} ({lock['created']}: "
+            "X INCONCLUSIVE, P NO_EFFECT); not the pre-registered answer.]")
+    check(code == 0 and claims["post_reading_registration"] == label
+          and all(claims[c]["answer_text"].endswith(note) for c in ("X", "P"))
+          and out.count(f"POST-READING REGISTRATION: {label}") == 3
+          and claims["read_lock"]["first_reading"]["calibration_sha256"] == sha and lock_path.read_bytes() == before,
+          "with r2.post_reading_registration the new verdict runs: the label and the first reading's answers are "
+          "stored in claims.json and printed with every answer text; the lock keeps the first reading")
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -1797,6 +1878,7 @@ def main():
     test_nested_selection()
     world = test_end_to_end(root)
     test_summary_scenarios(root)
+    test_registration_pins(root)
     test_claims_and_inputs(root)
     test_submit(root / "submit", world)
     test_baselines(root, world)
