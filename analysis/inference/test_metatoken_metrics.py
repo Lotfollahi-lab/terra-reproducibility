@@ -1378,7 +1378,7 @@ def test_summary_scenarios(root: Path):
     x_row = cal_tsv[cal_tsv["contrast"] == X].iloc[0] if code == 0 else {}
     check(code == 0 and claims["X"]["verdict"] == "HELPS"
           and cal["contrasts"][X]["offset"] == {"ok": True, "verdict": "HURTS_BATCH", "reference": "centring",
-                                                "norm": [1.0, 1.0, 1.0]}
+                                                "norm": [1.0, 1.0, 1.0], "anchor_at_floor": False}
           and cal["contrasts"][X]["offset_at_floor"] == {"verdict": "NO_EFFECT", "ok": False, "at_floor": True}
           and x_row["offset_ok"] == "True" and x_row["offset_at_floor"] == "NO_EFFECT (B_A0 <= dB)",
           "planted: B_A0 0.05 below dB 0.11 -> the registered offset control (A0 offset on the anchor space) passes "
@@ -1404,6 +1404,51 @@ def test_summary_scenarios(root: Path):
     code, claims, log = planted_claims(w, {X: {"dB": 0.10 + JITTER, "controls": stale}, P: {"dB": JITTER}})
     check(code == 2 and "no offset control on the centring anchor" in log,
           "calibrate refuses controls.json without the registered offset control (offset_anchor): rerun stage a0")
+    # The anchor's own B floor: the anchor barely mixes (B 0.014 <= dB 0.02; G 0.012, untestable), so the offset
+    # control reads UNTESTABLE however far B falls. It is waived for the verdicts without a B call: X reads UNTESTABLE
+    # for its Harmony gap (it read INVALID), and a B call on the contrast (PADcost, whose A1 REF has room) stays INVALID
+    b0_low = np.array([0.002, 0.003, 0.001])
+    at_floor = dict(GOOD_CONTROLS, centring=(0.012, 0.0), harmony=(0.012, 0.0), offset=(-b0_low, 0.0),
+                    offset_anchor=(-b0_low, 0.0))
+    code, claims, log = planted_claims(w, {X: {"dB": 0.30 + JITTER, "controls": at_floor, "refs": True},
+                                           P: {"dB": JITTER}}, b0_overrides={X: b0_low})
+    cal = json.loads((w.mi_root / "summary" / "calibration.json").read_text()) if code == 0 else {}
+    cal_tsv = pd.read_csv(w.mi_root / "summary" / "calibration.tsv", sep="\t", dtype=str,
+                          keep_default_na=False) if code == 0 else None
+    verdicts = pd.read_csv(w.mi_root / "summary" / "verdicts.tsv", sep="\t", dtype=str,
+                           keep_default_na=False) if code == 0 else None
+    on_x = verdicts[verdicts["contrast"] == X].set_index("comparison") if code == 0 else None
+    waived = "offset_control_waived_at_floor"
+    check(code == 0 and claims["X"]["verdict"] == "UNTESTABLE"
+          and claims["X"]["answer"] == md.CLAIM_ANSWER["UNTESTABLE"]
+          and waived in claims["X"]["flags"] and claims["P"]["verdict"] == "NO_EFFECT"
+          and cal["contrasts"][X]["offset"] == {"ok": False, "verdict": "UNTESTABLE", "reference": "centring",
+                                                "norm": [1.0, 1.0, 1.0], "anchor_at_floor": True}
+          and cal_tsv.loc[cal_tsv["contrast"] == X, "offset_verdict"].iloc[0] == "UNTESTABLE (B_anchor <= dB)",
+          "planted: an anchor at its B floor (B 0.014 <= dB 0.02) -> the offset control cannot pass (UNTESTABLE, "
+          "flagged B_anchor <= dB in calibration.tsv) and is waived: X reads UNTESTABLE for its Harmony gap, not "
+          "INVALID")
+    no_b_call = on_x.loc[["C2", "C1", "C3"]] if code == 0 else None
+    check(code == 0 and len(no_b_call) == 5 and set(no_b_call["verdict"]) == {"UNTESTABLE"}
+          and all(waived in f for f in no_b_call["flags"]) and on_x.loc["PADcost", "verdict"] == "INVALID"
+          and on_x.loc["PADcost", "answer"] == md.CLAIM_ANSWER["INVALID"],
+          "planted: at the anchor's floor the waiver covers the verdicts without a B call (C2 in 3 embedding x space "
+          "combinations, C1, C3), not a B call (PADcost HURTS_BATCH, whose A1 REF has room: INVALID)")
+    code, claims, log = planted_claims(w, {X: {"dB": 0.30 + JITTER, "dF": -0.10 + JITTER, "controls": at_floor},
+                                           P: {"dB": JITTER}}, b0_overrides={X: b0_low})
+    check(code == 0 and claims["X"]["verdict"] == "HURTS_BIOLOGY" and claims["X"]["class"] == "NO"
+          and waived in claims["X"]["flags"],
+          "planted: at the anchor's floor a shown loss of label transfer (no B call) still reads HURTS_BIOLOGY / NO")
+    # Off the floor the offset control is not waived: an anchor with room (B 0.53) whose offset does not lower B fails
+    # on an untestable contrast too (G 0.03), and X reads INVALID
+    deaf_offset = dict(GOOD_CONTROLS, centring=(0.03, 0.0), harmony=(0.03, 0.0), offset_anchor=(0.03, 0.0))
+    code, claims, log = planted_claims(w, {X: {"dB": 0.30 + JITTER, "controls": deaf_offset}, P: {"dB": JITTER}})
+    cal = json.loads((w.mi_root / "summary" / "calibration.json").read_text()) if code == 0 else {}
+    check(code == 0 and claims["X"]["verdict"] == "INVALID" and "offset_control" in claims["X"]["answer_text"]
+          and cal["contrasts"][X]["offset"]["verdict"] == "UNTESTABLE"
+          and cal["contrasts"][X]["offset"]["anchor_at_floor"] is False,
+          "planted: an offset control that does not lower an anchor with room (B 0.53) fails also on an untestable "
+          "contrast -> X INVALID (no waiver off the floor)")
 
     job = sorted((w.mi_root / "embeddings" / w.run("A2", 2000)["run_id"]).glob("job_*.json"))[0]
     job_bytes = job.read_bytes()      # the Phase-1a job record of A2 seed 2000 (restored after its scenario)

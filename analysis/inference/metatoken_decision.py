@@ -59,6 +59,10 @@ PRIMARY = {
 }
 # A primary contrast with fewer qualifying units (tumours / donors with at least one balanced stratum) is UNTESTABLE
 MIN_UNITS_PRIMARY = 2
+# Offset control at the anchor's B floor (offset_control_at_floor): B >= 0, so the offset added to an anchor space whose
+# mean B is at most dB cannot fall by dB, and the control cannot pass by construction. It is then waived for a verdict
+# that makes no B call (these); a B call (HURTS_BATCH, HURTS_BOTH) still needs it and stays INVALID
+OFFSET_FLOOR_WAIVABLE = ("UNTESTABLE", "HURTS_BIOLOGY")
 # Mechanism (within-model, secondary): absolute INERT threshold on the median leverage ||e_m1 - e_m2|| / d15(e_m2)
 LEVERAGE_INERT_MAX = 0.10
 # Token-effect following (metatoken_metrics_core.following: share of the own token's effect e_OWN - e_REF that moves
@@ -315,26 +319,39 @@ def family_seed_gate(gates: dict) -> dict:
 
 
 def apply_preconditions(record: dict, offset_ok: bool, noise_ok: bool, hook_ok: bool = True,
-                        nmi_above_random: bool = True) -> dict:
+                        nmi_above_random: bool = True, anchor_at_floor: bool = False) -> dict:
     """
     Registered effect of the preconditions on a contrast's verdict record (contrast_verdict output):
     - offset control fails (B does not register an added batch offset), a hook check fails (keep modes), or an arm's
-      NMI_within is not above a random embedding's -> INVALID;
+      NMI_within is not above a random embedding's -> INVALID. At the anchor's B floor (anchor_at_floor: the
+      calibration's offset_control_at_floor) the offset control cannot pass by construction: a failed one is waived,
+      with flag 'offset_control_waived_at_floor', for a verdict that makes no B call (OFFSET_FLOOR_WAIVABLE:
+      UNTESTABLE, HURTS_BIOLOGY); a B call (HURTS_BATCH, HURTS_BOTH) still reads INVALID;
     - noise control fails (the guard F does not catch noise-made mixing) -> HELPS becomes HELPS_GUARD_INCONCLUSIVE
       with flag 'guard_insensitive' and its own answer (GUARD_INSENSITIVE_ANSWER: F was shown non-inferior, the guard
       is what failed); NO_EFFECT / HURTS / INCONCLUSIVE and a HELPS_GUARD_INCONCLUSIVE of F stand (flagged).
-    The paired-interval verdict reported next to a primary one (verdict_with_paired_interval) gets the same treatment.
+    The paired-interval verdict reported next to a primary one (verdict_with_paired_interval) gets the same treatment
+    (INVALID with an INVALID primary verdict).
     """
     out = dict(record)
     flags = list(out.get("flags", []))
     paired = out.get("verdict_with_paired_interval")
-    if not (offset_ok and hook_ok and nmi_above_random):
-        failed = [n for n, ok in (("offset_control", offset_ok), ("hook", hook_ok), ("nmi_vs_random",
-                                                                                     nmi_above_random)) if not ok]
-        out.update(verdict="INVALID", answer=CLAIM_ANSWER["INVALID"], reason=f"precondition failed: {failed}")
+
+    def failed(verdict: str) -> list:
+        offset_holds = offset_ok or (anchor_at_floor and verdict in OFFSET_FLOOR_WAIVABLE)
+        return [n for n, ok in (("offset_control", offset_holds), ("hook", hook_ok), ("nmi_vs_random",
+                                                                                      nmi_above_random)) if not ok]
+
+    if failed(out["verdict"]):
+        out.update(verdict="INVALID", answer=CLAIM_ANSWER["INVALID"],
+                   reason=f"precondition failed: {failed(out['verdict'])}")
         if paired is not None:
             out["verdict_with_paired_interval"] = "INVALID"
         return out
+    if paired is not None and failed(paired):
+        out["verdict_with_paired_interval"] = paired = "INVALID"
+    if not offset_ok:
+        flags.append("offset_control_waived_at_floor")
     if not noise_ok:
         flags.append("guard_insensitive")
         if out["verdict"] == "HELPS":
@@ -352,16 +369,28 @@ def control_verdict(kind: str, B_ctrl, B_ref, F_ctrl, F_ref, harmony_gap) -> tup
       offset: the per-batch synthetic offset (length measured on A0) added to the registered anchor space (Harmony of
               A0, or centring), vs that anchor space; must read HURTS_BATCH or HURTS_BOTH. (B >= 0, so the offset added
               to A0 itself falls by at most mean B(A0) and could never read HURTS_BATCH once mean B(A0) <= dB; the
-              summary reports that A0-based reading as offset_at_floor, descriptive);
+              summary reports that A0-based reading as offset_at_floor, descriptive. The same holds on an anchor space
+              whose mean B is at most dB: offset_control_at_floor);
       noise:  isotropic noise lowering within-batch NMI by ~0.05, added to A0, vs A0; must read OVER_MIXING,
               HURTS_BIOLOGY or HURTS_BOTH.
-    A failed offset control makes the testbed's verdicts INVALID (the endpoint is not sensitive); a failed noise
-    control downgrades HELPS (the guard is not sensitive; apply_preconditions).
+    A failed offset control makes the testbed's verdicts INVALID (the endpoint is not sensitive), at the anchor's B
+    floor only those that make a B call; a failed noise control downgrades HELPS (the guard is not sensitive;
+    apply_preconditions).
     """
     rec = contrast_verdict(B_ctrl, B_ref, F_ctrl, F_ref, harmony_gap, interval=PRIMARY_INTERVAL)
     ok = {"offset": ("HURTS_BATCH", "HURTS_BOTH"),
           "noise": ("OVER_MIXING", "HURTS_BIOLOGY", "HURTS_BOTH")}[kind]
     return rec["verdict"] in ok, rec["verdict"]
+
+
+def offset_control_at_floor(B_anchor, harmony_gap) -> bool:
+    """
+    The offset control's floor: True if the mean B of the registered anchor space over the A0 seeds is at most
+    dB = sesoi_b(G). B >= 0, so the A0 offset added to that space falls by at most that mean and cannot read
+    HURTS_BATCH: the control cannot pass by construction (apply_preconditions then waives it for a verdict without a B
+    call). Such a testbed is never testable: G <= mean B(anchor) <= dB implies G <= SESOI_B_FLOOR < HARMONY_GAP_MIN.
+    """
+    return bool(float(np.mean(np.asarray(B_anchor, float))) <= sesoi_b(harmony_gap))
 
 
 # ----------------------------------------------------------------------------------------------------------------------

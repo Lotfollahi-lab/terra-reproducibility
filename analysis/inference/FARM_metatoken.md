@@ -226,15 +226,17 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```
 **Expected:** `calibration.json` / `calibration.tsv` under `MI_ROOT/summary` with, per contrast, G per seed and its
 mean, dB, testable, the offset control (`offset_verdict`, `offset_ok`: the A0 offset added to the anchor space, Harmony
-or centring, controls.json `offset_anchor`, judged against the anchor; it must read HURTS_BATCH or HURTS_BOTH),
-`offset_at_floor` (the same offset on A0 itself against A0, descriptive; `(B_A0 <= dB)` marks an A0 so far from mixed
-that B cannot fall by dB there), the noise control, the pseudo-batch reference (also for xhs1022_tg3 / tg4) and
-nmi_random; the gate result of the two primaries (`<claim> skipped (not testable: ...)` for a primary that is not
-testable: only harm can be called there, so more seeds cannot help and its gate never fires) and the R2 text to commit.
-`calibration.json` also pins `rule_sha1` (metatoken_decision.py), `summary_sha1` (summarize_metatoken_integration.py)
-and `registry_rules_sha256` (the registry without status and r2) for the verdict. Report `calibration.tsv` and the gate.
-`REFUSED: ... no offset control on the <anchor> anchor` means a controls.json made before the registered offset control
-or for another anchor: report it.
+or centring, controls.json `offset_anchor`, judged against the anchor; it must read HURTS_BATCH or HURTS_BOTH;
+`(B_anchor <= dB)` marks an anchor that barely mixes the batches itself: the control cannot pass there, and the verdict
+waives it for a verdict without a B call, UNTESTABLE or HURTS_BIOLOGY, with flag `offset_control_waived_at_floor`, so
+such a testbed reads UNTESTABLE for its Harmony gap instead of INVALID), `offset_at_floor` (the same offset on A0 itself
+against A0, descriptive; `(B_A0 <= dB)` marks an A0 so far from mixed that B cannot fall by dB there), the noise
+control, the pseudo-batch reference (also for xhs1022_tg3 / tg4) and nmi_random; the gate result of the two primaries
+(`<claim> skipped (not testable: ...)` for a primary that is not testable: only harm can be called there, so more seeds
+cannot help and its gate never fires) and the R2 text to commit. `calibration.json` also pins `rule_sha1`
+(metatoken_decision.py), `summary_sha1` (summarize_metatoken_integration.py) and `registry_rules_sha256` (the registry
+without status and r2) for the verdict. Report `calibration.tsv` and the gate. `REFUSED: ... no offset control on the
+<anchor> anchor` means a controls.json made before the registered offset control or for another anchor: report it.
 
 ## 11. R2, then the Phase 1a metrics and the verdict
 

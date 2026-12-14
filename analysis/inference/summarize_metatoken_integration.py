@@ -18,11 +18,13 @@ neighbourhood PCA-50) and its mean, the SESOI dB = sesoi_b(G), testability (G >=
 least 2 units with a qualifying stratum), the offset and noise controls through the registered rule
 (metatoken_decision.control_verdict: the offset control is the A0 offset added to the anchor space, judged against the
 anchor, since B >= 0 caps the fall of an offset on A0 itself at B(A0); that A0-based reading is reported as
-offset_at_floor, descriptive; the noise control is judged against A0), the pseudo-batch reference, nmi_random and, for
-the xhs1022 technical groups, their inclusion (G_g >= min_harmony_gap); for the primary contrast of each active claim
-the seed-count gate (skipped, with the reason printed, for a primary that is not testable: only harm can be called there
-and NO EFFECT, which the gate serves, is out of reach at any seed count), then the family gate. Every active claim is
-calibrated and gated together: a --claims list that leaves one out is refused.
+offset_at_floor, descriptive; an anchor whose mean B is at most dB is at the floor itself, anchor_at_floor: the control
+cannot pass there and the verdict stage waives it for a verdict without a B call; the noise control is judged against
+A0), the pseudo-batch reference, nmi_random and, for the xhs1022 technical groups, their inclusion
+(G_g >= min_harmony_gap); for the primary contrast of each active claim the seed-count gate (skipped, with the reason
+printed, for a primary that is not testable: only harm can be called there and NO EFFECT, which the gate serves, is out
+of reach at any seed count), then the family gate. Every active claim is calibrated and gated together: a --claims list
+that leaves one out is refused.
 Writes calibration.json (deterministic: rerunning on the same inputs gives the same sha256; its inputs are the metric,
 control and record files read, plus the unscorable-contrast reasons of the a0 markers; it pins the sha1 of
 metatoken_decision.py and of this script and the sha256 of the registry without status and r2) and calibration.tsv, and
@@ -44,12 +46,12 @@ and dF from A0 NONE and A2 PAD of the contrast itself elsewhere: C1 = A1 PAD - A
 REF - A0 (per-REF verdicts as flags), PADcost = A1 PAD - A1 REF_mean, A2 REF_mean - A0 (descriptive), MATCH - REF_mean
 for A1 and A2 (cell sets with MATCH), C2 on every other contrast, the xhs1022 combined contrast (technical groups with
 G_g >= 0.05) plus each group, and C2 in cell_emb_layer_3 x PCA-50 and neighborhood_emb_layer_3 x raw on the primary
-contrasts. Preconditions (metatoken_decision.apply_preconditions): offset control, hook (expected_output_ok of every
-record used, MONCHECK of the PAD / NONE job, IDCHECK of the keep-mode job) and NMI_within of every arm above nmi_random;
-a failed noise control downgrades HELPS. The mechanism of each token arm on town_pairs
-(metatoken_decision.mechanism_call; ABSORPTION = an identity code and the claim's answer YES). The claim answer is the
-primary verdict; secondaries only add flags. Writes verdicts.tsv, claims.json, mechanism.tsv and summary_record.json
-(last), and prints the registered answer texts.
+contrasts. Preconditions (metatoken_decision.apply_preconditions): offset control (at the anchor's B floor waived for a
+verdict without a B call: UNTESTABLE, HURTS_BIOLOGY), hook (expected_output_ok of every record used, MONCHECK of the
+PAD / NONE job, IDCHECK of the keep-mode job) and NMI_within of every arm above nmi_random; a failed noise control
+downgrades HELPS. The mechanism of each token arm on town_pairs (metatoken_decision.mechanism_call; ABSORPTION = an
+identity code and the claim's answer YES). The claim answer is the primary verdict; secondaries only add flags. Writes
+verdicts.tsv, claims.json, mechanism.tsv and summary_record.json (last), and prints the registered answer texts.
 
 Usage:
     python summarize_metatoken_integration.py --registry metatoken_testbeds/registry.yaml --mi_root $MI_ROOT \\
@@ -472,7 +474,8 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
         ok, verdict = md.control_verdict("offset", per_control["offset_anchor"]["B"], per_control[anchor]["B"],
                                          per_control["offset_anchor"]["F"], per_control[anchor]["F"], G)
         item["offset"] = {"ok": bool(ok), "verdict": verdict, "reference": anchor,
-                          "norm": [c["offset"].get("norm") for c in controls]}
+                          "norm": [c["offset"].get("norm") for c in controls],
+                          "anchor_at_floor": md.offset_control_at_floor(per_control[anchor]["B"], G)}
         ok, verdict = md.control_verdict("noise", per_control["noise"]["B"], B_a0, per_control["noise"]["F"], F_a0, G)
         item["noise"] = {"ok": bool(ok), "verdict": verdict, "rel_sd": [c["noise"].get("rel_sd") for c in controls],
                          "nmi_drop": [c["noise"].get("nmi_drop") for c in controls]}
@@ -532,7 +535,8 @@ def calibrate(args, registry: dict, runs: list[dict]) -> int:
                      "seeds": ",".join(map(str, item.get("seeds", []))), "units": item.get("units"),
                      "G": fmt(item.get("G")), "G_per_seed": ",".join(fmt(v) for v in item.get("G_per_seed", [])),
                      "dB": fmt(item.get("delta_B")), "testable": item.get("testable"),
-                     "offset_verdict": (item.get("offset") or {}).get("verdict", ""),
+                     "offset_verdict": (item.get("offset") or {}).get("verdict", "")
+                     + (" (B_anchor <= dB)" if (item.get("offset") or {}).get("anchor_at_floor") else ""),
                      "offset_ok": (item.get("offset") or {}).get("ok", ""),
                      "offset_at_floor": floor.get("verdict", "") + (" (B_A0 <= dB)" if floor.get("at_floor") else ""),
                      "noise_verdict": (item.get("noise") or {}).get("verdict", ""),
@@ -642,7 +646,8 @@ class Verdicts:
                     flags.append(f"nmi_not_above_random:{arm}:{mode}")
         flags += [f"hook:{p}" for p in hook_problems]
         return {"offset_ok": bool(cal["offset"]["ok"]), "noise_ok": bool(cal["noise"]["ok"]),
-                "hook_ok": not hook_problems, "nmi_above_random": nmi_ok}, flags
+                "hook_ok": not hook_problems, "nmi_above_random": nmi_ok,
+                "anchor_at_floor": bool(cal["offset"].get("anchor_at_floor", False))}, flags
 
     def compare(self, claim, cid, comparison, arm, arm_mode, ref_arm, ref_mode, stem="neighborhood", space="pca50",
                 interval=md.SECONDARY_INTERVAL, primary=False, extra_flags=None) -> dict | None:
