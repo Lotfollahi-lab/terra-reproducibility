@@ -88,4 +88,6 @@ rules:       # applied mechanically to farm facts (never to model outputs); outc
                       before any A0 metric is computed, if harmonypy cannot be used on the farm"
 r1: {}       # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, shared_area_applied, match table sha256s,
              #     gpu_model, sesoi_anchor + harmonypy version, scib_metrics version, farm check report sha256, user answers
-r2: {}       # R2: calibration_sha256, gate (per primary + family), seeds decision, gate_override (reason) or null
+r2: {}       # R2: calibration_sha256, gate (per primary + family), seeds decision, gate_override (reason) or null;
+             #     post_reading_registration (a label of its own) only for a registration made after a verdict was read
+             #     (SPEC 10.4); after calibrate, R2 may change only status and r2, otherwise the verdict refuses

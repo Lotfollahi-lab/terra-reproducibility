@@ -75,8 +75,8 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 4 -M 16G -R "select[mem>16G] rusage[mem=16G] span[hosts=1]" -W 2:00 -o ../../../logs/inference/metatoken_integration/test_C_%J.out -e ../../../logs/inference/metatoken_integration/test_C_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python ../../data_preparation/test_cervilla_platform_data.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_prepare_cervilla_data.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_corpus_eval.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml"
 ```
-**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 184;
-B 120, then 63; C 45, 66, then 140 (as run locally on Python 3.11; the counts can only differ by SKIP lines). The A
+**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 202;
+B 159, then 70; C 51, 70, then 140 (as run locally on Python 3.11; the counts can only differ by SKIP lines). The A
 test's farm-check part needs `config/bronze_to_silver` (added to the export by its line). Report a FAIL line.
 
 ## 3. Cervilla download (C2; farm22 head node, long queue, unattended)
@@ -97,8 +97,9 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 section the panel design (hMulti_v1 x6, hAtlas_v1.1 x3), cells, genes, segmentation; per CosMx slide the px -> mm slope
 (0.00012028; off by more than 1 % is listed as a px -> mm problem) and intercept, the FOV -> tumour table (40-58 FOVs per
 tumour, problems listed) and the FOVs to review (assigned to one rule but partly in the area of an overlapping one; not
-blocking); the shared-area QC per tumour. The user reviews `cosmx_fov_table.tsv` and, if needed, writes the override
-TSV for step 5.
+blocking); the shared-area QC per tumour, with the CosMx reference minimum of the tumour's rule (as in the authors'
+alignment), the minimum of its assigned FOVs and their offset. The user reviews `cosmx_fov_table.tsv` and, if needed,
+writes the override TSV for step 5.
 
 ## 5. Prep, labels, overlap check (C4; farm22 head node, 1-2 h, UNVERIFIED)
 
@@ -108,7 +109,9 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```
 **Expected:** the 12 silver files `silver/cervilla_xc_3p/cervilla_xc_3p_<section>.h5ad`, `cervilla_xc_3p_sections.json`,
 `cervilla_xc_3p_label_qc.tsv`, `cervilla_xc_3p_overlap_check.tsv` (no flags) and `cervilla_xc_3p.done` last. The user
-reviews the label QC and the overlap TSV. An overlap flag exits 1 without `.done`: report it. If step 4 needed an
+reviews the label QC and the overlap TSV; its first row (section `*`, not a flag) notes that the CosMx sections are
+tumour subsets of whole slides, so a slide-level corpus copy would fall outside the size window. An overlap flag exits 1
+without `.done`: report it. If step 4 needed an
 override TSV of the FOV -> tumour assignment, the prep line passes it instead:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/corpus_eval && bsub -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_cervilla_xc_3p.env,COSMX_FOV_OVERRIDES=/nfs/team361/sb75/DATASETS/bronze/cervilla_platforms/inspect/cosmx_fov_overrides.tsv" < prepare_cervilla_data.lsf
