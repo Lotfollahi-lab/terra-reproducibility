@@ -203,6 +203,26 @@ def test_controls_through_the_registered_rule():
           f"the noise control reads {v_noi} through the registered rule (G {G:.3f})")
 
 
+def test_pseudo_batch_reference():
+    # A reference group whose batch is the section (xhs1022_tg3 / tg4: batch_key == section_key == 'section'): the
+    # column list of pseudo_batch_B held 'section' twice and raised 'Cannot index with multidimensional key'
+    sections = ("1022_batch22", "1022_batch25")
+    obs, X = synthetic_testbed(n_units=1, n_labels=4, cells_per_section=2000, offset=0.5, seed=4,
+                               batch_names=sections)
+    obs = obs.rename(columns={"unit": "tech_group", "label": "niche_type"})
+    obs["section"] = obs["batch"]
+    _, scored = mc.balanced_strata(obs, "tech_group", "niche_type", "section", sections, require_all=False)
+    Z, _ = mc.pca_space(X, scored)
+    xy = obs[["x", "y"]].to_numpy()
+    same = mc.pseudo_batch_B(Z, obs, "tech_group", "niche_type", "section", "section", sections, xy)
+    twin = mc.pseudo_batch_B(Z, obs.assign(section_copy=obs["section"]), "tech_group", "niche_type", "section_copy",
+                             "section", sections, xy)
+    check(np.isfinite(same["B_pseudo"]) and set(same["B_pseudo_per_batch"]) == set(sections)
+          and all(np.isfinite(v) for v in same["B_pseudo_per_batch"].values()) and same == twin,
+          f"pseudo-batch reference with batch == section (TG3 / TG4): B_pseudo {same['B_pseudo']:.3f} per section, the "
+          "value of a copy of the section column as the batch")
+
+
 def test_mechanism_readouts():
     rng = np.random.default_rng(5)
     n, dim = 2000, 64
@@ -1591,6 +1611,7 @@ def main():
     test_multi_section_reference_group()
     test_controls_and_correction()
     test_controls_through_the_registered_rule()
+    test_pseudo_batch_reference()
     test_mechanism_readouts()
     test_decision_rule_examples()
     test_selection_keys(root)

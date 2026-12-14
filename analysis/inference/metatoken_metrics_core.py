@@ -582,8 +582,9 @@ def pseudo_batch_B(Z: np.ndarray, obs: pd.DataFrame, unit_key: str, label_key: s
                    section_key: str, batches: tuple, xy: np.ndarray) -> dict:
     """B of spatial halves (first principal axis of the section's xy, median split) as pseudo-batches within
     (unit x batch, label) strata: the no-technical-effect reference (descriptive). obs: the contrast's rows (index =
-    row numbers); Z and xy (n_rows, 2): all rows, indexed by row number."""
-    o = obs[[unit_key, label_key, batch_key, section_key, "cell_id", KEY_COLUMN]].copy()
+    row numbers); Z and xy (n_rows, 2): all rows, indexed by row number. The batch may be the section itself
+    (xhs1022_tg3 / tg4: batch_key == section_key)."""
+    o = obs[list(dict.fromkeys([unit_key, label_key, batch_key, section_key, "cell_id", KEY_COLUMN]))].copy()
     xy_o = np.asarray(xy, dtype=np.float64)[_positions(obs)]
     half = np.full(len(o), None, dtype=object)
     for s in o.loc[o[batch_key].isin(batches), section_key].unique():
