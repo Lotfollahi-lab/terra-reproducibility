@@ -5,11 +5,13 @@ vectors, uint64 order, the nesting rule against rows in the schema of rows.parqu
 MI_ROOT written in the on-disk schemas of the design's section 6 (cell sets, embedding folders and records, job records,
 a registry, section tables and a manifest of 9 runs: 3 arms x 3 seeds, planted batch effects):
 metatoken_integration_metrics.py (stages a0 / 1a / 1b, markers, blinding of the token runs, refusals, Harmony without
-harmonypy, the strata report), summarize_metatoken_integration.py (calibrate, verdict, its refusals, planted HELPS /
-NO_EFFECT / HURTS / OVER_MIXING / INVALID / UNTESTABLE scenarios, the guard margins, the verdicts.tsv columns),
-the claims rules of calibrate and verdict, unscorable contrasts as calibration inputs, partly scored comparisons, the
-inputs behind the embedding records (job record checks, checkpoint, training genes, a stale cell set), mechanism.json
-after an amendment, plot_metatoken_integration.py, submit_metatoken_metrics.sh with stand-ins for bsub and bjobs, and
+harmonypy, the space of the registered offset control with centring and with a harmonypy stand-in, the strata report),
+summarize_metatoken_integration.py (calibrate, verdict, its refusals, planted HELPS / NO_EFFECT / HURTS / OVER_MIXING /
+INVALID / UNTESTABLE scenarios, the offset control at the B floor of A0 and of the anchor, the guard margins, the
+verdicts.tsv columns, the pins of calibration.json and the read lock), the claims rules of calibrate and verdict,
+unscorable contrasts as calibration inputs, partly scored comparisons, the inputs behind the embedding records (job
+record checks, checkpoint, training genes, a stale cell set), mechanism.json after an amendment,
+plot_metatoken_integration.py, submit_metatoken_metrics.sh with stand-ins for bsub and bjobs, and
 metatoken_integration_baselines.py on synthetic silver files. Needs numpy, pandas, pyarrow, pyyaml, scikit-learn,
 scib-metrics, scanpy, anndata and matplotlib (no TERRA, no GPU); about 8 minutes.
 
