@@ -19,7 +19,7 @@ Two source modes:
 
 Valid --models choices: terra, terra-cell, terra-nbr, scgpt-spatial, novae, cellplm, nicheformer,
                        neigh-expr-pca, cell-type-composition, banksy, cellcharter, nichecompass,
-                       cifm, stofm, aido-tissue, terra-ssl
+                       cifm, stofm, aido-tissue, terra-ssl, terra-ssl-cell
 Model name to output directory mapping:
   terra        -> model_artifacts/terra-zeroshot/
   terra-cell   -> model_artifacts/terra-cell/
@@ -67,6 +67,7 @@ def get_model_dir_name(model_name: str) -> str:
         "stofm": "stofm-zeroshot",
         "aido-tissue": "aido-tissue-zeroshot",
         "terra-ssl": "terra-ssl-zeroshot",
+        "terra-ssl-cell": "terra-ssl-cell",
     }
     if model_name not in mapping:
         raise ValueError(f"Unknown model name: {model_name}. Must be one of {list(mapping.keys())}")
@@ -424,7 +425,7 @@ def main():
         required=True,
         choices=["terra", "terra-cell", "terra-nbr", "scgpt-spatial", "novae", "cellplm", "nicheformer",
                  "neigh-expr-pca", "cell-type-composition", "banksy", "cellcharter", "nichecompass",
-                 "cifm", "stofm", "aido-tissue", "terra-ssl"],
+                 "cifm", "stofm", "aido-tissue", "terra-ssl", "terra-ssl-cell"],
         help="Model names to transfer (can specify multiple)",
     )
     parser.add_argument(

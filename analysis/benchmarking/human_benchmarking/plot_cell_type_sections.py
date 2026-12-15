@@ -19,6 +19,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[1] / 'human_niche_benchmark'))
+import nature_style  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[3]
 CELL_TYPE_DIR = REPO / 'artifacts' / 'benchmarking' / 'human_cell_type'
@@ -105,6 +108,7 @@ def plot(per_section, methods, labels, palette, path, figsize, rotation):
     fig.suptitle('Cell-type identification, Xenium eczema, per held-out section', fontsize=9)
     fig.tight_layout()
     for ext in ['svg', 'pdf', 'png']:
+        nature_style.finalize(fig)
         fig.savefig(f'{path}.{ext}', dpi=300, bbox_inches='tight')
     plt.close(fig)
 

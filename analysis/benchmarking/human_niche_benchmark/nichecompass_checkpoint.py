@@ -89,9 +89,9 @@ def enable(checkpoint_dir, settings: dict):
         tr.best_epoch = ckpt['best_epoch']
         tr.training_time = ckpt['training_time']
         np.random.set_state(ckpt['rng']['numpy'])
-        torch.set_rng_state(ckpt['rng']['torch'])
+        torch.set_rng_state(ckpt['rng']['torch'].cpu())   # map_location moves it to the GPU
         if ckpt['rng']['cuda'] is not None and torch.cuda.is_available():
-            torch.cuda.set_rng_state_all(ckpt['rng']['cuda'])
+            torch.cuda.set_rng_state_all([s.cpu() for s in ckpt['rng']['cuda']])
         state['stopped'] = ckpt['stopped']
         lr = tr.optimizer.param_groups[0]['lr']
         print(f'Resumed from {path}: {ckpt["epoch"] + 1} epochs done, lr {lr:g}, '

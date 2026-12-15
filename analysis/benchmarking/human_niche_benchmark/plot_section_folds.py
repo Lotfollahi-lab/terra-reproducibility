@@ -23,6 +23,7 @@ sys.path.append(str(Path(__file__).parent))
 import plot_results as P  # noqa: E402
 from bench_utils import DATASET_LABELS, FINAL_OUTPUT_FOLDER_PATH, METHODS  # noqa: E402
 from score_section_folds import DATASETS, MIN_FOLD_TARGET  # noqa: E402
+import nature_style  # noqa: E402
 
 RESULTS = Path(FINAL_OUTPUT_FOLDER_PATH)
 OUT = RESULTS / 'summary' / 'extra_figures' / 'section_folds'
@@ -60,6 +61,7 @@ def main():
                 fig = P.plot_paper_metric_comparison(folds, metric, labels, group_methods,
                                                      P.split_figsize(len(group_methods)))
                 for ext in ['svg', 'pdf', 'png']:
+                    nature_style.finalize(fig)
                     fig.savefig(OUT / f'niche_{metric}_section_folds{group}.{ext}')
                 plt.close(fig)
     print(f'Wrote {OUT}')

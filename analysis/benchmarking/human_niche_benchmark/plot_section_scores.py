@@ -30,6 +30,7 @@ sys.path.append(str(Path(__file__).parent))
 import plot_results as P  # noqa: E402
 import plot_summary  # noqa: E402
 from bench_utils import FINAL_OUTPUT_FOLDER_PATH, MULTI_SECTION_DATASETS, NOT_APPLICABLE, NOT_RUN  # noqa: E402
+import nature_style  # noqa: E402
 
 RESULTS = Path(FINAL_OUTPUT_FOLDER_PATH)
 # as score_k_grid_sections.py (not imported: it needs the scoring environment)
@@ -127,6 +128,7 @@ def figures(sections):
                          "independent." + (P.ABLATION_NOTE if suffix else ''),
                          fontsize=6.5, color='0.35', ha='left', va='top')
                 for ext in ['svg', 'pdf', 'png']:
+                    nature_style.finalize(fig)
                     fig.savefig(OUT / f'niche_{metric}_sections_k_grid{suffix}.{ext}')
                 plt.close(fig)
     print(f'Wrote {OUT}')

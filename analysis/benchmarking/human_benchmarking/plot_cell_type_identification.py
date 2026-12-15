@@ -24,6 +24,9 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import seaborn as sns
 from matplotlib.lines import Line2D
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[1] / 'human_niche_benchmark'))
+import nature_style  # noqa: E402
 
 TERRA_MODEL_TIMESTAMP = '01112025_081731_614'
 DATASETS = [('xhs1000-39b_1p', 'Xenium\n Eczema'),
@@ -98,6 +101,7 @@ def plot(df, metric, out_path):
     plt.tight_layout(pad=0.01)
     plt.subplots_adjust(bottom=0.36)
     for ext in ('svg', 'png', 'pdf'):
+        nature_style.finalize(plt.gcf())
         plt.savefig(out_path.with_suffix(f'.{ext}'), dpi=300, bbox_inches='tight')
     plt.close(fig)
     print(f'Wrote {out_path}.svg/.png/.pdf')

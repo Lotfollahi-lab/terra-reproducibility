@@ -199,7 +199,10 @@ if __name__ == '__main__':
     parser.add_argument('--subsample', type=int, default=None,
                         help='Random subset of cells (smoke tests only).')
     parser.add_argument('--n_epochs', type=int, default=None,
-                        help='Override n_epochs (smoke tests only).')
+                        help='Override n_epochs (smoke tests; also to stop a checkpointed run: with '
+                             '--checkpoint_dir holding N finished epochs, --n_epochs N trains no further epochs and '
+                             'embeds with the best model state so far, as at the end of a full run. Used for '
+                             'Visium HD breast, stopped after 44 epochs for compute).')
     parser.add_argument('--lr', type=float, default=None,
                         help='Override lr (default 1e-3). Visium HD breast diverged at 1e-3 (loss x140 at epoch 3, '
                              'NaN at epoch 4) and runs at 1e-4.')

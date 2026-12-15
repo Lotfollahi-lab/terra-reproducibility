@@ -16,7 +16,8 @@ Embeddings (read only; the files of the cell-type benchmark):
     TERRA SSL fine-tuned   a16 recipe (lr 1e-3, LoRA alpha 16, EMA 0.996; selected by the niche benchmark's
                            configuration sweep on its non-paper datasets), no labels, fine-tuned on all cells of the
                            dataset; cell_emb. xhs1000-39b_1p, chl59-8b_1p: the niche benchmark's terra_ssl_a16 (same
-                           cells); xhp1016-18b_1p, shp75-4b_1p: terra_ssl_cell_type.py. The lr1e-5 recipe's runs are
+                           cells); xhp1016-18b_1p, shp75-4b_1p: terra_ssl_cell_type.py (placenta: capped at 20 epochs like the
+                           niche runs; the uncapped 66-epoch run is a diagnostic). The lr1e-5 recipe's runs are
                            kept as diagnostics (not plotted).
     CellPLM                sb75 CellPLM/<d>_embedded.h5ad, emb
     Nicheformer            sb75 nicheformer/<d>_embedded.h5ad, X_niche_embeddings
@@ -44,6 +45,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.append(str(HERE))
 sys.path.append(str(HERE.parent / 'human_niche_benchmark'))
 from cell_type_scoring import DATASETS as CT_DATASETS  # noqa: E402
+import nature_style  # noqa: E402
 
 K_GRID = [5, 10, 15, 20, 25]
 REPO = HERE.parents[2]
@@ -60,6 +62,8 @@ TERRA_FILE = SB75 / 'NicheJEPA' / '{d}_embedded_cell_type_01112025_081731_614.h5
 def ssl_file(d):
     if d in ('xhs1000-39b_1p', 'chl59-8b_1p'):
         return NICHE / 'terra_ssl_a16' / f'{d}_terra_ssl_a16_embedded_clustered.h5ad'
+    if d == 'shp75-4b_1p':   # capped at 20 epochs, like the niche benchmark's runs (uncapped: 66 epochs, diagnostic)
+        return CT_DIR / 'terra_ssl_a16_max20ep' / f'{d}_embedded.h5ad'
     return CT_DIR / 'terra_ssl_a16' / f'{d}_embedded.h5ad'
 
 
@@ -112,8 +116,14 @@ PAIRS += [(HEIST, d) for d in DATASETS]
 # sweep (highest mean k-grid NMI on its 4 non-paper datasets; rule fixed before the results)
 SSL = ('terra_ssl_a16', 'TERRA SSL fine-tuned', ssl_file, 'cell_emb')
 PAIRS += [(SSL, d) for d in DATASETS]
+# diagnostic (index 39): the placenta a16 run without the 20-epoch cap (66 epochs, 7,392 steps), the plotted placenta
+# SSL model before the cap was added; its scores are the ones computed for index 38 at the time
+SSL_66EP = ('terra_ssl_a16_66ep', 'TERRA SSL fine-tuned (a16, 66 epochs)',
+            lambda d: CT_DIR / 'terra_ssl_a16' / f'{d}_embedded.h5ad', 'cell_emb')
+PAIRS += [(SSL_66EP, 'shp75-4b_1p')]
+DIAGNOSTIC = DIAGNOSTIC | {SSL_66EP[1]}
 # label of each result file's slug (files written before a relabelling carry the old label)
-SLUG_LABEL = {m[0]: m[1] for m in METHODS + [HEIST, SSL]} | {slug: label for slug, label, _ in DIAGNOSTIC_RUNS}
+SLUG_LABEL = {m[0]: m[1] for m in METHODS + [HEIST, SSL, SSL_66EP]} | {slug: label for slug, label, _ in DIAGNOSTIC_RUNS}
 
 # Supplementary fine-label panel (--fine): the finest annotation of the two datasets that have one, 35-36 types with
 # > 100 cells each; k grid 10-50 brackets that from about a quarter to about 1.4 times. Eczema 'Nonspecific' cells
@@ -251,6 +261,7 @@ def plot(with_heist=False):
         plt.tight_layout(pad=0.01)
         plt.subplots_adjust(bottom=0.36)
         for ext in ('svg', 'png', 'pdf'):
+            nature_style.finalize(plt.gcf())
             plt.savefig(fig_dir / f'cell_type_k_grid_{metric.lower()}.{ext}', dpi=300, bbox_inches='tight')
         plt.close(fig)
     print(f'Wrote {fig_dir}/cell_type_k_grid_{{nmi,ari}}.svg/.png/.pdf')

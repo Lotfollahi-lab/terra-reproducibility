@@ -22,6 +22,7 @@ import pandas as pd  # noqa: E402
 sys.path.append(str(Path(__file__).parent))
 import plot_results as P  # noqa: E402
 from bench_utils import ALL_DATASETS, MULTI_SECTION_DATASETS, DATASET_LABELS, FINAL_OUTPUT_FOLDER_PATH, METHODS  # noqa: E402
+import nature_style  # noqa: E402
 
 DATASETS = MULTI_SECTION_DATASETS   # as score_section_folds_k_grid
 RESULTS = Path(FINAL_OUTPUT_FOLDER_PATH)
@@ -59,6 +60,7 @@ def main():
                 fig = P.plot_paper_metric_comparison(folds, metric, labels, group_methods,
                                                      P.split_figsize(len(group_methods)))
                 for ext in ['svg', 'pdf', 'png']:
+                    nature_style.finalize(fig)
                     fig.savefig(OUT / f'niche_{metric}_section_folds_k_grid{group}.{ext}')
                 plt.close(fig)
     print(f'Wrote {OUT}')

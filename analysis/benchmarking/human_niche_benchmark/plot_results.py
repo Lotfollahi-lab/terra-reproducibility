@@ -47,6 +47,7 @@ import collect_results  # noqa: E402
 from analysis_utils import custom_palette  # noqa: E402
 from bench_utils import (ANNOTATION_SOURCES, DATASET_LABELS, FINAL_OUTPUT_FOLDER_PATH, MAIN_DATASETS,  # noqa: E402
                          METHODS, NOT_APPLICABLE, NOT_RUN)
+import nature_style  # noqa: E402
 
 UNMATCHED = '#c3c2b7'
 # TERRA variants of the ablation figure; the model-comparison figure has TERRA and every other method
@@ -230,6 +231,7 @@ def bar_figures(summary, datasets, out, name, figsize_per_panel, split=False, pr
                                                    missing=missing)
                 fig.suptitle(PROTOCOL_TITLES[protocol], fontsize=8, color='0.35', y=1.06)
                 for ext in ['svg', 'pdf', 'png']:
+                    nature_style.finalize(fig)
                     fig.savefig(out / f'niche_{metric}_comparison_{name}{group}.{ext}')
                 plt.close(fig)
     return methods
@@ -252,6 +254,7 @@ def annotation_source_figures(summary, out, protocol='k_grid'):
                 fig.suptitle(f'{source.capitalize()}-annotated niches\n{PROTOCOL_TITLES[protocol]}',
                              fontweight='medium')
                 for ext in ['svg', 'pdf', 'png']:
+                    nature_style.finalize(fig)
                     fig.savefig(out / f'niche_{metric}_comparison_human_models_{source}.{ext}')
                 plt.close(fig)
             print(f'{source}: {len(datasets)} datasets, {len(methods)} methods')
@@ -345,6 +348,7 @@ def spatial_figure(adatas, sections, gt_colors, dataset_label, path, max_cells):
     fig.legend(handles=handles, loc='center left', bbox_to_anchor=(1.0, 0.5), fontsize=7, frameon=False,
                title=f'{dataset_label}: ground-truth niches', title_fontsize=8)
     fig.tight_layout()
+    nature_style.finalize(fig)
     fig.savefig(path, dpi=200, bbox_inches='tight')
     plt.close(fig)
     print(f'Wrote {path}', flush=True)
@@ -429,6 +433,7 @@ def paper_figures(ablation=False):
                      "of the technology was trained on." + (ABLATION_NOTE if ablation else ''),
                      fontsize=6.5, color='0.35', ha='left', va='top')
             for ext in ['svg', 'pdf', 'png']:
+                nature_style.finalize(fig)
                 fig.savefig(out / f'niche_{metric}_per_dataset{"_ablation" if ablation else ""}.{ext}')
             plt.close(fig)
     print(f'Wrote {out}')

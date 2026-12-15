@@ -43,6 +43,7 @@ import collect_results  # noqa: E402
 from bench_utils import (DATASETS, FINAL_OUTPUT_FOLDER_PATH, FOUNDATION_MODELS, METHODS, NOT_APPLICABLE,  # noqa: E402
                          NOT_RUN)
 from plot_results import ABLATION, PAPER_RC  # noqa: E402
+import nature_style  # noqa: E402
 
 MAIN_METHODS = [m for m in METHODS if m == 'terra' or m not in ABLATION]
 # Methods left out of the paper figures (--paper; plot_results.py --paper): HEIST (its embedding is dominated by its
@@ -218,6 +219,7 @@ def plot(raw, scaled, status, summary, datasets, metric, out, protocol, paper=Fa
                  fontsize=6.5, color='#5a5a5a', ha='left', va='top')
         out.mkdir(parents=True, exist_ok=True)
         for ext in ['png', 'svg', 'pdf']:
+            nature_style.finalize(fig)
             fig.savefig(out / f'niche_{metric}_summary_heatmap.{ext}')
         plt.close(fig)
 
