@@ -1188,6 +1188,9 @@ def main(argv=None):
                           ('root', x['root'])]) for x in folders for path in x['files']]
     if args.max_files:
         tasks = tasks[:args.max_files]
+    if not tasks:
+        raise SystemExit(f'ERROR: no silver h5ad file of the {len(names)} listed datasets under '
+                         f"{', '.join(args.silver_roots)} ({len(missing)} names without a folder)")
     empty = [x['folder'] for x in folders if not x['files']]
     # The largest files first: better load balance, and a memory limit shows in the first minutes
     sizes = {t['path']: os.path.getsize(t['path']) for t in tasks}
