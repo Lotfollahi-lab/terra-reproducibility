@@ -96,6 +96,8 @@ r1:          # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, 
   farm_check_report_sha256: "e76185dd8e4392e761bcd56ab4f110bb4634e50e51bb0bf102ac9053e37a1ce0"
   regions_report_sha256: "17812eab08a059aaede9473d80fd74c35ccb8852220d27d2df2ce8a390cd871d"
   h2_label_key: cell_type      # R1-a: niche_type fails (3 labels), cell_type passes (15): cell_sets.h2, H2 contrasts
+                               # (the section tables' label_key columns name each row's label source, R0 text, and
+                               # the registered metatoken_decision.py docstring says niche_type: these keys decide)
   h2_label_fact: {primary_sections: 19, niche_type: 3, cell_type: 15}   # labels with >= 100 cells on both panels
   h2_label_fact_after_b1: null # the same counts on the 17 primary sections that B1 leaves (cell_type expected to stay):
                                # farm checks --checks labels,proposals on the R1 tables, recorded at the R1 commit
@@ -204,7 +206,9 @@ r1:          # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, 
         CE3-SKI-28-FO-4-S22-E1_CE4-SKI-27-FO-3-S22-E2; 1011_batch13: 13,623 of the E region + 10,473 of the D region;
         regions WARN, corroborated"
     - id: B6
-      change: "town_pairs.label_key and mechanism.label_key: cell_type (the town quota label stays niche_type)"
+      change: "town_pairs.label_key and mechanism.label_key: cell_type. The town quota label stays niche_type, so
+        town_pairs is no longer nested in the cap (nested_in_cap false: its cells per stratum are chosen among the
+        cells embedded per section x niche_type, not among all cells); a mechanism contrast, so never refused for it"
       reason: "R1-a's test applied to the 4 pairs: the 5K and 256-panel niche vocabularies are split as in H2"
       evidence: "farm check labels: 2 / 1 / 2 / 2 niche labels with >= 50 cells on both sections of NL_BK18 / 20 / 21 /
         27"
