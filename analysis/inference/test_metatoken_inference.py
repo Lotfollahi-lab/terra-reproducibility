@@ -1212,6 +1212,14 @@ def test_farm_checks(root: Path):
           'clean tree: regions audits the 159 skin sections, no FAIL or WARN (the anatomical slide hint of xhs1009 '
           'never decides); the GO line says that the 39 xhs1000 sections rest on metadata columns + repeated cell ids')
     data = json.loads(report.read_text())
+    close = data['regions']['close_pairs']['datasets']
+    shares = [f['close_share'] for f in data['regions']['sections'].values()]
+    check(set(close) == {'1000', '1009', '1010', '1011', '1022'} and sum(g['sections'] for g in close.values()) == 159
+          and all(g['spacing'] > 0 and g['outliers'] == [] and g['close_share_max'] < 0.005 for g in close.values())
+          and None not in shares and max(shares) < 0.005 and not data['regions']['geometry_outliers']
+          and 'close pairs (159 sections with coordinates): no testbed section is a geometry outlier' in go_regions[0],
+          f'clean tree: close pairs in every section (one tissue each: cells never nearly coincide), close shares '
+          f'near 0 (max {max(shares)}), no geometry outlier; the GO line says so')
     proposals = data['proposals']
     check(data['format'] == 'terra_metatoken_farm_checks_v1' and proposals['ref_list'] == ['1011_batch14',
                                                                                          '1011_batch1',
@@ -1283,9 +1291,9 @@ def test_farm_check_regions(root: Path, tree: dict):
           'audits the 159 skin sections and writes its block into --report_json')
     flagged = {e['section']: e['severity'] for e in block['flagged']}
     check(flagged == {'1022_batch30': 'WARN', '1009_batch0': 'FAIL', '1000_batch5': 'WARN', '1000_batch6': 'FAIL',
-                      '1011_batch20': 'INFO', '1022_batch50': 'INFO', '1000_batch22': 'INFO'},
+                      '1011_batch20': 'INFO', '1022_batch50': 'INFO', '1000_batch22': 'INFO', '1000_batch10': 'WARN'},
           f'regions: flagged = the overlaid cases (WARN reference / T-own, FAIL H2 primaries, INFO training or '
-          f'excluded): {flagged}')
+          f'excluded) and the interleaved outputs side by side that the cell ids take for an overlay: {flagged}')
     sections = block['sections']
     s30 = sections['1022_batch30']
     names = s30['keys']['obs_names']
@@ -1298,7 +1306,7 @@ def test_farm_check_regions(root: Path, tree: dict):
           f"fraction {s30['foreign_mean']}, bbox overlap {names['overlap'][0][2]}, labels per region; its repeated "
           "cell ids show the overlay too, the obs names decide")
     exclusions = {e['section']: e['action'] for e in block['proposed_exclusions']}
-    check(set(exclusions) == {'1022_batch30', '1000_batch5', '1000_batch6', '1009_batch0'}
+    check(set(exclusions) == {'1022_batch30', '1000_batch5', '1000_batch6', '1009_batch0', '1000_batch10'}
           and 'embed_cap 0 in xhs1022_sections.tsv' in exclusions['1022_batch30']
           and 'drop it from xhs1022_tg4' in exclusions['1022_batch30']
           and 'replace it as swap_token_section of 1000_batch18' in exclusions['1000_batch5']
@@ -1356,7 +1364,8 @@ def test_farm_check_regions(root: Path, tree: dict):
     x1000 = block['datasets']['1000']
     check(x1000['keys_used'].get('obs_names') is None and x1000['audit_basis'] == {'columns+ids': 39}
           and x1000['cell_id_source'] == {'original_cell_id': 39}
-          and set(x1000['repeated_id_sections']) == {'1000_batch5', '1000_batch6', '1000_batch22', '1000_batch32'},
+          and set(x1000['repeated_id_sections']) == {'1000_batch5', '1000_batch6', '1000_batch10', '1000_batch22',
+                                                     '1000_batch32'},
           f"regions: xhs1000 (no output folder in its obs names) is audited by metadata columns + repeated cell ids "
           f"({x1000['audit_basis']})")
     summary = result.stdout.split('=== SUMMARY', 1)[1]
@@ -1368,7 +1377,7 @@ def test_farm_check_regions(root: Path, tree: dict):
           and any(t.startswith('1000_batch6 (H2 primary, claim P): 300 cell ids twice (original_cell_id') and
                   'a second Xenium output in one frame' in t for t in by_status['FAIL'])
           and sorted(t.split()[0] for t in by_status['WARN'] if t[0].isdigit() and '_batch' in t.split()[0])
-          == ['1000_batch5', '1022_batch30']
+          == ['1000_batch10', '1000_batch20', '1000_batch5', '1022_batch30']
           and any('cannot be audited' in t and '1010_batch5' in t for t in by_status['WARN']) and not by_status['GO']
           and any('1011_batch20' in t and '1022_batch50' in t and '1000_batch22' in t for t in by_status['INFO'])
           and any(t.startswith('stray cells') and '1022_batch23' in t for t in by_status['INFO'])
@@ -1376,9 +1385,9 @@ def test_farm_check_regions(root: Path, tree: dict):
           and any(t.startswith('repeated cell ids without an overlay') and '1000_batch32' in t and '1022_batch23' in t
                   for t in by_status['INFO'])
           and 'R1 proposal (P0-13): 1022_batch30: exclude: ' in result.stdout,
-          'regions: SUMMARY FAIL 1009_batch0 / 1000_batch6, WARN 1022_batch30 / 1000_batch5 / unauditable 1010_batch5, '
-          'INFO for the sections outside the testbeds, border contact, repeated ids without an overlay and strays; '
-          'the R1 proposal line')
+          'regions: SUMMARY FAIL 1009_batch0 / 1000_batch6, WARN 1022_batch30 / 1000_batch5 / 1000_batch10 (cell '
+          'ids) / 1000_batch20 (geometry alone) / unauditable 1010_batch5, INFO for the sections outside the testbeds, '
+          'border contact, repeated ids without an overlay and strays; the R1 proposal line')
     hint = next((t for t in by_status['INFO'] if t.startswith('slide-hint columns')), '')
     check('region in 17 sections' in hint and 'testbed sections with foreign >= 0.01: 1009_batch0' in hint
           and '(h2 primary' in hint and re.search(r'^  1009_batch1 CLEAN .*\n(      .*\n)*      slide hint \(reported '
@@ -1389,6 +1398,90 @@ def test_farm_check_regions(root: Path, tree: dict):
           'one source' in result.stdout and '11 sources), so each holds one acquisition frame' in result.stdout
           and 'step 5 is another test' in result.stdout,
           'regions: the Cervilla line names the real reason (one source per section), not the corpus-overlap check')
+    test_farm_close_pairs(result.stdout, block, by_status)
+
+
+def test_farm_close_pairs(stdout: str, block: dict, by_status: dict):
+    """The close pairs of the regions check on the faults tree (FAKE_REGION_SCENARIOS): the overlays are geometry
+    outliers that corroborate, the cell ids' false overlay of interleaved outputs side by side does not, duplicated rows
+    give zero distance to half the cells, a tissue at half the usual spacing is no outlier, an overlay that no metadata
+    key shows WARNs a testbed section to verify (INFO outside the testbeds), and the clean sections have no close
+    pairs."""
+    import metatoken_farm_checks as fc
+    sections, close = block['sections'], block['close_pairs']['datasets']
+    overlays = {'1022_batch30', '1009_batch0', '1000_batch5', '1000_batch6', '1011_batch20', '1022_batch50'}
+    expected = overlays | {'1000_batch22', '1000_batch20', '1010_batch5'}
+    outliers = {e['section'] for e in block['geometry_outliers']}
+    check(outliers == expected == {s for s, f in sections.items() if f['geometry_outlier']}
+          and outliers == {s for g in close.values() for s in g['outliers']}
+          and all(sections[s]['close_share'] >= 0.05 for s in overlays)
+          and all(sections[s]['corroboration'] == fc.REGION_CORROBORATE for s in overlays | {'1000_batch22'})
+          and len(by_status['FAIL']) == 2 and all(fc.REGION_CORROBORATE in t for t in by_status['FAIL'])
+          and fc.REGION_CORROBORATE in next((t for t in by_status['WARN'] if t.startswith('1022_batch30 ')), '')
+          and any(t.startswith('contaminated sections outside the testbeds') and t.count(fc.REGION_CORROBORATE) == 3
+                  for t in by_status['INFO']),
+          f"close pairs: the overlays (1022_batch30, the H2 primaries 1009_batch0 / 1000_batch6, ...) are geometry "
+          f"outliers (close shares {sorted(sections[s]['close_share'] for s in overlays)}) and their verdicts say "
+          f"'{fc.REGION_CORROBORATE}'")
+    clean = [s for s in sections if s not in expected]
+    worst = max(clean, key=lambda s: sections[s]['close_share'])
+    check(all(sections[s]['close_share'] is not None and sections[s]['d1_median_rel'] is not None for s in sections)
+          and sections[worst]['close_share'] < 0.01 and not any(sections[s]['geometry_outlier'] for s in clean)
+          and all(g['close_share_median'] == 0.0 and g['spacing'] > 0 for g in close.values()),
+          f'close pairs: the other {len(clean)} sections have close shares near 0 (max '
+          f'{sections[worst]["close_share"]}, {worst}) and no outlier; every dataset median is 0')
+    dense = sections['1010_batch6']
+    check(dense['severity'] == 'CLEAN' and not dense['geometry_outlier'] and dense['close_share'] < 0.005
+          and 0.4 < dense['d1_median_rel'] < 0.6 and not any('1010_batch6' in t for t in by_status['WARN']),
+          f"close pairs: a real tissue at half the usual spacing (a jittered lattice, no overlay) is no outlier (close "
+          f"share {dense['close_share']}, median d1 {dense['d1_median_rel']} s)")
+    dup = sections['1000_batch22']
+    check(0.45 <= dup['zero_share'] <= 0.55 and dup['close_share'] >= dup['zero_share']
+          and dup['corroboration'] == fc.REGION_CORROBORATE,
+          f"close pairs: 200 duplicated rows of 800 give zero distance to half the cells (zero share "
+          f"{dup['zero_share']}): they corroborate the cell ids' duplicated rows")
+    s10 = sections['1000_batch10']
+    warn10 = next((t for t in by_status['WARN'] if t.startswith('1000_batch10 ')), '')
+    check(s10['contaminated'] and s10['key'] == 'cell ids' and s10['close_share'] < 0.005
+          and s10['close_share_groups'] < 0.005 and s10['corroboration'] == fc.REGION_NOT_CORROBORATE
+          and 'close pairs do NOT corroborate (check row order / side-by-side outputs)' in warn10
+          and 'a second Xenium output in one frame' in warn10 and 'R1 proposal: exclude: ' in warn10,
+          'close pairs: two outputs side by side, rows interleaved in the file, look overlaid to the cell ids (WARN '
+          'with its proposal) and the verdict says that the close pairs do NOT corroborate')
+    s20, warn20 = sections['1000_batch20'], next((t for t in by_status['WARN'] if t.startswith('1000_batch20 ')), '')
+    check(s20['severity'] == 'CLEAN' and s20['geometry_severity'] == 'WARN' and s20['basis'] == 'columns+ids'
+          and not s20['repeated_ids'] and '1000_batch20' not in {e['section'] for e in block['proposed_exclusions']}
+          and warn20.startswith('1000_batch20 (town primary') and fc.REGION_GEOMETRY_WARN in warn20
+          and 'no overlay under metadata columns + repeated cell ids' in warn20
+          and warn20.endswith('no exclusion proposal from geometry alone'),
+          f"close pairs: a second output that no metadata key shows (same sheet values, ids not repeating) WARNs its "
+          f"testbed section to verify, without an exclusion proposal (close share {s20['close_share']})")
+    s5 = sections['1010_batch5']
+    info = next((t for t in by_status['INFO'] if t.startswith('geometry outliers outside the testbeds')), '')
+    check(s5['severity'] == 'UNAUDITABLE' and s5['geometry_severity'] == 'INFO' and '1010_batch5 (close pairs' in info
+          and not any(t.startswith('1010_batch5 ') for t in by_status['WARN']),
+          'close pairs: an overlay in a section without any usable metadata key is a geometry outlier (INFO outside '
+          'the testbeds)')
+    x1000 = close['1000']
+    check(re.search(r'^  xhs1000 close pairs: s [\d.]+ \(39 sections with coordinates\); close share median 0\.0000, '
+                    r'90th percentile [\d.]+, max 0\.5000 \(1000_batch22\); geometry outliers 1000_batch5, '
+                    r'1000_batch6, 1000_batch20, 1000_batch22$', stdout, flags=re.M)
+          and x1000['close_share_max'] == 0.5 and x1000['max_section'] == '1000_batch22'
+          and block['datasets']['1000']['geometry_outliers'] == x1000['outliers']
+          and set(block['thresholds']) >= {'close_pair_spacing_fraction', 'geometry_outlier_share',
+                                           'geometry_outlier_factor', 'corroboration_min_close_cells'},
+          'close pairs: a line per dataset (s, median / 90th percentile / max close share, the outliers) and the JSON '
+          'block (per dataset, per section, the outlier list, the thresholds)')
+    check(re.search(r'^      cell ids \(original_cell_id\): 200 ids .*duplicated rows\); 50\.0% of the cells involved; '
+                    r'.*\n      close pairs: 0\.5000 of the cells .* zero distance 0\.5000', stdout, flags=re.M)
+          and re.search(r'^      cell ids \(original_cell_id\): 300 ids .*several outputs\); 100\.0% of the cells '
+                        r'involved; .*\n      close pairs: 0\.0000 of the cells .*-> close pairs do NOT corroborate',
+                        stdout, flags=re.M)
+          and any('1000_batch32 150 ids (several outputs; copy groups apart; 33.3% of the cells, close pairs 0.0000, '
+                  'zero distance 0.0000' in t for t in by_status['INFO']),
+          'close pairs: a section with repeated cell ids shows the share of its cells involved and its close pairs '
+          '(overlay: copies apart, close pairs high; duplicated rows: copies at 0, zero distance high; outputs side by '
+          'side: close pairs at the baseline)')
 
 
 def test_region_rules(folder: Path):
@@ -1396,7 +1489,8 @@ def test_region_rules(folder: Path):
     out of the foreign fraction, the fragmented-key, coverage, placeholder and region-size rules, the contamination
     threshold with the overlay rule (and the smaller-box denominator), border contact, filter_pass, the centroid
     fallback, degenerate and missing coordinates, the deciding key (the highest fraction), and the repeated cell ids
-    (a second output, duplicated rows, two outputs side by side, the obs-name fallback)."""
+    (a second output, duplicated rows, two outputs side by side, the obs-name fallback); then the close pairs
+    (test_close_pair_rules)."""
     import warnings
     import anndata as ad
     import metatoken_farm_checks as fc
@@ -1547,6 +1641,114 @@ def test_region_rules(folder: Path):
                                                                                              'distinct values')
           and f['repeated_ids'] == 0 and not f['contaminated'],
           'region rules: an obs-name prefix that is no cell id (one value for all cells) is not used as cell ids')
+    test_close_pair_rules(folder, audit, xetg, sheet)
+
+
+def test_close_pair_rules(folder: Path, audit, xetg, sheet: dict):
+    """The close pairs of the regions check on small files (audit_regions, then close_pair_facts over the sections of
+    one dataset): the nearest-neighbour distance from TERRA's graph query, a geometry outlier against the dataset's
+    spacing and median, the corroboration of a contaminated section (also by its overlaid groups alone), geometry
+    without any metadata key; and the town bridges of the testbeds as active sections."""
+    from collections import OrderedDict
+    from scipy.spatial.distance import cdist
+    import metatoken_farm_checks as fc
+    import metatoken_fixture as fixture
+    rng = np.random.default_rng(12)
+
+    def tissue(n, x0, x1, y0, y1, angle=0.0):
+        return fixture.fake_tissue(rng.uniform(0, 1, (n, 2)), (x0, x1, y0, y1), angle=angle)
+    # d1 from the graph's query (the second sorted distance: 0 for cells at one point), as from the nearest neighbour
+    # alone and by brute force
+    xy = np.vstack([rng.uniform(0, 100, (60, 2)).round(2), np.zeros((3, 2)), [[0.0, 0.5]]])
+    neighbours, d1 = fc.knn_neighbours(xy, d1=True)
+    check(neighbours.shape == (64, 16) and np.allclose(d1, np.sort(cdist(xy, xy), axis=1)[:, 1])
+          and np.array_equal(fc.knn_neighbours(xy, k=1, d1=True)[1], d1) and (d1[60:63] == 0).all() and d1[63] == 0.5
+          and np.isnan(fc.knn_neighbours(xy[:1], d1=True)[1]).all(),
+          "close pairs: every cell's nearest-neighbour distance d1 comes from TERRA's graph query (the same from the "
+          "nearest neighbour alone; 0 for cells at one point)")
+    check(fc.close_pairs(np.array([0.0, 0.0, 0.5, 3.0, 4.0, 5.0]), 4.0) == (0.5, 2 / 6, 0.4375, 3)
+          and fc.close_pairs(np.array([1.0, 2.0]), 0.0)[0] is None and fc.close_pairs(None, 1.0)[0] is None
+          and fc.geometry_outlier(0.02, 0.005) and not fc.geometry_outlier(0.019, 0.0)
+          and not fc.geometry_outlier(0.03, 0.008) and not fc.geometry_outlier(None, 0.0),
+          'close pairs: close share (d1 < 0.25 s), zero share, median d1 / s; an outlier needs >= 0.02 and >= 4 x the '
+          'dataset median')
+    # One dataset: four tissues at spacing 100 um, a denser one, overlays, duplicated rows, interleaved outputs
+    facts = OrderedDict((f'1011_batch{k}', audit(f'close_clean{k}', tissue(400, 0, 2000, 0, 2000))) for k in range(4))
+    facts['1011_batch4'] = audit('close_dense', tissue(400, 0, 1000, 0, 1000))
+    facts['1011_batch5'] = audit('close_overlay', np.vstack([tissue(400, 0, 2000, 0, 2000),
+                                                             tissue(300, 0, 2000, 0, 2000, angle=0.6)]),
+                                 names=xetg(['RA'] * 400 + ['RB'] * 300))
+    xy = tissue(300, 0, 2000, 0, 2000)
+    ids = [f'id{i}' for i in range(300)] + [f'id{i}' for i in range(100)]
+    facts['1011_batch6'] = audit('close_duplicated', np.vstack([xy, xy[:100]]), ids=ids,
+                                 names=xetg(['RA'] * 400, ids=ids))
+    # Two outputs side by side, each numbering its cells from the start, their rows interleaved in the file: copy 1 /
+    # copy 2 of an id follow the row order, so the copy groups mix both outputs and look overlaid
+    order = rng.permutation(600)
+    ids = list(np.array([f'id{i}' for i in range(300)] * 2)[order])
+    facts['1011_batch7'] = audit('close_interleaved', np.vstack([tissue(300, 0, 1400, 0, 2000),
+                                                                 tissue(300, 1600, 3000, 0, 2000)])[order],
+                                 columns={c: v[:1] * 600 for c, v in sheet.items()}, ids=ids,
+                                 names=[f'{i}_BK21_Lesional Baseline' for i in ids])
+    # A small overlay (200 cells over 4000): diluted in the section's share, plain in its overlaid group
+    facts['1011_batch8'] = audit('close_small_overlay', np.vstack([tissue(4000, 0, 6325, 0, 6325),
+                                                                   tissue(200, 2000, 3400, 2000, 3400, angle=0.6)]),
+                                 names=xetg(['RA'] * 4000 + ['RB'] * 200))
+    # An overlay without any metadata key (no output folder, no acquisition column, ids that do not repeat)
+    facts['1011_batch9'] = audit('close_no_key', np.vstack([tissue(400, 0, 2000, 0, 2000),
+                                                            tissue(300, 0, 2000, 0, 2000, angle=0.6)]),
+                                 names=[f'cell{i}' for i in range(700)])
+    block = fc.close_pair_facts(facts)['1011']
+    f = {s: facts[s] for s in facts}
+    check(block['sections'] == 10 and 70 < block['spacing'] < 90 and block['close_share_median'] == 0.0
+          and block['outliers'] == ['1011_batch5', '1011_batch6', '1011_batch9']
+          and all(f[f'1011_batch{k}']['close_share'] == 0.0 and not f[f'1011_batch{k}']['geometry_outlier']
+                  for k in range(4)),
+          f"close pairs: in one dataset (s {block['spacing']}: the median of the section medians of d1) the tissues "
+          f"have no close pairs; outliers are the overlay, the duplicated rows and the overlay without a key")
+    check(f['1011_batch4']['close_share'] == 0.0 and 0.4 < f['1011_batch4']['d1_median_rel'] < 0.6
+          and not f['1011_batch4']['geometry_outlier'],
+          f"close pairs: a tissue at half the spacing (no overlay) is no outlier (median d1 "
+          f"{f['1011_batch4']['d1_median_rel']} s, close share 0)")
+    check(f['1011_batch5']['contaminated'] and f['1011_batch5']['close_share'] >= 0.05
+          and f['1011_batch5']['corroboration'] == fc.REGION_CORROBORATE,
+          f"close pairs: an overlay of two tissues is a geometry outlier (close share "
+          f"{f['1011_batch5']['close_share']}) and corroborates its key")
+    check(f['1011_batch6']['zero_share'] == 0.5 and f['1011_batch6']['key'] == 'cell ids'
+          and f['1011_batch6']['keys']['cell ids']['copies'] == 'duplicated rows'
+          and f['1011_batch6']['corroboration'] == fc.REGION_CORROBORATE,
+          'close pairs: 100 duplicated rows of 400 give zero distance to half the cells (zero share 0.5) and '
+          'corroborate the duplicated rows')
+    check(f['1011_batch7']['contaminated'] and f['1011_batch7']['key'] == 'cell ids'
+          and f['1011_batch7']['keys']['cell ids']['foreign_mean'] > 0.3 and f['1011_batch7']['close_share'] == 0.0
+          and f['1011_batch7']['close_share_groups'] == 0.0
+          and f['1011_batch7']['corroboration'] == fc.REGION_NOT_CORROBORATE,
+          f"close pairs: interleaved outputs side by side look overlaid to the cell ids (foreign "
+          f"{f['1011_batch7']['keys']['cell ids']['foreign_mean']}) but have no close pairs: "
+          f"'{fc.REGION_NOT_CORROBORATE}'")
+    small = f['1011_batch8']
+    check(small['contaminated'] and small['key'] == 'obs_names' and not small['geometry_outlier']
+          and small['close_share'] < 0.02 and small['close_share_groups'] >= 0.05
+          and small['close_cells_groups'] >= fc.REGION_CLOSE_MIN_CELLS
+          and small['corroboration'] == fc.REGION_CORROBORATE,
+          f"close pairs: a small overlay (200 of 4200 cells) is diluted in the section (close share "
+          f"{small['close_share']}), its overlaid group corroborates ({small['close_share_groups']}, "
+          f"{small['close_cells_groups']} close cells)")
+    check(f['1011_batch9'].get('unauditable', '').startswith('no usable acquisition key')
+          and not f['1011_batch9']['contaminated'] and f['1011_batch9']['geometry_outlier']
+          and 'corroboration' not in f['1011_batch9'],
+          'close pairs: an overlay without any metadata key is a geometry outlier (the check WARNs a testbed section '
+          'to verify, INFO otherwise)')
+    # The town bridges (town_role bridge_conditional, xhs1011 12/13): active testbed sections, not already excluded
+    tables, sets, _ = fc.load_tables(TESTBEDS)
+    ctx = {'tables': tables, 'sets': sets}
+    roles, fail, active, actions = fc.region_roles('1011_batch12', ctx, {}, set(), {})
+    _, _, active50, actions50 = fc.region_roles('1022_batch50', ctx, {}, set(), {})
+    check(active and not fail and any('bridge_conditional' in r for r in roles)
+          and 'drop it as a town bridge (town_role bridge_conditional)' in actions
+          and 'replace it as swap_token_section of 1011_batch13' in actions and not active50 and not actions50,
+          f'regions: the town bridges 1011_batch12/13 (bridge_conditional, the halves confirmed) are active testbed '
+          f'sections (WARN with an R1 proposal if contaminated: {actions}); an excluded validation section is not')
 
 
 # ------------------------------------------------------------------------------------- shell scripts

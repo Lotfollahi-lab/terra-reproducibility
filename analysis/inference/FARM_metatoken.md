@@ -48,14 +48,17 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && E=/nfs/team361
   (C0: the 12 Cervilla slots `spv_1022_batch38..49` untrained in all 6 token runs), `GO labels` (P0-3, P0-6),
   `GO slides` (P0-5), `GO corpus` (P0-10: batch_value `List(int32)`), `GO rows`;
 - `WARN regions` (P0-13) for 1022_batch30 with its R1 exclusion proposal, and the outcome for the xhs1000 sections with
-  repeated cell ids, as in the regions run below (the proposal block then lists them under `regions_exclusions`);
+  repeated cell ids and for any testbed section whose close pairs alone suggest overlaid tissue (verify, no proposal),
+  as in the regions run below (the proposal block then lists the exclusions under `regions_exclusions`);
 - WARN lines are decisions (e.g. P0-7 duplication `CONFIRMED`, unlabelled T-own D3/D14 sections, `pending: R1-f
   Cervilla` until the Cervilla data exist); `FAIL packages` if harmonypy is missing (open question U1).
 
 **Regions** (P0-13; farm22, interactive, 2 cores, 8 GB: one section at a time, it reads only a few obs columns, the
-obs names and `obsm['spatial']` of the 159 silver sections, never X, and builds one 16-neighbour graph for a section
-with several regions or repeated cell ids: a synthetic 300,000-cell section with two regions, or with 150,000 repeated
-cell ids, took under 4 s and 0.7 GB locally; on the farm a few minutes in all, UNVERIFIED). It runs alone, without the runs, the corpus scan or any other
+obs names and `obsm['spatial']` of the 159 silver sections, never X; it builds one 16-neighbour graph for a section
+with several regions or repeated cell ids, and every other section gets a nearest-neighbour query for the close pairs.
+A synthetic 300,000-cell section took 1.2 s with one region and 1.9 s with 150,000 repeated cell ids overlaid, 0.6 GB,
+locally; the nearest-neighbour queries add about 3 s over the 2.5 M cells of the 159 sections; on the farm a few
+minutes in all, mostly reading the files, UNVERIFIED). It runs alone, without the runs, the corpus scan or any other
 check, and writes its own report:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && E=/nfs/team361/sb75/review_exports/metatoken_integration && bsub -Is -G team361 -q normal -n 2 -M 8000 -R "select[mem>8000] rusage[mem=8000] span[hosts=1]" /nfs/team361/sb75/.venvs/terra/bin/python -B $E/analysis/inference/metatoken_farm_checks.py --checks regions --report_json $E/farm_checks_regions.json
@@ -74,32 +77,69 @@ regions and the strays:
   the cells of every output from the start) show it;
 - xhs1009: the `slide_id` / `section_id` columns (and the obs names if they carry the output folder).
 
+Each dataset line is followed by its close pairs, which need no metadata:
+`xhs<d> close pairs: s <spacing> (<n> sections with coordinates); close share median .., 90th percentile .., max ..
+(<section>); geometry outliers ..`. s is the dataset's usual spacing: the median over its sections of the section
+median nearest-neighbour distance d1, in the unit of the coordinates (about 10 for micrometres, UNVERIFIED); a cell is
+close if another cell lies within 0.25 s. Real cell centroids never nearly coincide, so the median close share should
+be near 0 (UNVERIFIED). A second tissue laid over the first in one frame gives a share of a few percent (about 5-6 %
+where two tissues of similar density overlap fully: 1 - exp(-rho pi r^2) for the foreign density rho and r = 0.25 s),
+and a duplicated row gives distance 0. A geometry outlier has a close share >= 0.02 and >= 4 x its dataset's median.
+
 Then a line per section worth a look (several regions, repeated cell ids, border contact, strays, unauditable, a slide
-hint that splits it), the SUMMARY and `Report: .../farm_checks_regions.json (sha256 ...)`.
+hint that splits it, a geometry outlier), each with a `close pairs:` line (its close share against the dataset median,
+the share at distance 0, its median d1 in units of s; for a contaminated section also the close share of its overlaid
+groups, the cells of the deciding key's smaller regions, and the corroboration), the SUMMARY and
+`Report: .../farm_checks_regions.json (sha256 ...)`. How to read the close pairs:
+- `close pairs corroborate` (every contaminated section gets one of the two notes, also in its FAIL / WARN / INFO
+  line): the section, or its overlaid groups with >= 5 close cells, is a geometry outlier: cells sit on cells of
+  another tissue, so the overlay is real (or on their own copies, if the close pairs are at distance 0: duplicated
+  rows).
+- `close pairs do NOT corroborate (check row order / side-by-side outputs)`: the key says overlay but no cell has a
+  near-coincident neighbour. Typical of two outputs placed side by side whose rows are interleaved in the file: copy 1 /
+  copy 2 of a repeated cell id follow the row order, not the outputs, so the copy groups of the cell ids look overlaid.
+  Plot the section (colour by copy group or key value) before any decision, above all for an H2 primary.
+- Repeated cell ids (their line gives the share of the cells involved, the next line the close pairs): copies far
+  apart and close pairs high = a second output on top of the first; copies at distance 0 and a zero-distance share of
+  about twice the duplicated rows over the cells = duplicated rows; close pairs at the dataset's baseline = outputs side
+  by side.
+- A geometry outlier without metadata evidence in a testbed section is
+  `WARN regions <section> (<roles>): geometry suggests overlaid tissue: verify (...)` with no exclusion proposal; plot
+  it. A median d1 far below 1 s (e.g. 0.2 s) means a much denser tissue or another coordinate unit than the rest of its
+  dataset, not necessarily an overlay. Outside the testbeds it is INFO.
 - 1022_batch30 must show up as `WARN regions`: 2 regions under obs_names (slides 0056853 and 0056865, about 22,069 and
   19,248 cells), a core-box overlap near 1, a foreign-neighbour fraction far above the 0.01 threshold (the share of a
   cell's 16 graph neighbours from the other region; up to about 0.5 where the two tissues overlap fully, UNVERIFIED),
-  the labels per region and the line
+  `close pairs corroborate` (a close share of a few percent against a median near 0, UNVERIFIED), the labels per region
+  and the line
   `R1 proposal (P0-13): 1022_batch30: exclude: embed_cap 0 in xhs1022_sections.tsv; drop it from xhs1022_tg4`.
 - xhs1000: the harmonization of its bronze object logged duplicate obs names in 11 samples, so expect repeated cell ids
   in 1000_batch2 and 1000_batch6 (H2 primaries), 1000_batch8, 10, 14, 20, 25, 33 (town), 1000_batch22 and 30 (h2
   descriptive, embed_cap 0) and 1000_batch32 (no role). The median distance between the two copies of an id says what
-  they are: about 0 = duplicated rows, more = a second Xenium output. Copy groups that overlay each other (fraction
-  >= 0.01 and core-box overlap >= 0.3) give `FAIL regions` for 1000_batch2 / 1000_batch6 (report it before R1),
-  `WARN regions` with an R1 proposal for the town sections, and INFO for 22, 30 and 32. Copies that lie apart, or are
-  too few for a region, are INFO. UNVERIFIED: what these duplicates are is unknown until this run.
+  they are: about 0 = duplicated rows, more = a second Xenium output (overlaid if the close pairs corroborate, side by
+  side if they stay at the baseline). Copy groups that overlay each other (fraction >= 0.01 and core-box overlap
+  >= 0.3) give `FAIL regions` for 1000_batch2 / 1000_batch6 (report it before R1; a FAIL that says
+  `close pairs do NOT corroborate` needs the plot first: 1000_batch6 is BK18's only 5K primary section), `WARN regions`
+  with an R1 proposal for the town sections, and INFO for 22, 30 and 32. Copies that lie apart, or are too few for a
+  region, are INFO. 1000_batch22 holds 32,597 cells, about twice the usual: a second output whose ids do not repeat
+  the first's shows only in its close pairs (INFO: h2 descriptive). UNVERIFIED: what these duplicates are is unknown
+  until this run.
 - `INFO regions` lists stray cells (e.g. 1022_batch23 and 1022_batch26: a few cells named after other regions), border
   contact (regions that touch without an overlay: a fraction >= 0.01 with a core-box overlap < 0.3), repeated cell ids
-  without an overlay, and slide-hint columns that split sections, with the testbed sections and their roles named
-  (reported only, never decisive, e.g. an anatomical `region`).
+  without an overlay (with the share of the cells involved, the close share and the zero-distance share), geometry
+  outliers outside the testbeds, and slide-hint columns that split sections, with the testbed sections and their roles
+  named (reported only, never decisive, e.g. an anatomical `region`).
+- The town bridges 1011_batch12 / 13 (town_role bridge_conditional; xhs1022 0-3 are confirmed as their halves) count
+  as testbed sections: an overlay there WARNs with an R1 proposal (drop the bridge, replace its SWAP token).
 - The 12 Cervilla sections are not in this silver index. prepare_cervilla_data.py builds each from one source (a
   Xenium bundle or one CosMx slide), so each holds one acquisition frame; the step-5 overlap check is a different test
   (copies of corpus files).
 
-Meaning: GO = no testbed section holds overlaid acquisition regions (the GO line says how many sections rest on metadata
-columns and repeated cell ids only); WARN = a testbed section does (decide at R1: the proposal line names the
-exclusion), or sections cannot be audited from their metadata (listed); FAIL = an H2 primary section (claim P data)
-does: report it before R1; INFO = recorded, no decision. Report the SUMMARY lines and the sha256.
+Meaning: GO = no testbed section holds overlaid acquisition regions and none is a geometry outlier (the GO line says how
+many sections rest on metadata columns and repeated cell ids only); WARN = a testbed section holds them (decide at R1:
+the proposal line names the exclusion), its close pairs alone suggest them (verify: no proposal), or sections cannot be
+audited from their metadata (listed); FAIL = an H2 primary section (claim P data) holds them: report it before R1;
+INFO = recorded, no decision. Report the SUMMARY lines, the close-pairs line of each dataset and the sha256.
 
 **I-4** (tiger head node): the GPU models of the inference queue (pick one for all 15 jobs) and the free space for
 about 60 GB of fp16 embeddings (UNVERIFIED):
@@ -126,7 +166,7 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 4 -M 16G -R "select[mem>16G] rusage[mem=16G] span[hosts=1]" -W 2:00 -o ../../../logs/inference/metatoken_integration/test_C_%J.out -e ../../../logs/inference/metatoken_integration/test_C_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python ../../data_preparation/test_cervilla_platform_data.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_prepare_cervilla_data.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_corpus_eval.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml"
 ```
-**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 238;
+**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 258;
 B 159, then 70; C 51, 70, then 140 (as run locally on Python 3.11; the counts can only differ by SKIP lines). The A
 test's farm-check part needs `config/bronze_to_silver` (added to the export by its line). Report a FAIL line.
 

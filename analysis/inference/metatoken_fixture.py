@@ -821,27 +821,40 @@ FAKE_FAULTS = {
 # xhs1000's '<cell id>_<sample>' (no output folder, as the farm's bronze object); every file carries original_cell_id
 # (Xenium-like ids, numbered from the start in every output) and the acquisition columns of the farm's silver files
 # (xhs1000/1010/1011: xenium_id, Xenium slide number, Xenium region number2, one value per sample like a sample sheet;
-# xhs1009: slide_id, section_id, slide_and_section_id and an anatomical-like slide hint `region`)
+# xhs1009: slide_id, section_id, slide_and_section_id and an anatomical-like slide hint `region`). Every tissue is a
+# fake_tissue layout (cells never nearly coincide), so close pairs come from overlays and duplicated rows only
 FAKE_REGION_SCENARIOS = {
     '1022_batch30': ('overlay', 'WARN: xhs1022 reference (TG4) with a region of another slide in its frame (the farm '
-                                'defect); cells on a grid (distance ties) and 10 duplicate coordinates'),
-    '1009_batch0': ('overlay', 'FAIL: H2 primary with a second region (slide_id, section_id, obs_names)'),
+                                'defect); cells on a grid (distance ties) and 10 duplicate coordinates; close pairs '
+                                'corroborate'),
+    '1009_batch0': ('overlay', 'FAIL: H2 primary with a second region (slide_id, section_id, obs_names); close pairs '
+                               'corroborate'),
     '1000_batch5': ('overlay_columns', 'WARN: T-own primary (SWAP token of 1000_batch18) whose obs names lack XETG: '
                                        'two regions by Xenium slide number + Xenium region number2'),
     '1000_batch6': ('dup_ids', 'FAIL: H2 primary holding a second Xenium output in its frame with the same sample-sheet '
                                'values: only the repeated cell ids show it (as the 11 xhs1000 samples with duplicate '
-                               'obs names in the bronze object)'),
+                               'obs names in the bronze object); close pairs corroborate'),
+    '1000_batch10': ('interleaved', 'WARN, close pairs do NOT corroborate: T-own primary holding two outputs side by '
+                                    'side, each numbering its cells from the start, their rows interleaved in the '
+                                    'file: the copies of an id fall into copy 1 / copy 2 by the row order, so the copy '
+                                    'groups mix both outputs and look overlaid (a false positive of the cell ids)'),
+    '1000_batch20': ('hidden_overlay', 'WARN geometry alone (verify, no exclusion proposal): T-own primary holding a '
+                                       'second output overlaid under the same sample-sheet values whose cell ids do '
+                                       'not repeat (another suffix): no metadata key shows it, the close pairs do'),
     '1000_batch22': ('dup_rows', 'INFO: h2 descriptive (embed_cap 0) with 200 rows duplicated (copies at the same '
-                                 'position: duplicated rows)'),
+                                 'position: duplicated rows; zero distance for half of the cells)'),
     '1000_batch32': ('ids_apart', 'clean: a second output side by side, half of its ids repeating ids of the first '
-                                  '(copy groups apart: INFO repeated cell ids)'),
+                                  '(copy groups apart: INFO repeated cell ids; close pairs at the baseline)'),
     '1009_batch3': ('touch', 'clean: H2 primary whose two section_id values touch edge to edge (border contact, INFO)'),
+    '1010_batch6': ('dense', 'clean: a real tissue at half the usual spacing (no overlay): no geometry outlier'),
     '1011_batch20': ('overlay', 'INFO: a section without a testbed role'),
     '1022_batch50': ('overlay', 'INFO: an excluded validation section (embed_cap 0, no contrast)'),
     '1022_batch26': ('pieces', 'clean: one region, two tissue pieces far apart'),
     '1009_batch2': ('disjoint', 'clean: two section_id values side by side, apart (2 regions)'),
     '1022_batch23': ('strays', 'clean: 2 stray cells named after another region (INFO strays)'),
-    '1010_batch5': ('no_key', 'WARN unauditable: obs names without XETG, no acquisition column'),
+    '1010_batch5': ('no_key_overlay', 'WARN unauditable: obs names without XETG, no acquisition column; a second '
+                                      'tissue overlaid (its ids continue the first): a geometry outlier, INFO (no '
+                                      'testbed role)'),
 }
 
 
@@ -854,6 +867,28 @@ def fake_xenium_id(i: int) -> str:
     """A Xenium-like cell id ('aaaabikm-1': 8 letters a-p encoding i, then '-1'). Every output numbers its cells from
     the start, so two outputs filed under one section repeat ids."""
     return ''.join('abcdefghijklmnop'[(i >> (4 * k)) & 15] for k in range(7, -1, -1)) + '-1'
+
+
+def fake_tissue(u, box=(0.0, 5000.0, 0.0, 5000.0), jitter=0.25, angle=0.0) -> np.ndarray:
+    """The cell centroids of one tissue: a square lattice filling the box [x0, x1, y0, y1] row by row (cell i in row
+    i // columns), every cell moved by up to `jitter` x the lattice constant on each axis by the uniform draws u (an
+    (n, 2) array in [0, 1): the caller's random stream), then turned by `angle` (radians) about the box centre, rounded
+    to 0.01. As real nuclei, no two cells come closer than (1 - 2 x jitter) x the constant, and the distances do not tie
+    (a uniform scatter would give many cells a near-coincident neighbour, as an overlay does)."""
+    u = np.asarray(u, dtype=float)
+    n = len(u)
+    x0, x1, y0, y1 = box
+    columns = max(1, int(np.ceil(np.sqrt(n * (x1 - x0) / (y1 - y0)))))
+    rows = max(1, int(np.ceil(n / columns)))
+    ax, ay = (x1 - x0) / columns, (y1 - y0) / rows
+    i = np.arange(n)
+    xy = np.column_stack([x0 + (i % columns + 0.5) * ax, y0 + (i // columns + 0.5) * ay])
+    xy = xy + (u - 0.5) * 2 * jitter * min(ax, ay)
+    if angle:
+        centre = np.array([(x0 + x1) / 2, (y0 + y1) / 2])
+        turn = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
+        xy = (xy - centre) @ turn.T + centre
+    return xy.round(2)
 
 
 def fake_token_dictionary() -> dict:
@@ -1103,11 +1138,28 @@ def build_fake_farm(out: Path, tables_dir: Path, repo_root: Path, faults: bool =
                 set_acquisition(extra, d, other_slide, other_region, (b + 1) % 4 + 1)
             if s == '1022_batch30':  # the section's own region on a grid (distance ties)
                 xy = np.array([(125.0 + 250 * (i % 20), 166.0 + 333 * (i // 20)) for i in range(n)])
-            xy_extra = g.uniform(0, 5000, size=(m, 2)).round(1)
+            xy_extra = fake_tissue(g.uniform(0, 1, size=(m, 2)), angle=0.6)  # the other tissue, turned in the frame
             xy_extra[:10] = xy[:10]  # duplicate coordinates across the two regions
             obs, xy = pd.concat([obs, extra]), np.vstack([xy, xy_extra])
             if kind == 'overlay_columns':  # no xenium_id: Xenium slide number + Xenium region number2 decide
                 obs = obs.drop(columns=['xenium_id'])
+        elif kind == 'hidden_overlay':  # a second output overlaid, the same sheet values, ids of another suffix
+            m = 300
+            extra = make_obs(s, m, gen=g)
+            extra['original_cell_id'] = [fake_xenium_id(i)[:-1] + '2' for i in range(m)]
+            extra.index = [f"{i}_{extra['sample'].iloc[0]}" for i in extra['original_cell_id']]
+            extra['cell_id'] = [f'{s}_{n + i}' for i in range(m)]
+            obs, xy = pd.concat([obs, extra]), np.vstack([xy, fake_tissue(g.uniform(0, 1, size=(m, 2)), angle=0.6)])
+        elif kind == 'interleaved':  # two outputs side by side, each numbered from the start, rows interleaved
+            half = n // 2
+            ids = [fake_xenium_id(i) for i in range(half)] + [fake_xenium_id(i) for i in range(n - half)]
+            obs['original_cell_id'] = ids
+            obs.index = [f"{i}_{obs['sample'].iloc[0]}" for i in ids]
+            xy = np.vstack([fake_tissue(g.uniform(0, 1, size=(half, 2)), (0, 2400, 0, 5000)),
+                            fake_tissue(g.uniform(0, 1, size=(n - half, 2)), (2600, 5000, 0, 5000))])
+            order = g.permutation(n)
+            obs, xy = obs.iloc[order].copy(), xy[order]
+            obs['cell_id'] = [f'{s}_{i}' for i in range(n)]
         elif kind == 'dup_rows':  # 200 rows written twice (the same cells at the same position)
             obs, xy = pd.concat([obs, obs.iloc[:200]]), np.vstack([xy, xy[:200]])
         elif kind == 'ids_apart':  # a second output side by side, half of its ids repeating ids of the first
@@ -1116,30 +1168,37 @@ def build_fake_farm(out: Path, tables_dir: Path, repo_root: Path, faults: bool =
             extra['original_cell_id'] = [fake_xenium_id(i if i % 2 == 0 else 10000 + i) for i in range(m)]
             extra.index = [f"{i}_{extra['sample'].iloc[0]}" for i in extra['original_cell_id']]
             extra['cell_id'] = [f'{s}_{n + i}' for i in range(m)]
-            xy = np.column_stack([g.uniform(0, 2000, n), g.uniform(0, 5000, n)]).round(1)
-            xy_extra = np.column_stack([g.uniform(3000, 5000, m), g.uniform(0, 5000, m)]).round(1)
+            xy = fake_tissue(g.uniform(0, 1, size=(n, 2)), (0, 2000, 0, 5000))
+            xy_extra = fake_tissue(g.uniform(0, 1, size=(m, 2)), (3000, 5000, 0, 5000))
             obs, xy = pd.concat([obs, extra]), np.vstack([xy, xy_extra])
         elif kind == 'touch':  # two section_id values on two strips that touch edge to edge (no overlay)
             second = np.arange(n) >= n // 2
             obs['section_id'] = np.where(second, f'sec{region[s]}b', f'sec{region[s]}')
             obs['slide_and_section_id'] = obs['slide_id'].astype(str) + '_' + obs['section_id'].astype(str)
-            grid = np.array([(12.0 * (i % 30), 12.0 * (i // 30)) for i in range(n)])
-            xy = (grid + g.normal(0, 3, (n, 2))).round(2)
-        elif kind == 'pieces':  # one region, two pieces 2 mm apart, cells on a grid
-            xy = np.array([(100.0 + 20 * (i % 15) + 3000 * (i >= n // 2), 100.0 + 20 * ((i % (n // 2)) // 15)
-                            + 3000 * (i >= n // 2)) for i in range(n)])
+            xy = fake_tissue(g.uniform(0, 1, size=(n, 2)), (0, 7500, 0, 2500))  # 30 x 10 cells: rows 0-4, 5-9
+        elif kind == 'pieces':  # one region, two pieces 4 mm apart
+            xy = np.vstack([fake_tissue(g.uniform(0, 1, size=(n // 2, 2)), (0, 3750, 0, 2500)),
+                            fake_tissue(g.uniform(0, 1, size=(n - n // 2, 2)), (8000, 11750, 8000, 10500))])
         elif kind == 'disjoint':  # two tissue sections of one region side by side, 1 mm apart
             second = np.arange(n) >= n // 2
             obs['section_id'] = np.where(second, f'sec{region[s]}b', f'sec{region[s]}')
             obs['slide_and_section_id'] = obs['slide_id'].astype(str) + '_' + obs['section_id'].astype(str)
-            xy = np.column_stack([g.uniform(0, 2000, n) + 3000 * second, g.uniform(0, 5000, n)]).round(1)
+            xy = np.vstack([fake_tissue(g.uniform(0, 1, size=(n // 2, 2)), (0, 2000, 0, 5000)),
+                            fake_tissue(g.uniform(0, 1, size=(n - n // 2, 2)), (3000, 5000, 0, 5000))])
+        elif kind == 'dense':  # a real tissue at half the usual spacing
+            xy = fake_tissue(g.uniform(0, 1, size=(n, 2)), (0, 2500, 0, 2500))
         elif kind == 'strays':  # 2 cells named after another region of another slide, inside the frame
             extra = make_obs(s, 2, gen=g)
             extra.index = cell_names('XETG00200__0033333', 'R1022-25', extra['original_cell_id'])
             extra['cell_id'] = [f'{s}_{n + i}' for i in range(2)]
             obs, xy = pd.concat([obs, extra]), np.vstack([xy, [[2500.0, 2500.0], [2600.0, 2400.0]]])
-        elif kind == 'no_key':  # obs names without XETG and no acquisition column (the slide hint stays)
-            obs.index = [f'cell{i}' for i in range(n)]
+        elif kind == 'no_key_overlay':  # obs names without XETG, no acquisition column (the slide hint stays), and a
+            m = 200                     # second tissue overlaid whose cell ids continue the first's (none repeats)
+            extra = make_obs(s, m, gen=g)
+            extra['original_cell_id'] = [fake_xenium_id(n + i) for i in range(m)]
+            extra['cell_id'] = [f'{s}_{n + i}' for i in range(m)]
+            obs, xy = pd.concat([obs, extra]), np.vstack([xy, fake_tissue(g.uniform(0, 1, size=(m, 2)), angle=0.6)])
+            obs.index = [f'cell{i}' for i in range(n + m)]
             obs = obs.drop(columns=['xenium_id', 'Xenium slide number', 'Xenium region number2'])
         return obs, np.asarray(xy, dtype=float)
 
@@ -1147,15 +1206,17 @@ def build_fake_farm(out: Path, tables_dir: Path, repo_root: Path, faults: bool =
         folder.mkdir(parents=True, exist_ok=True)
         adata.write_h5ad(folder / name)
 
-    xy_12 = rng.uniform(0, 5000, size=(600, 2)).round(1)
-    xy_13 = rng.uniform(0, 5000, size=(600, 2)).round(1)
+    # One tissue per section in a 5 mm frame (fake_tissue: cells that never nearly coincide; the same random draws as
+    # a uniform scatter, so the labels drawn later stay the same)
+    xy_12 = fake_tissue(rng.uniform(0, 1, size=(600, 2)))
+    xy_13 = fake_tissue(rng.uniform(0, 1, size=(600, 2)))
     for s in sections_:
         d, b = int(s.split('_')[0]), int(s.split('batch')[1])
         if d not in FAKE_N_BATCHES:
             continue
         n = silver_n[s]
         obs = make_obs(s, n)
-        xy = rng.uniform(0, 5000, size=(n, 2)).round(1)
+        xy = fake_tissue(rng.uniform(0, 1, size=(n, 2)))
         if s in ('1011_batch12', '1011_batch13'):
             xy = xy_12 if b == 12 else xy_13
         if d == 1022 and b in (0, 1, 2, 3):  # halves of the training sections (same names and coordinates)
