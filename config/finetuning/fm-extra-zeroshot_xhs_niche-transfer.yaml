@@ -10,4 +10,4 @@ evaluation:
     - 12
     - 16
     - 20
-  knn_batch_size: 10000
+  knn_batch_size: 2000

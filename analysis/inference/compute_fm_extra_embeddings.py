@@ -56,6 +56,7 @@ METHODS = {  # method -> (benchmark script module, output name, embedding key)
 }
 SAMPLE_KEY = 'sample_id'
 LABEL_KEY = 'niche19'
+PATIENT_KEY = 'Sanger patient ID'
 
 
 def dataset_name(args):
@@ -74,27 +75,50 @@ def part_samples(obs, n_parts):
     return out
 
 
+EDGE_OFFSET_UM = 100.0
 MIN_TERRA_CELLS = 11   # TERRA's tokenization: 10 spatial neighbours per cell, so at least 11 cells per section
 
 
 def merge_small_samples(adata, section_key):
-    """TERRA only: a sample with fewer than MIN_TERRA_CELLS cells (the held-out AnnData has one, BK30_Lesional
+    """A sample with fewer than MIN_TERRA_CELLS cells (the held-out AnnData has one, BK30_Lesional
     Baseline, 1 cell) joins the largest sample of its slide (cell_id prefix <dataset_id>_batch<k>: same coordinate
-    system), so its neighbours are the cells around it on that slide; all other samples stay their own section."""
+    system), so its neighbours are the cells around it on that slide; all other samples stay their own section.
+    If no other sample is on its slide (the case for BK30_Lesional Baseline, the only cell of dataset 1010), it joins
+    the largest sample of the same patient, placed 100 um beyond that sample's upper bounding-box corner (in memory
+    only): outside the tissue, so it is unlikely to enter real cells' neighbourhoods, while the sample's spatial extent
+    (which SToFM's sub-slice grid depends on) barely changes. Used for the methods that need several cells per section
+    (TERRA SSL and AIDO.Tissue: 11 for their 10 neighbours; SToFM: PCA on the section's cells). Applied after the
+    AIDO.Tissue part split, which assigns parts from the original samples (BK30_Lesional Baseline and BK30_Day 14 are
+    both in part 2 of 4)."""
+    import numpy as np
     import pandas as pd
     sections = adata.obs[section_key].astype(str)
     slides = adata.obs['cell_id'].astype(str).str.split('_').str[:2].str.join('_')
+    patients = adata.obs[PATIENT_KEY].astype(str)
     counts = sections.value_counts()
     small = counts.index[counts < MIN_TERRA_CELLS]
     if not len(small):
         return
     merged = sections.copy()
     for s in small:
-        slide = slides[sections == s].iloc[0]
+        mask = (sections == s).values
+        slide = slides[mask].iloc[0]
         on_slide = sections[(slides == slide) & ~sections.isin(small)].value_counts()
-        target = on_slide.index[0] if len(on_slide) else f'slide_{slide}'
-        merged[sections == s] = target
-        print(f'TERRA: sample {s} ({counts[s]} cells) joins {target} (slide {slide})', flush=True)
+        if len(on_slide):
+            target = on_slide.index[0]
+            how = f'slide {slide}'
+        else:
+            patient = patients[mask].iloc[0]
+            same_patient = sections[(patients == patient) & ~sections.isin(small)].value_counts()
+            if not len(same_patient):
+                raise ValueError(f'Sample {s} has no other sample on its slide or of its patient.')
+            target = same_patient.index[0]
+            xy = adata.obsm['spatial']
+            corner = xy[(sections == target).values].max(axis=0) + EDGE_OFFSET_UM
+            xy[mask] = corner + 10.0 * np.arange(mask.sum())[:, None]
+            how = f'patient {patient}; no other sample on slide {slide}; placed at {corner.round(1)} beside {target}'
+        merged[mask] = target
+        print(f'Small sample {s} ({counts[s]} cells) joins {target} ({how})', flush=True)
     adata.obs[section_key] = pd.Categorical(merged)
     left = adata.obs[section_key].value_counts()
     if (left < MIN_TERRA_CELLS).any():
@@ -127,7 +151,7 @@ def make_loader(args, bench_utils):
         if subsample is not None and subsample < adata.n_obs:   # smoke tests only
             rng = np.random.default_rng(seed)
             adata = adata[np.sort(rng.choice(adata.n_obs, subsample, replace=False))].copy()
-        if args.method == 'terra_ssl':
+        if args.method in ('terra_ssl', 'stofm', 'aido_tissue'):
             merge_small_samples(adata, bench_utils.SECTION_KEY)
         adata.uns['benchmark'] = dict(dataset_name=name, niche_key=LABEL_KEY,
                                       n_target_clusters=bench_utils.n_target_clusters(adata), spot_size=20)
