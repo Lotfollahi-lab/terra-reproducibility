@@ -53,10 +53,12 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
+import yaml
 
 HERE = Path(__file__).resolve().parent
 DATA_PREPARATION = HERE.parents[1] / "data_preparation"
 SECTIONS_TABLE = HERE.parents[1] / "inference" / "metatoken_testbeds" / "cervilla_sections.tsv"
+REGISTRY = SECTIONS_TABLE.parent / "registry.yaml"
 N_PASS = 0
 
 
@@ -327,14 +329,22 @@ def run_prepare(paths: dict, overrides=None, roots=None, overlap_only=False, tab
 def test_preparation(root: Path, campaign: dict) -> dict:
     rng = np.random.default_rng(11)
     table = pd.read_csv(SECTIONS_TABLE, sep="\t", dtype=str, keep_default_na=False)
+    # match_token_section (rule R1-f) is written by the R1 commit (status registered) from registry.yaml
+    # r1.cervilla_match; the drafts (R0, the R1 candidate) leave it empty
+    registry = yaml.safe_load(REGISTRY.read_text())
+    draft = registry["status"] == "draft"
+    match = dict(zip(table["section"], table["match_token_section"]))
     check(len(table) == 12 and list(table["batch_id"]) == [f"1022_batch{38 + k}" for k in range(12)]
           and list(table["borrowed_slot"]) == [f"spv_1022_batch{38 + k}" for k in range(12)]
           and table["section"].tolist() == [f"{platform_}_{tumour}" for platform_ in ("cosmx", "xmt1", "xmt2", "x5k")
                                             for tumour in ("breast", "lung", "colorectal")]
-          and set(table["embed_cap"]) == {"1000"} and set(table["match_token_section"]) == {""}
+          and set(table["embed_cap"]) == {"1000"}
+          and match == (dict.fromkeys(match, "") if draft else (registry.get("r1") or {}).get("cervilla_match"))
           and table.set_index("section").loc["cosmx_breast", "role"] == "primary"
           and table.set_index("section").loc["x5k_lung", "in_contrasts"] == "cervilla_mt_vs_5k",
-          "the sections table: 12 sections with the borrowed slots spv_1022_batch38-49, roles, caps and contrasts")
+          "the sections table: 12 sections with the borrowed slots spv_1022_batch38-49, roles, caps and contrasts; "
+          + ("match_token_section empty (registry.yaml status draft)" if draft
+             else "match_token_section = registry.yaml r1.cervilla_match (R1-f)"))
     test_table = table[table["tumour"].isin(TUMOURS)]
     paths = {"table": root / "cervilla_sections_test.tsv", "silver": campaign["data"] / "silver" / DATASET,
              "gene_map": root / "gene_map.pkl", "token_dict": campaign["token_dictionary_path"],

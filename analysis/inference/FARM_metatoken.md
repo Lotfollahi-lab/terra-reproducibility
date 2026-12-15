@@ -47,10 +47,15 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && E=/nfs/team361
 - `GO composition`, `GO tokens` (P0-1: T-own / REF / MATCH rows trained, H1 / H2 / borrowed rows untrained), `GO borrow`
   (C0: the 12 Cervilla slots `spv_1022_batch38..49` untrained in all 6 token runs), `GO labels` (P0-3, P0-6),
   `GO slides` (P0-5), `GO corpus` (P0-10: batch_value `List(int32)`), `GO rows`;
-- `WARN regions` (P0-13) for 1022_batch30 with its R1 exclusion proposal, and the outcome for the xhs1000 sections with
-  repeated cell ids or duplicated rows and for any testbed section to verify first (an overlay without close pairs, a
-  metadata conflict, two outputs side by side, close pairs alone), as in the regions run below (the proposal block
-  then lists the exclusions under `regions_exclusions` and the sections to plot first under `regions_to_verify`);
+- `regions` (P0-13), as in the regions run below: the outcome for the xhs1000 sections with repeated cell ids or
+  duplicated rows and for any testbed section to verify first (an overlay without close pairs, a metadata conflict, two
+  outputs side by side, close pairs alone); the proposal block lists the exclusions under `regions_exclusions` and the
+  sections to plot first under `regions_to_verify`. The regions run on the R0 tables (job 470563,
+  `r1.regions_report_sha256`) gave `FAIL regions` for the H2 primaries 1009_batch8/9, `WARN regions` with an R1
+  proposal for 1022_batch30 and the town bridges 1011_batch12/13, and a `WARN` to verify for 1009_batch2. On the R1
+  tables (an export of the R1 candidate or later) the sections that R1 took out of the testbeds (amendments B1, B2,
+  B5) are INFO without a proposal, and 1009_batch2 stays a `WARN` to verify (the MATCH_256 token of 1009_batch6/7,
+  kept by B4);
 - WARN lines are decisions (e.g. P0-7 duplication `CONFIRMED`, unlabelled T-own D3/D14 sections, `pending: R1-f
   Cervilla` until the Cervilla data exist); `FAIL packages` if harmonypy is missing (open question U1).
 
@@ -144,11 +149,13 @@ its best region, and the corroboration), the `R1 proposal (P0-13)` and `verify (
 - A geometry outlier or a cluster without metadata evidence in a testbed section is
   `WARN regions <section> (<roles>): geometry suggests overlaid tissue: verify (...)` with no exclusion proposal; plot
   it. Outside the testbeds it is INFO.
-- 1022_batch30 must show up as `WARN regions`: 2 regions under obs_names (slides 0056853 and 0056865, about 22,069 and
-  19,248 cells), a core-box overlap near 1, a foreign-neighbour fraction far above the 0.01 threshold (up to about 0.5
-  where the two tissues overlap fully, UNVERIFIED), `close pairs corroborate` (a close share of a few percent against a
-  median near 0, UNVERIFIED), the labels per region and the line
-  `R1 proposal (P0-13): 1022_batch30: exclude: embed_cap 0 in xhs1022_sections.tsv; drop it from xhs1022_tg4`.
+- 1022_batch30: 2 regions under obs_names (slides 0056853 and 0056865, about 22,069 and 19,248 cells), a core-box
+  overlap near 1, a foreign-neighbour fraction far above the 0.01 threshold (0.276 on the farm), `close pairs
+  corroborate` (1,510 close of 20,696 mixed cells on the farm) and the labels per region. On the R0 tables it was
+  `WARN regions` with the line
+  `R1 proposal (P0-13): 1022_batch30: exclude: embed_cap 0 in xhs1022_sections.tsv; drop it from xhs1022_tg4`; R1
+  applied it (amendment B2), so on the R1 tables it is INFO among the contaminated sections outside the testbeds
+  (`xhs1022 excluded`), without a proposal.
 - xhs1000: the harmonization of its bronze object logged duplicate obs names in 11 samples, so expect repeated cell ids
   in 1000_batch2 and 1000_batch6 (H2 primaries), 1000_batch8, 10, 14, 20, 25, 33 (town), 1000_batch22 and 30 (h2
   descriptive, embed_cap 0) and 1000_batch32 (no role). The `copy pairs:` of the cell-ids line say what they are: at
@@ -158,7 +165,9 @@ its best region, and the corroboration), the `R1 proposal (P0-13)` and `verify (
   they do NOT corroborate (1000_batch6 is BK18's only 5K primary section: plot it first), `WARN regions` with an R1
   proposal for the town sections, and INFO for 22, 30 and 32; copy groups apart give the side-by-side verdict above.
   1000_batch22 holds 32,597 cells, about twice the usual: a second output whose ids do not repeat the first's shows only
-  in its close pairs (INFO: h2 descriptive). UNVERIFIED: what these duplicates are is unknown until this run.
+  in its close pairs (INFO: h2 descriptive). The run on the R0 tables (job 470563) found all 39 xhs1000 sections clean,
+  one `xenium_id` region each: the repeated cell ids are 1-5 stray cells of other outputs per section (1000_batch6
+  none).
 - `INFO regions` lists contaminated sections outside the testbeds, duplicated rows below 1 % (or outside the testbeds),
   conflicts and close pairs outside the testbeds, border contact (regions that touch: a fraction >= 0.01 with a core-box
   overlap < 0.3 and no close pairs among the mixed cells), repeated cell ids without an overlay (with the share of the
@@ -166,8 +175,10 @@ its best region, and the corroboration), the `R1 proposal (P0-13)` and `verify (
   other regions), and slide-hint columns that split sections, with the testbed sections and their roles named
   (reported only, never decisive, e.g. an anatomical `region`).
 - The unauditable sections are one WARN line, testbed sections first, each with its roles and close pairs.
-- The town bridges 1011_batch12 / 13 (town_role bridge_conditional; xhs1022 0-3 are confirmed as their halves) count
-  as testbed sections: an overlay there WARNs with an R1 proposal (drop the bridge, replace its SWAP token).
+- A town bridge (town_role bridge_conditional) counts as a testbed section: an overlay there WARNs with an R1 proposal
+  (drop the bridge, replace its SWAP token). The R0 tables had two, 1011_batch12 / 13 (xhs1022 0-3 confirmed as their
+  halves), and both WARNed as overlays of two regions of slide 0056918; R1 ended both bridges (amendment B5), so the R1
+  tables have none and 1011_batch12 / 13 are INFO.
 - The 12 Cervilla sections are not in this silver index. prepare_cervilla_data.py builds each from one source (a
   Xenium bundle or one CosMx slide), so each holds one acquisition frame; the step-5 overlap check is a different test
   (copies of corpus files).
@@ -206,7 +217,7 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 4 -M 16G -R "select[mem>16G] rusage[mem=16G] span[hosts=1]" -W 2:00 -o ../../../logs/inference/metatoken_integration/test_C_%J.out -e ../../../logs/inference/metatoken_integration/test_C_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python ../../data_preparation/test_cervilla_platform_data.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_prepare_cervilla_data.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_corpus_eval.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml"
 ```
-**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 277;
+**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 294;
 B 159, then 70; C 51, 70, then 140 (as run locally on Python 3.11; the counts can only differ by SKIP lines). The A
 test's farm-check part needs `config/bronze_to_silver` (added to the export by its line). Report a FAIL line.
 

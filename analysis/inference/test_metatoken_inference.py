@@ -1171,7 +1171,8 @@ R1_REF_LIST = ['1011_batch14', '1011_batch1', '1011_batch15']
 MATCH_CYCLE = {'BK18': 'BK20', 'BK20': 'BK21', 'BK21': 'BK27', 'BK27': 'BK18'}
 MATCH_256 = {'BK18': '1009_batch12', 'BK20': '1009_batch15', 'BK21': '1009_batch2', 'BK27': '1009_batch16'}
 # Canonical sha256 (sorted-key JSON) of parts of the R0 registry (317626bb) that R1 must not change: the rules block and
-# the Cervilla definitions (cell_sets.cervilla and the cervilla_* contrasts; R1-c / R1-d come with the R1 commit)
+# the Cervilla definitions (cell_sets.cervilla and the cervilla_* contrasts; R1-c / R1-d come with the R1 commit, which
+# re-pins them here if R1-c or R1-d changes them: xmt2 as the claim X Xenium side, or filter {} without the shared area)
 R0_RULES_SHA256 = '2abc5161e3913d84afc96ac15e08da23f69303de54c95a58fbb8c935da0235b4'
 R0_CERVILLA_SHA256 = '6bc80dc47656b73e0874f0d13359526bd6ff1bfaba102124a05398ae6f4424d7'
 
@@ -1251,6 +1252,9 @@ def test_r1_state():
     check([r['section'] for r in match_rows] == list(MATCH_256.values()) == sets['MATCH256']
           and all(r['role'] == 'target' and r['embed_cap'] == '0' for r in refs) and sets['REF'][:3] == R1_REF_LIST,
           'ref_candidates.tsv: the 4 MATCH_256 donors (1009_batch2 included) and the REF order of R1-e')
+    # The R1 commit writes r1.cervilla_match into cervilla_sections.tsv (match_token_section, with R1-c / R1-d) and
+    # changes the last condition below to compare the column with r1.cervilla_match (test_prepare_cervilla_data.py
+    # does that by itself once the registry status is not draft)
     cervilla_rows = list(csv.DictReader(open(TESTBEDS / 'cervilla_sections.tsv'), delimiter='\t'))
     candidates = fc.read_match_candidates(TESTBEDS / 'match_candidates.tsv')
     check(list(r1['cervilla_match']) == [r['section'] for r in cervilla_rows]
