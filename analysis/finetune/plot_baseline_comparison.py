@@ -29,6 +29,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from matplotlib.lines import Line2D
+import nature_style  # noqa: E402  (same folder)
 
 # label, artifact name (without the -zeroshot / -linear-probing part), colour, foundation model?
 MODELS = [
@@ -145,6 +146,7 @@ def bar_plot(df, metric, title, path, annotate_setting=False):
     ax.legend(handles=handles, frameon=False, bbox_to_anchor=(1.02, 1), loc='upper left', fontsize=7)
     fig.tight_layout()
     for ext in ['svg', 'png']:
+        nature_style.finalize(fig)
         fig.savefig(path.with_suffix(f'.{ext}'), dpi=300, bbox_inches='tight')
     plt.close(fig)
     print(f'Wrote {path}.svg/.png')
@@ -203,6 +205,7 @@ def spider_plot(tables, metric, path):
              ha='center', fontsize=6, color='0.4')
     fig.tight_layout()
     for ext in ['svg', 'png', 'pdf']:
+        nature_style.finalize(fig)
         fig.savefig(path.with_suffix(f'.{ext}'), dpi=300, bbox_inches='tight')
     plt.close(fig)
     print(f'Wrote {path}.svg/.png/.pdf')
