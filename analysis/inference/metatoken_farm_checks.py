@@ -31,18 +31,22 @@ Checks (--checks / --skip; default: all; `rows` scans the corpus's cell ids, a f
   slides        xhs1022 (and xhs1011 siblings) Xenium instrument:slide from obs_names (XETG<n>__<slide>__)
   duplication   xhs1022 batch0-3 vs the training sections xhs1011 batch12/13 (obs_names, slide+cell id, xy)
   regions       P0-13: every silver section of the five skin datasets audited for several acquisition regions filed
-                under one section in one coordinate frame (1022_batch30 holds the BK22 C1 region of another slide): per
-                key (obs_names instrument:slide:region folder; xenium_id; Xenium slide + region number; slide /
-                section ids; placeholders such as 'nan' / 'MISSING' count as missing) the regions (>= 50 cells and
-                >= 0.5 %) and strays, and the copies of repeated Xenium cell ids (a second output filed under the
-                section repeats ids of the first, also where the obs names carry no output folder, as in xhs1000); on
-                TERRA's graph (16 nearest neighbours on obsm spatial, self excluded, per section) the foreign-neighbour
-                fraction; an overlay (fraction >= 0.01 and the regions' boxes overlapping by >= 0.3; touching pieces
-                are border contact) in an H2 primary section FAILs, in another testbed section WARNs with an R1
-                exclusion proposal; close pairs, from the coordinates alone (every section): the share of cells whose
-                nearest neighbour lies within 0.25 x the dataset's spacing (real cell centroids never nearly coincide;
-                overlaid tissue and duplicated rows do) corroborates an overlay or not, and alone WARNs a testbed
-                section to verify (alone: fast, --checks regions)
+                under one section in one coordinate frame (1022_batch30 holds the BK22 C1 region of another slide): its
+                duplicated rows (a row at the position of an earlier row, or a copy of a cell id on its first copy:
+                their own verdict, >= 1 % of the rows decide); on its distinct rows, per key (obs_names
+                instrument:slide:region folder, which outranks the sheet columns; xenium_id; Xenium slide + region
+                number; slide / section ids; placeholders such as 'nan' / 'MISSING' count as missing) the regions
+                (>= 50 cells and >= 0.5 %) and strays, and the copies of repeated Xenium cell ids within one value of
+                the acquisition keys (a second output filed under the section repeats ids of the first, also where the
+                obs names carry no output folder, as in xhs1000); on TERRA's graph (16 nearest neighbours on obsm
+                spatial, self excluded, per section) the foreign-neighbour fraction; an overlay (fraction >= 0.01 and
+                the regions' boxes overlapping by >= 0.3; touching pieces are border contact) in an H2 primary section
+                FAILs, in another testbed section WARNs with an R1 exclusion proposal; close pairs, from the
+                coordinates alone (every section): the share of cells whose nearest neighbour lies within 0.25 x the
+                dataset's spacing (real cell centroids never nearly coincide; overlaid tissue does) corroborates an
+                overlay or not (without them, a large overlay is verified instead of FAILed), turns a border contact
+                whose mixed cells coincide into a partial overlay, and alone (the section, or a cluster of close cells
+                in one part of it) WARNs a testbed section to verify (alone: fast, --checks regions)
   corpus        the corpus's features (batch_value present, type) without opening its arrow files
   rows          scan of the corpus's cell_id and *_value columns (--scan_workers processes): stored batch_value ==
                 spv_<section> - spv_idx_subtract for every row of the five skin datasets (heavy: minutes)
@@ -145,7 +149,12 @@ REGION_PLACEHOLDERS = frozenset({'', 'nan', 'none', 'null', 'na', 'n/a', '<na>',
 # silver id <dataset>_batch<b>_<i>, else the obs name up to '_output-' or its first '_'
 HARMONIZED_ID = re.compile(r'^\d+_batch\d+_\d+$')
 CELL_ID_COLUMNS = ('original_cell_id', 'cell_id')
-REGION_SAME_POSITION = 1.0     # the two copies of a repeated cell id closer than this (um): one cell, a duplicated row
+REGION_SAME_POSITION = 1.0     # a later copy of a repeated cell id this close to its first copy (um): the same cell
+REGION_DEGENERATE = 0.05       # distinct positions < 5 % of the cells (e.g. all at (0, 0)): no usable coordinates
+# Duplicated rows: a row at the position of an earlier row (every coordinate equal), or a later copy of a repeated cell
+# id within REGION_SAME_POSITION of its first copy. TERRA's graph holds such a cell twice; the overlay rules score the
+# distinct rows only (a cell beside its own copy is no second tissue), and the duplicated rows get their own verdict
+REGION_DUPLICATED = 0.01       # duplicated rows of >= 1 % of a section's rows decide (FAIL / WARN); fewer are INFO
 REGION_BASIS = OrderedDict([('obs_names', 'the output folder in the obs names'),
                             ('columns+ids', 'metadata columns + repeated cell ids'),
                             ('columns', 'metadata columns only'), ('ids', 'repeated cell ids only'),
@@ -153,14 +162,30 @@ REGION_BASIS = OrderedDict([('obs_names', 'the output folder in the obs names'),
 # Close pairs (no metadata needed). Real Xenium cell centroids never nearly coincide (nuclei do not overlap), so few
 # cells of a section have a neighbour within a small fraction of the usual spacing; a second tissue laid over the
 # first in one frame gives a Poisson-like share of the cells such a foreign neighbour (1 - exp(-rho pi r^2) for the
-# foreign density rho and radius r: several percent at r = 0.25 x the usual median nearest-neighbour distance), and
-# duplicated rows give distance 0
+# foreign density rho and radius r: a few percent at r = 0.25 x the usual median nearest-neighbour distance). Scored on
+# the distinct rows (duplicated rows are reported apart, never as close pairs)
 REGION_CLOSE = 0.25            # a close cell: nearest-neighbour distance d1 < 0.25 x s, the dataset's spacing (the
                                # median over its sections of the section median d1: unit-free, pixels or micrometres)
-REGION_CLOSE_SHARE, REGION_CLOSE_FACTOR = 0.02, 4   # a geometry outlier: close share >= 0.02 and >= 4 x dataset median
-REGION_CLOSE_MIN_CELLS = 5     # the overlaid groups of a contaminated key corroborate with >= 5 close cells (not noise)
+REGION_CLOSE_SHARE, REGION_CLOSE_FACTOR = 0.01, 4   # a geometry outlier: close share >= 0.01 and >= 4 x dataset median
+REGION_CLOSE_MIN_CELLS = 5     # and >= 5 close cells (a section, a region or the mixed cells of a key: not noise)
+REGION_SPACING_K = 8           # a section's spacing: the median distance to its 8th nearest cell (an overlay of two
+                               # tissues moves it by about 1 / sqrt(2), another coordinate unit by the unit's factor)
+REGION_COMPARABLE = (0.5, 2.0) # close pairs compare with the dataset's only at a spacing of 0.5-2 x the dataset's (else
+                               # another coordinate unit or a far denser / sparser tissue: not comparable)
+REGION_JUDGE_CELLS = 500       # an overlay by the core boxes whose >= 500 mixed cells (>= 25 % foreign) have no close
+                               # pairs is unlikely (a real overlay gives them a few percent): verify instead of FAIL
+REGION_SCAN_RADIUS = 15        # cluster scan: discs of 15 s around every close cell (a second output over a part)
+REGION_SCAN_CELLS, REGION_SCAN_SHARE = 20, 0.02     # a cluster: >= 20 close cells, >= 2 % (and >= 4 x median) of a disc
+REGION_SCAN_MAX = 20000        # at most this many disc centres per section (a fixed random subset of its close cells)
+REGION_SECOND_OUTPUT = 0.1     # copy groups apart holding >= 10 % of a testbed section's cells: verify both outputs
 REGION_CORROBORATE = 'close pairs corroborate'
-REGION_NOT_CORROBORATE = 'close pairs do NOT corroborate (check row order / side-by-side outputs)'
+REGION_NOT_CORROBORATE = OrderedDict([
+    ('ids', 'close pairs do NOT corroborate (no cells coincide where the copy groups mix: two outputs side by side, '
+            'mixed by the row order of the file? plot it)'),
+    ('acquisition', 'close pairs do NOT corroborate (no cells coincide where the regions mix: interlocking or '
+                    'side-by-side pieces whose core boxes overlap? plot it)')])
+REGION_CANNOT_JUDGE = 'close pairs cannot judge'
+REGION_NOT_COMPARABLE = 'close pairs not comparable'
 REGION_GEOMETRY_WARN = 'geometry suggests overlaid tissue: verify'
 
 
@@ -1253,67 +1278,87 @@ def num(x, digits=4):
     return round(float(x), digits)
 
 
-def knn_neighbours(coords, k=REGION_K, d1=False):
-    """The k nearest neighbours of every cell, the cell itself excluded, as TERRA's graph (squidpy's generic kNN:
-    sklearn kneighbors without a query set). Where duplicate coordinates keep a cell out of its own k + 1 nearest, the
-    farthest of them is dropped instead. An (n, min(k, n - 1)) array of cell indices; with d1 also every cell's
-    nearest-neighbour distance from the same query (the second of its sorted distances, the first being the cell itself
-    or a duplicate: 0 where another cell has the same coordinates; NaN without another cell)."""
+def knn_query(coords, k):
+    """cKDTree query of every cell's min(k + 1, n) nearest cells (the cell itself, or another cell at its position,
+    first): (indices, sorted distances), both (n, min(k + 1, n)); (n, 0) arrays with fewer than 2 cells."""
     import numpy as np
     from scipy.spatial import cKDTree
     coords = np.asarray(coords, dtype=float)
     n = len(coords)
     k_query = min(k + 1, n)
     if k_query < 2:
+        return np.zeros((n, 0), dtype=np.int64), np.zeros((n, 0))
+    distances, idx = cKDTree(coords).query(coords, k=k_query)
+    return (np.asarray(idx, dtype=np.int64).reshape(n, k_query),
+            np.asarray(distances, dtype=float).reshape(n, k_query))
+
+
+def knn_neighbours(coords, k=REGION_K, d1=False, query=None):
+    """The k nearest neighbours of every cell, the cell itself excluded, as TERRA's graph (squidpy's generic kNN:
+    sklearn kneighbors without a query set). Where duplicate coordinates keep a cell out of its own k + 1 nearest, the
+    farthest of them is dropped instead. An (n, min(k, n - 1)) array of cell indices; with d1 also every cell's
+    nearest-neighbour distance from the same query (the second of its sorted distances, the first being the cell itself
+    or a duplicate: 0 where another cell has the same coordinates; NaN without another cell). `query`: a knn_query of
+    the same coordinates with >= k neighbours, reused."""
+    import numpy as np
+    n = len(coords)
+    k_query = min(k + 1, n)
+    if k_query < 2:
         empty = np.zeros((n, 0), dtype=np.int64)
         return (empty, np.full(n, np.nan)) if d1 else empty
-    distances, idx = cKDTree(coords).query(coords, k=k_query)
-    idx = np.asarray(idx, dtype=np.int64).reshape(n, k_query)
+    idx, distances = query if query is not None else knn_query(coords, k)
+    idx = idx[:, :k_query]
     drop = idx == np.arange(n)[:, None]
     drop[~drop.any(axis=1), -1] = True
     neighbours = idx[~drop].reshape(n, k_query - 1)
     if not d1:
         return neighbours
-    return neighbours, np.asarray(distances, dtype=float).reshape(n, k_query)[:, 1]
+    return neighbours, distances[:, 1]
 
 
 def close_pairs(d1, spacing):
-    """The close-pair facts of nearest-neighbour distances d1 against a spacing: (close share: d1 < REGION_CLOSE x
-    spacing; zero share: d1 == 0; median d1 / spacing; close cells). None without distances (the relative ones also
-    without a spacing > 0)."""
+    """The close pairs of nearest-neighbour distances d1 against a spacing, the cells at the position of another cell
+    (d1 == 0: duplicated rows, reported apart) left out: (close share: d1 < REGION_CLOSE x spacing; close cells; median
+    d1 / spacing); (None, 0, None) without distances or without a spacing > 0."""
     import numpy as np
-    if d1 is None or not len(d1):
-        return None, None, None, 0
+    if d1 is None or spacing is None or not np.isfinite(spacing) or spacing <= 0:
+        return None, 0, None
     d1 = np.asarray(d1, dtype=float)
-    zero = float((d1 == 0).mean())
-    if spacing is None or not np.isfinite(spacing) or spacing <= 0:
-        return None, zero, None, 0
+    d1 = d1[d1 > 0]
+    if not len(d1):
+        return None, 0, None
     close = d1 < REGION_CLOSE * spacing
-    return float(close.mean()), zero, float(np.median(d1) / spacing), int(close.sum())
+    return float(close.mean()), int(close.sum()), float(np.median(d1) / spacing)
 
 
-def geometry_outlier(close, median_close):
-    """The close-pair rule: a close share >= REGION_CLOSE_SHARE and >= REGION_CLOSE_FACTOR x the dataset median."""
+def geometry_outlier(close, median_close, close_cells):
+    """The close-pair rule (for a section, a region, or the mixed cells of a key): >= REGION_CLOSE_MIN_CELLS close
+    cells and a close share >= REGION_CLOSE_SHARE and >= REGION_CLOSE_FACTOR x the dataset median."""
     median = 0.0 if median_close is None or math.isnan(median_close) else median_close
-    return close is not None and close >= REGION_CLOSE_SHARE and close >= REGION_CLOSE_FACTOR * median
+    return bool(close is not None and close_cells >= REGION_CLOSE_MIN_CELLS and close >= REGION_CLOSE_SHARE
+                and close >= REGION_CLOSE_FACTOR * median)
 
 
 def foreign_fraction(codes, neighbours):
-    """Per cell of a region (code >= 0): the share of its neighbours in a region that lie in another region (stray and
-    unkeyed neighbours are left out, so strays alone never make a section contaminated). (mean over these cells,
-    share of them with >= REGION_FOREIGN_CELL, their number)."""
+    """Per cell of a region (code >= 0) with neighbours in a region: the share of those neighbours that lie in another
+    region (stray and unkeyed neighbours are left out, so strays alone never make a section contaminated; for the cell
+    ids the cells with a unique id are left out too: the fraction is among the cells of the copy groups); NaN for the
+    other cells. (per-cell fractions, their mean, the share of the scored cells with >= REGION_FOREIGN_CELL, their
+    number)."""
     import numpy as np
     codes = np.asarray(codes, dtype=np.int64)
+    fraction = np.full(len(codes), np.nan)
     if neighbours.shape[1] == 0:
-        return float('nan'), float('nan'), 0
+        return fraction, float('nan'), float('nan'), 0
     near = codes[neighbours]
     valid = near >= 0
     n_valid = valid.sum(axis=1)
     use = (codes >= 0) & (n_valid > 0)
     if not use.any():
-        return float('nan'), float('nan'), 0
-    fraction = (valid & (near != codes[:, None]))[use].sum(axis=1) / n_valid[use]
-    return float(fraction.mean()), float((fraction >= REGION_FOREIGN_CELL).mean()), int(use.sum())
+        return fraction, float('nan'), float('nan'), 0
+    fraction[use] = (valid & (near != codes[:, None]))[use].sum(axis=1) / n_valid[use]
+    scored = fraction[use]
+    return fraction, float(scored.mean()), float((scored >= REGION_FOREIGN_CELL).mean()), int(use.sum())
 
 
 def key_values(column, placeholders=None):
@@ -1378,19 +1423,50 @@ def cell_ids(obs):
     return 'obs names', names.str.replace(r'_output-.*$', '', regex=True).str.split('_', n=1).str[0]
 
 
-def copy_labels(ids):
-    """'copy <k>' for the k-th cell (in file order) of an id that several cells hold, NaN for a unique or missing id;
-    and the number of such ids. The copies of the ids form the groups of a key: if the outputs were concatenated, copy 1
-    holds the first output's cells of the repeated ids and copy 2 the second's. Cells with a unique id stay out (their
-    output is unknown), so two outputs side by side do not look mixed."""
+def copy_labels(ids, partition=None):
+    """'copy <k>' for the k-th cell (in file order) of an id that several cells hold within one value of `partition`
+    (a positional Series of str: the values of the acquisition keys that split the section; None: the whole section),
+    NaN for a unique or missing id; and the number of such ids. The copies of the ids form the groups of a key: if the
+    outputs were concatenated, copy 1 holds the first output's cells of the repeated ids and copy 2 the second's. Cells
+    with a unique id stay out (their output is unknown), so two outputs side by side do not look mixed; within one
+    value of the partition, ids that repeat only across values (outputs that an acquisition key tells apart, each
+    numbering its cells from the start) form no copies, whatever the row order of the file."""
     import numpy as np
     import pandas as pd
     labels = pd.Series(np.nan, index=ids.index, dtype=object)
-    present = ids.dropna()
+    group = ids if partition is None else partition + '\x1f' + ids
+    present = group.dropna()
     repeated = present[present.duplicated(keep=False)]
     if len(repeated):
         labels[repeated.index] = 'copy ' + (repeated.groupby(repeated.to_numpy()).cumcount() + 1).astype(str)
     return labels, int(repeated.nunique())
+
+
+def duplicated_rows(coords, ids):
+    """The duplicated rows of a section, in file order: a row at the position of an earlier row (every coordinate
+    equal), or a later copy of a repeated cell id within REGION_SAME_POSITION of the id's first copy. (a boolean array,
+    the earlier row that each duplicated row repeats: -1 for the other rows)."""
+    import numpy as np
+    import pandas as pd
+    coords = np.asarray(coords, dtype=float)
+    n = len(coords)
+    rows = np.arange(n)
+    _, first, inverse = np.unique(coords, axis=0, return_index=True, return_inverse=True)
+    earlier = np.asarray(first)[np.asarray(inverse).reshape(-1)]
+    dup = earlier != rows
+    codes = pd.factorize(ids)[0]
+    if (codes >= 0).any():
+        first_copy = np.full(codes.max() + 1, n)
+        np.minimum.at(first_copy, codes[codes >= 0], rows[codes >= 0])
+        later = rows[(codes >= 0) & ~dup]
+        later = later[first_copy[codes[later]] != later]
+        if len(later):
+            origin = first_copy[codes[later]]
+            near = np.sqrt(((coords[later] - coords[origin]) ** 2).sum(axis=1)) <= REGION_SAME_POSITION
+            dup[later[near]] = True
+            earlier[later[near]] = origin[near]
+    earlier[~dup] = -1
+    return dup, earlier
 
 
 def twin_distances(ids, labels, xy):
@@ -1453,17 +1529,33 @@ def mark_overlay(fact):
     fact['contact'] = bool(mixed and not fact['contaminated'])
 
 
+def region_labels(obs, values, regions):
+    """The 3 most frequent niche_type / cell_type labels of each region of a key (values: positional, as obs)."""
+    import numpy as np
+    labels = OrderedDict()
+    for r in regions:
+        selected = (values == r['value']).to_numpy()
+        labels[r['value']] = OrderedDict(
+            (c, [[str(k), int(v)] for k, v in key_values(np.asarray(obs[c], dtype=object)[selected])
+                 .value_counts().head(3).items()]) for c in ('niche_type', 'cell_type') if c in obs.columns)
+    return labels
+
+
 def audit_regions(path):
     """The P0-13 facts of one silver section file: its cells as TERRA tokenizes them (filter_pass == 1 where the column
-    exists), the coordinates, every candidate key with its regions and strays, the copies of repeated cell ids (key
-    'cell ids', kind 'ids'), and, on one kNN graph built only if a usable key has two or more regions, each such key's
-    foreign-neighbour fraction and overlay verdict (mark_overlay); the evidence the section was audited by (basis), the
-    deciding key (an acquisition key before the cell ids, then the highest fraction), contamination and the labels per
-    region of a contaminated section. For the close pairs (check_regions scores them against the dataset's spacing):
-    every cell's nearest-neighbour distance (_d1: from the graph's query where the section needs the graph, else from a
-    query of the nearest neighbour alone; usable coordinates only), its median d1_median (coordinate units) and, in a
-    contaminated section, the distances of the cells in the deciding key's smaller regions (_d1_groups: the overlaid
-    groups). The keys that start with '_' hold arrays and stay out of the report."""
+    exists) and their coordinates; its duplicated rows (duplicated: how many, how many repeat the earlier row's cell
+    id, the acquisition values that differ from the earlier row's). Then, on the distinct rows only: every candidate
+    key with its regions and strays; the copies of the repeated cell ids within one value of the acquisition keys that
+    split the section (key 'cell ids', kind 'ids'); on one kNN graph, built only if a usable key has two or more
+    regions, each such key's foreign-neighbour fraction, mixed cells (>= REGION_FOREIGN_CELL foreign) and overlay
+    verdict (mark_overlay; where the output folder in the obs names shows no overlay, an acquisition column that says
+    overlay is a conflict, not an overlay); the evidence the section was audited by (basis), the deciding key (an
+    acquisition key before the cell ids, then the highest fraction), contamination and the labels per region of an
+    overlaid or touching key. For the close pairs (close_pair_facts scores them against the dataset): every distinct
+    cell's nearest-neighbour distance (_d1: from the graph's query where the section needs the graph, else from a query
+    of the REGION_SPACING_K nearest), its median d1_median, the section's spacing (the median distance to the
+    REGION_SPACING_K-th nearest cell), the coordinates (_xy), and per scored key the distances of its mixed cells and of
+    each region's cells (_key_d1). The keys that start with '_' hold arrays and stay out of the report."""
     import numpy as np
     import pandas as pd
     meta = read_silver(path, columns=REGION_COLUMNS, spatial=True, var=False)
@@ -1494,72 +1586,143 @@ def audit_regions(path):
     n = int(len(obs))
     facts['n'] = n
     positions = len(np.unique(coords, axis=0)) if coords is not None and n else 0
-    if coords is not None and n and positions < 0.5 * n:  # e.g. all cells at (0, 0): no meaningful graph
+    if coords is not None and n and positions < max(3, REGION_DEGENERATE * n):  # e.g. all cells at (0, 0)
         facts['notes'].append(f'degenerate coordinates: {positions} positions for {n} cells')
         facts['coordinates'] += ' (degenerate: not used)'
         coords = None
-    xy = coords[:, :2] if coords is not None else None
     sample_column = next((c for c in SAMPLE_COLUMNS if c in obs.columns), None)
     facts['samples'] = ({str(k): int(v) for k, v in key_values(obs[sample_column]).value_counts().head(3).items()}
                         if sample_column else {})
-    keys = region_keys(obs, meta.get('slide_columns', []))
-    # (d) the repeated cell ids: their copies are the groups of the key 'cell ids'; its coverage is that of the ids
-    id_source, ids = cell_ids(obs)
-    copies, n_repeated = copy_labels(ids)
-    keys['cell ids'] = ('ids', [id_source], copies, Counter())
+    keys_all = region_keys(obs, meta.get('slide_columns', []))
+    id_source, ids_all = cell_ids(obs)
+    ids_all = ids_all.reset_index(drop=True)
+    # Duplicated rows (their own verdict); everything else on the distinct rows
+    dup, earlier = (duplicated_rows(coords, ids_all) if coords is not None and n else
+                    (np.zeros(n, dtype=bool), np.full(n, -1)))
+    distinct = ~dup
+    m = int(distinct.sum())
+    facts['n_distinct'] = m
+    duplicated = OrderedDict([('rows', int(dup.sum())), ('share', num(dup.sum() / n) if n else None),
+                              ('same_id', 0), ('other_values', OrderedDict())])
+    if dup.any():
+        rows, origin = np.flatnonzero(dup), earlier[dup]
+        duplicated['same_id'] = int((pd.Series(ids_all.to_numpy()[rows]) ==
+                                     pd.Series(ids_all.to_numpy()[origin])).sum())
+        for name, (kind, _, values, _) in keys_all.items():
+            if kind != 'acquisition':
+                continue
+            a, b = values.to_numpy()[rows], values.to_numpy()[origin]
+            differ = ~((pd.Series(a) == pd.Series(b)).to_numpy() | (pd.isna(a) & pd.isna(b)))
+            if differ.any():
+                top = pd.Series(a[differ]).value_counts(dropna=False).head(3)
+                duplicated['other_values'][name] = OrderedDict([('rows', int(differ.sum())),
+                                                                ('values', {str(k): int(v) for k, v in top.items()})])
+    facts['duplicated'] = duplicated
+    keys = OrderedDict((name, (kind, columns, values[distinct].reset_index(drop=True), found))
+                       for name, (kind, columns, values, found) in keys_all.items())
+    xy_all = coords[:, :2] if coords is not None else None
+    obs, ids = obs[distinct], ids_all[distinct].reset_index(drop=True)
+    coords = coords[distinct] if coords is not None else None
+    xy = coords[:, :2] if coords is not None else None
     facts['keys'], codes = OrderedDict(), OrderedDict()
-    for name, (kind, columns, values, placeholders) in keys.items():
-        valid = int((ids if kind == 'ids' else values).notna().sum())
-        coverage = valid / n if n else 0.0
-        regions, n_strays, strays, n_values = region_table(values, xy)
-        usable, reason = True, ''
-        if coverage < REGION_COVERAGE:
-            usable, reason = False, f'values for {coverage:.1%} of the cells' + (
-                f' (placeholders {dict(placeholders.most_common(3))} count as missing)' if placeholders else '')
-        elif kind == 'ids' and ids.nunique() < 0.2 * valid:  # e.g. an obs-name prefix that is no cell id
-            usable, reason = False, f'not per-cell ids: {ids.nunique()} distinct values for {valid} cells'
-        elif kind != 'ids' and n_strays > REGION_MAX_STRAYS * valid:
-            usable, reason = False, f'fragmented: {n_values} values, {n_strays / valid:.1%} of the cells in strays'
-        fact = OrderedDict([('kind', kind), ('columns', columns), ('coverage', num(coverage)), ('usable', usable),
-                            ('reason', reason), ('n_values', n_values), ('regions', regions), ('n_strays', n_strays),
-                            ('strays', strays), ('foreign_mean', None), ('foreign_share', None), ('overlap', [])])
-        if placeholders:
-            fact['placeholders'] = dict(placeholders.most_common(5))
-        if kind == 'ids':
-            fact.update(repeated_ids=n_repeated, cells_in_copies=int(copies.notna().sum()),
-                        example=str(ids.dropna().iloc[0]) if ids.notna().any() else None,
-                        twin_distance_median=None, twins_same_position=None, copies=None)
-            if n_repeated and xy is not None:
-                distances = twin_distances(ids, copies, xy)
-                if len(distances):
-                    same = float((distances <= REGION_SAME_POSITION).mean())
-                    fact.update(twin_distance_median=num(float(np.median(distances)), 1),
-                                twins_same_position=num(same),
-                                copies='duplicated rows' if same >= 0.5 else 'several outputs')
-        if usable and len(regions) < 2 and (regions or kind == 'ids'):
+
+    def score(name, fact, values):
+        """A usable key with one region (or copy groups below the region size) shows no overlay; with two or more,
+        its regions are coded for the graph and their core boxes compared."""
+        regions = fact['regions']
+        if fact['usable'] and len(regions) < 2 and (regions or fact['kind'] == 'ids'):
             fact['foreign_mean'], fact['foreign_share'] = 0.0, 0.0
-        elif usable and len(regions) >= 2:
+        elif fact['usable'] and len(regions) >= 2:
             code_of = {r['value']: i for i, r in enumerate(regions)}
             codes[name] = values.map(code_of).fillna(-1).to_numpy().astype(np.int64)
             if xy is not None:
                 fact['overlap'] = [[a['value'], b['value'], num(bbox_overlap(a['core'], b['core']))]
                                    for i, a in enumerate(regions) for b in regions[i + 1:]]
         facts['keys'][name] = fact
-    d1 = None
-    if codes and coords is not None:  # TERRA's graph; its query gives the nearest-neighbour distances too
-        neighbours, d1 = knn_neighbours(coords, d1=True)
+    for name, (kind, columns, values, placeholders) in keys.items():
+        valid = int(values.notna().sum())
+        coverage = valid / m if m else 0.0
+        regions, n_strays, strays, n_values = region_table(values, xy)
+        usable, reason = True, ''
+        if coverage < REGION_COVERAGE:
+            usable, reason = False, f'values for {coverage:.1%} of the cells' + (
+                f' (placeholders {dict(placeholders.most_common(3))} count as missing)' if placeholders else '')
+        elif n_strays > REGION_MAX_STRAYS * valid:
+            usable, reason = False, f'fragmented: {n_values} values, {n_strays / valid:.1%} of the cells in strays'
+        fact = OrderedDict([('kind', kind), ('columns', columns), ('coverage', num(coverage)), ('usable', usable),
+                            ('reason', reason), ('n_values', n_values), ('regions', regions), ('n_strays', n_strays),
+                            ('strays', strays), ('foreign_mean', None), ('foreign_share', None), ('overlap', [])])
+        if placeholders:
+            fact['placeholders'] = dict(placeholders.most_common(5))
+        score(name, fact, values)
+    # (d) the repeated cell ids: their copies (distinct rows, within one value of the acquisition keys that split the
+    # section) are the groups of the key 'cell ids'; its coverage is that of the ids
+    split = [k for k, f in facts['keys'].items() if f['kind'] == 'acquisition' and f['usable'] and f['n_values'] >= 2]
+    partition = None
+    for k in split:
+        part = keys[k][2].fillna('').astype(str)
+        partition = part if partition is None else partition + '\x1f' + part
+    copies_all, n_repeated = copy_labels(ids_all)  # every row, the whole section: what the file holds
+    n_repeated_distinct = copy_labels(ids)[1]
+    copies, n_scored = copy_labels(ids, partition)
+    valid = int(ids.notna().sum())
+    coverage = valid / m if m else 0.0
+    regions, n_strays, strays, n_values = region_table(copies, xy)
+    usable, reason = True, ''
+    if coverage < REGION_COVERAGE:
+        usable, reason = False, f'values for {coverage:.1%} of the cells'
+    elif ids.nunique() < 0.2 * valid:  # e.g. an obs-name prefix that is no cell id
+        usable, reason = False, f'not per-cell ids: {ids.nunique()} distinct values for {valid} cells'
+    fact = OrderedDict([('kind', 'ids'), ('columns', [id_source]), ('coverage', num(coverage)), ('usable', usable),
+                        ('reason', reason), ('n_values', n_values), ('regions', regions), ('n_strays', n_strays),
+                        ('strays', strays), ('foreign_mean', None), ('foreign_share', None), ('overlap', []),
+                        ('repeated_ids', n_repeated), ('repeated_distinct', n_repeated_distinct),
+                        ('repeated_scored', n_scored), ('partition', split or None),
+                        ('cells_in_copies', int(copies.notna().sum())),
+                        ('example', str(ids.dropna().iloc[0]) if ids.notna().any() else None), ('twins', 0),
+                        ('twins_same_position', None), ('twin_distance_median', None), ('twin_apart_median', None),
+                        ('copies', None)])
+    if n_repeated and xy_all is not None:
+        distances = twin_distances(ids_all, copies_all, xy_all)
+        if len(distances):
+            same = distances <= REGION_SAME_POSITION
+            fact.update(twins=int(len(distances)), twins_same_position=num(float(same.mean())),
+                        twin_distance_median=num(float(np.median(distances)), 1),
+                        twin_apart_median=num(float(np.median(distances[~same])), 1) if (~same).any() else None,
+                        copies='duplicated rows' if same.mean() >= 0.5 else 'several outputs')
+    score('cell ids', fact, copies)
+    # TERRA's graph on the distinct rows (only if a key has two or more regions); its query, or a query of the
+    # REGION_SPACING_K nearest, gives the nearest-neighbour distances and the spacing of the close pairs
+    query, key_d1 = None, OrderedDict()
+    if coords is not None and m >= 2:
+        query = knn_query(coords, max(REGION_K, REGION_SPACING_K) if codes else REGION_SPACING_K)
+    if codes and query is not None:
+        neighbours = knn_neighbours(coords, query=query)
         facts['graph'] = f'{neighbours.shape[1]} neighbours per cell'
         for name, c in codes.items():
-            mean, share, scored = foreign_fraction(c, neighbours)
-            facts['keys'][name].update(foreign_mean=num(mean), foreign_share=num(share), cells_scored=scored)
-    elif coords is not None and n >= 2:  # no graph needed: the nearest neighbour alone (close pairs)
-        d1 = knn_neighbours(coords, k=1, d1=True)[1]
-    facts['d1_median'] = None
-    if d1 is not None and len(d1) and np.isfinite(d1).all():
-        facts['_d1'] = d1
+            fraction, mean, share, scored = foreign_fraction(c, neighbours)
+            mixed = np.nan_to_num(fraction, nan=0.0) >= REGION_FOREIGN_CELL
+            facts['keys'][name].update(foreign_mean=num(mean), foreign_share=num(share), cells_scored=scored,
+                                       mixed_cells=int(mixed.sum()))
+            key_d1[name] = {'mixed': query[1][mixed, 1],
+                            'regions': [query[1][c == i, 1] for i in range(len(facts['keys'][name]['regions']))]}
+    facts['d1_median'] = facts['spacing'] = None
+    if query is not None and np.isfinite(query[1]).all():
+        d1 = query[1][:, 1]
+        facts['_d1'], facts['_xy'], facts['_key_d1'] = d1, xy, key_d1
         facts['d1_median'] = float(f'{float(np.median(d1)):.4g}')
+        facts['spacing'] = float(f'{float(np.median(query[1][:, min(REGION_SPACING_K, query[1].shape[1] - 1)])):.4g}')
     for fact in facts['keys'].values():
         mark_overlay(fact)
+    # The output folder in the obs names (one per Xenium output: one frame) outranks the sheet columns: where it shows
+    # no overlay, an acquisition column that says overlay is a metadata conflict (verify), not an overlay
+    names = facts['keys']['obs_names']
+    facts['conflicts'] = []
+    if names['usable'] and not names['contaminated']:
+        for k, f in facts['keys'].items():
+            if f['kind'] == 'acquisition' and k != 'obs_names' and f['contaminated']:
+                f.update(contaminated=False, contact=False, conflict=True)
+                facts['conflicts'].append(k)
     acquisition = [k for k, f in facts['keys'].items() if f['kind'] == 'acquisition' and f['usable']]
     id_fact = facts['keys']['cell ids']
     evidence = acquisition + (['cell ids'] if id_fact['usable'] else [])
@@ -1573,9 +1736,10 @@ def audit_regions(path):
                       'ids' if id_fact['usable'] else 'none')
     hits = [k for k in scored if facts['keys'][k]['contaminated']]
     facts['contaminated'] = bool(hits)
-    if hits or scored:
-        key = max(hits or scored, key=lambda k: (facts['keys'][k]['kind'] == 'acquisition',
-                                                 facts['keys'][k]['foreign_mean'], len(facts['keys'][k]['regions'])))
+    if hits or scored:  # a conflict key decides nothing
+        key = max(hits or [k for k in scored if not facts['keys'][k].get('conflict')] or scored,
+                  key=lambda k: (facts['keys'][k]['kind'] == 'acquisition', facts['keys'][k]['foreign_mean'],
+                                 len(facts['keys'][k]['regions'])))
         facts['key'] = key
         for field in ('foreign_mean', 'foreign_share', 'overlay'):
             facts[field] = facts['keys'][key][field]
@@ -1591,18 +1755,11 @@ def audit_regions(path):
         elif unscored:
             facts['unauditable'] = (f"several regions under {', '.join(unscored)} but no usable coordinates "
                                     f"({facts['coordinates']})")
+    for k in hits + facts['contacts']:  # a touching key can turn out a partial overlay (close_pair_facts)
+        facts['keys'][k]['labels'] = region_labels(obs, copies if k == 'cell ids' else keys[k][2],
+                                                   facts['keys'][k]['regions'])
     if facts['contaminated']:
-        values = keys[facts['key']][2]
-        labels = OrderedDict()
-        for r in facts['keys'][facts['key']]['regions']:
-            selected = (values == r['value']).to_numpy()
-            labels[r['value']] = OrderedDict(
-                (c, [[str(k), int(v)] for k, v in key_values(np.asarray(obs[c], dtype=object)[selected])
-                     .value_counts().head(3).items()]) for c in ('niche_type', 'cell_type') if c in obs.columns)
-        facts['labels'] = labels
-        if '_d1' in facts:  # the overlaid groups: the cells of the deciding key's smaller regions (copy 2, ...)
-            smaller = [r['value'] for r in facts['keys'][facts['key']]['regions'][1:]]
-            facts['_d1_groups'] = facts['_d1'][values.isin(smaller).to_numpy()]
+        facts['labels'] = facts['keys'][facts['key']]['labels']
     return facts
 
 
@@ -1657,110 +1814,214 @@ def region_roles(section, ctx, registry, cervilla_sections, cervilla_candidates)
 
 def region_text(facts, key=None):
     """'<key>: <k> regions: <value> <n> [x .., y ..], ...; largest core-box overlap ..; foreign .., cells >= 25 %
-    foreign ..' (for the cell ids: the repeated ids, the distance of their copies and the share of the cells involved,
-    then the copy groups) and the verdict of the key (overlay, or border contact)."""
+    foreign .. (<m> mixed cells)' (for the cell ids: the ids held by several rows and the distance of their copies,
+    those repeated among the distinct rows within one value of the acquisition keys and the share of the cells in their
+    copy groups, then the copy groups) and the verdict of the key (overlay, partial overlay, conflict, border
+    contact)."""
     key = key or facts.get('key')
     f = facts['keys'][key]
     boxes = ', '.join(f"{r['value']} {r['n']}" + (f" [x {r['bbox'][0]:.0f}-{r['bbox'][1]:.0f}, y {r['bbox'][2]:.0f}-"
                                                   f"{r['bbox'][3]:.0f}]" if r['bbox'] else '') for r in f['regions'])
     if f['kind'] == 'ids':  # the section's close pairs follow on their own line (check_regions)
-        text = (f"cell ids ({f['columns'][0]}): {f['repeated_ids']} ids held by several cells"
-                + (f" (copies a median {fmt(f['twin_distance_median'], 1)} apart, {fmt(f['twins_same_position'], 2)} "
-                   f"at the same position: {f['copies']})" if f.get('copies') else '')
-                + (f"; {f['cells_in_copies'] / facts['n']:.1%} of the cells involved" if facts.get('n') else ''))
-        if len(f['regions']) < 2:  # copy groups smaller than a region: strays of the ids, not scored
-            return text + f"; below the region size ({f['cells_in_copies']} cells), not scored"
-        text += f"; copy groups: {boxes}"
+        text = f"cell ids ({f['columns'][0]}): {f['repeated_ids']} ids held by several rows"
+        if f.get('twins'):
+            same = int(round((f['twins_same_position'] or 0) * f['twins']))
+            text += (f" (copy pairs: {same} at the same position, {f['twins'] - same} apart"
+                     + (f", a median {fmt(f['twin_apart_median'], 1)} apart" if f.get('twin_apart_median') is not None
+                        else '') + ')')
+        if f['repeated_scored'] != f['repeated_ids']:
+            text += (f"; {f['repeated_scored']} repeated among the distinct rows"
+                     + (f" within one value of {' + '.join(f['partition'])}" if f.get('partition') else ''))
+        text += f"; copy groups {f['cells_in_copies']} cells" + (
+            f" ({f['cells_in_copies'] / facts['n_distinct']:.1%} of the cells)" if facts.get('n_distinct') else '')
+        if len(f['regions']) < 2:  # copy groups smaller than a region (or none): not scored
+            return text + ('; below the region size, not scored' if f['cells_in_copies'] else '; not scored')
+        text += f": {boxes}"
     else:
         text = f"{key}: {len(f['regions'])} region{'s' if len(f['regions']) != 1 else ''}: {boxes}"
     if f.get('overlay') is not None:
         text += f"; largest core-box overlap {fmt(f['overlay'], 2)}"
-    text += f"; foreign {fmt(f['foreign_mean'])}, cells >= {REGION_FOREIGN_CELL:.0%} foreign {fmt(f['foreign_share'])}"
+    text += (f"; foreign {fmt(f['foreign_mean'])}" + (' (among the copy groups)' if f['kind'] == 'ids' else '')
+             + f", cells >= {REGION_FOREIGN_CELL:.0%} foreign {fmt(f['foreign_share'])}"
+             + (f" ({f['mixed_cells']} mixed cells)" if f.get('mixed_cells') else ''))
     if f['kind'] == 'hint':  # reported only: no verdict (an anatomical annotation mixes in the graph by nature)
         return text
-    return text + (' -> overlay' if f.get('contaminated') else ' -> border contact, no overlay' if f.get('contact')
-                   else '')
+    return text + (' -> partial overlay' if f.get('partial') else ' -> overlay' if f.get('contaminated') else
+                   ' -> conflict with the obs names, not an overlay' if f.get('conflict') else
+                   ' -> border contact, no overlay' if f.get('contact') else '')
 
 
 def overlay_what(facts, entry):
-    """The verdict phrase of a contaminated section: what its deciding key shows and what TERRA's graph then holds."""
+    """The verdict phrase of a contaminated section: what its deciding key shows (for the cell ids, the fraction among
+    the cells of the copy groups and the share of the section they hold) and, where the close pairs corroborate, what
+    TERRA's graph then holds."""
     f = facts['keys'][entry['key']]
-    numbers = (f"foreign-neighbour fraction {fmt(entry['foreign_mean'])}, core-box overlap {fmt(entry['overlay'], 2)}")
+    mix = ': its neighbourhoods mix tissues' if facts.get('corroboration') == REGION_CORROBORATE else ''
+    overlap = f"core-box overlap {fmt(entry['overlay'], 2)}"
     if f['kind'] == 'ids':
-        if f.get('copies') == 'duplicated rows':
-            return (f"{f['repeated_ids']} cell ids twice ({f['columns'][0]}), the copies at the same position: "
-                    f"duplicated rows ({numbers}): its graph holds these cells twice")
-        return (f"{f['repeated_ids']} cell ids twice ({f['columns'][0]}; copies a median "
-                f"{fmt(f.get('twin_distance_median'), 0)} apart): a second Xenium output in one frame ({numbers}; no "
-                "acquisition key shows it): its neighbourhoods mix tissues")
-    return (f"{len(entry['regions'])} acquisition regions in one frame under {entry['key']} ("
-            + ', '.join(f"{r['value']} {r['n']}" for r in entry['regions']) + f"; {numbers}): its neighbourhoods mix "
-            "tissues")
+        share = f"{f['cells_in_copies'] / facts['n_distinct']:.1%}" if facts.get('n_distinct') else 'NA'
+        return (f"{f['repeated_scored']} cell ids repeated ({f['columns'][0]}; copies a median "
+                f"{fmt(f.get('twin_apart_median'), 0)} apart): a second Xenium output in one frame (foreign-neighbour "
+                f"fraction {fmt(entry['foreign_mean'])} among the {f['cells_in_copies']} cells of the copy groups, "
+                f"{share} of the section's {facts['n_distinct']} cells; {overlap}; no acquisition key shows it){mix}")
+    what = (f"{len(entry['regions'])} acquisition regions in one frame under {entry['key']} ("
+            + ', '.join(f"{r['value']} {r['n']}" for r in entry['regions'])
+            + f"; foreign-neighbour fraction {fmt(entry['foreign_mean'])}, {overlap}")
+    if facts.get('partial'):
+        what += (f" (below {REGION_OVERLAY}), but the cells where they mix sit on cells of the other region: a "
+                 'partial overlay')
+    return what + ')' + mix
+
+
+def judge_overlay(f, spacing, median_close):
+    """The close pairs of a section's overlaid and touching keys (a comparable section of a dataset of spacing s and
+    median close share): per key, the close share of its mixed cells (mixed_close_share, mixed_close_cells;
+    mixed_corroborate by geometry_outlier) and its region with the highest close share that passes geometry_outlier
+    (best_group: the overlaid cells may sit in any copy group or region); a border contact whose mixed cells corroborate
+    is a partial overlay (the key and the section turn contaminated, partial); the corroboration of a contaminated
+    section: REGION_CORROBORATE if the section, the deciding key's mixed cells or one of its regions is a geometry
+    outlier (a small overlay is diluted in the section's share); REGION_NOT_CORROBORATE of the key's kind if none is
+    although the key has >= REGION_JUDGE_CELLS mixed cells (judged_not: an overlay is unlikely, verify); else
+    REGION_CANNOT_JUDGE."""
+    for k, kd in f.get('_key_d1', {}).items():
+        kf = f['keys'][k]
+        if kf['kind'] == 'hint' or not (kf.get('contaminated') or kf.get('contact')):
+            continue
+        share, cells, _ = close_pairs(kd['mixed'], spacing)
+        kf['mixed_close_share'], kf['mixed_close_cells'] = num(share), cells
+        kf['mixed_corroborate'] = geometry_outlier(share, median_close, cells)
+        best = None
+        for r, d in zip(kf['regions'], kd['regions']):
+            share_r, cells_r, _ = close_pairs(d, spacing)
+            if geometry_outlier(share_r, median_close, cells_r) and (best is None or share_r > best[1]):
+                best = (r['value'], share_r, cells_r)
+        kf['best_group'] = (OrderedDict([('value', best[0]), ('close_share', num(best[1])), ('close_cells', best[2])])
+                            if best else None)
+    if not f['contaminated']:
+        partial = [k for k in f['contacts'] if f['keys'][k].get('mixed_corroborate')]
+        if partial:  # border contact by the core boxes, but the mixed cells sit on cells of the other region
+            for k in partial:
+                f['keys'][k].update(contaminated=True, contact=False, partial=True)
+            key = max(partial, key=lambda k: (f['keys'][k]['kind'] == 'acquisition', f['keys'][k]['foreign_mean'],
+                                              len(f['keys'][k]['regions'])))
+            kf = f['keys'][key]
+            f.update(contaminated=True, partial=True, key=key, foreign_mean=kf['foreign_mean'],
+                     foreign_share=kf['foreign_share'], overlay=kf['overlay'], labels=kf.get('labels'),
+                     contacts=[k for k in f['contacts'] if k not in partial])
+            f.pop('unauditable', None)
+    if f['contaminated']:
+        kf = f['keys'][f['key']]
+        if f['geometry_outlier'] or kf.get('mixed_corroborate') or kf.get('best_group'):
+            f['corroboration'] = REGION_CORROBORATE
+        elif (kf.get('mixed_cells') or 0) >= REGION_JUDGE_CELLS:
+            f['corroboration'], f['judged_not'] = REGION_NOT_CORROBORATE[kf['kind']], True
+        else:
+            f['corroboration'] = (f"{REGION_CANNOT_JUDGE} ({kf.get('mixed_cells') or 0} mixed cells, fewer than "
+                                  f"{REGION_JUDGE_CELLS})")
+
+
+def close_cluster(xy, close, spacing, median_close):
+    """The densest cluster of close cells in a section (a second output over a part of it, too small for the section's
+    share): around each close cell (at most REGION_SCAN_MAX of them, a fixed random subset), the close cells and all
+    cells within REGION_SCAN_RADIUS x spacing. The disc with the most close cells among those with >=
+    REGION_SCAN_CELLS close cells and a close share >= max(REGION_SCAN_SHARE, REGION_CLOSE_FACTOR x the dataset median)
+    (found), else the disc with the most close cells (not found): OrderedDict(found, centre, radius, cells,
+    close_cells, close_share, threshold); None without close cells."""
+    import numpy as np
+    from scipy.spatial import cKDTree
+    centres = np.flatnonzero(close)
+    if not len(centres):
+        return None
+    if len(centres) > REGION_SCAN_MAX:
+        centres = np.sort(np.random.default_rng(0).choice(centres, REGION_SCAN_MAX, replace=False))
+    radius = REGION_SCAN_RADIUS * spacing
+    cells = np.asarray(cKDTree(xy).query_ball_point(xy[centres], radius, return_length=True))
+    near = np.asarray(cKDTree(xy[close]).query_ball_point(xy[centres], radius, return_length=True))
+    share = near / np.maximum(cells, 1)
+    median = 0.0 if median_close is None or math.isnan(median_close) else median_close
+    threshold = max(REGION_SCAN_SHARE, REGION_CLOSE_FACTOR * median)
+    passing = np.flatnonzero((near >= REGION_SCAN_CELLS) & (share >= threshold))
+    i = passing[np.argmax(near[passing])] if len(passing) else int(np.argmax(near))
+    centre = xy[centres[i]]
+    return OrderedDict([('found', bool(len(passing))), ('centre', [round(float(centre[0]), 1),
+                                                                   round(float(centre[1]), 1)]),
+                        ('radius', float(f'{radius:.4g}')), ('cells', int(cells[i])), ('close_cells', int(near[i])),
+                        ('close_share', num(float(share[i]))), ('threshold', num(threshold))])
 
 
 def close_pair_facts(facts):
-    """The close pairs of the audited sections (check_regions), from their nearest-neighbour distances alone (_d1 of
-    audit_regions). Per dataset: the spacing s (the median over its sections of the section median d1), the median /
-    90th percentile / max of the sections' close shares and the geometry outliers (geometry_outlier). Per section:
-    close_share (d1 < REGION_CLOSE x s), zero_share (d1 == 0), d1_median_rel (median d1 / s) and geometry_outlier
-    (None and False without usable coordinates). Per contaminated section: the close share of its overlaid groups (the
-    deciding key's smaller regions: close_share_groups, close_cells_groups) and the corroboration note:
-    REGION_CORROBORATE if the section is a geometry outlier, or its overlaid groups are by the same rule with >=
-    REGION_CLOSE_MIN_CELLS close cells (a small overlay is diluted in the section's share), else REGION_NOT_CORROBORATE
-    (copy groups of two outputs side by side, mixed by the row order of the file, look overlaid to the cell ids but have
-    no close pairs). Returns the per-dataset facts."""
+    """The close pairs of the audited sections (check_regions), from the distinct cells' nearest-neighbour distances
+    (_d1 of audit_regions). Per dataset: the spacing s (the median over its sections of the section median d1), the
+    reference spacing (the median of the section spacings), the sections that are not comparable (a spacing outside
+    REGION_COMPARABLE x the reference: another coordinate unit, or a far denser / sparser tissue), the median / 90th
+    percentile / max of the comparable sections' close shares, their geometry outliers (geometry_outlier) and clusters
+    (close_cluster). Per section: close_share (d1 < REGION_CLOSE x s), close_cells, d1_median_rel (median d1 / s),
+    spacing_rel, comparable, geometry_outlier, cluster (None, None and False without usable coordinates); for a
+    comparable section, judge_overlay (a partial overlay; the corroboration of a contaminated section); a contaminated
+    section that is not comparable gets REGION_NOT_COMPARABLE. Returns the per-dataset facts."""
     import numpy as np
     for f in facts.values():
-        f.update(close_share=None, zero_share=None, d1_median_rel=None, geometry_outlier=False)
+        f.update(close_share=None, close_cells=None, d1_median_rel=None, spacing_rel=None, comparable=None,
+                 geometry_outlier=False, cluster=None)
         if f.get('contaminated'):
-            f.update(close_share_groups=None, close_cells_groups=None,
-                     corroboration='close pairs not computed (no usable coordinates)')
+            f['corroboration'] = 'close pairs not computed (no usable coordinates)'
     block = OrderedDict()
     for d in DATASET_IDS:
         secs = [s for s in facts if s.startswith(f'{d}_') and facts[s].get('_d1') is not None]
         if not secs:
             continue
         spacing = float(np.median([np.median(facts[s]['_d1']) for s in secs]))
+        reference = float(np.median([facts[s]['spacing'] for s in secs]))
         close = {}
         for s in secs:
-            close[s], zero, rel, _ = close_pairs(facts[s]['_d1'], spacing)
-            facts[s].update(close_share=num(close[s]), zero_share=num(zero), d1_median_rel=num(rel, 3))
-        shares = np.array([v for v in close.values() if v is not None], dtype=float)
+            f = facts[s]
+            close[s], f['close_cells'], rel = close_pairs(f['_d1'], spacing)
+            ratio = f['spacing'] / reference if reference > 0 else float('nan')
+            f.update(close_share=num(close[s]), d1_median_rel=num(rel, 3), spacing_rel=num(ratio, 3),
+                     comparable=bool(REGION_COMPARABLE[0] <= ratio <= REGION_COMPARABLE[1]))
+        comparable = [s for s in secs if facts[s]['comparable']]
+        shares = np.array([close[s] for s in comparable if close[s] is not None], dtype=float)
         median_close = float(np.median(shares)) if len(shares) else float('nan')
-        outliers = [s for s in secs if geometry_outlier(close[s], median_close)]
         for s in secs:
             f = facts[s]
-            f['geometry_outlier'] = s in outliers
-            if f['contaminated'] and close[s] is not None:
-                groups, _, _, n_close = close_pairs(f.get('_d1_groups'), spacing)
-                f['close_share_groups'], f['close_cells_groups'] = num(groups), n_close
-                f['corroboration'] = (REGION_CORROBORATE if f['geometry_outlier'] or (
-                    geometry_outlier(groups, median_close) and n_close >= REGION_CLOSE_MIN_CELLS)
-                                      else REGION_NOT_CORROBORATE)
-        top = max(secs, key=lambda s: -1.0 if close[s] is None else close[s])
+            if not f['comparable']:
+                if f['contaminated']:
+                    f['corroboration'] = f"{REGION_NOT_COMPARABLE} (spacing {fmt(f['spacing_rel'], 2)} x xhs{d}'s)"
+                continue
+            f['geometry_outlier'] = geometry_outlier(close[s], median_close, f['close_cells'])
+            judge_overlay(f, spacing, median_close)
+            if not f['geometry_outlier'] and not f['contaminated']:
+                f['cluster'] = close_cluster(f['_xy'], (f['_d1'] > 0) & (f['_d1'] < REGION_CLOSE * spacing), spacing,
+                                             median_close)
+        top = max(comparable, key=lambda s: -1.0 if close[s] is None else close[s]) if comparable else None
         block[d] = OrderedDict([
-            ('spacing', float(f'{spacing:.4g}')), ('sections', len(secs)),
+            ('spacing', float(f'{spacing:.4g}')), ('reference_spacing', float(f'{reference:.4g}')),
+            ('sections', len(secs)), ('not_comparable', [s for s in secs if not facts[s]['comparable']]),
             ('close_share_median', num(median_close, 5)),
             ('close_share_p90', num(float(np.percentile(shares, 90)), 5) if len(shares) else None),
             ('close_share_max', num(float(shares.max()), 5) if len(shares) else None),
-            ('max_section', top if close[top] else None), ('outliers', outliers)])
+            ('max_section', top if top and close[top] else None),
+            ('outliers', [s for s in comparable if facts[s]['geometry_outlier']]),
+            ('clusters', [s for s in comparable if (facts[s]['cluster'] or {}).get('found')])])
     return block
 
 
 def check_regions(rep, args, ctx):
     """P0-13: every silver section of the five skin datasets audited for several acquisition regions filed under one
     section in one coordinate frame (1022_batch30: the BK22 C1 region of slide 0056853 under the BK25 D2 section of
-    slide 0056865), which mixes two tissues in TERRA's neighbourhoods. Evidence: the acquisition keys (obs_names,
-    ACQUISITION_KEYS) and the repeated Xenium cell ids (a second output filed under one section repeats ids of the
-    first: the only per-cell sign where the obs names carry no output folder and the columns come from a sample sheet,
-    as in xhs1000); slide-hint columns are reported only. An overlay (mark_overlay) in an H2 primary (or Cervilla)
-    section FAILs, in another testbed section WARNs with an R1 exclusion proposal; a section outside the testbeds (or
-    already excluded) is INFO; a section without a usable acquisition key (or coordinates) WARNs as unauditable; border
-    contact, repeated ids without an overlay, strays and slide-hint splits are INFO. Close pairs (close_pair_facts),
-    from the coordinates alone: a geometry outlier corroborates a contaminated section (so do its overlaid groups
-    alone), and alone WARNs a testbed section to verify (no exclusion proposal from geometry alone; INFO outside the
-    testbeds); a contaminated section without close pairs is marked, since copy groups of two outputs side by side
-    mixed by the row order of the file look overlaid too."""
+    slide 0056865), which mixes two tissues in TERRA's neighbourhoods. Evidence: the acquisition keys (obs_names, which
+    outranks the sheet columns of ACQUISITION_KEYS) and the repeated Xenium cell ids (a second output filed under one
+    section repeats ids of the first: the only per-cell sign where the obs names carry no output folder and the columns
+    come from a sample sheet, as in xhs1000), on the distinct rows; slide-hint columns are reported only. An overlay
+    (mark_overlay) in an H2 primary (or Cervilla) section FAILs, in another testbed section WARNs with an R1 exclusion
+    proposal; a section outside the testbeds (or already excluded) is INFO; a section without a usable acquisition key
+    (or coordinates) WARNs as unauditable; border contact, repeated ids without an overlay, strays and slide-hint splits
+    are INFO. Duplicated rows have their own verdict (>= REGION_DUPLICATED of the rows: FAIL / WARN with an R1 proposal
+    to drop them; fewer: INFO). Testbed sections WARN to verify (no exclusion proposal) for: an overlay whose many mixed
+    cells have no close pairs (judge_overlay), a metadata conflict (a sheet column against the obs names), two outputs
+    side by side holding >= REGION_SECOND_OUTPUT of the cells (copy groups apart), and the close pairs alone (a geometry
+    outlier, a cluster of close cells, or close pairs not comparable with the dataset's: close_pair_facts); outside the
+    testbeds these are INFO."""
     import yaml
     rep.head(f'regions (P0-13): acquisition regions per silver section (TERRA graph: {REGION_K} nearest neighbours on '
              'obsm spatial, per section)')
@@ -1781,19 +2042,27 @@ def check_regions(rep, args, ctx):
     rep.line(f'  {len(sections)} sections of datasets {", ".join(DATASET_IDS)}; acquisition keys: obs_names, '
              f"{', '.join(ACQUISITION_KEYS)}; the repeated Xenium cell ids ({', '.join(CELL_ID_COLUMNS)}, else the "
              'obs names); other slide-hint columns are reported only')
-    rep.line(f'  region: a key value with >= {REGION_MIN_CELLS} cells and >= {REGION_MIN_FRACTION:.1%} of the '
-             f'section (else strays); usable key: values for >= {REGION_COVERAGE:.0%} of the cells (placeholders '
-             f'such as nan / MISSING count as missing), <= {REGION_MAX_STRAYS:.0%} strays; overlay (contaminated): '
-             f'mean foreign-neighbour fraction >= {REGION_CONTAMINATED} and two regions\' core boxes '
-             f'({REGION_CORE[0]:.0%}-{REGION_CORE[1]:.0%} quantiles) overlapping by >= {REGION_OVERLAY} of the '
-             'smaller; the fraction alone is border contact')
-    rep.line(f'  close pairs (no metadata, every section with coordinates): a close cell has another cell within '
-             f"{REGION_CLOSE} x s (s: the dataset's spacing, the median over its sections of the section median "
-             'nearest-neighbour distance d1, coordinate units); real cell centroids never nearly coincide, overlaid '
-             f'tissue and duplicated rows (d1 = 0) do; a geometry outlier: close share >= {REGION_CLOSE_SHARE} and >= '
-             f'{REGION_CLOSE_FACTOR} x the dataset median; it corroborates a contaminated section (so do its overlaid '
-             f'groups by the same rule with >= {REGION_CLOSE_MIN_CELLS} close cells), alone it WARNs a testbed section '
-             'to verify')
+    rep.line(f'  duplicated rows (a row at the position of an earlier row, or a copy of a cell id within '
+             f'{REGION_SAME_POSITION} of its first copy) are reported apart (>= {REGION_DUPLICATED:.0%} of the rows '
+             'decide) and left out of everything else; region: a key value with >= '
+             f'{REGION_MIN_CELLS} cells and >= {REGION_MIN_FRACTION:.1%} of the section (else strays); usable key: '
+             f'values for >= {REGION_COVERAGE:.0%} of the cells (placeholders such as nan / MISSING count as '
+             f'missing), <= {REGION_MAX_STRAYS:.0%} strays; the copies of repeated cell ids are counted within one '
+             'value of the acquisition keys; overlay (contaminated): mean foreign-neighbour fraction >= '
+             f"{REGION_CONTAMINATED} and two regions' core boxes ({REGION_CORE[0]:.0%}-{REGION_CORE[1]:.0%} "
+             f'quantiles) overlapping by >= {REGION_OVERLAY} of the smaller; the fraction alone is border contact; '
+             'where the obs names show no overlay, a sheet column that says overlay is a conflict')
+    rep.line(f'  close pairs (no metadata, every section with coordinates, distinct rows): a close cell has another '
+             f"cell within {REGION_CLOSE} x s (s: the dataset's spacing, the median over its sections of the section "
+             'median nearest-neighbour distance d1, coordinate units); real cell centroids never nearly coincide, '
+             'overlaid tissue does; a section compares with its dataset only at a spacing (median distance to the '
+             f'{REGION_SPACING_K}th nearest cell) of {REGION_COMPARABLE[0]}-{REGION_COMPARABLE[1]} x the dataset\'s; '
+             f'geometry outlier (a section, a region or the mixed cells of a key): >= {REGION_CLOSE_MIN_CELLS} close '
+             f'cells, close share >= {REGION_CLOSE_SHARE} and >= {REGION_CLOSE_FACTOR} x the dataset median; it '
+             f'corroborates an overlay (none among >= {REGION_JUDGE_CELLS} mixed cells: verify instead of FAIL) and '
+             'turns border contact into a partial overlay; alone, or as a cluster (>= '
+             f'{REGION_SCAN_CELLS} close cells and >= {REGION_SCAN_SHARE} within {REGION_SCAN_RADIUS} s of one), it '
+             'WARNs a testbed section to verify')
     if cervilla_rows:
         sources = [r.get('cosmx_slide') or r.get('zip') or '' for r in cervilla_rows]
         missing = [r['section'] for r, src in zip(cervilla_rows, sources) if not src]
@@ -1812,54 +2081,121 @@ def check_regions(rep, args, ctx):
         try:
             facts[s] = audit_regions(path)
         except Exception as error:
-            facts[s] = OrderedDict([('path', path), ('n', None), ('notes', []), ('keys', {}), ('usable_keys', []),
-                                    ('n_regions', 0), ('n_strays', 0), ('repeated_ids', 0), ('basis', 'none'),
-                                    ('contacts', []), ('contaminated', False),
+            facts[s] = OrderedDict([('path', path), ('n', None), ('n_distinct', None), ('notes', []), ('keys', {}),
+                                    ('usable_keys', []), ('n_regions', 0), ('n_strays', 0), ('repeated_ids', 0),
+                                    ('basis', 'none'), ('contacts', []), ('conflicts', []), ('contaminated', False),
+                                    ('duplicated', {}),
                                     ('unauditable', f'unreadable: {type(error).__name__}: {str(error)[:160]}')])
         if i % 20 == 0 or i == len(sections):
             rep.line(f'    {i}/{len(sections)} sections read ({time.time() - t0:.0f} s)')
     close_block = close_pair_facts(facts)
-    flagged, unauditable, exclusions, outside, stray_sections = [], [], [], [], []
-    contacts, repeated, hints, geometry_warn, geometry_info = [], [], defaultdict(list), [], []
+    flagged, unauditable, outside, stray_sections, contacts, repeated = [], [], [], [], [], []
+    duplicated, conflicts, side, geometry, verify = [], [], [], [], []
+    hints, proposals = defaultdict(list), OrderedDict()
+    rank = {'FAIL': 5, 'WARN': 4, 'UNAUDITABLE': 3, 'INFO': 2, 'CLEAN': 1}
+
+    def propose(s, severity, reason, action):
+        """An R1 proposal (one entry per section: a contaminated section with duplicated rows gets both actions)."""
+        entry = proposals.setdefault(s, OrderedDict([('section', s), ('severity', severity), ('reason', []),
+                                                     ('action', [])]))
+        entry['severity'] = max(entry['severity'], severity, key=rank.get)
+        entry['reason'].append(reason)
+        entry['action'].append(action)
+
+    def to_verify(s, kind, action=None):
+        verify.append(OrderedDict([('section', s), ('kind', kind), ('roles', facts[s]['roles'])]
+                                  + ([('action_if_confirmed', action)] if action else [])))
     for s, f in facts.items():
         roles, fail, active, actions = region_roles(s, ctx, registry, cervilla_sections, cervilla_candidates)
         f['roles'], f['fail_reason'], f['active'] = roles, fail, bool(fail or active)
+        testbed, findings = f['active'], []
+        exclude = 'exclude: ' + ('; '.join(actions) if actions else 'drop it from every testbed table')
         if f.get('unauditable'):
             f['severity'] = 'UNAUDITABLE'
             unauditable.append(s)
         elif f['contaminated']:
-            f['severity'] = 'FAIL' if fail else 'WARN' if active else 'INFO'
+            if f.get('judged_not'):  # an overlay by the core boxes that the close pairs make unlikely: verify
+                f['severity'] = 'WARN' if testbed else 'INFO'
+            else:
+                f['severity'] = 'FAIL' if fail else 'WARN' if active else 'INFO'
             entry = OrderedDict([('section', s), ('severity', f['severity']), ('key', f['key']),
                                  ('foreign_mean', f['foreign_mean']), ('foreign_share', f['foreign_share']),
-                                 ('overlay', f['overlay']), ('regions', f['keys'][f['key']]['regions']),
+                                 ('overlay', f['overlay']), ('partial', bool(f.get('partial'))),
+                                 ('regions', f['keys'][f['key']]['regions']),
                                  ('overlap', f['keys'][f['key']]['overlap']), ('roles', roles),
                                  ('close_share', f.get('close_share')),
-                                 ('close_share_groups', f.get('close_share_groups')),
-                                 ('corroboration', f.get('corroboration'))])
+                                 ('mixed_close_share', f['keys'][f['key']].get('mixed_close_share')),
+                                 ('best_group', f['keys'][f['key']].get('best_group')),
+                                 ('corroboration', f.get('corroboration')), ('verify', bool(f.get('judged_not')))])
             flagged.append(entry)
+            findings.append((f['severity'], 'overlay'))
             if f['severity'] == 'INFO':
                 outside.append(s)
+            elif f.get('judged_not'):
+                f['action'] = exclude
+                to_verify(s, 'overlay without close pairs', exclude)
             else:
-                f['action'] = 'exclude: ' + ('; '.join(actions) if actions else 'drop it from every testbed table')
-                exclusions.append(OrderedDict([('section', s), ('severity', f['severity']), ('reason', fail or '; '.join(
-                    roles)), ('action', f['action'])]))
+                f['action'] = exclude
+                propose(s, f['severity'], fail or '; '.join(roles), exclude)
         else:
             f['severity'] = 'CLEAN'
-        # Close pairs: corroboration of a contaminated section, else geometry alone (WARN verify in a testbed section)
-        f['geometry_severity'] = None
-        if f.get('geometry_outlier'):
-            f['geometry_severity'] = ('CORROBORATES' if f['contaminated'] else 'WARN' if f['active'] else 'INFO')
-            if not f['contaminated']:
-                (geometry_warn if f['active'] else geometry_info).append(s)
+        # Duplicated rows: >= REGION_DUPLICATED of the rows decide (FAIL / WARN), fewer are INFO
+        dup = f.get('duplicated') or {}
+        f['duplicated_severity'] = None
+        if dup.get('rows'):
+            f['duplicated_severity'] = (('FAIL' if fail else 'WARN' if active else 'INFO')
+                                        if dup['share'] >= REGION_DUPLICATED else 'INFO')
+            duplicated.append(s)
+            findings.append((f['duplicated_severity'], 'duplicated rows'))
+            if f['duplicated_severity'] != 'INFO':
+                f['duplicated_action'] = (f"drop its {dup['rows']} duplicated rows (rebuild the silver section with "
+                                          f"one row per position), or {exclude}")
+                propose(s, f['duplicated_severity'], 'duplicated rows', f['duplicated_action'])
+        # A sheet column that says overlay where the obs names show none: a metadata conflict (verify)
+        f['conflict_severity'] = None
+        if f.get('conflicts'):
+            f['conflict_severity'] = 'WARN' if testbed else 'INFO'
+            conflicts.append(s)
+            findings.append((f['conflict_severity'], 'conflict'))
+            if testbed:
+                to_verify(s, 'metadata conflict')
+        # Two outputs side by side (copy groups apart) holding a large share of the cells: verify both belong
+        ids = f.get('keys', {}).get('cell ids')
+        f['side_severity'] = None
+        if (not f['contaminated'] and ids and ids['usable'] and len(ids['regions']) >= 2
+                and ids['foreign_mean'] is not None and f.get('n_distinct')
+                and ids['cells_in_copies'] >= REGION_SECOND_OUTPUT * f['n_distinct']):
+            f['side_severity'] = 'WARN' if testbed else 'INFO'
+            side.append(s)
+            findings.append((f['side_severity'], 'outputs side by side'))
+            if testbed:
+                to_verify(s, 'two outputs side by side')
+        # The close pairs without metadata evidence: a geometry outlier, a cluster, or not comparable
+        f['geometry_severity'] = f['geometry_kind'] = None
+        if f.get('geometry_outlier') and f['contaminated']:
+            f['geometry_severity'] = 'CORROBORATES'
+        elif not f['contaminated']:
+            f['geometry_kind'] = ('outlier' if f.get('geometry_outlier') else
+                                  'cluster' if (f.get('cluster') or {}).get('found') else
+                                  'not comparable' if f.get('comparable') is False else None)
+            if f['geometry_kind']:
+                f['geometry_severity'] = 'WARN' if testbed else 'INFO'
+                geometry.append(s)
+                findings.append((f['geometry_severity'], f"close pairs: {f['geometry_kind']}"))
+                if testbed:
+                    to_verify(s, f"close pairs: {f['geometry_kind']}")
         if f.get('n_strays'):
             stray_sections.append(s)
         if f.get('contacts') and not f['contaminated']:
             contacts.append(s)
-        if f.get('repeated_ids') and not f['contaminated']:
+        if (ids and ids['usable'] and ids.get('repeated_distinct') and not f['contaminated']
+                and f['side_severity'] != 'WARN'):  # repeats beyond duplicated rows, not in a verdict of their own
             repeated.append(s)
         for k, kf in f.get('keys', {}).items():
             if kf['kind'] == 'hint' and len(kf['regions']) >= 2 and kf['foreign_mean'] is not None:
                 hints[k].append(s)
+        f['findings'] = [OrderedDict([('status', st), ('kind', k)]) for st, k in findings]
+        f['status'] = max([f['severity']] + [st for st, _ in findings], key=rank.get)
 
     def role_text(s):
         return '; '.join(facts[s]['roles']) or 'no testbed role'
@@ -1867,25 +2203,79 @@ def check_regions(rep, args, ctx):
     def dataset_of(s):
         return close_block.get(s.split('_')[0], {})
 
+    def median_text(s):
+        return f"xhs{s.split('_')[0]} median {fmt(dataset_of(s).get('close_share_median'), 4)}"
+
+    def cluster_text(s):
+        c = facts[s].get('cluster') or {}
+        return (f"{c.get('close_cells')} of the {c.get('cells')} cells within {REGION_SCAN_RADIUS} s of "
+                f"({c['centre'][0]:.0f}, {c['centre'][1]:.0f}) are close ({fmt(c.get('close_share'), 3)})"
+                if c.get('centre') else '-')
+
     def close_text(s):
-        """The close pairs of a section against its dataset's median, and their verdict."""
+        """The close pairs of a section against its dataset, and their verdict."""
         f = facts[s]
-        text = (f"{fmt(f['close_share'], 4)} of the cells within {REGION_CLOSE} s of another cell "
-                f"(xhs{s.split('_')[0]} median {fmt(dataset_of(s).get('close_share_median'), 4)}), zero distance "
-                f"{fmt(f['zero_share'], 4)}, median d1 {fmt(f['d1_median_rel'], 2)} s")
+        text = (f"{fmt(f['close_share'], 4)} of the cells within {REGION_CLOSE} s of another cell ({f['close_cells']} "
+                f"cells; {median_text(s)}), median d1 {fmt(f['d1_median_rel'], 2)} s, spacing "
+                f"{fmt(f['spacing_rel'], 2)} x the dataset's")
+        if f.get('comparable') is False:
+            return text + (f' -> {REGION_NOT_COMPARABLE} (another coordinate unit or a far denser / sparser '
+                           'tissue)' + ('' if f['contaminated'] else ': ' + ('verify its coordinates' if f['active']
+                                                                            else 'outside the testbeds (INFO)')))
+        if (f.get('cluster') or {}).get('found'):
+            text += f'; cluster: {cluster_text(s)}'
         if f['contaminated']:
-            return (text + f"; overlaid groups {fmt(f.get('close_share_groups'), 4)} ({f.get('close_cells_groups')} "
-                    f"close cells) -> {f.get('corroboration')}")
-        if f.get('geometry_outlier'):
-            return text + ' -> geometry outlier: ' + (REGION_GEOMETRY_WARN if f['active'] else
-                                                      'outside the testbeds (INFO)')
+            kf = f['keys'][f['key']]
+            best = kf.get('best_group')
+            return (text + f"; mixed cells {fmt(kf.get('mixed_close_share'), 4)} ({kf.get('mixed_close_cells')} close "
+                    f"of {kf.get('mixed_cells')})" + (f"; group {best['value']} {fmt(best['close_share'], 4)} "
+                                                       f"({best['close_cells']} close cells)" if best else '')
+                    + f" -> {f.get('corroboration')}")
+        if f.get('geometry_outlier') or (f.get('cluster') or {}).get('found'):
+            return text + (' -> geometry outlier: ' if f.get('geometry_outlier') else ' -> close-pair cluster: ') + (
+                REGION_GEOMETRY_WARN if f['active'] else 'outside the testbeds (INFO)')
         return text
 
     def corroboration_text(s):
         f = facts[s]
-        return (f"close pairs {fmt(f.get('close_share'), 4)} (overlaid groups {fmt(f.get('close_share_groups'), 4)}; "
-                f"xhs{s.split('_')[0]} median {fmt(dataset_of(s).get('close_share_median'), 4)}): "
-                f"{f.get('corroboration')}")
+        kf = f['keys'][f['key']]
+        best = kf.get('best_group')
+        rows = (f.get('duplicated') or {}).get('rows')
+        mixed = (f"mixed cells {fmt(kf['mixed_close_share'], 4)}, {kf['mixed_close_cells']} close of "
+                 f"{kf.get('mixed_cells')}; " if kf.get('mixed_close_cells') is not None else '')
+        return (f"close pairs {fmt(f.get('close_share'), 4)} ({mixed}"
+                + (f"group {best['value']} {fmt(best['close_share'], 4)}; " if best else '')
+                + median_text(s) + (f'; {rows} duplicated rows left out' if rows else '')
+                + f"): {f.get('corroboration')}")
+
+    def duplicated_text(s):
+        f = facts[s]
+        dup = f['duplicated']
+        other = '; '.join(f"other {'output folder' if k == 'obs_names' else k} than the earlier row: {v['rows']} "
+                          f"({', '.join(v['values'])})" for k, v in dup['other_values'].items())
+        sheet = [k for k in dup['other_values'] if k != 'obs_names']
+        return (f"{dup['rows']} duplicated rows ({dup['share']:.2%} of its {f['n']} rows: at the position of an "
+                f"earlier row, or a copy of a cell id on its first copy; {dup['same_id']} repeat the earlier row's "
+                'cell id' + (f'; {other}' if other else '')
+                + ('; a per-cell join of the sample sheet?' if sheet else '') + ')')
+
+    def evidence_text(s):
+        f = facts[s]
+        return ('no usable acquisition key: unauditable' if f.get('unauditable') else
+                f"no overlay under {REGION_BASIS[f['basis']]}")
+
+    def geometry_text(s):
+        f = facts[s]
+        if f['geometry_kind'] == 'not comparable':
+            return (f"{REGION_NOT_COMPARABLE}: its spacing is {fmt(f['spacing_rel'], 2)} x xhs{s.split('_')[0]}'s "
+                    f"(median d1 {fmt(f['d1_median_rel'], 2)} s): another coordinate unit or a far denser / sparser "
+                    f"tissue, so the close pairs cannot vouch for it ({evidence_text(s)}): verify its coordinates")
+        where = (f"a cluster in one part: {cluster_text(s)} vs {median_text(s)}; the whole section "
+                 f"{fmt(f['close_share'], 4)}" if f['geometry_kind'] == 'cluster' else
+                 f"close pairs {fmt(f['close_share'], 4)} of the cells vs {median_text(s)}")
+        return (f"{REGION_GEOMETRY_WARN} ({where}, median d1 {fmt(f['d1_median_rel'], 2)} s, spacing "
+                f"{fmt(f['spacing_rel'], 2)} x the dataset's; {evidence_text(s)}); no exclusion proposal from "
+                'geometry alone')
     # Per dataset: the evidence the sections were audited by, the keys used, regions per section, ids, strays, close
     # pairs
     datasets = OrderedDict()
@@ -1907,27 +2297,34 @@ def check_regions(rep, args, ctx):
             ('stray_sections', [s for s in secs if s in stray_sections]),
             ('stray_cells', sum(facts[s]['n_strays'] for s in secs)),
             ('repeated_id_sections', [s for s in secs if facts[s].get('repeated_ids')]),
+            ('duplicated_sections', [s for s in secs if s in duplicated]),
+            ('duplicated_rows', sum((facts[s].get('duplicated') or {}).get('rows', 0) for s in secs)),
             ('contaminated', [s for s in secs if facts[s]['contaminated']]),
+            ('conflicts', [s for s in secs if s in conflicts]),
             ('spacing', g.get('spacing')), ('close_share_median', g.get('close_share_median')),
             ('close_share_p90', g.get('close_share_p90')), ('close_share_max', g.get('close_share_max')),
-            ('geometry_outliers', g.get('outliers', []))])
+            ('geometry_outliers', g.get('outliers', [])), ('clusters', g.get('clusters', [])),
+            ('not_comparable', g.get('not_comparable', []))])
         x = datasets[d]
         basis = ', '.join(f'{REGION_BASIS[b]} {x["audit_basis"][b]}' for b in REGION_BASIS if b in x['audit_basis'])
         rep.line(f"  xhs{d}: {x['sections']} sections; coordinates {x['coordinates']}; usable acquisition keys "
                  f"{x['keys_used'] or '-'}; audited by {basis or '-'}; cell ids from {x['cell_id_source'] or '-'}, "
-                 f"repeated in {len(x['repeated_id_sections'])} sections; regions per section 1: {x['regions_1']}, 2: "
-                 f"{x['regions_2']}, 3+: {x['regions_3_or_more']}; unauditable {len(x['unauditable'])}; strays in "
-                 f"{len(x['stray_sections'])} sections ({x['stray_cells']} cells); contaminated "
-                 f"{short(x['contaminated'], 6) or '-'}")
+                 f"repeated in {len(x['repeated_id_sections'])} sections; duplicated rows in "
+                 f"{len(x['duplicated_sections'])} sections ({x['duplicated_rows']} rows); regions per section 1: "
+                 f"{x['regions_1']}, 2: {x['regions_2']}, 3+: {x['regions_3_or_more']}; unauditable "
+                 f"{len(x['unauditable'])}; strays in {len(x['stray_sections'])} sections ({x['stray_cells']} cells); "
+                 f"contaminated {short(x['contaminated'], 6) or '-'}")
         if g:
-            rep.line(f"  xhs{d} close pairs: s {g['spacing']} ({g['sections']} sections with coordinates); close share "
-                     f"median {fmt(g['close_share_median'], 4)}, 90th percentile {fmt(g['close_share_p90'], 4)}, max "
+            rep.line(f"  xhs{d} close pairs: s {g['spacing']} ({g['sections']} sections with coordinates, "
+                     f"{len(g['not_comparable'])} not comparable); close share median "
+                     f"{fmt(g['close_share_median'], 4)}, 90th percentile {fmt(g['close_share_p90'], 4)}, max "
                      f"{fmt(g['close_share_max'], 4)} ({g['max_section'] or '-'}); geometry outliers "
-                     f"{short(g['outliers'], 8) or '-'}")
+                     f"{short(g['outliers'], 8) or '-'}; clusters {short(g['clusters'], 8) or '-'}; not comparable "
+                     f"{short(g['not_comparable'], 8) or '-'}")
         else:
             rep.line(f'  xhs{d} close pairs: no section with usable coordinates')
-    # The sections worth a look: contaminated, several regions, repeated ids, contact, strays, unauditable, hint
-    # splits, geometry outliers
+    # The sections worth a look: contaminated, several regions, repeated ids, duplicated rows, conflicts, contact,
+    # strays, unauditable, hint splits, close pairs (outlier, cluster, not comparable)
     for s, f in facts.items():
         several = [k for k in f['usable_keys'] if len(f['keys'][k]['regions']) >= 2]
         if f.get('repeated_ids'):
@@ -1935,14 +2332,18 @@ def check_regions(rep, args, ctx):
         split = [k for k, kf in f['keys'].items() if kf['kind'] == 'hint' and len(kf['regions']) >= 2
                  and (kf['foreign_mean'] or 0) >= REGION_CONTAMINATED]
         if not (f['contaminated'] or several or split or f.get('n_strays') or f.get('unauditable')
-                or f.get('geometry_outlier')):
+                or f.get('findings')):
             continue
         sample = ', '.join(f.get('samples', {})) or '-'
-        rep.line(f"  {s} {f['severity']} | {role_text(s)} | {fmt(f['n'])} cells "
-                 f"({f.get('coordinates', '-')}; {'evidence' if f.get('unauditable') else 'audited by'} "
-                 f"{REGION_BASIS[f['basis']]}) | sample {sample[:60]}")
+        kinds = list(OrderedDict.fromkeys(x['kind'] for x in f['findings']))
+        rep.line(f"  {s} {f['status']}{' (' + ', '.join(kinds) + ')' if kinds else ''} | {role_text(s)} | "
+                 f"{fmt(f['n'])} cells ({f.get('coordinates', '-')}; "
+                 f"{'evidence' if f.get('unauditable') else 'audited by'} {REGION_BASIS[f['basis']]}) | sample "
+                 f"{sample[:60]}")
         if f.get('unauditable'):
             rep.line(f"      unauditable: {f['unauditable']}")
+        if (f.get('duplicated') or {}).get('rows'):
+            rep.line(f'      duplicated rows: {duplicated_text(s)}')
         for k in ([f['key']] if f.get('key') in several else []) + [k for k in several if k != f.get('key')]:
             rep.line(f'      {region_text(f, k)}')
         for k in split:
@@ -1958,46 +2359,132 @@ def check_regions(rep, args, ctx):
                 rep.line(f"      labels of {value}: {'; '.join(listed)}")
         if f.get('notes'):
             rep.line(f"      notes: {'; '.join(f['notes'])}")
-        if f.get('action'):
-            rep.line(f"      R1 proposal (P0-13): {s}: {f['action']}")
+        if s in proposals:
+            rep.line(f"      R1 proposal (P0-13): {s}: {' | '.join(proposals[s]['action'])}")
+        for v in verify:
+            if v['section'] == s:
+                rep.line(f"      verify (P0-13): {s}: {v['kind']}" + (
+                    f"; if confirmed: {v['action_if_confirmed']}" if v.get('action_if_confirmed') else ''))
     # Verdicts
     for e in flagged:
-        f = facts[e['section']]
-        what = f"{overlay_what(f, e)}; {corroboration_text(e['section'])}"
-        if e['severity'] == 'FAIL':
-            rep.add('FAIL', 'regions', f"{e['section']} ({f['fail_reason']}): {what}; decide before R1: {f['action']} "
-                                       '(a change of the primary data), or rebuild the section from one region')
-        elif e['severity'] == 'WARN':
-            rep.add('WARN', 'regions', f"{e['section']} ({'; '.join(e['roles'])}): {what}: R1 proposal: {f['action']}")
-    for s in geometry_warn:  # geometry alone: verify (a plot of the section), no exclusion proposal
+        s = e['section']
         f = facts[s]
-        evidence = ('no usable acquisition key: unauditable' if f.get('unauditable') else
-                    f"no overlay under {REGION_BASIS[f['basis']]}")
-        rep.add('WARN', 'regions', f"{s} ({role_text(s)}): {REGION_GEOMETRY_WARN} (close pairs "
-                                   f"{fmt(f['close_share'], 4)} of the cells vs xhs{s.split('_')[0]} median "
-                                   f"{fmt(dataset_of(s).get('close_share_median'), 4)}, zero distance "
-                                   f"{fmt(f['zero_share'], 4)}, median d1 {fmt(f['d1_median_rel'], 2)} s; {evidence}); "
-                                   'no exclusion proposal from geometry alone')
+        what = f"{overlay_what(f, e)}; {corroboration_text(s)}"
+        if e['severity'] == 'FAIL':
+            rep.add('FAIL', 'regions', f"{s} ({f['fail_reason']}): {what}; decide before R1: {f['action']} "
+                                       '(a change of the primary data), or rebuild the section from one region')
+        elif e['severity'] == 'WARN' and f.get('judged_not'):
+            rep.add('WARN', 'regions', f"{s} ({role_text(s)}): {what}: verify (plot the section coloured by "
+                                       f"{e['key']}); if it is an overlay, R1 proposal: {f['action']}" + (
+                                           '; if two outputs side by side, verify that both belong to the sample'
+                                           if f['keys'][e['key']]['kind'] == 'ids' else ''))
+        elif e['severity'] == 'WARN':
+            rep.add('WARN', 'regions', f"{s} ({'; '.join(e['roles'])}): {what}: R1 proposal: {f['action']}")
+    for s in duplicated:
+        f = facts[s]
+        if f['duplicated_severity'] == 'FAIL':
+            rep.add('FAIL', 'regions', f"{s} ({f['fail_reason']}): {duplicated_text(s)}: TERRA's graph holds these "
+                                       f"cells twice; decide before R1: {f['duplicated_action']} (a change of the "
+                                       'primary data)')
+        elif f['duplicated_severity'] == 'WARN':
+            rep.add('WARN', 'regions', f"{s} ({role_text(s)}): {duplicated_text(s)}: TERRA's graph holds these cells "
+                                       f"twice: R1 proposal: {f['duplicated_action']}")
+    for s in conflicts:
+        f = facts[s]
+        if f['conflict_severity'] == 'WARN':
+            names = f['keys']['obs_names']
+            outputs = len(names['regions'])
+            rep.add('WARN', 'regions', f"{s} ({role_text(s)}): metadata conflict: the output folder in the obs names "
+                                       f"shows {outputs} output{'s' if outputs != 1 else ''} without an overlay, but "
+                                       + '; '.join(region_text(f, k) for k in f['conflicts'])
+                                       + ': a per-cell join of the sheet column? verify (the obs names decide); no '
+                                       'exclusion proposal from a conflict')
+    for s in side:
+        f = facts[s]
+        if f['side_severity'] == 'WARN':
+            kf = f['keys']['cell ids']
+            boxes = ', '.join(f"{r['value']} {r['n']}" + (
+                f" [x {r['bbox'][0]:.0f}-{r['bbox'][1]:.0f}, y {r['bbox'][2]:.0f}-{r['bbox'][3]:.0f}]"
+                if r['bbox'] else '') for r in kf['regions'])
+            rep.add('WARN', 'regions', f"{s} ({role_text(s)}): two Xenium outputs side by side under one section "
+                                       f"({kf['repeated_scored']} cell ids repeated, copies a median "
+                                       f"{fmt(kf.get('twin_apart_median'), 0)} apart; copy groups {boxes}: "
+                                       f"{kf['cells_in_copies'] / f['n_distinct']:.1%} of the cells; foreign "
+                                       f"{fmt(kf['foreign_mean'])}): verify that both outputs belong to the sample "
+                                       '(another region or donor changes the cells the section holds); no exclusion '
+                                       'proposal')
+    for s in geometry:
+        if facts[s]['geometry_severity'] == 'WARN':
+            rep.add('WARN', 'regions', f'{s} ({role_text(s)}): {geometry_text(s)}')
     if unauditable:
         why = {s: ('no key' if facts[s]['unauditable'].startswith('no usable') else 'unreadable'
                    if facts[s]['unauditable'].startswith('unreadable') else 'no coordinates') for s in unauditable}
+
+        def unauditable_text(s):
+            f = facts[s]
+            close = ('no close pairs' if f.get('close_share') is None else
+                     f"close pairs {fmt(f['close_share'], 4)}" + (', geometry outlier' if f.get('geometry_outlier')
+                                                                  else ', cluster' if (f.get('cluster') or {}).get(
+                                                                      'found') else ', not comparable'
+                                                                  if f.get('comparable') is False else ''))
+            return f'{s} ({why[s]}; {role_text(s)}; {close})'
+        listed = sorted(unauditable, key=lambda s: not facts[s]['active'])
         rep.add('WARN', 'regions', f'{len(unauditable)} sections cannot be audited from their metadata (no usable '
-                                   'acquisition key, or no coordinates; see the lines above): '
-                + short([f'{s} ({why[s]})' for s in unauditable], 12))
+                                   'acquisition key, or no coordinates; testbed sections first; see the lines above): '
+                + short([unauditable_text(s) for s in listed], 12))
+    blocking = ([e['section'] for e in flagged if e['severity'] in ('FAIL', 'WARN')]
+                + [s for s in duplicated if facts[s]['duplicated_severity'] in ('FAIL', 'WARN')]
+                + [s for s in conflicts if facts[s]['conflict_severity'] == 'WARN']
+                + [s for s in side if facts[s]['side_severity'] == 'WARN']
+                + [s for s in geometry if facts[s]['geometry_severity'] == 'WARN'])
+    if not blocking:
+        audited = [s for s in sections if s not in unauditable]
+        basis = Counter(facts[s]['basis'] for s in audited)
+        weak = basis['columns'] + basis['columns+ids'] + basis['ids']
+        with_coordinates = sum(g['sections'] for g in close_block.values())
+        not_comparable = sum(len(g['not_comparable']) for g in close_block.values())
+        rep.add('GO', 'regions', f'{len(audited)} of {len(sections)} sections audited ('
+                + ', '.join(f'{REGION_BASIS[b]} {basis[b]}' for b in REGION_BASIS if basis[b]) + '): no testbed '
+                f'section holds overlaid acquisition regions, duplicated rows of >= {REGION_DUPLICATED:.0%} or a '
+                'metadata conflict'
+                + (f'; {weak} of them without an output folder in the obs names: their metadata columns can be joined '
+                   'per sample (a second output filed under the sample shows one value), and repeated cell ids catch '
+                   'a second output only where its ids repeat the first' if weak else '')
+                + f"; close pairs ({with_coordinates} sections with coordinates, {not_comparable} not comparable): no "
+                  'testbed section is a geometry outlier, holds a cluster of close pairs or is not comparable '
+                  f'(detection floor, UNVERIFIED on real tissue: a whole-section close share >= {REGION_CLOSE_SHARE}, '
+                  'about an overlay of 10-20 % of the cells or more; a cluster of >= '
+                  f'{REGION_SCAN_CELLS} close cells within {REGION_SCAN_RADIUS} s, a compact patch of a few hundred '
+                  'overlaid cells)')
     if outside:
         rep.add('INFO', 'regions', 'contaminated sections outside the testbeds (no testbed role, or already excluded: '
                                    'embed_cap 0, no contrast, no token role): ' + short(
                                        [f"{s} ({facts[s]['key']} foreign {fmt(facts[s]['foreign_mean'])}; "
                                         f"{facts[s].get('corroboration')}; {role_text(s)})" for s in outside], 6))
-    if geometry_info:
-        rep.add('INFO', 'regions', 'geometry outliers outside the testbeds (close pairs, no metadata key shows an '
-                                   'overlay; no testbed role, or already excluded): ' + short(
-                                       [f"{s} (close pairs {fmt(facts[s]['close_share'], 4)}, zero distance "
-                                        f"{fmt(facts[s]['zero_share'], 4)}; {role_text(s)})"
-                                        for s in geometry_info], 8))
+    minor = [s for s in duplicated if facts[s]['duplicated_severity'] == 'INFO']
+    if minor:
+        rep.add('INFO', 'regions', f'duplicated rows below {REGION_DUPLICATED:.0%} of the rows, or outside the '
+                                   'testbeds (at the position of an earlier row, or a copy of a cell id on its first '
+                                   'copy; TERRA\'s graph holds them twice): ' + short(
+                                       [f"{s} {facts[s]['duplicated']['rows']} ({facts[s]['duplicated']['share']:.2%}; "
+                                        f"same cell id {facts[s]['duplicated']['same_id']}; {role_text(s)})"
+                                        for s in minor], 10))
+    quiet = [s for s in conflicts if facts[s]['conflict_severity'] == 'INFO']
+    if quiet:
+        rep.add('INFO', 'regions', 'metadata conflicts outside the testbeds (a sheet column says overlay where the '
+                                   'obs names show none): ' + short(
+                                       [f"{s} ({', '.join(facts[s]['conflicts'])}; {role_text(s)})" for s in quiet], 8))
+    quiet = [s for s in geometry if facts[s]['geometry_severity'] == 'INFO']
+    if quiet:
+        rep.add('INFO', 'regions', 'close pairs outside the testbeds (no metadata key shows an overlay; no testbed '
+                                   'role, or already excluded): ' + short(
+                                       [f"{s} ({facts[s]['geometry_kind']}: close pairs "
+                                        f"{fmt(facts[s]['close_share'], 4)}, spacing {fmt(facts[s]['spacing_rel'], 2)} "
+                                        f"x; {role_text(s)})" for s in quiet], 8))
     if contacts:
         rep.add('INFO', 'regions', f'regions that touch without an overlay (foreign >= {REGION_CONTAMINATED}, core-box '
-                                   f'overlap < {REGION_OVERLAY}: border contact, not contaminated): ' + short(
+                                   f'overlap < {REGION_OVERLAY} and the mixed cells without close pairs: border '
+                                   'contact, not contaminated): ' + short(
                                        [f"{s} ({', '.join(facts[s]['contacts'])}: foreign "
                                         f"{fmt(facts[s]['keys'][facts[s]['contacts'][0]]['foreign_mean'])}, overlap "
                                         f"{fmt(facts[s]['keys'][facts[s]['contacts'][0]]['overlay'], 2)}; "
@@ -2006,13 +2493,17 @@ def check_regions(rep, args, ctx):
         def repeated_text(s):
             f = facts[s]
             kf = f['keys']['cell ids']
-            state = ('below the region size' if len(kf['regions']) < 2 else 'border contact' if kf['contact']
+            state = (f"across the values of {' + '.join(kf['partition'])} only (outputs each numbering from the start)"
+                     if not kf['repeated_scored'] and kf.get('partition') else
+                     'below the region size' if len(kf['regions']) < 2 else 'border contact' if kf['contact']
                      else 'copy groups apart' if kf['foreign_mean'] is not None else 'not scored')
-            involved = f"; {kf['cells_in_copies'] / f['n']:.1%} of the cells" if f.get('n') else ''
-            return (f"{s} {kf['repeated_ids']} ids ({kf.get('copies') or '-'}; {state}{involved}, close pairs "
-                    f"{fmt(f.get('close_share'), 4)}, zero distance {fmt(f.get('zero_share'), 4)}; {role_text(s)})")
-        rep.add('INFO', 'regions', 'repeated cell ids without an overlay (a few stray cells of another output, or two '
-                                   'outputs side by side): ' + short([repeated_text(s) for s in repeated], 8))
+            involved = (f"; {kf['cells_in_copies'] / f['n_distinct']:.1%} of the cells in copy groups"
+                        if f.get('n_distinct') else '')
+            return (f"{s} {kf['repeated_ids']} ids ({kf.get('copies') or '-'}; {state}{involved}; close pairs "
+                    f"{fmt(f.get('close_share'), 4)}; {role_text(s)})")
+        rep.add('INFO', 'regions', 'repeated cell ids without an overlay (a few stray cells of another output, two '
+                                   'outputs side by side, or outputs that an acquisition key tells apart): '
+                + short([repeated_text(s) for s in repeated], 8))
     if stray_sections:
         rep.add('INFO', 'regions', f'stray cells (a key value of < {REGION_MIN_CELLS} cells or < '
                                    f'{REGION_MIN_FRACTION:.1%}) in {len(stray_sections)} sections: ' + short(
@@ -2032,56 +2523,69 @@ def check_regions(rep, args, ctx):
         rep.add('INFO', 'regions', 'slide-hint columns with several values (reported only, never decisive; some are '
                                    'anatomical annotations; a hint that splits a testbed section into overlaid groups '
                                    'is worth a look): ' + ' | '.join(parts))
-    blocking = [e['section'] for e in flagged if e['severity'] in ('FAIL', 'WARN')] + geometry_warn
-    if not blocking:
-        audited = [s for s in sections if s not in unauditable]
-        basis = Counter(facts[s]['basis'] for s in audited)
-        weak = basis['columns'] + basis['columns+ids'] + basis['ids']
-        rep.add('GO', 'regions', f'{len(audited)} of {len(sections)} sections audited ('
-                + ', '.join(f'{REGION_BASIS[b]} {basis[b]}' for b in REGION_BASIS if basis[b]) + '): no testbed '
-                'section holds overlaid acquisition regions'
-                + (f'; {weak} of them without an output folder in the obs names: their metadata columns can be joined '
-                   'per sample (a second output filed under the sample shows one value), and repeated cell ids catch '
-                   'a second output only where its ids repeat the first' if weak else '')
-                + f"; close pairs ({sum(g['sections'] for g in close_block.values())} sections with coordinates): no "
-                  'testbed section is a geometry outlier')
-    geometry = [OrderedDict([('section', s), ('dataset', s.split('_')[0]), ('severity', facts[s]['geometry_severity']),
-                             ('contaminated', facts[s]['contaminated']), ('close_share', facts[s]['close_share']),
-                             ('zero_share', facts[s]['zero_share']), ('d1_median_rel', facts[s]['d1_median_rel']),
-                             ('corroboration', facts[s].get('corroboration')), ('roles', facts[s]['roles'])])
-                for s in facts if facts[s].get('geometry_outlier')]
-    for f in facts.values():  # the distance arrays stay out of the report
+    def geometry_entry(s):
+        return OrderedDict([('section', s), ('dataset', s.split('_')[0]), ('severity', facts[s]['geometry_severity']),
+                            ('kind', facts[s]['geometry_kind'] or 'outlier'),
+                            ('contaminated', facts[s]['contaminated']),
+                            ('close_share', facts[s]['close_share']), ('d1_median_rel', facts[s]['d1_median_rel']),
+                            ('spacing_rel', facts[s]['spacing_rel']), ('cluster', facts[s]['cluster']),
+                            ('corroboration', facts[s].get('corroboration')), ('roles', facts[s]['roles'])])
+    outliers_json = [geometry_entry(s) for s in facts if facts[s].get('geometry_outlier')]
+    findings_json = [geometry_entry(s) for s in geometry]
+    for f in facts.values():  # the distance and coordinate arrays stay out of the report
         for k in [k for k in f if k.startswith('_')]:
             del f[k]
+    exclusions = [OrderedDict([('section', e['section']), ('severity', e['severity']),
+                               ('reason', '; '.join(e['reason'])), ('action', ' | '.join(e['action']))])
+                  for e in proposals.values()]
     ctx['regions'] = OrderedDict([
         ('fact', 'P0-13'), ('seconds', round(time.time() - t0, 1)),
         ('graph', OrderedDict([('k', REGION_K), ('coordinates', "obsm['spatial'] (x/y_centroid if missing)"),
-                               ('self', 'excluded'), ('cells', 'filter_pass == 1 where the column exists')])),
+                               ('self', 'excluded'), ('cells', 'filter_pass == 1 where the column exists'),
+                               ('rows', 'the distinct rows (duplicated rows left out)')])),
         ('thresholds', OrderedDict([('region_min_cells', REGION_MIN_CELLS), ('region_min_fraction', REGION_MIN_FRACTION),
                                     ('key_coverage', REGION_COVERAGE), ('key_max_strays', REGION_MAX_STRAYS),
                                     ('contaminated_foreign_mean', REGION_CONTAMINATED),
                                     ('overlay_core_box_overlap', REGION_OVERLAY), ('core_box_quantiles', REGION_CORE),
                                     ('same_position', REGION_SAME_POSITION), ('foreign_cell', REGION_FOREIGN_CELL),
                                     ('placeholders', sorted(REGION_PLACEHOLDERS)),
+                                    ('duplicated_rows_share', REGION_DUPLICATED),
                                     ('close_pair_spacing_fraction', REGION_CLOSE),
                                     ('geometry_outlier_share', REGION_CLOSE_SHARE),
                                     ('geometry_outlier_factor', REGION_CLOSE_FACTOR),
-                                    ('corroboration_min_close_cells', REGION_CLOSE_MIN_CELLS)])),
+                                    ('geometry_outlier_min_close_cells', REGION_CLOSE_MIN_CELLS),
+                                    ('judge_min_mixed_cells', REGION_JUDGE_CELLS),
+                                    ('spacing_neighbour', REGION_SPACING_K), ('comparable_spacing', REGION_COMPARABLE),
+                                    ('cluster_radius', REGION_SCAN_RADIUS),
+                                    ('cluster_min_close_cells', REGION_SCAN_CELLS),
+                                    ('cluster_share', REGION_SCAN_SHARE),
+                                    ('second_output_share', REGION_SECOND_OUTPUT)])),
         ('n_sections', len(sections)), ('flagged', flagged),
         ('unauditable', [OrderedDict([('section', s), ('reason', facts[s]['unauditable'])]) for s in unauditable]),
-        ('proposed_exclusions', exclusions), ('strays', {s: facts[s]['n_strays'] for s in stray_sections}),
+        ('proposed_exclusions', exclusions), ('to_verify', verify),
+        ('duplicated_rows', OrderedDict((s, OrderedDict([('rows', facts[s]['duplicated']['rows']),
+                                                         ('share', facts[s]['duplicated']['share']),
+                                                         ('severity', facts[s]['duplicated_severity'])]))
+                                        for s in duplicated)),
+        ('conflicts', {s: facts[s]['conflicts'] for s in conflicts}), ('side_by_side', side),
+        ('strays', {s: facts[s]['n_strays'] for s in stray_sections}),
         ('contacts', {s: facts[s]['contacts'] for s in contacts}),
         ('repeated_ids', {s: facts[s]['repeated_ids'] for s in facts if facts[s].get('repeated_ids')}),
         ('hint_splits', {k: v for k, v in hints.items()}),
         ('audit_basis', dict(Counter(facts[s]['basis'] for s in sections if s not in unauditable))),
         ('close_pairs', OrderedDict([
-            ('rule', f'close cell: nearest-neighbour distance d1 < {REGION_CLOSE} x s (s: the median over the '
-                     "dataset's sections of the section median d1); geometry outlier: close share >= "
-                     f'{REGION_CLOSE_SHARE} and >= {REGION_CLOSE_FACTOR} x the dataset median; a contaminated section '
-                     'is corroborated by its geometry outlier or by its overlaid groups (the same rule, >= '
-                     f'{REGION_CLOSE_MIN_CELLS} close cells)'),
+            ('rule', f'distinct rows; close cell: nearest-neighbour distance d1 < {REGION_CLOSE} x s (s: the median '
+                     "over the dataset's sections of the section median d1); comparable: a section spacing (median "
+                     f'distance to the {REGION_SPACING_K}th nearest cell) of {REGION_COMPARABLE[0]}-'
+                     f"{REGION_COMPARABLE[1]} x the dataset's; geometry outlier (a section, a region, the mixed cells "
+                     f'of a key): >= {REGION_CLOSE_MIN_CELLS} close cells, close share >= {REGION_CLOSE_SHARE} and >= '
+                     f'{REGION_CLOSE_FACTOR} x the dataset median; a contaminated section is corroborated by its own, '
+                     "its deciding key's mixed cells' or one region's geometry outlier, judged not to be an overlay "
+                     f'(verify) without one among >= {REGION_JUDGE_CELLS} mixed cells; a cluster: >= '
+                     f'{REGION_SCAN_CELLS} close cells and >= max({REGION_SCAN_SHARE}, {REGION_CLOSE_FACTOR} x median) '
+                     f'within {REGION_SCAN_RADIUS} s of a close cell'),
             ('datasets', close_block)])),
-        ('geometry_outliers', geometry),
+        ('geometry_outliers', outliers_json), ('close_pair_findings', findings_json),
         ('datasets', datasets), ('sections', facts)])
 
 
@@ -2450,7 +2954,11 @@ def check_proposals(rep, args, ctx):
     else:
         proposal['regions_exclusions'] = OrderedDict((e['section'], e['action'])
                                                      for e in regions['proposed_exclusions'])
-        rep.line(f"  P0-13 regions: exclusions proposed for {sorted(proposal['regions_exclusions']) or '-'}")
+        proposal['regions_to_verify'] = OrderedDict()
+        for e in regions.get('to_verify', []):  # plot first; a confirmed overlay takes its action_if_confirmed
+            proposal['regions_to_verify'].setdefault(e['section'], []).append(e['kind'])
+        rep.line(f"  P0-13 regions: exclusions proposed for {sorted(proposal['regions_exclusions']) or '-'}; to "
+                 f"verify first (plot): {sorted(proposal['regions_to_verify']) or '-'}")
     # Facts that R1 records as they are
     proposal['composition_file_path'] = ctx.get('composition_path')
     proposal['terra_commit'] = ctx.get('terra_commit')
