@@ -19,9 +19,12 @@ Every section table also carries the consumer columns that metatoken_cellsets.py
 of the spec): role (primary, secondary, pair, reference, descriptive, target, excluded), embed_cap (cells per
 (section, quota label, eligibility group) to embed; 0 = not embedded; CAP_SCORED for scored sections, CAP_OTHER for
 reference / descriptive / mechanism-only ones), in_contrasts (comma-separated contrast ids of registry.yaml), plus
-tech_batch and panel (xhs1022). The registered roles and caps are R0 values; R1 rewrites match_token_section aliases
-and the embed_cap of unlabelled sections (rules R1-b, R1-f of registry.yaml). cervilla_sections.tsv is static (the
-Cervilla data side) and not written here.
+tech_batch and panel (xhs1022). The table functions derive the R0 tables (the registered roles and caps of R0, checked
+by check_r0); apply_r1 then applies the R1 block (registry.yaml r1): the rule outcomes (R1-f writes the 5K H2
+sections' alias REF_b as its REF row; R1-b, all town sections labelled, changes no table) and the amendments B1-B5
+approved at R1 (sections excluded after the P0-13 regions check), each with its reason in the rows it changes;
+check_r1 checks the result. The R0 tables are in the git history. cervilla_sections.tsv is static (the Cervilla data
+side) and not written here.
 
 Nothing here reads data; farm facts (labels, slides, trained rows, index cells) are left to metatoken_farm_checks.py,
 which reads these tables back and checks them.
@@ -64,6 +67,10 @@ REF_ORDER = ('1011_batch14', '1011_batch1', '1011_batch15', '1011_batch0', '1011
 # MATCH (H2 only): a 256-panel held-out section of donor d gets the trained xhs1009 row of the next donor in this cycle
 # (never its own donor's healthy section); 5K sections get REF_b
 MATCH_CYCLE = {'BK18': 'BK20', 'BK20': 'BK21', 'BK21': 'BK27', 'BK27': 'BK18'}
+# The MATCH_256 token donors: the trained xhs1009 row of each H2 donor (its healthy FO-2 training section, the 256-panel
+# member of its R0 T-own pair). Kept apart from TOWN_PAIRS since R1: amendment B4 drops the pair NL_BK21 from the town
+# readouts, while 1009_batch2 stays the MATCH token of the BK20 256-panel sections (the MATCH cycle is unchanged)
+MATCH_256 = {'BK18': '1009_batch12', 'BK20': '1009_batch15', 'BK21': '1009_batch2', 'BK27': '1009_batch16'}
 # Registered roles and caps (spec section 4): CAP_SCORED = the metrics' CAP_PER_BATCH (selection nests in it)
 CAP_SCORED = 1000
 CAP_OTHER = 250
@@ -71,6 +78,76 @@ ROLES = ('primary', 'secondary', 'pair', 'reference', 'descriptive', 'target', '
 H2_CONTRASTS = 'h2_5k_vs_256,h2_5k_vs_256_celltype'
 TG_CONTRAST = {'TG1': 'xhs1022_tg1', 'TG2': 'xhs1022_tg2', 'TG3': 'xhs1022_tg3', 'TG4': 'xhs1022_tg4'}
 TG_RUN_A = (0, 1, 2, 3)  # the halves of the xhs1011 sibling sections (run_A); 15 / 14 are the _replicate run (run_B)
+
+# --------------------------------------------------------------------------------------------------------- R1 block
+# R1, the registration of the farm outcomes (registry.yaml r1), applied to the R0 tables by apply_r1: the rule outcomes
+# and the amendments B1-B5 that the user approved on 2026-12-15 (B6, the town label key, is a registry change only).
+# Facts: the farm checks of 2026-12-14 (FARM_metatoken.md step 1, job 284999 on the R0 export 317626bb,
+# farm_checks_report.json sha256 e76185dd8e4392e7...) and the P0-13 regions check of 2026-12-15 (job 470563, export
+# 8aca05a1, farm_checks_regions.json sha256 17812eab08a059ae...: coordinates in micrometres, close shares of the
+# overlays 4-7 % of their mixed cells against a baseline median of 0.0000-0.0001). Every amendment was made before any
+# embedding. The R0 tables are in the git history (317626bb, unchanged up to 8aca05a1).
+# Rule R1-e (U14 accepted): the REF rows REF_a, REF_b, REF_c (r1.ref_list). Rule R1-f writes the alias REF_b of the 5K
+# H2 sections as its REF row; the 256-panel sections keep MATCH_CYCLE (h2_sections.tsv match_token_section =
+# r1.h2_match). Rule R1-b changes no table: all 36 town sections embedded at R0 have >= 50 % niche_type
+# (town_embed_cap_zero [], town_pairs_dropped []).
+R1_REF_LIST = ('1011_batch14', '1011_batch1', '1011_batch15')
+R1_REF_ALIASES = {'REF_a': 0, 'REF_b': 1, 'REF_c': 2}
+# Rule R1-a (H2 label cell_type: 3 niche_type vs 15 cell_type labels with >= 100 cells on both panels among the 19
+# primary sections of R0) is a registry change only: the label_key columns here name each section's label source
+# Amendment B1 (claim P): two H2 primary 256-panel sections hold two placements of two slides and two donors in one
+# frame (regions FAIL, close pairs corroborate): the authors cut both placements into per-block samples by position in a
+# shared frame, so BK20's SKI-28 FO-2/3 tissue landed in BK27's two samples. BK27 keeps 1009_batch10/11 on the 256 side
+R1_H2_EXCLUDED = {
+    '1009_batch8': ('B1', 'two placements of two slides and donors in one frame: X0032253 BK27-SKI-27-FO-4-5-S4 '
+                          '(20,403 cells, y 3532-7182) and X0032237 BK20-SKI-28-FO-2-3-S4 (12,225, y 3243-5940); '
+                          'core-box overlap 0.88, foreign-neighbour fraction 0.056, close pairs 108 of 2,616 mixed '
+                          'cells (P0-13 FAIL, corroborated)'),
+    '1009_batch9': ('B1', 'the same two placements in one frame, their lower parts: BK20 14,059 cells (y 22-3389) and '
+                          'BK27 11,271 (y 115-3279); core-box overlap 1.00, foreign-neighbour fraction 0.076, close '
+                          'pairs 192 of 3,210 mixed cells (P0-13 FAIL, corroborated)')}
+# Amendments B2 and B3 (xhs1022 technical groups). B2: a TG4 reference section holds a region of another slide and
+# donor. B3: P0-13 placed every xhs1022 section in one region of its slide; 1022_batch2/3 (named E2_b / E1_b) lie in the
+# D region of slide 0056918 (blocks CE4 FO-2 / CE3 FO-3, mislabelled), which no replicate re-imaged
+R1_XHS1022_EXCLUDED = {
+    2: ('B3', "named E2_b, but its cells lie in the D region XETG00155:0056918:CE3-SKI-28-FO-3-S22-D1_CE4-SKI-27-FO-2-"
+              "S22-D2 (blocks CE4 FO-2 / CE3 FO-3), not in the E region that the run_B section 1022_batch15 "
+              "re-imaged; P0-7: cells of the training section 1011_batch12 (itself an overlay, B5)"),
+    3: ('B3', "named E1_b, but its cells lie in the D region XETG00155:0056918:CE3-SKI-28-FO-3-S22-D1_CE4-SKI-27-FO-2-"
+              "S22-D2 (blocks CE4 FO-2 / CE3 FO-3), not in the E region that the run_B section 1022_batch14 "
+              "re-imaged; P0-7: cells of the training section 1011_batch13 (itself an overlay, B5)"),
+    30: ('B2', "two regions in one frame: BK22-SKI-27-FO-1-S29-C1 (slide 0056853, 22,074 cells; BK22's missing C1, "
+               "lesional baseline) and BK25-SKI-27-FO-5-S51-D2 (slide 0056865, 19,251); core boxes overlapping almost "
+               "fully, foreign-neighbour fraction 0.276, close pairs 1,510 of 20,696 mixed cells (P0-13 WARN)")}
+# TG1 / TG2 after B3: run_A is the E-region piece of the overlaid xhs1011 section, run_B its re-imaging on XETG00272
+# (slide 0056918 again): one physical section, two instruments (confirmed 2026-12-15 by the regions report)
+R1_TG_RUN_A = {
+    0: ('B3', "TG1 = 1022_batch0 (run_A) vs 1022_batch15 (run_B): one physical section, the E region "
+              "XETG00155:0056918:CE3-SKI-28-FO-4-S22-E1_CE4-SKI-27-FO-3-S22-E2, re-imaged on XETG00272 (boxes 3,480 x "
+              "3,683 vs 3,475 x 3,696 um; 11,124 vs 10,816 cells); P0-7: its cells are cells of the training section "
+              "1011_batch12 (U15: secondary with this caveat)"),
+    1: ('B3', "TG2 = 1022_batch1 (run_A) vs 1022_batch14 (run_B): one physical section, the E region "
+              "XETG00155:0056918:CE3-SKI-28-FO-4-S22-E1_CE4-SKI-27-FO-3-S22-E2, re-imaged on XETG00272 (boxes 4,070 x "
+              "3,096 vs 4,067 x 3,261 um; 12,797 vs 12,499 cells); P0-7: its cells are cells of the training section "
+              "1011_batch13 (U15: secondary with this caveat)")}
+# Amendment B4 (town): the pair NL_BK21 leaves town_pairs and the mechanism, both members leave the town set (embed_cap
+# 0, SWAP tokens cleared; their town_role stays primary: rule R1-e's index-cell median was taken over the 27 T-own
+# primary sections of R0). 1009_batch2 stays the MATCH_256 token of the BK20 256-panel sections (MATCH_256)
+R1_TOWN_PAIRS_DROPPED = {
+    'NL_BK21': ('B4', '56 % of the non-lesional BK21 section 1009_batch2 is another placement: '
+                      'BK21-SKI-24-27-FO-2-1-S4 (13,582 cells, x 2844-6578; SKI-24/27 blocks are eczema samples) '
+                      'beside BK21-SKI-28-FO-2-S4 (10,774, x 20-4811) on slide X0032253; core-box overlap 0.38, '
+                      'foreign-neighbour fraction 0.023, 6 close of 843 mixed cells (P0-13 WARN verify: side by side, '
+                      'at most a small overlapping strip)')}
+# Amendment B5 (town): the xhs1011 sections that P0-7 showed to hold the cells of xhs1022 0-3 are no longer town bridges
+R1_TOWN_NOT_BRIDGES = {
+    '1011_batch12': ('B5', 'two region folders of slide 0056918 overlaid in one frame (13,326 cells of '
+                           'CE3-SKI-28-FO-3-S22-D1_CE4-SKI-27-FO-2-S22-D2, 11,991 of CE3-SKI-28-FO-4-S22-E1_'
+                           'CE4-SKI-27-FO-3-S22-E2; P0-13 WARN, corroborated): the position-cut pattern of B1'),
+    '1011_batch13': ('B5', 'two region folders of slide 0056918 overlaid in one frame (13,623 cells of '
+                           'CE3-SKI-28-FO-4-S22-E1_CE4-SKI-27-FO-3-S22-E2, 10,473 of CE3-SKI-28-FO-3-S22-D1_'
+                           'CE4-SKI-27-FO-2-S22-D2; P0-13 WARN, corroborated): the position-cut pattern of B1')}
+R1_NOT_BRIDGE_ROLE = 'excluded (overlays of two regions of slide 0056918: no town bridge; R1 amendment B5)'
 
 
 def consumer(role, cap, contrasts=''):
@@ -276,9 +353,7 @@ def h2_table(cfg1000, cfg1009, test, val, blocks):
                 row.update(donor=p['donor'], timepoint='unknown (FO codes are not time points)', ski_code=p['ski'],
                            fo_code=p['fo'])
                 primary = True
-                partner = MATCH_CYCLE[p['donor']]
-                match = [pb for pa, pb, d in TOWN_PAIRS if d == partner][0]
-                row['match_token_section'] = match
+                row['match_token_section'] = MATCH_256[MATCH_CYCLE[p['donor']]]
                 if row['same_block_sections']:
                     row['note'] = ('same FFPE block as the 5K xhs1022 validation section(s) listed (held out, '
                                    'unlabelled)')
@@ -477,7 +552,7 @@ def ref_table(cfg1009, cfg1010, cfg1011, cfg1022, test, val, xhs1022_rows):
                    p0_requirements=requirement,
                    note='the verdict named 1022_batch20/21 as REF candidates; kept as a sensitivity REF only')
         rows.append(row)
-    for a, b_section, donor in TOWN_PAIRS:
+    for donor, b_section in MATCH_256.items():
         b = int(b_section.split('batch')[1])
         name = cfg1009['batches'][b]
         p = parse_skin256(name)
@@ -528,42 +603,28 @@ def write_tsv(path, rows):
             writer.writerow(row)
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    parser.add_argument('--repo_root', required=True,
-                        help='terra-reproducibility checkout (config/bronze_to_silver, analysis/data_preparation).')
-    parser.add_argument('--output_folder_path', required=True,
-                        help='Folder the five tables are written to (metatoken_testbeds).')
-    args = parser.parse_args(argv)
-    root = Path(args.repo_root)
-    out = Path(args.output_folder_path)
-    out.mkdir(parents=True, exist_ok=True)
-    test, val = load_heldout(root)
-    cfgs = {d: load_yaml(root, d) for d in DATASETS}
-    blocks = block_index(cfgs)
-    x22 = xhs1022_table(cfgs[1022], cfgs[1011], test, val, blocks)
-    tables = {
-        'xhs1022_sections.tsv': x22,
-        'h2_sections.tsv': h2_table(cfgs[1000], cfgs[1009], test, val, blocks),
-        'town_sections.tsv': town_table(cfgs[1000], cfgs[1009], cfgs[1010], cfgs[1011], cfgs[1022], test, val),
-        'ref_candidates.tsv': ref_table(cfgs[1009], cfgs[1010], cfgs[1011], cfgs[1022], test, val, x22),
-        'dataset_label_keys.tsv': label_key_table(cfgs),
-    }
-    for name, rows in tables.items():
-        write_tsv(out / name, rows)
-        print(f'{name}: {len(rows)} rows')
-    # Consistency checks of the definitions
-    h2 = tables['h2_sections.tsv']
+def section_sort_key(section):
+    return int(section.split('_')[0]), int(section.split('batch')[1])
+
+
+def roles(rows_, **want):
+    """The sections of the rows whose columns have the wanted values, in section order."""
+    return sorted((r['section'] for r in rows_ if all(r[k] == v for k, v in want.items())), key=section_sort_key)
+
+
+def check_r0(x22, h2, town, refs):
+    """The definitions and the registered roles, caps and contrasts of R0 (spec section 4), on the R0 rows."""
     assert sorted(r['batch'] for r in h2 if r['dataset_id'] == 1000) == [0, 2, 3, 6, 15, 16, 22, 27, 28, 29, 30, 36,
                                                                            37]
     assert sorted(r['batch'] for r in h2 if r['dataset_id'] == 1009) == [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14]
-    town = tables['town_sections.tsv']
     assert sum(r['dataset_id'] == 1000 for r in town) == 23 and sum(r['dataset_id'] == 1009 for r in town) == 4
     assert sum(r['dataset_id'] == 1010 for r in town) == 7
     for a, b, donor in TOWN_PAIRS:
         ra = [r for r in town if r['section'] == a][0]
         rb = [r for r in town if r['section'] == b][0]
         assert ra['donor'] == rb['donor'] == donor and 'Non-lesional' in ra['state'] and rb['condition'] == 'healthy'
+    # The MATCH_256 donors are the 256-panel members of the R0 pairs
+    assert MATCH_256 == {donor: b for _, b, donor in TOWN_PAIRS}
     by_section = {r['section']: r for r in town}
     targets = [r['swap_token_section'] for r in town]
     assert len(set(targets)) == len(targets), 'SWAP is not a permutation'
@@ -579,10 +640,6 @@ def main(argv=None):
     assert len(labelled_h1) == 36 and all(r['split'] == 'test' for r in labelled_h1)
     # Registered roles, caps and contrasts (spec section 4)
     by = {r['section']: r for r in x22}
-
-    def roles(rows_, **want):
-        return sorted((r['section'] for r in rows_ if all(r[k] == v for k, v in want.items())),
-                      key=lambda s: (int(s.split('_')[0]), int(s.split('batch')[1])))
     assert roles(x22, role='secondary', embed_cap=CAP_SCORED) == [f'1022_batch{b}' for b in (0, 1, 2, 3, 14, 15)]
     assert all(by[f'1022_batch{b}']['in_contrasts'] == 'xhs1022_tg1' for b in (0, 2, 15))
     assert all(by[f'1022_batch{b}']['in_contrasts'] == 'xhs1022_tg2' for b in (1, 3, 14))
@@ -597,11 +654,9 @@ def main(argv=None):
     assert roles(x22, role='excluded', embed_cap=0) == [f'1022_batch{b}' for b in [20, 21] + list(range(38, 55))]
     assert roles(h2, role='primary', embed_cap=CAP_SCORED, in_contrasts=H2_CONTRASTS) == sorted(
         [f'1000_batch{b}' for b in H2_PRIMARY_1000] + [f'1009_batch{b}' for b in (0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11,
-                                                                                    13, 14)],
-        key=lambda s: (int(s.split('_')[0]), int(s.split('batch')[1])))
+                                                                                    13, 14)], key=section_sort_key)
     assert roles(h2, role='descriptive', embed_cap=0) == [f'1000_batch{b}' for b in (22, 27, 28, 29, 30, 36, 37)]
-    pair_sections = sorted([s for a, b, _ in TOWN_PAIRS for s in (a, b)],
-                           key=lambda s: (int(s.split('_')[0]), int(s.split('batch')[1])))
+    pair_sections = sorted([s for a, b, _ in TOWN_PAIRS for s in (a, b)], key=section_sort_key)
     assert roles(town, role='pair', embed_cap=CAP_SCORED, in_contrasts='town_pairs') == pair_sections
     assert len(roles(town, role='primary', embed_cap=CAP_OTHER)) == 19 and all(
         s.startswith('1000_') for s in roles(town, role='primary'))
@@ -609,8 +664,153 @@ def main(argv=None):
                                                                                               24)] + [
         '1022_batch20', '1022_batch21']
     assert roles(town, role='excluded', embed_cap=0) == ['1011_batch12', '1011_batch13']
-    assert all(r['role'] == 'target' and r['embed_cap'] == 0 for r in tables['ref_candidates.tsv'])
-    print('checks passed')
+    assert all(r['role'] == 'target' and r['embed_cap'] == 0 for r in refs)
+
+
+def r1_note(item, reason, before=''):
+    """The note of a row an R1 amendment changes (after the R0 note, if any, that still holds)."""
+    return (f'{before}; ' if before else '') + f'R1 amendment {item}: {reason}'
+
+
+def apply_r1(x22, h2, town, refs):
+    """The R1 block applied to the R0 rows (in place); every change first checks the R0 value it replaces."""
+    # Rule R1-f: the alias REF_b of the 5K H2 primary sections written as its REF row
+    for r in h2:
+        alias = r['match_token_section']
+        if alias in R1_REF_ALIASES:
+            assert r['dataset_id'] == 1000 and r['role'] == 'primary' and not r['note'], r
+            r['match_token_section'] = R1_REF_LIST[R1_REF_ALIASES[alias]]
+            r['note'] = f'R1-f: match_token_section {alias} = r1.ref_list[{R1_REF_ALIASES[alias]}]'
+    # B1: two H2 primary 256-panel sections excluded (out of both H2 contrasts, no MATCH token)
+    by_h2 = {r['section']: r for r in h2}
+    for section, (item, reason) in R1_H2_EXCLUDED.items():
+        r = by_h2[section]
+        assert r['role'] == 'primary' and r['in_contrasts'] == H2_CONTRASTS and r['panel'] == 'xenium_skin256', r
+        r.update(consumer('excluded', 0), h2_role=f'excluded at R1 (amendment {item}: two placements in one frame)',
+                 unit='', match_token_section='', note=r1_note(item, reason, r['note']))
+    # B2, B3: xhs1022 sections leave their technical groups; TG1 and TG2 keep one run_A and one run_B section each
+    by_x22 = {r['batch']: r for r in x22}
+    for b, (item, reason) in R1_XHS1022_EXCLUDED.items():
+        r = by_x22[b]
+        assert r['tech_group'] in ('TG1', 'TG2', 'TG4') and r['role'] in ('secondary', 'reference'), r
+        was = f"{r['tech_group']} {r['tech_batch']}, {r['role']} in {r['in_contrasts']}"
+        r.update(consumer('excluded', 0), h1_role=f'excluded at R1 (amendment {item}; R0: {was})', tech_group='',
+                 tech_batch='', tech_batch_default='', half_pair='', note=r1_note(item, reason))
+    for b, (item, reason) in R1_TG_RUN_A.items():
+        r = by_x22[b]
+        assert r['tech_batch'] == 'run_A' and r['role'] == 'secondary', r
+        r.update(half_pair='', note=f'R1 ({item}): {reason}')
+    # B4: the pair NL_BK21 leaves town_pairs and the mechanism; both members leave the town set
+    for pair_id, (item, reason) in R1_TOWN_PAIRS_DROPPED.items():
+        members = [r for r in town if r['pair_id'] == pair_id]
+        assert len(members) == 2 and all(r['role'] == 'pair' for r in members), members
+        for r in members:
+            users = [x['section'] for x in h2 if x['match_token_section'] == r['section'] and x['embed_cap'] > 0]
+            stays = (f'; it stays the MATCH_256 token of {", ".join(users)} (the MATCH cycle is unchanged)'
+                     if users else '')
+            r.update(consumer('excluded', 0), pair_id='', swap_token_section='', swap_rule='',
+                     note=r1_note(item, f'the pair {pair_id} leaves town_pairs and the mechanism: {reason}{stays}'))
+    # B5: xhs1011 12/13 are no longer town bridges
+    by_town = {r['section']: r for r in town}
+    for section, (item, reason) in R1_TOWN_NOT_BRIDGES.items():
+        r = by_town[section]
+        assert r['town_role'].startswith('bridge_conditional') and r['role'] == 'excluded' and r['embed_cap'] == 0, r
+        r.update(town_role=R1_NOT_BRIDGE_ROLE, swap_token_section='', swap_rule='', note=r1_note(item, reason))
+    # ref_candidates (roles unchanged): the notes of the rows that B4 and B5 concern
+    for r in refs:
+        if r['match_role']:
+            r['note'] = ('the only trained 256-panel rows (all healthy FO-2; the 256-panel members of the R0 T-own '
+                         'pairs; R1 amendment B4 dropped NL_BK21 from the town readouts, 1009_batch2 stays MATCH_256)')
+        elif r['section'] in R1_TOWN_NOT_BRIDGES:
+            r['note'] += f'; R1 amendment {R1_TOWN_NOT_BRIDGES[r["section"]][0]}: an overlay, no town bridge'
+
+
+def check_r1(x22, h2, town, refs):
+    """The R1 tables: the roles, caps and contrasts of R0 with the R1 block applied (registry.yaml r1)."""
+    by = {r['section']: r for r in x22}
+    # xhs1022: TG1 / TG2 one run_A and one run_B section each (B3); TG4 without 1022_batch30 (B2)
+    assert roles(x22, role='secondary', embed_cap=CAP_SCORED) == [f'1022_batch{b}' for b in (0, 1, 14, 15)]
+    assert [(by[s]['tech_group'], by[s]['tech_batch'], by[s]['in_contrasts'])
+            for s in ('1022_batch0', '1022_batch15', '1022_batch1', '1022_batch14')] == [
+        ('TG1', 'run_A', 'xhs1022_tg1'), ('TG1', 'run_B', 'xhs1022_tg1'), ('TG2', 'run_A', 'xhs1022_tg2'),
+        ('TG2', 'run_B', 'xhs1022_tg2')]
+    reference = [b for b in range(22, 38) if b not in R1_XHS1022_EXCLUDED]
+    assert roles(x22, role='reference', embed_cap=CAP_OTHER) == [f'1022_batch{b}' for b in reference]
+    assert all(by[f'1022_batch{b}']['tech_group'] == ('TG3' if b in TG3 else 'TG4')
+               and by[f'1022_batch{b}']['tech_batch'] == f'1022_batch{b}'
+               and by[f'1022_batch{b}']['in_contrasts'] == TG_CONTRAST['TG3' if b in TG3 else 'TG4'] for b in reference)
+    assert roles(x22, role='descriptive', embed_cap=CAP_OTHER) == [f'1022_batch{b}' for b in
+                                                                   list(range(4, 14)) + list(range(16, 20))]
+    assert roles(x22, role='excluded', embed_cap=0) == [f'1022_batch{b}' for b in
+                                                        sorted([2, 3, 20, 21, 30] + list(range(38, 55)))]
+    assert not any(by[f'1022_batch{b}'][k] for b in R1_XHS1022_EXCLUDED for k in ('tech_group', 'tech_batch',
+                                                                                  'in_contrasts'))
+    in_use = [r for r in x22 if r['tech_group'] or r['h1_role'].startswith('descriptive')]
+    assert len(in_use) == 33 and all(r['split'] == 'test' and r['embed_cap'] > 0 for r in in_use)
+    # h2: 17 primary sections (B1); MATCH: 5K sections REF_b's row (R1-f), 256 sections the MATCH cycle (unchanged)
+    assert roles(h2, role='primary', embed_cap=CAP_SCORED, in_contrasts=H2_CONTRASTS) == sorted(
+        [f'1000_batch{b}' for b in H2_PRIMARY_1000] + [f'1009_batch{b}' for b in (0, 1, 3, 4, 5, 6, 7, 10, 11, 13,
+                                                                                    14)], key=section_sort_key)
+    assert roles(h2, role='excluded', embed_cap=0, in_contrasts='') == sorted(R1_H2_EXCLUDED, key=section_sort_key)
+    assert roles(h2, role='descriptive', embed_cap=0) == [f'1000_batch{b}' for b in (22, 27, 28, 29, 30, 36, 37)]
+    for r in h2:
+        if r['role'] == 'primary':
+            want = (R1_REF_LIST[R1_REF_ALIASES['REF_b']] if r['panel'] == 'xenium_prime5k'
+                    else MATCH_256[MATCH_CYCLE[r['donor']]])
+            assert r['match_token_section'] == want and r['h2_role'].startswith('primary'), r
+        else:
+            assert r['match_token_section'] == '' and not r['h2_role'].startswith('primary'), r
+    assert {r['donor'] for r in h2 if r['role'] == 'primary' and r['panel'] == 'xenium_skin256'} == set(H2_DONORS)
+    # town: 3 pairs (B4), the 19 xhs1000 primaries and 9 secondaries as at R0, 4 excluded sections (B4, B5)
+    kept = [(a, b) for a, b, donor in TOWN_PAIRS if f'NL_{donor}' not in R1_TOWN_PAIRS_DROPPED]
+    assert len(kept) == 3 and roles(town, role='pair', embed_cap=CAP_SCORED, in_contrasts='town_pairs') == sorted(
+        [s for pair in kept for s in pair], key=section_sort_key)
+    assert sorted({r['pair_id'] for r in town if r['pair_id']}) == ['NL_BK18', 'NL_BK20', 'NL_BK27']
+    assert len(roles(town, role='primary', embed_cap=CAP_OTHER)) == 19 and all(
+        s.startswith('1000_') for s in roles(town, role='primary'))
+    assert roles(town, role='secondary', embed_cap=CAP_OTHER) == [f'1010_batch{b}' for b in (2, 3, 6, 11, 18, 22,
+                                                                                              24)] + [
+        '1022_batch20', '1022_batch21']
+    assert roles(town, role='excluded', embed_cap=0, in_contrasts='', pair_id='', swap_token_section='') == [
+        '1000_batch14', '1009_batch2', '1011_batch12', '1011_batch13']
+    assert not any(r['town_role'].startswith('bridge') for r in town)
+    embedded = [r['section'] for r in town if r['embed_cap'] > 0]
+    targets = [r['swap_token_section'] for r in town if r['embed_cap'] > 0]
+    assert sorted(targets) == sorted(embedded), 'SWAP is not a permutation of the embedded town sections'
+    # REF and MATCH_256 rows: the R1-e REF list leads the REF order; the four MATCH_256 donors are unchanged
+    assert [r['section'] for r in sorted((r for r in refs if r['ref_preference']),
+                                         key=lambda r: int(r['ref_preference']))][:3] == list(R1_REF_LIST)
+    assert [r['section'] for r in refs if r['match_role']] == list(MATCH_256.values())
+    assert all(r['role'] == 'target' and r['embed_cap'] == 0 for r in refs)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser.add_argument('--repo_root', required=True,
+                        help='terra-reproducibility checkout (config/bronze_to_silver, analysis/data_preparation).')
+    parser.add_argument('--output_folder_path', required=True,
+                        help='Folder the five tables are written to (metatoken_testbeds).')
+    args = parser.parse_args(argv)
+    root = Path(args.repo_root)
+    out = Path(args.output_folder_path)
+    out.mkdir(parents=True, exist_ok=True)
+    test, val = load_heldout(root)
+    cfgs = {d: load_yaml(root, d) for d in DATASETS}
+    blocks = block_index(cfgs)
+    x22 = xhs1022_table(cfgs[1022], cfgs[1011], test, val, blocks)
+    h2 = h2_table(cfgs[1000], cfgs[1009], test, val, blocks)
+    town = town_table(cfgs[1000], cfgs[1009], cfgs[1010], cfgs[1011], cfgs[1022], test, val)
+    refs = ref_table(cfgs[1009], cfgs[1010], cfgs[1011], cfgs[1022], test, val, x22)
+    # The R0 tables and their checks, then the R1 block and the checks of the R1 tables (the ones written)
+    check_r0(x22, h2, town, refs)
+    apply_r1(x22, h2, town, refs)
+    check_r1(x22, h2, town, refs)
+    tables = {'xhs1022_sections.tsv': x22, 'h2_sections.tsv': h2, 'town_sections.tsv': town,
+              'ref_candidates.tsv': refs, 'dataset_label_keys.tsv': label_key_table(cfgs)}
+    for name, rows in tables.items():
+        write_tsv(out / name, rows)
+        print(f'{name}: {len(rows)} rows')
+    print('checks passed (R0 definitions; R1 tables)')
 
 
 if __name__ == '__main__':

@@ -22,12 +22,12 @@ inference:
   emb_layers: [3]
   embeddings: [neighborhood_emb_layer_3, cell_emb_layer_3]   # primary, secondary
   training_genes: auto               # the run's default (3a620d7 runs have no list: all genes)
-  gpu_model: null                    # R1 (I-4); every embedding job is pinned to it
+  gpu_model: NVIDIAL40S              # R1 (I-4, U8); every embedding job is pinned to it
   check_rows: 2048                   # MONCHECK (h2) / IDCHECK (town) rows: smallest keys
 selection: {key_seed: 0, key_person: terra-mtk-cells, cap_scored: 1000, cap_other: 250}
 cell_sets:
   xhs1022:  {dataset: corpus,   sections_table: xhs1022_sections.tsv,  quota_label: niche_type, eligibility: []}
-  h2:       {dataset: corpus,   sections_table: h2_sections.tsv,       quota_label: niche_type, eligibility: []}
+  h2:       {dataset: corpus,   sections_table: h2_sections.tsv,       quota_label: cell_type,  eligibility: []}  # R1-a
   town:     {dataset: corpus,   sections_table: town_sections.tsv,     quota_label: niche_type, eligibility: [],
              drop_index_rows: true}
   cervilla: {dataset: cervilla, sections_table: cervilla_sections.tsv, quota_label: cell_class,
@@ -39,18 +39,18 @@ modes:
 contrasts:   # filter: rows.parquet column -> value or list; strata = unit x label; batches in this order
   cervilla_cosmx_vs_mt:       {role: primary, claim: X, cell_set: cervilla, unit_key: tumour, label_key: cell_class,
                                batch_key: platform, batches: [cosmx, xmt1], filter: {in_shared_area: true}, require_all: true}
-  h2_5k_vs_256:               {role: primary, claim: P, cell_set: h2, unit_key: donor, label_key: niche_type,
+  h2_5k_vs_256:               {role: primary, claim: P, cell_set: h2, unit_key: donor, label_key: cell_type,
                                batch_key: panel, batches: [xenium_prime5k, xenium_skin256], filter: {role: primary},
-                               require_all: true}
+                               require_all: true}   # R1-a: label cell_type (= the h2 quota label: the primary nests)
   cervilla_cosmx_vs_mt_alt:   {role: secondary, claim: X, cell_set: cervilla, unit_key: tumour, label_key: cell_class,
                                batch_key: platform, batches: [cosmx, xmt2], filter: {}, require_all: true}
   cervilla_mt_vs_5k:          {role: secondary, claim: X, cell_set: cervilla, unit_key: tumour, label_key: cell_class,
                                batch_key: platform, batches: [xmt2, x5k], filter: {}, require_all: true}
   cervilla_cosmx_vs_mt_niche: {role: secondary, claim: X, cell_set: cervilla, unit_key: tumour, label_key: niche_class,
                                batch_key: platform, batches: [cosmx, xmt1], filter: {in_shared_area: true}, require_all: true}
-  h2_5k_vs_256_celltype:      {role: secondary, claim: P, cell_set: h2, unit_key: donor, label_key: cell_type,
+  h2_5k_vs_256_celltype:      {role: secondary, claim: P, cell_set: h2, unit_key: donor, label_key: niche_type,
                                batch_key: panel, batches: [xenium_prime5k, xenium_skin256], filter: {role: primary},
-                               require_all: true}
+                               require_all: true}   # R1-a: the secondary takes the other label (its id is the R0 one)
   xhs1022_tg1: {role: secondary, claim: P, cell_set: xhs1022, unit_key: tech_group, label_key: niche_type,
                 batch_key: tech_batch, batches: [run_A, run_B], filter: {tech_group: TG1}, require_all: true,
                 min_harmony_gap: 0.05}
@@ -61,12 +61,12 @@ contrasts:   # filter: rows.parquet column -> value or list; strata = unit x lab
                 batches: [1022_batch22, 1022_batch25, 1022_batch28, 1022_batch31, 1022_batch33, 1022_batch36,
                           1022_batch37], filter: {tech_group: TG3}, require_all: false}
   xhs1022_tg4: {role: reference, cell_set: xhs1022, unit_key: tech_group, label_key: niche_type, batch_key: section,
-                batches: [1022_batch23, 1022_batch24, 1022_batch26, 1022_batch27, 1022_batch29, 1022_batch30,
-                          1022_batch32, 1022_batch34, 1022_batch35], filter: {tech_group: TG4}, require_all: false}
-  town_pairs:  {role: mechanism, cell_set: town, unit_key: pair_id, label_key: niche_type, batch_key: panel,
-                batches: [xenium_prime5k, xenium_skin256], filter: {role: pair}, require_all: true}
-mechanism: {cell_set: town, contrast: town_pairs, label_key: niche_type, group_key: section,
-            token_group_key: swap_token_section, sections_roles: [pair, primary, secondary]}
+                batches: [1022_batch23, 1022_batch24, 1022_batch26, 1022_batch27, 1022_batch29, 1022_batch32,
+                          1022_batch34, 1022_batch35], filter: {tech_group: TG4}, require_all: false}   # R1 B2
+  town_pairs:  {role: mechanism, cell_set: town, unit_key: pair_id, label_key: cell_type, batch_key: panel,
+                batches: [xenium_prime5k, xenium_skin256], filter: {role: pair}, require_all: true}   # R1 B4, B6
+mechanism: {cell_set: town, contrast: town_pairs, label_key: cell_type, group_key: section,
+            token_group_key: swap_token_section, sections_roles: [pair, primary, secondary]}   # R1 B6: label cell_type
 rules:       # applied mechanically to farm facts (never to model outputs); outcomes go to r1 at R1
   R1-a_h2_label: "niche_type if >= 5 niche_type labels have >= 100 cells on both panels among the 19 primary H2
                   sections (P0-6); else cell_type by the same test; else claim P is UNTESTABLE (descriptive only)"
@@ -86,8 +86,141 @@ rules:       # applied mechanically to farm facts (never to model outputs); outc
                trained in all 6 runs with batch_value_ok, else priority 2; ties by most index cells"
   R1-g_sesoi_anchor: "harmony (harmonypy on PCA-50 of A0, random_state 0); centring only by an R1 amendment made
                       before any A0 metric is computed, if harmonypy cannot be used on the farm"
-r1: {}       # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, shared_area_applied, match table sha256s,
-             #     gpu_model, sesoi_anchor + harmonypy version, scib_metrics version, farm check report sha256, user answers
+r1:          # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, shared_area_applied, match table
+             #     sha256s, gpu_model, sesoi_anchor + harmonypy version, scib_metrics version, farm check report
+             #     sha256, user answers. R1 candidate (status draft): the rules applied to the farm facts and the
+             #     amendments the user approved on 2026-12-15, all before any embedding; the R1 commit adds R1-c / R1-d
+             #     (Cervilla, FARM_metatoken.md steps 4-5) and sets status registered. The section tables carry them
+             #     (build_section_tables.py, its R1 block)
+  # farm checks (step 1): job 284999 on the R0 export 317626bb; P0-13 regions check: job 470563 on the export 8aca05a1
+  farm_check_report_sha256: "e76185dd8e4392e761bcd56ab4f110bb4634e50e51bb0bf102ac9053e37a1ce0"
+  regions_report_sha256: "17812eab08a059aaede9473d80fd74c35ccb8852220d27d2df2ce8a390cd871d"
+  h2_label_key: cell_type      # R1-a: niche_type fails (3 labels), cell_type passes (15): cell_sets.h2, H2 contrasts
+  h2_label_fact: {primary_sections: 19, niche_type: 3, cell_type: 15}   # labels with >= 100 cells on both panels
+  h2_label_fact_after_b1: null # the same counts on the 17 primary sections that B1 leaves (cell_type expected to stay):
+                               # farm checks --checks labels,proposals on the R1 tables, recorded at the R1 commit
+  town_labelled_sections: [1000_batch1, 1000_batch4, 1000_batch5, 1000_batch7, 1000_batch8, 1000_batch9,
+                           1000_batch10, 1000_batch12, 1000_batch13, 1000_batch14, 1000_batch17, 1000_batch18,
+                           1000_batch20, 1000_batch21, 1000_batch23, 1000_batch24, 1000_batch25, 1000_batch26,
+                           1000_batch31, 1000_batch33, 1000_batch34, 1000_batch35, 1000_batch38, 1009_batch2,
+                           1009_batch12, 1009_batch15, 1009_batch16, 1010_batch2, 1010_batch3, 1010_batch6,
+                           1010_batch11, 1010_batch18, 1010_batch22, 1010_batch24, 1022_batch20,
+                           1022_batch21]   # R1-b: all 36 town sections embedded at R0
+  town_embed_cap_zero: []      # R1-b
+  town_pairs_dropped: []       # R1-b drops no pair (amendment B4 drops NL_BK21, below)
+  ref_list: [1011_batch14, 1011_batch1, 1011_batch15]   # R1-e (U14): REF_a, REF_b, REF_c
+  h2_match:                    # R1-f, h2 (= h2_sections.tsv match_token_section): 5K sections REF_b, 256-panel sections
+    1000_batch0: 1011_batch1   # the donor cycle; 1009_batch8/9 left with amendment B1
+    1000_batch2: 1011_batch1
+    1000_batch3: 1011_batch1
+    1000_batch6: 1011_batch1
+    1000_batch15: 1011_batch1
+    1000_batch16: 1011_batch1
+    1009_batch0: 1009_batch16
+    1009_batch1: 1009_batch15
+    1009_batch3: 1009_batch15
+    1009_batch4: 1009_batch16
+    1009_batch5: 1009_batch16
+    1009_batch6: 1009_batch2
+    1009_batch7: 1009_batch2
+    1009_batch10: 1009_batch12
+    1009_batch11: 1009_batch12
+    1009_batch13: 1009_batch15
+    1009_batch14: 1009_batch15
+  cervilla_match:              # R1-f, Cervilla (match_candidates.tsv: priority 1 if trained in all 6 token runs with
+    cosmx_breast: 59_batch2    # batch_value_ok, else priority 2; ties by most index cells); cervilla_sections.tsv
+    cosmx_lung: 59_batch2      # match_token_section is written with R1-c / R1-d
+    cosmx_colorectal: 61_batch0
+    xmt1_breast: 29_batch0
+    xmt1_lung: 29_batch0
+    xmt1_colorectal: 29_batch0
+    xmt2_breast: 28_batch0
+    xmt2_lung: 28_batch0
+    xmt2_colorectal: 28_batch0
+    x5k_breast: 81_batch0
+    x5k_lung: 1021_batch0
+    x5k_colorectal: 81_batch0
+  cervilla_mt: null            # R1-c: pending C3/C4 (FARM_metatoken.md steps 4-5)
+  shared_area_applied: null    # R1-d: pending C3/C4 (FARM_metatoken.md steps 4-5)
+  match_tables_sha256:         # the section tables of this registration (the MATCH / SWAP / REF tables among them)
+    xhs1022_sections.tsv: "d52e04168e91d5762a315e0fcf11f903a55acf40e493c347ed599901c5124d61"
+    h2_sections.tsv: "7a3f9f92b17b48a95fe5a576ca1d35d090121f31199c93cac8513d8b9fa19da6"
+    town_sections.tsv: "b20dc4cb0337ab6f7436cbe09559c2d446b20195f9a1a42ebd1bc7102614403c"
+    ref_candidates.tsv: "21ab95f13e75d23d99587c887e1f4abb12cadc8d5cab64be353afbad559f6560"
+    dataset_label_keys.tsv: "904ca0ca455730b8b731bf9afe70a0b37eda01c33a6ef164a967595ccbd6ae5c"
+    match_candidates.tsv: "0e4baf0a9ed4e17664bd4819a838b77b0356fda2f96837b3412e50e04e25f765"
+    cervilla_sections.tsv: null   # pending C3/C4 (FARM_metatoken.md steps 4-5): recorded with R1-c / R1-d
+  gpu_model: NVIDIAL40S        # I-4: bmgroup inference_hosts = farm-gpu0403..0410 (L40S); = inference.gpu_model and the
+                               # GPU_MODEL of metatoken_integration.env
+  sesoi_anchor: harmony        # R1-g (U1 resolved)
+  harmonypy_version: "0.0.10"
+  scib_metrics_version: "0.5.6"
+  composition_file_path: /lustre/scratch126/cellgen/lotfollahi/DATASETS/tokenizer/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704_subsample_train_sub0p1pct_composition.tsv
+  terra_commit: f025864ed030338767e6261f46f663baf6355010
+  amendments:                  # approved by the user on 2026-12-15: facts of the P0-13 regions check
+                               # (regions_report_sha256), made before any embedding; build_section_tables.py writes
+                               # B1-B5 into the section tables
+    - id: B1
+      change: "h2: 1009_batch8 and 1009_batch9 excluded (role excluded, embed_cap 0; out of h2_5k_vs_256 and
+        h2_5k_vs_256_celltype; no match_token_section). BK27 keeps 1009_batch10/11 on the 256-panel side"
+      reason: "each holds two placements of two slides and two donors in one frame, X0032253 BK27-SKI-27-FO-4-5-S4 and
+        X0032237 BK20-SKI-28-FO-2-3-S4: the authors cut both placements into per-block samples by position in one
+        shared frame (y about 3,400), so BK20's SKI-28 FO-2/3 tissue landed in BK27's two samples"
+      evidence: "1009_batch8 (32,629 cells): BK27 20,403 (y 3532-7182) + BK20 12,225 (y 3243-5940), core-box overlap
+        0.88, foreign-neighbour fraction 0.056, close pairs 108 of 2,616 mixed cells; 1009_batch9 (25,331): BK20 14,059
+        (y 22-3389) + BK27 11,271 (y 115-3279), overlap 1.00, foreign 0.076, close pairs 192 of 3,210; regions FAIL,
+        corroborated"
+    - id: B2
+      change: "xhs1022: 1022_batch30 excluded (role excluded, embed_cap 0, tech_group empty; removed from the batches of
+        xhs1022_tg4)"
+      reason: "BK22-SKI-27-FO-1-S29-C1 (BK22's missing C1, lesional baseline) is overlaid on BK25-SKI-27-FO-5-S51-D2 in
+        one frame: the 16-NN neighbourhoods of the section mix two donors' tissue"
+      evidence: "slide 0056853 22,074 cells (x 159-4511, y 12-5041) + slide 0056865 19,251 (x 471-4284, y 461-4953),
+        core boxes overlapping almost fully; foreign-neighbour fraction 0.276, close pairs 1,510 of 20,696 mixed cells;
+        regions WARN"
+    - id: B3
+      change: "xhs1022: 1022_batch2 and 1022_batch3 excluded (role excluded, embed_cap 0, out of TG1 / TG2). TG1 =
+        1022_batch0 (run_A) vs 1022_batch15 (run_B); TG2 = 1022_batch1 vs 1022_batch14"
+      reason: "named E2_b / E1_b, they lie in the D region of slide 0056918 (blocks CE4 FO-2 / CE3 FO-3);
+        1022_batch0 / 1 lie in the E region that the replicates re-imaged: TG1 and TG2 are each one physical section
+        imaged on two instruments"
+      evidence: "regions report (confirmed 2026-12-15): XETG00155:0056918:CE3-SKI-28-FO-3-S22-D1_CE4-SKI-27-FO-2-S22-D2
+        holds 1022_batch2/3, XETG00155:0056918:CE3-SKI-28-FO-4-S22-E1_CE4-SKI-27-FO-3-S22-E2 holds 1022_batch0 (3,480 x
+        3,683 um, 11,124 cells) and 1022_batch1 (4,070 x 3,096 um, 12,797); on XETG00272 (slide 0056918) 1022_batch15
+        3,475 x 3,696 um (10,816 cells) and 1022_batch14 4,067 x 3,261 um (12,499)"
+    - id: B4
+      change: "town: the pair NL_BK21 (1000_batch14 + 1009_batch2) leaves town_pairs and the mechanism; both sections
+        excluded from the town set (embed_cap 0, pair and SWAP tokens cleared). 1009_batch2 stays the MATCH_256 token of
+        the BK20 256-panel sections 1009_batch6/7 (the MATCH cycle is unchanged)"
+      reason: "56 % of the non-lesional section 1009_batch2 is another placement, BK21-SKI-24-27-FO-2-1-S4 (SKI-24/27
+        blocks are eczema samples)"
+      evidence: "slide X0032253: BK21-SKI-24-27-FO-2-1-S4 13,582 cells (x 2844-6578) + BK21-SKI-28-FO-2-S4 10,774 (x
+        20-4811); core-box overlap 0.38, foreign-neighbour fraction 0.023, 6 close of 843 mixed cells (side by side, at
+        most a small overlapping strip); regions WARN verify"
+    - id: B5
+      change: "town: 1011_batch12 and 1011_batch13 are no longer town bridges (town_role excluded, SWAP tokens cleared)"
+      reason: "overlays of two regions of slide 0056918 (the position-cut pattern of B1)"
+      evidence: "1011_batch12: 13,326 cells of CE3-SKI-28-FO-3-S22-D1_CE4-SKI-27-FO-2-S22-D2 + 11,991 of
+        CE3-SKI-28-FO-4-S22-E1_CE4-SKI-27-FO-3-S22-E2; 1011_batch13: 13,623 of the E region + 10,473 of the D region;
+        regions WARN, corroborated"
+    - id: B6
+      change: "town_pairs.label_key and mechanism.label_key: cell_type (the town quota label stays niche_type)"
+      reason: "R1-a's test applied to the 4 pairs: the 5K and 256-panel niche vocabularies are split as in H2"
+      evidence: "farm check labels: 2 / 1 / 2 / 2 niche labels with >= 50 cells on both sections of NL_BK18 / 20 / 21 /
+        27"
+  answers:                     # the user's answers to the open questions of the spec (section 16), 2026-12-15
+    U1: "resolved: harmonypy 0.0.10 is installed in the farm venv (P0-9): the SESOI anchor is harmony (R1-g)"
+    U2: "xmt1 is the claim X Xenium side (R1-c); xmt2 in the _alt sensitivity contrast"
+    U3: "claim X is restricted to the shared area if the alignment QC passes (R1-d)"
+    U7: "MI_ROOT on the NFS artifacts folder: ${ARTIFACT_FOLDER_PATH}/metatoken_integration of
+      metatoken_integration.env (/nfs/team361: 9.61 TB free)"
+    U8: "GPU model NVIDIAL40S; the 15 GPU jobs may run beside the xhs1022 scoring jobs under their own job names
+      (mtk_embed_*)"
+    U9: "decided at R2"
+    U14: "the REF order 1011_batch14, 1011_batch1, 1011_batch15 is accepted (R1-e)"
+    U15: "TG1 / TG2 secondary with a caveat: their run_A cells are training cells (via 1011_batch12/13, themselves
+      overlays: B5)"
+    U16: "no 5-seed trigger from the A2 / A0 SD ratio (the paired-interval verdict flag is reported)"
 r2: {}       # R2: calibration_sha256, gate (per primary + family), seeds decision, gate_override (reason) or null;
              #     post_reading_registration (a label of its own) only for a registration made after a verdict was read
              #     (SPEC 10.4); after calibrate, R2 may change only status and r2, otherwise the verdict refuses

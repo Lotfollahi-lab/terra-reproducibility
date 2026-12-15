@@ -824,9 +824,10 @@ FAKE_FAULTS = {
 # xhs1009: slide_id, section_id, slide_and_section_id and an anatomical-like slide hint `region`). Every tissue is a
 # fake_tissue layout (cells never nearly coincide), so close pairs come from overlays only
 FAKE_REGION_SCENARIOS = {
-    '1022_batch30': ('overlay', 'WARN: xhs1022 reference (TG4) with a region of another slide in its frame (the farm '
-                                'defect); cells on a grid (distance ties) and 5 rows at the position of another '
-                                'region\'s cells (duplicated rows below 1 %: INFO); close pairs corroborate'),
+    '1022_batch30': ('overlay', 'INFO since R1 (amendment B2 excluded it; a WARN with a proposal while it was the TG4 '
+                                'reference of R0): a region of another slide in its frame (the farm defect); cells on '
+                                'a grid (distance ties) and 5 rows at the position of another region\'s cells '
+                                '(duplicated rows below 1 %: INFO); close pairs corroborate'),
     '1009_batch0': ('overlay', 'FAIL: H2 primary with a second region (slide_id, section_id, obs_names); close pairs '
                                'corroborate'),
     '1000_batch5': ('overlay_columns', 'WARN: T-own primary (SWAP token of 1000_batch18) whose obs names lack XETG: '
@@ -1062,9 +1063,11 @@ def build_fake_farm(out: Path, tables_dir: Path, repo_root: Path, faults: bool =
     for s in sections_:
         d, b = int(s.split('_')[0]), int(s.split('batch')[1])
         if d == 1022:
-            tg = rows.get(s, {}).get('tech_group', '')
-            slide[s] = {'TG3': 'XETG00200__0033333', 'TG4': 'XETG00200__0044444'}.get(
-                tg, 'XETG00155__0056918' if b in (0, 2) else 'XETG00155__0056910' if b in (1, 3)
+            # The 3D series by donor block (TG3 = BK22, TG4 = BK25), so a section that left its technical group at R1
+            # (1022_batch30, amendment B2) keeps the slide of its block
+            block = rows.get(s, {}).get('block', '')
+            slide[s] = {'BK22_3D': 'XETG00200__0033333', 'BK25_3D': 'XETG00200__0044444'}.get(
+                block, 'XETG00155__0056918' if b in (0, 2) else 'XETG00155__0056910' if b in (1, 3)
                 else 'XETG00341__0012345')
         elif d == 1011:
             slide[s] = 'XETG00155__0056918' if b == 12 else 'XETG00155__0056910' if b == 13 else 'XETG00155__0056911'

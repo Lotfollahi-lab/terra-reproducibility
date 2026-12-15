@@ -140,23 +140,27 @@ def test_scripts():
     import yaml
     registry = yaml.safe_load((TESTBEDS / 'registry.yaml').read_text())
     check(registry['format'] == 'terra_metatoken_registry_v1' and registry['status'] == 'draft'
-          and registry['r1'] == {} and registry['r2'] == {}, 'the committed registry is the R0 draft (empty r1, r2)')
+          and registry['r1'] and registry['r1']['ref_list'] and registry['r2'] == {},
+          'the committed registry is the R1 candidate (status still draft, r1 filled, r2 empty)')
     check(registry['runs']['seeds'] == [1000, 2000, 3000] and registry['runs']['base_seeds'] == [1000, 2000, 3000]
           and registry['runs']['arms'] == {'A0': 'no_metatk', 'A1': 'base', 'A2': 'metatoken_dropout'}
           and registry['inference']['terra_commit'] == COMMIT and registry['inference']['batch_size'] == 128
-          and registry['inference']['check_rows'] == 2048 and registry['inference']['gpu_model'] is None
+          and registry['inference']['check_rows'] == 2048 and registry['inference']['gpu_model'] == GPU
           and registry['selection'] == {'key_seed': 0, 'key_person': 'terra-mtk-cells', 'cap_scored': 1000,
                                         'cap_other': 250},
-          'registry runs, inference and selection constants')
+          'registry runs, inference and selection constants (inference.gpu_model pinned at R1)')
     check(registry['claims']['X']['primary_contrast'] == 'cervilla_cosmx_vs_mt'
           and registry['claims']['P']['primary_contrast'] == 'h2_5k_vs_256'
           and registry['modes']['1a']['check'] == {'MONCHECK': 'h2'}
           and registry['modes']['1b']['check'] == {'IDCHECK': 'town'},
           'registry claims and the checks of the phases')
     env = (HERE / 'metatoken_integration.env').read_text()
-    check('GPU_MODEL=""' in env and f'EXPECTED_TERRA_COMMIT="{COMMIT}"' in env
-          and 'terra_f025864e/src' in env and 'corpus_sub0p1pct.env' in env,
-          'the env file: GPU_MODEL empty until R1, the eval TERRA export and its commit')
+    gpu_lines = re.findall(r'^GPU_MODEL="([^"]*)"', env, flags=re.M)
+    check(gpu_lines == [registry['inference']['gpu_model']] == [registry['r1']['gpu_model']] == [GPU]
+          and f'EXPECTED_TERRA_COMMIT="{COMMIT}"' in env and 'terra_f025864e/src' in env
+          and 'corpus_sub0p1pct.env' in env,
+          f'the env file: GPU_MODEL {gpu_lines} = registry inference.gpu_model = r1.gpu_model (R1), the eval TERRA '
+          'export and its commit')
     # The embedding jobs' resources are in three places that must agree (the submit line overrides the #BSUB lines)
     lsf = embed_lsf_resources()
     memory = lsf['EMBED_MEMORY']
@@ -1162,6 +1166,188 @@ def test_section_tables(root: Path):
           'match_candidates.tsv lists candidates for every Cervilla (platform, tumour)')
 
 
+# The R1 state of the committed registry and tables (the rule outcomes and the amendments B1-B6 approved on 2026-12-15)
+R1_REF_LIST = ['1011_batch14', '1011_batch1', '1011_batch15']
+MATCH_CYCLE = {'BK18': 'BK20', 'BK20': 'BK21', 'BK21': 'BK27', 'BK27': 'BK18'}
+MATCH_256 = {'BK18': '1009_batch12', 'BK20': '1009_batch15', 'BK21': '1009_batch2', 'BK27': '1009_batch16'}
+# Canonical sha256 (sorted-key JSON) of parts of the R0 registry (317626bb) that R1 must not change: the rules block and
+# the Cervilla definitions (cell_sets.cervilla and the cervilla_* contrasts; R1-c / R1-d come with the R1 commit)
+R0_RULES_SHA256 = '2abc5161e3913d84afc96ac15e08da23f69303de54c95a58fbb8c935da0235b4'
+R0_CERVILLA_SHA256 = '6bc80dc47656b73e0874f0d13359526bd6ff1bfaba102124a05398ae6f4424d7'
+
+
+def canonical_sha256(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode('utf-8')).hexdigest()
+
+
+def test_r1_state():
+    """The R1 candidate: registry.yaml (status draft, r1 filled; label keys, gpu_model, TG4 batches) and the section
+    tables as build_section_tables.py's R1 block writes them, read the way the consumers read them (the farm checks'
+    sets, metatoken_cellsets targets and table values, metatoken_modes lookups)."""
+    import yaml
+    import metatoken_farm_checks as fc
+    registry = yaml.safe_load((TESTBEDS / 'registry.yaml').read_text())
+    r1, contrasts = registry['r1'], registry['contrasts']
+    tables = {name: list(csv.DictReader(open(TESTBEDS / name), delimiter='\t')) for name in TABLES[:4]}
+    x22, h2, town, refs = (tables[f'{n}.tsv'] for n in ('xhs1022_sections', 'h2_sections', 'town_sections',
+                                                        'ref_candidates'))
+    by = {r['section']: r for rows in (x22, h2, town) for r in rows}
+
+    def with_role(rows, role):
+        return sorted((r['section'] for r in rows if r['role'] == role), key=mc.section_sort_key)
+    # What R1 must leave as registered at R0
+    cervilla = {'cell_set': registry['cell_sets']['cervilla'],
+                'contrasts': {k: v for k, v in contrasts.items() if k.startswith('cervilla')}}
+    check(canonical_sha256(registry['rules']) == R0_RULES_SHA256 and canonical_sha256(cervilla) == R0_CERVILLA_SHA256
+          and registry['status'] == 'draft' and registry['r2'] == {},
+          'R1 candidate: the rules block and the Cervilla definitions are those of R0 (sha256 pins); status draft')
+    # R1-a, B6: the label keys
+    check(registry['cell_sets']['h2']['quota_label'] == contrasts['h2_5k_vs_256']['label_key'] == r1['h2_label_key']
+          == 'cell_type' and contrasts['h2_5k_vs_256_celltype']['label_key'] == 'niche_type'
+          and r1['h2_label_fact'] == {'primary_sections': 19, 'niche_type': 3, 'cell_type': 15}
+          and 'h2_label_fact_after_b1' in r1,
+          'R1-a: H2 label cell_type (h2 quota label and h2_5k_vs_256, which stays nested), niche_type in the '
+          'secondary; the fact on the 19 R0 primaries (3 vs 15 labels) and a field for its recheck on the 17 after B1')
+    check(contrasts['town_pairs']['label_key'] == registry['mechanism']['label_key'] == 'cell_type'
+          and registry['cell_sets']['town']['quota_label'] == 'niche_type'
+          and all(c['label_key'] == 'niche_type' for k, c in contrasts.items() if k.startswith('xhs1022')),
+          'B6: town_pairs and the mechanism read cell_type; the town quota label and the xhs1022 labels stay '
+          'niche_type')
+    # The recorded facts and answers
+    check(r1['farm_check_report_sha256'] == 'e76185dd8e4392e761bcd56ab4f110bb4634e50e51bb0bf102ac9053e37a1ce0'
+          and r1['regions_report_sha256'] == '17812eab08a059aaede9473d80fd74c35ccb8852220d27d2df2ce8a390cd871d'
+          and r1['terra_commit'] == registry['inference']['terra_commit'] == COMMIT
+          and r1['sesoi_anchor'] == 'harmony' and r1['harmonypy_version'] == '0.0.10'
+          and r1['scib_metrics_version'] == '0.5.6'
+          and r1['composition_file_path'].endswith('_subsample_train_sub0p1pct_composition.tsv')
+          and r1['cervilla_mt'] is None and r1['shared_area_applied'] is None
+          and [a['id'] for a in r1['amendments']] == ['B1', 'B2', 'B3', 'B4', 'B5', 'B6']
+          and all(a['change'] and a['reason'] and a['evidence'] for a in r1['amendments'])
+          and set(r1['answers']) == {'U1', 'U2', 'U3', 'U7', 'U8', 'U9', 'U14', 'U15', 'U16'},
+          'r1: the farm-check and regions report sha256, TERRA commit, SESOI anchor and package versions, the '
+          'composition table; R1-c / R1-d pending (null); amendments B1-B6 with reason and evidence; the answers')
+    sha = r1['match_tables_sha256']
+    check(set(sha) == {'xhs1022_sections.tsv', 'h2_sections.tsv', 'town_sections.tsv', 'ref_candidates.tsv',
+                       'dataset_label_keys.tsv', 'match_candidates.tsv', 'cervilla_sections.tsv'}
+          and all(sha256(TESTBEDS / name) == value for name, value in sha.items() if value is not None)
+          and [name for name, value in sha.items() if value is None] == ['cervilla_sections.tsv'],
+          'r1.match_tables_sha256 are the committed tables (cervilla_sections.tsv pending R1-c / R1-d)')
+    # R1-e, R1-f: the REF rows; the MATCH of h2_sections.tsv is r1.h2_match (REF_b written as its row), the MATCH cycle
+    # unchanged (1009_batch2 the token of the BK20 256-panel sections)
+    tables_df = {s: mc.read_table(TESTBEDS / f'{s}_sections.tsv') for s in ('xhs1022', 'h2', 'town')}
+    embedded_h2 = [r for r in h2 if int(r['embed_cap']) > 0]
+    check(r1['ref_list'] == R1_REF_LIST and mm.ref_sections(registry) == R1_REF_LIST
+          and mm.resolve_token_section('REF_b', registry) == '1011_batch1'
+          and {r['section']: r['match_token_section'] for r in embedded_h2} == r1['h2_match']
+          and {r['section']: mc.table_values('h2', tables_df['h2'], registry, r['section'])['match_token_section']
+               for r in embedded_h2} == r1['h2_match']
+          and all(r1['h2_match'][r['section']] == ('1011_batch1' if r['panel'] == 'xenium_prime5k'
+                                                   else MATCH_256[MATCH_CYCLE[r['donor']]]) for r in embedded_h2)
+          and [s for s, t in r1['h2_match'].items() if t == '1009_batch2'] == ['1009_batch6', '1009_batch7'],
+          'R1-e / R1-f: r1.ref_list; h2_sections.tsv match_token_section = r1.h2_match (5K: REF_b = 1011_batch1; '
+          '256: the unchanged donor cycle, 1009_batch2 the MATCH token of 1009_batch6/7)')
+    match_rows = [r for r in refs if r['match_role']]
+    farm_tables, sets, _ = fc.load_tables(TESTBEDS)
+    check([r['section'] for r in match_rows] == list(MATCH_256.values()) == sets['MATCH256']
+          and all(r['role'] == 'target' and r['embed_cap'] == '0' for r in refs) and sets['REF'][:3] == R1_REF_LIST,
+          'ref_candidates.tsv: the 4 MATCH_256 donors (1009_batch2 included) and the REF order of R1-e')
+    cervilla_rows = list(csv.DictReader(open(TESTBEDS / 'cervilla_sections.tsv'), delimiter='\t'))
+    candidates = fc.read_match_candidates(TESTBEDS / 'match_candidates.tsv')
+    check(list(r1['cervilla_match']) == [r['section'] for r in cervilla_rows]
+          and all(r1['cervilla_match'][r['section']] in [s for _, secs in candidates[(r['platform'], r['tumour'])]
+                                                         for s in secs] for r in cervilla_rows)
+          and not any(r['match_token_section'] for r in cervilla_rows),
+          'r1.cervilla_match: one candidate of match_candidates.tsv per Cervilla section (cervilla_sections.tsv is '
+          'unchanged: its match_token_section comes with R1-c / R1-d)')
+    # B1: claim P keeps 17 primary sections (6 x 5K, 11 x 256), every H2 donor on both panels
+    primaries = with_role(h2, 'primary')
+    check(primaries == sets['H2_PRIMARY'] and len(primaries) == 17
+          and sum(s.startswith('1000_') for s in primaries) == 6
+          and with_role(h2, 'excluded') == ['1009_batch8', '1009_batch9']
+          and all(by[s]['embed_cap'] == '0' and by[s]['in_contrasts'] == '' and by[s]['match_token_section'] == ''
+                  and 'R1 amendment B1: ' in by[s]['note'] for s in ('1009_batch8', '1009_batch9'))
+          and {by[s]['donor'] for s in primaries if s.startswith('1009_')} == set(MATCH_CYCLE)
+          and {'1009_batch10', '1009_batch11'} <= set(primaries) and set(r1['h2_match']) == set(primaries),
+          'B1: 1009_batch8/9 excluded (embed_cap 0, no contrast, no MATCH token); 17 H2 primaries, every donor on both '
+          'panels (BK27 keeps 1009_batch10/11); r1.h2_match covers exactly them')
+    # B2, B3: the technical groups
+    tg = sets['H1_TG']
+    check(tg['TG1'] == ['1022_batch0', '1022_batch15'] and tg['TG2'] == ['1022_batch1', '1022_batch14']
+          and [by[s]['tech_batch'] for s in tg['TG1'] + tg['TG2']] == ['run_A', 'run_B'] * 2
+          and all(by[s]['in_contrasts'] == f"xhs1022_{by[s]['tech_group'].lower()}" and by[s]['embed_cap'] == '1000'
+                  for s in tg['TG1'] + tg['TG2'])
+          and all(by[s]['role'] == 'excluded' and by[s]['embed_cap'] == '0' and not by[s]['tech_group']
+                  and not by[s]['in_contrasts'] and by[s]['note'].startswith('R1 amendment B3')
+                  for s in ('1022_batch2', '1022_batch3')),
+          'B3: TG1 = 1022_batch0 (run_A) vs 1022_batch15 (run_B), TG2 = 1022_batch1 vs 1022_batch14; 1022_batch2/3 '
+          'excluded (embed_cap 0, no technical group)')
+    check('1022_batch30' not in contrasts['xhs1022_tg4']['batches'] and contrasts['xhs1022_tg4']['batches'] == tg['TG4']
+          and len(tg['TG4']) == 8 and contrasts['xhs1022_tg3']['batches'] == tg['TG3']
+          and by['1022_batch30']['role'] == 'excluded' and by['1022_batch30']['embed_cap'] == '0'
+          and not by['1022_batch30']['tech_group'] and by['1022_batch30']['note'].startswith('R1 amendment B2')
+          and len(sets['H1']) == 33 and not {'1022_batch2', '1022_batch3', '1022_batch30'} & set(sets['H1']),
+          'B2: 1022_batch30 excluded (embed_cap 0, no technical group) and out of the xhs1022_tg4 batches (8 = the '
+          'TG4 sections of the table); 33 labelled held-out sections stay in use')
+    # B4, B5: the town set
+    pairs = {p: sorted(s, key=mc.section_sort_key) for p, s in sets['PAIRS'].items()}
+    embedded = [r for r in town if int(r['embed_cap']) > 0]
+    check(pairs == {'NL_BK18': ['1000_batch4', '1009_batch12'], 'NL_BK20': ['1000_batch8', '1009_batch15'],
+                    'NL_BK27': ['1000_batch9', '1009_batch16']}
+          and with_role(town, 'pair') == sorted((s for v in pairs.values() for s in v), key=mc.section_sort_key)
+          and with_role(town, 'excluded') == ['1000_batch14', '1009_batch2', '1011_batch12', '1011_batch13']
+          and all(by[s]['embed_cap'] == '0' and not by[s]['pair_id'] and not by[s]['swap_token_section']
+                  and not by[s]['in_contrasts'] for s in with_role(town, 'excluded'))
+          and all(by[s]['note'].startswith('R1 amendment B4') for s in ('1000_batch14', '1009_batch2'))
+          and 'it stays the MATCH_256 token of 1009_batch6, 1009_batch7' in by['1009_batch2']['note']
+          and len(sets['TOWN_PRIMARY']) == 27 and len(embedded) == 34,
+          'B4: 3 town pairs (NL_BK21 dropped); 1000_batch14 and 1009_batch2 excluded (embed_cap 0, pair and SWAP '
+          'cleared; town_role primary kept for the R1-e median); 34 embedded town sections')
+    check(all(by[s]['town_role'].startswith('excluded') and by[s]['note'].startswith('R1 amendment B5')
+              for s in ('1011_batch12', '1011_batch13'))
+          and not any(r['town_role'].startswith('bridge') for r in town)
+          and sorted(r['swap_token_section'] for r in embedded) == sorted(r['section'] for r in embedded)
+          and set(r1['town_labelled_sections']) == {r['section'] for r in embedded} | {'1000_batch14', '1009_batch2'}
+          and len(r1['town_labelled_sections']) == 36 and r1['town_embed_cap_zero'] == []
+          and r1['town_pairs_dropped'] == [],
+          'B5: 1011_batch12/13 no longer town bridges (town_role excluded, no SWAP token); SWAP is a permutation of '
+          'the embedded sections; R1-b as recorded (36 labelled sections at R0, none capped, no pair dropped by the '
+          'rule)')
+    # The consumers on the R1 tables: token targets, and the keep-mode lookups of every corpus cell set
+    targets = mc.target_sections(registry, tables_df, True)
+    check(set(targets) == set(R1_REF_LIST) | {r['section'] for r in embedded} | set(MATCH_256.values())
+          and targets['1009_batch2'] == ['MATCH h2', 'MATCH h2'] and 'MATCH h2' in targets['1011_batch1']
+          and not {'1000_batch14', '1011_batch12', '1011_batch13', '1009_batch8', '1009_batch9'} & set(targets),
+          'metatoken_cellsets.target_sections: the REF rows, the MATCH targets (1009_batch2 for 1009_batch6/7) and the '
+          'SWAP targets of the embedded town sections; no excluded section is a target')
+    names = sorted({s for t in tables_df.values() for s in t['section']} | set(targets) | set(R1_REF_LIST),
+                   key=mc.section_sort_key)
+    token_dict = {'<pad>': 0, '<mask>': 1, '<cls_0>': 2, **{f'spv_{s}': 3 + i for i, s in enumerate(names)}}
+    lookups = {}
+    for cell_set, table in tables_df.items():
+        sections = [s for s in table['section'] if table.loc[s, 'embed_cap'] > 0]
+        rows = pd.DataFrame({'section': sections, 'spv_key': [f'spv_{s}' for s in sections],
+                             'batch_value': [token_dict[f'spv_{s}'] - mm.spv_subtract(token_dict) for s in sections]})
+        lookups[cell_set] = mm.build_lookups(rows, tables_df, registry, token_dict, cell_set)
+    fed = {e['section']: e['fed_key'] for e in lookups['h2']['MATCH'].entries}
+    check(list(lookups['town']) == [f'REF-{s}' for s in R1_REF_LIST] + ['OWN', 'SWAP']
+          and list(lookups['h2']) == [f'REF-{s}' for s in R1_REF_LIST] + ['MATCH']
+          and list(lookups['xhs1022']) == [f'REF-{s}' for s in R1_REF_LIST]
+          and fed == {s: f'spv_{t}' for s, t in r1['h2_match'].items()}
+          and len(lookups['town']['SWAP'].entries) == 34,
+          'metatoken_modes.build_lookups on the R1 tables: REF x3 everywhere, OWN and SWAP on town (34 sections), '
+          'MATCH on h2 fed with r1.h2_match')
+    # The regions check: B5 leaves no town bridge, so 1011_batch12 is no active testbed section any more
+    roles, fail, active, actions = fc.region_roles('1011_batch12', {'tables': farm_tables, 'sets': sets}, registry,
+                                                   set(), {})
+    roles30, _, active30, _ = fc.region_roles('1022_batch30', {'tables': farm_tables, 'sets': sets}, registry, set(),
+                                              {})
+    roles2, _, active2, _ = fc.region_roles('1009_batch2', {'tables': farm_tables, 'sets': sets}, registry, set(), {})
+    check(not active and not fail and not actions and roles == ['town excluded'] and not active30
+          and roles30 == ['xhs1022 excluded'] and active2 and 'MATCH_256 target' in roles2,
+          f'regions roles on the R1 tables: 1011_batch12 ({roles}) and 1022_batch30 ({roles30}) are no active testbed '
+          f'sections; 1009_batch2 stays active as the MATCH_256 target ({roles2})')
+
+
 def farm_check_args(tree: dict, tables_dir=None) -> list:
     args = ['--artifact_folder_path', tree['artifact_folder_path'], '--eval_token_dictionary',
             tree['eval_token_dictionary'], '--silver_roots', *tree['silver_roots'], '--bronze_xhs1022',
@@ -1241,8 +1427,9 @@ def test_farm_checks(root: Path):
     check(planted <= fails and result.returncode == 1,
           f'faults tree: every planted fault is caught ({sorted(planted)})')
     proposal = json.loads(report.read_text())['proposals']
-    check(set(proposal['regions_exclusions']) == {'1022_batch30', '1009_batch0', '1000_batch5', '1000_batch6',
-                                                  '1000_batch12', '1000_batch16'}
+    # 1022_batch30 holds its overlay in the faults tree as on the farm, but R1 excluded it (amendment B2): no proposal
+    check(set(proposal['regions_exclusions']) == {'1009_batch0', '1000_batch5', '1000_batch6', '1000_batch12',
+                                                  '1000_batch16'}
           and proposal['regions_exclusions']['1000_batch16'].startswith('drop its 600 duplicated rows')
           and proposal['regions_to_verify'] == {'1000_batch0': ['close pairs: cluster'],
                                                 '1000_batch3': ['two outputs side by side'],
@@ -1252,7 +1439,7 @@ def test_farm_checks(root: Path):
                                                 '1022_batch4': ['close pairs: not comparable']}
           and 'to verify first (plot): [' in result.stdout,
           'faults tree: the R1 proposal block lists the regions exclusions (one per section; duplicated rows: drop '
-          'them) and the sections to verify first')
+          'them; none for 1022_batch30, excluded at R1) and the sections to verify first')
     test_farm_check_regions(root, trees['faults'])
     # The Cervilla part of rule R1-f with a sections table and candidates
     tables = root / 'tables_cervilla'
@@ -1311,12 +1498,12 @@ def test_farm_check_regions(root: Path, tree: dict):
           f'regions alone: only the regions check runs (no runs, corpus scan or other check; {block["seconds"]} s), '
           'audits the 159 skin sections and writes its block into --report_json')
     flagged = {e['section']: e['severity'] for e in block['flagged']}
-    check(flagged == {'1022_batch30': 'WARN', '1009_batch0': 'FAIL', '1000_batch5': 'WARN', '1000_batch6': 'FAIL',
+    check(flagged == {'1022_batch30': 'INFO', '1009_batch0': 'FAIL', '1000_batch5': 'WARN', '1000_batch6': 'FAIL',
                       '1011_batch20': 'INFO', '1022_batch50': 'INFO', '1000_batch10': 'WARN', '1000_batch12': 'WARN'}
           and [e['section'] for e in block['flagged'] if e['verify']] == ['1000_batch10'],
-          f'regions: flagged = the overlaid cases (WARN reference / T-own, FAIL H2 primaries, INFO training or '
-          f'excluded), the partial overlay, and the interleaved outputs side by side that the cell ids take for an '
-          f'overlay (WARN verify: no close pairs among its mixed cells): {flagged}')
+          f'regions: flagged = the overlaid cases (WARN T-own, FAIL H2 primaries, INFO training or excluded: '
+          f'1022_batch30 since R1 amendment B2), the partial overlay, and the interleaved outputs side by side that '
+          f'the cell ids take for an overlay (WARN verify: no close pairs among its mixed cells): {flagged}')
     sections = block['sections']
     s30 = sections['1022_batch30']
     names = s30['keys']['obs_names']
@@ -1334,10 +1521,7 @@ def test_farm_check_regions(root: Path, tree: dict):
           "duplicated rows (INFO, below 1 %)")
     exclusions = {e['section']: e['action'] for e in block['proposed_exclusions']}
     verify = {e['section']: e['kind'] for e in block['to_verify']}
-    check(set(exclusions) == {'1022_batch30', '1000_batch5', '1000_batch6', '1009_batch0', '1000_batch12',
-                              '1000_batch16'}
-          and 'embed_cap 0 in xhs1022_sections.tsv' in exclusions['1022_batch30']
-          and 'drop it from xhs1022_tg4' in exclusions['1022_batch30']
+    check(set(exclusions) == {'1000_batch5', '1000_batch6', '1009_batch0', '1000_batch12', '1000_batch16'}
           and 'replace it as swap_token_section of 1000_batch18' in exclusions['1000_batch5']
           and 'h2_5k_vs_256' in exclusions['1009_batch0'] and 'h2_5k_vs_256' in exclusions['1000_batch6']
           and exclusions['1000_batch16'].startswith('drop its 600 duplicated rows (rebuild the silver section with one '
@@ -1347,8 +1531,8 @@ def test_farm_check_regions(root: Path, tree: dict):
                          '1010_batch11': 'metadata conflict', '1022_batch4': 'close pairs: not comparable'}
           and 'exclude: embed_cap 0 in town_sections.tsv' in next(e['action_if_confirmed'] for e in block['to_verify']
                                                                    if e['section'] == '1000_batch10'),
-          f"regions: R1 exclusion proposals (1022_batch30: {exclusions.get('1022_batch30')}; duplicated rows: drop "
-          f"them) and the sections to verify first ({verify})")
+          f"regions: R1 exclusion proposals (1000_batch5: {exclusions.get('1000_batch5')}; duplicated rows: drop "
+          f"them; none for 1022_batch30, excluded at R1) and the sections to verify first ({verify})")
     s5, s6, s22, s32 = (sections[s] for s in ('1000_batch5', '1000_batch6', '1000_batch22', '1000_batch32'))
     check(s5['key'] == 'Xenium slide number+Xenium region number2' and not s5['keys']['obs_names']['usable']
           and 'xenium_id' not in s5['keys'] and s5['foreign_mean'] > 0.3,
@@ -1424,12 +1608,13 @@ def test_farm_check_regions(root: Path, tree: dict):
                   and 'among the 600 cells of the copy groups, 66.7% of the section\'s 900 cells' in t
                   for t in by_status['FAIL'])
           and warned == ['1000_batch0', '1000_batch10', '1000_batch12', '1000_batch20', '1000_batch3', '1000_batch5',
-                         '1010_batch11', '1022_batch30', '1022_batch4']
+                         '1010_batch11', '1022_batch4']
           and any('cannot be audited' in t and '1010_batch5 (no key; no testbed role; close pairs 0.1040, geometry '
                   'outlier)' in t and '1022_batch0 (no key; xhs1022 secondary TG1; close pairs 0.0000)' in t
                   for t in by_status['WARN']) and not by_status['GO']
           and any(t.startswith('contaminated sections outside the testbeds') and '1011_batch20' in t
-                  and '1022_batch50' in t for t in by_status['INFO'])
+                  and '1022_batch50' in t and '1022_batch30 (obs_names foreign ' in t and '; xhs1022 excluded)' in t
+                  for t in by_status['INFO'])
           and any(t.startswith('duplicated rows below 1%') and '1000_batch15 3 (0.50%' in t
                   and '1000_batch22 200 (25.00%' in t and '1022_batch30 5 (0.89%' in t for t in by_status['INFO'])
           and any(t.startswith('stray cells') and '1022_batch23' in t for t in by_status['INFO'])
@@ -1437,12 +1622,13 @@ def test_farm_check_regions(root: Path, tree: dict):
           and any(t.startswith('repeated cell ids without an overlay') and '1000_batch32' in t and '1022_batch23' in t
                   and '1022_batch24 150 ids (several outputs; across the values of obs_names only' in t
                   for t in by_status['INFO'])
-          and 'R1 proposal (P0-13): 1022_batch30: exclude: ' in result.stdout
+          and 'R1 proposal (P0-13): 1000_batch5: exclude: ' in result.stdout
+          and 'R1 proposal (P0-13): 1022_batch30' not in result.stdout
           and 'verify (P0-13): 1000_batch10: overlay without close pairs; if confirmed: exclude: ' in result.stdout,
           'regions: SUMMARY FAIL 1009_batch0 / 1000_batch6 (overlays) / 1000_batch16 (duplicated rows), WARN for the '
           'other testbed cases (proposals and verify) and the unauditable sections (with roles and close pairs), INFO '
-          'for the sections outside the testbeds, duplicated rows below 1 %, border contact, repeated ids without an '
-          'overlay and strays; the R1 proposal and verify lines')
+          'for the sections outside the testbeds (1022_batch30 since R1 amendment B2), duplicated rows below 1 %, '
+          'border contact, repeated ids without an overlay and strays; the R1 proposal and verify lines')
     hint = next((t for t in by_status['INFO'] if t.startswith('slide-hint columns')), '')
     check('region in 17 sections' in hint and 'testbed sections with foreign >= 0.01: 1009_batch0' in hint
           and '(h2 primary' in hint and re.search(r'^  1009_batch1 CLEAN .*\n(      .*\n)*      slide hint \(reported '
@@ -1512,12 +1698,12 @@ def test_farm_close_pairs(stdout: str, block: dict, by_status: dict):
           and all(sections[s]['close_share'] >= 0.05 for s in overlays)
           and all(sections[s]['corroboration'] == fc.REGION_CORROBORATE for s in overlays | {'1000_batch12'})
           and len(overlay_fails) == 2 and all(fc.REGION_CORROBORATE in t for t in overlay_fails)
-          and fc.REGION_CORROBORATE in next((t for t in by_status['WARN'] if t.startswith('1022_batch30 ')), '')
-          and any(t.startswith('contaminated sections outside the testbeds') and t.count(fc.REGION_CORROBORATE) == 2
-                  for t in by_status['INFO']),
-          f"close pairs: the overlays (1022_batch30, the H2 primaries 1009_batch0 / 1000_batch6, ...) are geometry "
-          f"outliers (close shares {sorted(sections[s]['close_share'] for s in overlays)}) and their verdicts say "
-          f"'{fc.REGION_CORROBORATE}'")
+          and fc.REGION_CORROBORATE in next((t for t in by_status['WARN'] if t.startswith('1000_batch5 ')), '')
+          and any(t.startswith('contaminated sections outside the testbeds') and t.count(fc.REGION_CORROBORATE) == 3
+                  and '1022_batch30 (obs_names foreign ' in t for t in by_status['INFO']),
+          f"close pairs: the overlays (1022_batch30, excluded at R1, the H2 primaries 1009_batch0 / 1000_batch6, ...) "
+          f"are geometry outliers (close shares {sorted(sections[s]['close_share'] for s in overlays)}) and their "
+          f"verdicts say '{fc.REGION_CORROBORATE}'")
     clean = [s for s in sections if s not in expected]
     worst = max(clean, key=lambda s: sections[s]['close_share'])
     check(all(sections[s]['close_share'] is not None and sections[s]['d1_median_rel'] is not None for s in sections)
@@ -1968,16 +2154,25 @@ def test_close_pair_rules(folder: Path, audit, xetg, sheet: dict):
           f"{patch['close_share']}) but a cluster of close pairs ({dict(patch['cluster'])})")
     check(all((f[f'1011_batch{k}']['cluster'] or {}).get('found') is not True for k in (0, 1, 2, 3, 4, 6, 7, 11)),
           'close pairs: no cluster in the sections without close pairs')
-    # The town bridges (town_role bridge_conditional, xhs1011 12/13): active testbed sections, not already excluded
+    # The town bridges (town_role bridge_conditional): active testbed sections, not already excluded. R1 (amendment
+    # B5) ended the bridges of the committed tables, so the rule runs on a copy whose xhs1011 12/13 rows are the R0 ones
     tables, sets, _ = fc.load_tables(TESTBEDS)
-    ctx = {'tables': tables, 'sets': sets}
+    r0_tables = copy.deepcopy(tables)
+    for r in r0_tables['town_sections']:
+        if r['section'] in ('1011_batch12', '1011_batch13'):
+            r.update(town_role='bridge_conditional (only if P0 duplication confirms the halves)',
+                     swap_token_section='1011_batch13' if r['section'] == '1011_batch12' else '1011_batch12')
+    ctx = {'tables': r0_tables, 'sets': sets}
     roles, fail, active, actions = fc.region_roles('1011_batch12', ctx, {}, set(), {})
     _, _, active50, actions50 = fc.region_roles('1022_batch50', ctx, {}, set(), {})
     check(active and not fail and any('bridge_conditional' in r for r in roles)
           and 'drop it as a town bridge (town_role bridge_conditional)' in actions
           and 'replace it as swap_token_section of 1011_batch13' in actions and not active50 and not actions50,
-          f'regions: the town bridges 1011_batch12/13 (bridge_conditional, the halves confirmed) are active testbed '
-          f'sections (WARN with an R1 proposal if contaminated: {actions}); an excluded validation section is not')
+          f'regions: a town bridge (bridge_conditional, as 1011_batch12/13 at R0) is an active testbed section (WARN '
+          f'with an R1 proposal if contaminated: {actions}); an excluded validation section is not')
+    _, _, active12, actions12 = fc.region_roles('1011_batch12', {'tables': tables, 'sets': sets}, {}, set(), {})
+    check(not active12 and not actions12,
+          'regions: on the committed R1 tables 1011_batch12 is no town bridge any more (amendment B5): not active')
 
 
 # ------------------------------------------------------------------------------------- shell scripts
@@ -2172,6 +2367,7 @@ def main():
     test_modes_unit()
     test_lookups_unit()
     test_section_tables(root)
+    test_r1_state()
     test_farm_checks(root)
     import terra
     logging.basicConfig(level=logging.WARNING, stream=LOG, force=True)
