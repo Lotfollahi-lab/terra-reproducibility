@@ -51,7 +51,7 @@ GPU = 'NVIDIAL40S'
 NEW_FILES = ['metatoken_modes.py', 'metatoken_cellsets.py', 'embed_metatoken_modes.py', 'metatoken_farm_checks.py',
              'metatoken_fixture.py', 'test_metatoken_inference.py', 'metatoken_testbeds/build_section_tables.py']
 SHELL_FILES = ['build_metatoken_cellsets.lsf', 'embed_metatoken_modes.lsf', 'submit_metatoken_embeddings.sh',
-               'metatoken_integration.env']
+               'metatoken_integration.env', 'read_cervilla_prep.sh']
 SUBSET_SPLIT = 'mi_fixture_corpus_precomputed_split_train_sub50pct.pkl'
 COMPOSITION = 'mi_fixture_corpus_subsample_train_sub50pct_composition.tsv'
 TABLES = ['xhs1022_sections.tsv', 'h2_sections.tsv', 'town_sections.tsv', 'ref_candidates.tsv',

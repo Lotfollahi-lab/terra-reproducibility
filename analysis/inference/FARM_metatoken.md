@@ -262,6 +262,12 @@ A prep job that ended during the overlap check (e.g. `TERM_RUNLIMIT`) resumes wi
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/corpus_eval && bsub -q long -W 48:00 -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_cervilla_xc_3p.env,PREP_EXTRA_ARGS=--overlap_only" < prepare_cervilla_data.lsf
 ```
+The reader (head node, seconds): the status of the newest prep job, its prep lines and `.err` tail, the outputs, the
+sections JSON (cells, genes, shared area, the R1-c and R1-d inputs), the label QC in full and a summary of the overlap
+TSV. It reads no silver `.h5ad` file:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && bash -c "$(git show origin/review/metatoken-integration:analysis/inference/read_cervilla_prep.sh)"
+```
 
 ## 6. Tokenize and check (C5; farm22 head node, 3-6 h, 256 GB, UNVERIFIED)
 
