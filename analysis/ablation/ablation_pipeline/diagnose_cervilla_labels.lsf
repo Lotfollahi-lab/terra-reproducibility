@@ -1,0 +1,49 @@
+#!/bin/bash
+# Read-only diagnostic of the Cervilla labels (diagnose_cervilla_labels.py) for the label-QC decision (SPEC 9.4), after
+# the prep (FARM_metatoken.md step 5) and before the tokenization (step 6). It reads the 12 silver files and the
+# sections JSON, imports cervilla_labels.py and the metatoken modules from the unchanged export of the prep (CODE_DIR;
+# no bytecode is written there) and writes nothing but logs/ and diagnose_cervilla_labels_<job id>.json in the
+# submission folder. Submit from the tools folder that holds this file, the script and FETCHED_COMMIT (both files
+# fetched with git show; the farm line of the review does this and creates logs/):
+#   mkdir -p logs && bsub < diagnose_cervilla_labels.lsf
+# Optional, through bsub -env "all,NAME=value": CODE_DIR (default the export of the prep), SILVER_FOLDER, DIAG_ARGS
+# (default --variants: section E with every candidate revision; empty for A-D only; --no_md5 skips the md5s), PY.
+# Memory and time (UNVERIFIED, from local runs on synthetic silver files): three sections at full size (cosmx_breast,
+# xmt1_lung, x5k_colorectal; 993,186 cells with the other nine at 1/10) took 65 s and 2.9 GB peak RSS with
+# --variants, about 48 us per cell per section, i.e. about 2 min for the 2,619,061 cells of the real sections; the
+# contrast tables at 2,619,061 rows took 25 s and 0.8 GB over a 2.0 GB frame. With the Lustre reads (md5 and X of
+# roughly 7 GB of silver files, a synthetic estimate) and slower farm cores: 5-15 min and under 5 GB expected; 16 GB
+# and 2 h leave a wide margin.
+#BSUB -G team361
+#BSUB -J diagnose_cervilla_labels                                                      # Job name
+#BSUB -o logs/diagnose_cervilla_labels_%J.out                                          # Standard output (%J = job ID)
+#BSUB -e logs/diagnose_cervilla_labels_%J.err                                          # Standard error
+#BSUB -q normal                                                                        # Queue name (12 h limit)
+#BSUB -n 4                                                                             # Number of CPU cores
+#BSUB -M 16GB                                                                          # Memory
+#BSUB -R "select[mem>16GB] rusage[mem=16GB] span[hosts=1]"                             # Resource requirements
+#BSUB -W 2:00                                                                          # Walltime (hh:mm)
+
+set -euo pipefail
+
+PY="${PY:-/nfs/team361/sb75/.venvs/terra/bin/python}"
+CODE_DIR="${CODE_DIR:-/nfs/team361/sb75/review_exports/metatoken_integration}"
+SILVER_FOLDER="${SILVER_FOLDER:-/lustre/scratch126/cellgen/lotfollahi/DATASETS/silver/cervilla_xc_3p}"
+DIAG_ARGS="${DIAG_ARGS---variants}"
+JOB_ID="${LSB_JOBID:-local}"
+
+for path in diagnose_cervilla_labels.py "${PY}" "${CODE_DIR}/analysis/ablation/ablation_pipeline/cervilla_labels.py" \
+    "${CODE_DIR}/analysis/inference/metatoken_cellsets.py" "${SILVER_FOLDER}"; do
+    if [ ! -e "${path}" ]; then
+        echo "ERROR: ${path} does not exist (submit from the tools folder; CODE_DIR = the export of the prep)." >&2
+        exit 1
+    fi
+done
+export HDF5_USE_FILE_LOCKING=FALSE PYTHONDONTWRITEBYTECODE=1
+export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 NUMEXPR_NUM_THREADS=4
+
+echo "FETCHED_COMMIT $(cat FETCHED_COMMIT 2>/dev/null || echo unknown) | script sha1 $(sha1sum diagnose_cervilla_labels.py | cut -d' ' -f1)" \
+     "| export REPRO_COMMIT $(cat "${CODE_DIR}/REPRO_COMMIT" 2>/dev/null || echo missing) | host $(hostname) | job ${JOB_ID}"
+# shellcheck disable=SC2086
+"${PY}" -B -u diagnose_cervilla_labels.py --code_dir "${CODE_DIR}" --silver_folder "${SILVER_FOLDER}" \
+    --out_json "${PWD}/diagnose_cervilla_labels_${JOB_ID}.json" ${DIAG_ARGS}

@@ -104,7 +104,7 @@ LUNG_EXTRA_GENES = [f"ENSG9{i:010d}" for i in range(5)]
 CORPUS_GENES = list(range(75))
 NEW_FILES = ["check_corpus_eval_dataset.py", "summarize_corpus_evaluation.py", "test_corpus_eval.py",
              "corpus_ablation_utils.py", "evaluate_ablation_run.py", "ablation_utils.py", "prepare_cervilla_data.py",
-             "cervilla_labels.py", "test_prepare_cervilla_data.py"]
+             "cervilla_labels.py", "test_prepare_cervilla_data.py", "diagnose_cervilla_labels.py"]
 # Every command of FARM_corpus_eval.md starts with the fetch of the shared checkout; most then change into the export
 FARM_PREFIX = "cd /nfs/team361/sb75/terra-reproducibility && git fetch origin"
 FARM_PIPELINE_CD = "cd /nfs/team361/sb75/review_exports/corpus_eval/analysis/ablation/ablation_pipeline && "

@@ -268,6 +268,21 @@ TSV. It reads no silver `.h5ad` file:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && bash -c "$(git show origin/review/metatoken-integration:analysis/inference/read_cervilla_prep.sh)"
 ```
+The label-QC diagnostic (head node, read-only; about 5-15 min, UNVERIFIED), for the user's label decision before step 6
+(SPEC 9.4: at most one documented revision, from QC only). `diagnose_cervilla_labels.py` recomputes the labels from the
+silver counts with the registered functions of the unchanged export (V0 self-check; exit 3 if the stored labels or their
+provenance do not reproduce), decomposes the Unassigned cells, reports marker detection and the stored Leiden clusters,
+and counts the strata of the four Cervilla contrasts with the builder's selection, for the registered labels (D) and
+the candidate revisions (E). It reads no model output and writes only to
+`/nfs/team361/sb75/review_exports/metatoken_label_diagnostic` (the two fetched files, `FETCHED_COMMIT`, `logs/` and one
+JSON). The line copies the script and its `.lsf` from the fetched branch into that folder and submits from there:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && if { bjobs -o stat -noheader -J diagnose_cervilla_labels 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a diagnose_cervilla_labels job is unfinished (or bjobs failed): wait"; else T=/nfs/team361/sb75/review_exports/metatoken_label_diagnostic && C=$(git rev-parse origin/review/metatoken-integration) && mkdir -p $T/logs && git show $C:analysis/ablation/ablation_pipeline/diagnose_cervilla_labels.py > $T/diagnose_cervilla_labels.py && git show $C:analysis/ablation/ablation_pipeline/diagnose_cervilla_labels.lsf > $T/diagnose_cervilla_labels.lsf && echo $C > $T/FETCHED_COMMIT && cd $T && echo "fetched $C into $T (export REPRO_COMMIT $(cat /nfs/team361/sb75/review_exports/metatoken_integration/REPRO_COMMIT))" && bsub < diagnose_cervilla_labels.lsf; fi
+```
+Its reader (seconds; rerun until it shows `Successfully completed.` and the `=== END DIAGNOSE CERVILLA LABELS` line):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && T=/nfs/team361/sb75/review_exports/metatoken_label_diagnostic && echo "fetched commit $(cat $T/FETCHED_COMMIT 2>/dev/null)" && { bjobs -a -J diagnose_cervilla_labels 2>&1 | tail -n 3; O=$(ls -t $T/logs/diagnose_cervilla_labels_*.out 2>/dev/null | head -n 1); if [ -z "$O" ]; then echo "no diagnose_cervilla_labels .out in $T/logs yet"; else echo "== $O"; grep -E "^FETCHED_COMMIT|Successfully completed|Exited with|TERM_|Max Memory|Run time" "$O"; sed -n "/^=== DIAGNOSE CERVILLA LABELS/,/^=== END DIAGNOSE CERVILLA LABELS/p" "$O"; echo "== ${O%.out}.err (last 25 lines)"; tail -n 25 "${O%.out}.err"; fi; }
+```
 
 ## 6. Tokenize and check (C5; farm22 head node, 3-6 h, 256 GB, UNVERIFIED)
 
