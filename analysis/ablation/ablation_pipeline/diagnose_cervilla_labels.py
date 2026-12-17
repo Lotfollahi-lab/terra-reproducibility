@@ -3,41 +3,48 @@
 Read-only diagnostic of the pre-registered Cervilla labels (cell_class, niche_class) for the user's label-QC decision
 (SPEC 9.4: the user reviews the label QC before any embedding job; at most one documented revision, from QC only, which
 reruns the prep and the tokenization). Run it after prepare_cervilla_data.py (FARM_metatoken.md step 5) and before the
-tokenization (step 6). It writes nothing except the optional --out_json.
+tokenization (step 6). It writes nothing except the optional --out_json. Job 905746 (2026-12-17, R0 labels) decided the
+revision (amendment B7: cell_class = the per-cell call); run again on the rerun prep, it checks the revised labels.
 
 Inputs: the 12 silver files of the prep (<silver folder>/*.h5ad: counts in X, the label columns in obs, obsm spatial_um,
 uns label_genes / label_constants / label_qc) and its sections JSON (marker_scaling q, md5s, the code record). Code:
 cervilla_labels.py and the metatoken modules are imported from --code_dir, the export the prep ran from (its
-analysis/ablation/ablation_pipeline and analysis/inference, e9a73020); registered functions are called, not rewritten,
-and no bytecode is written into --code_dir. Only the label-gene entries of X are kept (read in row chunks).
+analysis/ablation/ablation_pipeline and analysis/inference; e9a73020 for the R0 labels of job 905746); registered
+functions are called, not rewritten, and no bytecode is written into --code_dir. Only the label-gene entries of X are
+kept (read in row chunks).
 
-Report (stdout, between "=== DIAGNOSE CERVILLA LABELS" and "=== END DIAGNOSE CERVILLA LABELS"; at most about 250 lines
+Report (stdout, between "=== DIAGNOSE CERVILLA LABELS" and "=== END DIAGNOSE CERVILLA LABELS"; about 255 lines
 of at most 300 characters):
 - Provenance: code_dir REPRO_COMMIT and cervilla_labels.py sha1 against the prep's code record, silver md5s against the
   sections JSON, label constants against the silver uns.
-- V0 self-check: label_gene_counts, cell_class_call, cell_class (cluster majority on the STORED label_cluster: Leiden
-  is not rerun, and no variant changes the clustering) and niche_class recomputed with the registered functions on the
-  silver counts must equal the stored values; the stored floats (the 8 class scores, q99 of the sections JSON,
-  nn10_dist_um) within Q_REL_TOL / SCORE_ABS_TOL / NN10_ABS_TOL_UM (exact counts printed too); the emulation's own
-  pieces (variant scorer, label_values fast path, selection-key test vectors) must equal the registered ones; and the
-  provenance must hold, as it alone covers the Leiden step (not rerun): silver md5 = sections JSON (unless --no_md5),
-  cervilla_labels.py sha1 = the prep's code record, uns label_constants and the label_qc constants = the registered
-  constants, uns label_qc = the sections JSON. The agreement is printed per column and every failed item is listed.
-  Exit code 3 if the self-check fails (the report is printed all the same).
+- V0 self-check: label_gene_counts, cell_class_call, cell_class and niche_class recomputed with the registered functions
+  on the silver counts must equal the stored values. cell_class follows the label rule of the imported cervilla_labels
+  (named in the V0 line): final_classes if the module has it (amendment B7: cell_class = the per-cell call), else the
+  R0 cluster majority (exports before B7, e.g. e9a73020), both on the STORED label_cluster (Leiden is not rerun, and no
+  variant changes the clustering). The stored floats (the 8 class scores, q99 of the sections JSON, nn10_dist_um) must
+  be within Q_REL_TOL / SCORE_ABS_TOL / NN10_ABS_TOL_UM (exact counts printed too); the emulation's own pieces (variant
+  scorer, label_values fast path, selection-key test vectors) must equal the registered ones; and the provenance must
+  hold, as it alone covers the Leiden step (not rerun): silver md5 = sections JSON (unless --no_md5), cervilla_labels.py
+  sha1 = the prep's code record, uns label_constants and the label_qc constants = the registered constants, uns
+  label_qc = the sections JSON. The agreement is printed per column and every failed item is listed. Exit code 3 if the
+  self-check fails (the report is printed all the same).
 - A (whole sections, as the label QC): A1 the Unassigned decomposition (low information s < min_label_counts;
   informative with top score < call_min_score; top >= call_min_score but margin < call_min_margin; called) and the
-  cluster step (Unassigned calls rescued, calls overwritten), quantiles of s, shares with s >= 5/10/20/50, nn10 > 100 um,
-  Unassigned neighbours; A2 per class: cells, own-call share, rescued cells (own top class = the class; class score 0),
-  calls overwritten away; A3 overwritten calls vs kept calls (own score, own markers detected, final-class
-  score, distance to the nearest cell called the final class); A4 spatial clustering of rare-class calls (another call
-  of the class within 50 um, vs a permutation among the called cells); A5 breast EPCAM+ cells (ESR1/PGR/AR/ERBB2).
+  cluster step (Unassigned calls rescued, calls overwritten: cell_class against the call, so both 0 under the call
+  rule), quantiles of s, shares with s >= 5/10/20/50, nn10 > 100 um, Unassigned neighbours; A2 per class: cells,
+  own-call share, rescued cells (own top class = the class; class score 0), calls overwritten away; A3 overwritten
+  calls vs kept calls (own score, own markers detected, final-class score, distance to the nearest cell called the
+  final class); A4 spatial clustering of rare-class calls (another call of the class within 50 um, vs a permutation
+  among the called cells); A5 breast EPCAM+ cells (ESR1/PGR/AR/ERBB2).
 - B (population P: CosMx and xmt1 cells in the shared area without fov_edge; xmt2 / x5k whole sections; a CosMx /
   xmt1 section without any shared-area cell falls back to the whole section, marked * in A5 and B2): B1 per marker
   and section the detection rate (>= 1 count) among the P cells and the informative P cells, the q99 of the sections
   JSON and the median y of the positive cells; B2 (rows of B1) n P and the q = log1p(S) ceiling; B3 class-score shares
   >= 0.1 / >= 0.2 among the informative P cells.
 - C: the stored Leiden clusters (sizes, clusters with >= cluster_min_assigned calls, majority clusters, cells covered,
-  the largest cluster and its low-information share, informative cells without a marker count).
+  the largest cluster and its low-information share, informative cells without a marker count, the agreement of the
+  calls with the cluster majority = the label QC's call_vs_cluster_agreement; under the call rule the majority is QC
+  only).
 - D: every Cervilla contrast of registry.yaml with the registered selection (selection_keys, select_set: quota label,
   eligibility, exclude, embed_cap per (section, label, eligibility group); contrast_cells / balanced_strata, unit_counts,
   nested_in_cap, MIN_UNITS_PRIMARY) on the silver cells. The builder joins the tokenized rows to the silver obs by
@@ -45,9 +52,9 @@ of at most 300 characters):
   set (row order only breaks key ties: the number of duplicate keys is printed).
 - E (--variants only): the candidate revisions of the label-QC review, from the cached intermediates and the stored
   label_cluster: per section the Unassigned shares and the cluster step; per variant the class shares per platform and
-  tumour and the primary and niche contrasts with the registered selection. V0 = registered. The JSON (--out_json)
-  holds every number, also per variant the A1 shares and class / niche counts, and the cross-tables cell_class x
-  (in_shared_area, fov_edge) and cell_class x niche_class per section.
+  tumour and the primary and niche contrasts with the registered selection. V0 = registered (the stored labels). The
+  JSON (--out_json) holds every number (label_rule: the rule of V0), also per variant the A1 shares and class / niche
+  counts, and the cross-tables cell_class x (in_shared_area, fov_edge) and cell_class x niche_class per section.
 
 Usage (farm22; the TERRA venv the prep used; Python >= 3.10):
     python -B diagnose_cervilla_labels.py --code_dir /nfs/team361/sb75/review_exports/metatoken_integration \\
@@ -58,7 +65,7 @@ from __future__ import annotations
 
 import sys
 
-sys.dont_write_bytecode = True  # never write __pycache__ into the --code_dir export (it must stay a copy of e9a73020)
+sys.dont_write_bytecode = True  # never write __pycache__ into the --code_dir export (it must stay a copy of its commit)
 
 import argparse  # noqa: E402
 import datetime  # noqa: E402
@@ -103,10 +110,11 @@ ABBR = {"epithelial": "ep", "stromal": "st", "endothelial": "en", "T_NK": "T", "
 # The candidate revisions of the label-QC review (label-mechanism analysis, 2026-12-16): name -> (description, spec).
 # The expected effects in brackets come from that analysis's SYNTHETIC sections (assumed expression, not fitted to the
 # real data), so they are hypotheses for the user's QC decision, never a verdict: the report prints the real numbers.
-# spec: majority none (cell_class = the call) / all (registered) / fill (the cluster class fills only Unassigned
-# informative cells) / fill_agree (fill only if the cell's own top-scoring class is the cluster class); informative_q
-# (q99 over the informative positive cells); agg top2 (mean of the 2 largest y of the class); call_min_score,
-# niche_min_assigned (constants).
+# spec: majority none (cell_class = the call; the registered rule since amendment B7) / all (the R0 rule; the default
+# of a spec without majority, so R3 and R4 keep the R0 cluster majority, as in job 905746) / fill (the cluster class
+# fills only Unassigned informative cells) / fill_agree (fill only if the cell's own top-scoring class is the cluster
+# class); informative_q (q99 over the informative positive cells); agg top2 (mean of the 2 largest y of the class);
+# call_min_score, niche_min_assigned (constants).
 VARIANTS = {
     "R1": ("cell_class = the per-cell call; label_cluster kept for QC only (no rescue, no overwrite)",
            {"majority": "none"}),
@@ -116,13 +124,19 @@ VARIANTS = {
            {"majority": "fill"}),
     "R2b": ("R2, filled only if the cell's own top-scoring class (score > 0) is the cluster class",
             {"majority": "fill_agree"}),
-    "R3": ("q99 over the informative positive cells [synthetic: more coverage, lower CosMx rare-class precision]",
-           {"informative_q": True}),
-    "R4": ("top-2 marker mean, call_min_score 0.25 [synthetic: more coverage, lower CosMx rare-class precision]",
-           {"agg": "top2", "call_min_score": 0.25}),
+    "R3": ("q99 over the informative positive cells (with the R0 cluster majority) [synthetic: more coverage, lower "
+           "CosMx rare-class precision]", {"informative_q": True}),
+    "R4": ("top-2 marker mean, call_min_score 0.25 (with the R0 cluster majority) [synthetic: more coverage, lower "
+           "CosMx rare-class precision]", {"agg": "top2", "call_min_score": 0.25}),
 }
 OBS_COLUMNS = ("label_gene_counts", "cell_class_call", "label_cluster", "cell_class", "niche_class", "nn10_dist_um",
                "fov_edge", "in_shared_area", "cosmx_fov")
+# The cell_class rule of V0 = the rule of the imported cervilla_labels (the code under test): final_classes since
+# amendment B7 (2026-12-17; cell_class = the per-cell call), the cluster majority before it (R0 exports, e.g. e9a73020)
+RULE_CALL = "call"
+RULE_MAJORITY = "cluster majority"
+RULE_TEXT = {RULE_CALL: "call, final_classes of the export (amendment B7)",
+             RULE_MAJORITY: "cluster majority, R0 (the export has no final_classes)"}
 
 
 # ----------------------------------------------------------------------------------------------------- formatting
@@ -400,6 +414,24 @@ def own_top_class(L, scores: pd.DataFrame) -> np.ndarray:
     return np.where(S.max(axis=1) > 0, np.array(L.CLASSES, dtype=object)[S.argmax(axis=1)], L.UNASSIGNED)
 
 
+def label_rule(L) -> str:
+    """The cell_class rule of a label module: RULE_CALL if it has final_classes (amendment B7), else RULE_MAJORITY."""
+    return RULE_CALL if callable(getattr(L, "final_classes", None)) else RULE_MAJORITY
+
+
+def v0_classes(L, calls: np.ndarray, clusters: np.ndarray, low: np.ndarray, c: dict) -> tuple:
+    """cell_class by the label module's own rule, and the cluster majority with its table (QC): (rule, final,
+    cluster_final, cluster_table). With final_classes, final is its result (the calls); without it, the R0 rule: final =
+    the cluster majority."""
+    rule = label_rule(L)
+    if rule == RULE_CALL:
+        final, cluster_final, cluster_table = L.final_classes(calls, clusters, low, c)
+    else:
+        cluster_final, cluster_table = L.cluster_majority(calls, clusters, low, c)
+        final = cluster_final
+    return rule, np.asarray(final, dtype=object), np.asarray(cluster_final, dtype=object), cluster_table
+
+
 def run_variant(L, d: dict, spec: dict) -> dict:
     """The labels of a candidate revision from the section's cached intermediates (stored label_cluster)."""
     U = L.UNASSIGNED
@@ -498,15 +530,16 @@ def diagnose_section(code, section: str, row, data: dict, json_entry: dict, vari
     constants_equal = {k: stored_constants.get(k) for k in c} == c
     gi = {g: i for i, g in enumerate(genes)}
 
-    # V0: the registered steps of label_section (the stored label_cluster stands for Leiden)
+    # V0: the registered steps of label_section (the stored label_cluster stands for Leiden); cell_class by the rule of
+    # the imported module (the call since amendment B7, the cluster majority in R0 exports); cluster_final = the
+    # cluster majority, whose agreement with the calls is the QC field call_vs_cluster_agreement under both rules
     t0 = time.time()
     x, s = L.normalized_label_expression(X)
     low = s < c["min_label_counts"]
     scores, info = L.class_scores(x, genes, c)
     calls = np.asarray(L.call_cells(scores, low, c), dtype=object)
     clusters = np.asarray(obs["label_cluster"].astype(str).to_numpy(), dtype=object)
-    final, cluster_table = L.cluster_majority(calls, clusters, low, c)
-    final = np.asarray(final, dtype=object)
+    rule, final, cluster_final, cluster_table = v0_classes(L, calls, clusters, low, c)
     niche, d10 = L.niche_classes(data["xy_full"], final, c)
     niche = np.asarray(niche, dtype=object)
 
@@ -562,7 +595,7 @@ def diagnose_section(code, section: str, row, data: dict, json_entry: dict, vari
         "integer_counts": data["x_record"]["integer_counts"],
         "uns_label_qc_equals_json": (uns_qc is not None and json_entry is not None
                                      and canonical_json(uns_qc) == canonical_json(json_entry.get("label_qc"))),
-        "spatial_key": data["spatial_key"]}
+        "spatial_key": data["spatial_key"], "label_rule": rule}
     t_v0 = time.time() - t0
 
     # Arrays shared by A / B / C
@@ -698,7 +731,8 @@ def diagnose_section(code, section: str, row, data: dict, json_entry: dict, vari
               "ge_0.2": float((scores[k].to_numpy()[P & inf] >= 0.2).mean()) if (P & inf).any() else None}
           for k in L.CLASSES}
 
-    # C Leiden (stored clusters)
+    # C Leiden (stored clusters); the agreement of the calls with the cluster majority (= label_qc
+    # call_vs_cluster_agreement under both rules; under the call rule the majority labels nothing)
     tab = cluster_table
     majority = tab["label"] != "own calls"
     low_by_cluster = pd.Series(low).groupby(clusters).mean()
@@ -712,7 +746,7 @@ def diagnose_section(code, section: str, row, data: dict, json_entry: dict, vari
           "largest_size": int(big["n_cells"]), "largest_low_info": float(low_by_cluster.loc[big["cluster"]]),
           "largest_label": str(big["label"]),
           "inf_without_marker_count": float(no_marker[inf].mean()) if inf.any() else None,
-          "agreement": float((calls[called] == final[called]).mean()) if called.any() else None}
+          "agreement": float((calls[called] == cluster_final[called]).mean()) if called.any() else None}
 
     stats = {"section": section, "platform": row["platform"], "tumour": row["tumour"], "population": population,
              "population_fallback": bool(population_fallback),
@@ -925,9 +959,10 @@ def print_report(r: Report, code, args, ctx: dict):
     ok = ctx["self_check_ok"]
     exact_keys = ("cell_class_call", "cell_class", "niche_class", "label_gene_counts")
     n_sec = len(sections)
-    r(f"V0 SELF-CHECK {'PASS' if ok else 'FAIL'} (recomputed from the silver counts, stored label_cluster; with the "
-      f"provenance above: md5, cervilla_labels.py sha1, constants): equal cells "
-      f"/ {total:,}: " + ", ".join(f"{k} {total - bad[k]:,} ({(total - bad[k]) / max(total, 1):.6f})" for k in exact_keys)
+    r(f"V0 SELF-CHECK {'PASS' if ok else 'FAIL'} (label rule: {RULE_TEXT[ctx['label_rule']]}; recomputed from the "
+      f"silver counts, stored label_cluster; with the provenance above: md5, cervilla_labels.py sha1, constants): "
+      f"equal cells / {total:,}: "
+      + ", ".join(f"{k} {total - bad[k]:,} ({(total - bad[k]) / max(total, 1):.6f})" for k in exact_keys)
       + f"; scores x8 within {SCORE_ABS_TOL:g} {total - bad['scores']:,} (exact {total - inexact['scores']:,}, max "
       f"{maxabs['scores']:.1e}); nn10_dist_um within {NN10_ABS_TOL_UM:g} {total - bad['nn10_dist_um']:,} (exact "
       f"{total - inexact['nn10']:,}); q99 = JSON {n_q - q_bad}/{n_q} (rel {Q_REL_TOL:g}; exact {q_exact}) | uns "
@@ -946,7 +981,8 @@ def print_report(r: Report, code, args, ctx: dict):
     # A1
     r("== A1 (whole sections) cell_class Unassigned decomposition, shares of all cells: low = s<5 | top<.2 = "
       "informative, top score < call_min_score | margin = top >= .20, margin < .05 | called | resc = Unassigned call -> "
-      "cluster class | ovw = call -> other class | U = cell_class Unassigned (= low + top<.2 + margin - resc) | nU = niche")
+      "cluster class | ovw = call -> other class (resc and ovw are 0 under the call rule) | U = cell_class Unassigned "
+      "(= low + top<.2 + margin - resc) | nU = niche")
     r(f"{'section':<16} {'n':>7} {'low':>5} {'top<.2':>6} {'margin':>6} {'called':>6} {'resc':>5} {'ovw':>5} "
       f"{'U':>5} {'nU':>5} | s q10/q25/q50/q75/q90 | s>=5/10/20/50 | nn10>100um | U-neighbour share of U/assigned")
     for s in sections:
@@ -1041,9 +1077,11 @@ def print_report(r: Report, code, args, ctx: dict):
                                  for s in order))
 
     # C
-    r(f"== C stored Leiden clusters (whole sections): n | size min/q10/q50/q90/max | clusters with >= "
+    r(f"== C stored Leiden clusters (whole sections; the cluster majority labels cells only under the R0 rule, QC only "
+      f"under the call rule): n | size min/q10/q50/q90/max | clusters with >= "
       f"{L.LABEL_CONSTANTS['cluster_min_assigned']} calls | majority clusters | cells in them | largest: size, "
-      "low-info share, label | informative cells without a marker count | call/cluster agreement")
+      "low-info share, label | informative cells without a marker count | call/cluster agreement (= label QC "
+      "call_vs_cluster_agreement)")
     for s in sections:
         cl = stats[s]["C"]
         r(f"{s:<16} {cl['n_clusters']:>5} | " + "/".join(f"{v:.0f}" for v in cl["size_quantiles"])
@@ -1283,12 +1321,14 @@ def main(argv=None) -> int:
         log(f"E {name}: {time.time() - t0:.1f} s; peak RSS {peak_rss_gb():.2f} GB")
 
     keys = ("cell_class_call", "cell_class", "niche_class", "label_gene_counts", "scores", "nn10_dist_um")
-    # PASS: (1) the stored labels are reproduced; (2) the emulation's own pieces (variant scorer, label_values fast
-    # path, selection keys) equal the registered ones; (3) provenance: the silver files are those of the sections JSON
-    # (md5, unless --no_md5), the prep ran this cervilla_labels.py, and the constants recorded in the silver uns
-    # (label_constants, label_qc constants) are the registered ones. (3) also covers the Leiden step, which is not
-    # recomputed (the stored label_cluster stands for it), and uns label_qc = the sections JSON ties the files to the
-    # JSON whose q99 values are checked.
+    rule = label_rule(L)
+    # PASS: (1) the stored labels are reproduced (cell_class by the rule of the imported cervilla_labels, `rule`: the
+    # call with final_classes, else the R0 cluster majority); (2) the emulation's own pieces (variant scorer,
+    # label_values fast path, selection keys) equal the registered ones; (3) provenance: the silver files are those of
+    # the sections JSON (md5, unless --no_md5), the prep ran this cervilla_labels.py, and the constants recorded in the
+    # silver uns (label_constants, label_qc constants) are the registered ones. (3) also covers the Leiden step, which
+    # is not recomputed (the stored label_cluster stands for it), and uns label_qc = the sections JSON ties the files to
+    # the JSON whose q99 values are checked.
     prep_code = sections_json.get("code") or {}
     n_sec = len(sections)
 
@@ -1324,7 +1364,7 @@ def main(argv=None) -> int:
     if missing_entries:
         failures.append(f"no sections JSON entry for {short_list(missing_entries)}")
     self_check_ok = not failures
-    log(f"V0 self-check {'PASS' if self_check_ok else 'FAIL'} ({n_sec} sections)"
+    log(f"V0 self-check {'PASS' if self_check_ok else 'FAIL'} ({n_sec} sections; label rule {rule})"
         + ("" if self_check_ok else ": " + "; ".join(failures)))
     versions = {}
     from importlib import metadata
@@ -1340,7 +1380,7 @@ def main(argv=None) -> int:
            "sections_json_path": sections_json_path, "registry_path": registry_path, "n_files": len(files),
            "n_cells": int(len(base)), "self_check_ok": self_check_ok, "self_check_failures": failures,
            "key_vectors_ok": key_vectors_ok, "n_dup_keys": n_dup_keys, "versions": versions,
-           "script_sha1": file_hash(Path(__file__), "sha1")}
+           "script_sha1": file_hash(Path(__file__), "sha1"), "label_rule": rule}
     r = Report()
     print_report(r, code, args, ctx)
     total = time.time() - t_start
@@ -1353,8 +1393,8 @@ def main(argv=None) -> int:
                "created": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
                "code_dir": str(code_dir), "code_commit": code.commit, "labels_sha1": code.labels_sha1,
                "prep_code": ctx["prep_code"], "silver_folder": str(silver_folder),
-               "sections_json": str(sections_json_path), "md5": md5, "self_check_ok": self_check_ok,
-               "self_check_failures": failures,
+               "sections_json": str(sections_json_path), "md5": md5, "label_rule": rule,
+               "self_check_ok": self_check_ok, "self_check_failures": failures,
                "variants": {k: {"rationale": v[0], "spec": v[1]} for k, v in variants.items()},
                "sections": stats, "D": {**contrast_json(d0), "composition": {
                    cid: [{"unit": u, "label": lab, **v} for (u, lab), v in cp.items()] for cid, cp in comp.items()}},

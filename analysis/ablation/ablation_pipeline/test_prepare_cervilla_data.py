@@ -4,7 +4,11 @@ files in the layout of the Zenodo zips (the writers of analysis/data_preparation
 tumours (Breast and Lung) on CosMx slide S1 and on the three Xenium kinds, cells of known classes in spatial patches. The
 token dictionary, the corpus factors, the packaged corpus run and the export come from the campaign helpers of
 test_corpus_eval.py. Checked:
-1. labels: the 23 checks of the reference labels (cervilla_labels.py; synthetic sections of three noise levels);
+1. labels: the 32 checks of the reference labels (cervilla_labels.py; synthetic sections of three noise levels), with
+   the call-only rule of amendment B7 (cell_class = cell_class_call; label_cluster stored, its cluster majority only in
+   the QC field call_vs_cluster_agreement; checked again on the silver files of 2, and with the true classes as
+   clusters, where the R0 rule would change calls whatever Leiden does) and the label rule of the diagnostic's V0
+   (diagnose_cervilla_labels.py; the V0 line that FARM_metatoken.md step 5 e expects);
 2. the preparation: the silver obs, uns and obsm; cell ids 1022_batch<38+k>_<i> with the slots of the table; the CosMx
    FOVs (FOVs across a tumour boundary stop the script until --cosmx_fov_overrides names them: one is left out, one
    assigned to Lung; bladder FOVs stay unassigned; a FOV partly in the area of an overlapping rule is recorded for
@@ -118,7 +122,7 @@ CELLS_PER_FOV = {1: 200, 2: 200, 3: 200, 4: 200, 5: 160, 6: 160, 7: 160, 8: 160,
 N_DUPLICATES = 3
 
 
-# ---------------------------------------------------------------- 1. the reference labels (23 checks)
+# ---------------------------------------------------------------- 1. the reference labels (32 checks)
 
 def synthetic_label_section(seed, background, signal, extra_genes=200, n_per_patch=600):
     """Patches on a grid: tumour patch (epithelial), stroma patch (stromal 70 % + endothelial 30 %), immune patch
@@ -147,6 +151,18 @@ def synthetic_label_section(seed, background, signal, extra_genes=200, n_per_pat
     return a, truth, np.array(patch_of)
 
 
+def call_only_qc_ok(obs: pd.DataFrame, qc: dict) -> bool:
+    """label_cluster is stored (qc n_clusters clusters) and the QC's call_vs_cluster_agreement is the agreement of the
+    calls with the cluster majority on it (cluster_majority: QC only since amendment B7)."""
+    calls = obs["cell_class_call"].astype(str).to_numpy().astype(object)
+    clusters = obs["label_cluster"].astype(str).to_numpy().astype(object)
+    low = obs["label_gene_counts"].to_numpy() < L.LABEL_CONSTANTS["min_label_counts"]
+    majority, table = L.cluster_majority(calls, clusters, low)
+    called = calls != L.UNASSIGNED
+    return (len(set(clusters)) == qc["n_clusters"] == len(table) > 1
+            and qc["call_vs_cluster_agreement"] == float((calls[called] == majority[called]).mean()))
+
+
 def test_labels():
     for name, bg, sig in [("xenium_like", 0.02, 3.0), ("cosmx_like", 0.15, 3.0), ("prime5k_like", 0.02, 1.2)]:
         a, truth, patch = synthetic_label_section(1, bg, sig)
@@ -167,6 +183,59 @@ def test_labels():
         obs2, _ = L.label_section(a)
         check(obs2["cell_class"].astype(str).equals(obs["cell_class"].astype(str))
               and obs2["niche_class"].astype(str).equals(obs["niche_class"].astype(str)), f"labels: {name}: deterministic")
+        # The call-only rule (amendment B7): cell_class is the call, niche_class follows from it; the Leiden clusters
+        # are stored, and their majority is only compared with the calls (QC)
+        calls = obs["cell_class_call"].astype(str).to_numpy().astype(object)
+        niche_of_calls, _ = L.niche_classes(np.asarray(a.obsm["spatial"], dtype=np.float64), calls)
+        check((lab == calls).all() and (niche == niche_of_calls).all(),
+              f"labels: {name}: cell_class = cell_class_call on every cell (B7) and niche_class follows from it")
+        check(call_only_qc_ok(obs, qc), f"labels: {name}: label_cluster stored ({qc['n_clusters']} clusters); "
+                                        f"call_vs_cluster_agreement = the calls vs its cluster majority (QC only)")
+    # The same without Leiden, whose clusters differ between environments: with the true classes as the clusters (pure
+    # clusters) the R0 cluster majority would change cells of both sections, so a label_section that went back to it
+    # fails here whatever Leiden does; label_section keeps every call
+    leiden_clusters, r0_changed, kept_calls = L.leiden_clusters, [], []
+    try:
+        for name, bg, sig in [("cosmx_like", 0.15, 3.0), ("prime5k_like", 0.02, 1.2)]:
+            a, truth, _ = synthetic_label_section(1, bg, sig)
+            L.leiden_clusters = lambda x, c=L.LABEL_CONSTANTS, truth=truth: truth.astype(str)
+            obs, _ = L.label_section(a)
+            calls = obs["cell_class_call"].astype(str).to_numpy().astype(object)
+            clusters = obs["label_cluster"].astype(str).to_numpy().astype(object)
+            low = obs["label_gene_counts"].to_numpy() < L.LABEL_CONSTANTS["min_label_counts"]
+            r0_changed.append(int((L.cluster_majority(calls, clusters, low)[0] != calls).sum()))
+            kept_calls.append(bool((clusters == truth.astype(str)).all()
+                                   and (obs["cell_class"].astype(str).to_numpy() == calls).all()))
+    finally:
+        L.leiden_clusters = leiden_clusters
+    check(all(kept_calls) and min(r0_changed) > 0,
+          f"labels: the true classes as clusters (no Leiden): cell_class = cell_class_call on cosmx_like and "
+          f"prime5k_like, where the R0 cluster majority would change {r0_changed[0]} / {r0_changed[1]} cells")
+    # final_classes keeps every call: one cluster of 24 epithelial calls, one T_NK call and one Unassigned cell (R0:
+    # all 26 cells epithelial)
+    calls = np.array(["epithelial"] * 24 + ["T_NK", L.UNASSIGNED], dtype=object)
+    clusters, low = np.array(["0"] * 26, dtype=object), np.zeros(26, dtype=bool)
+    final, cluster_final, cluster_table = L.final_classes(calls, clusters, low)
+    majority, majority_table = L.cluster_majority(calls, clusters, low)
+    check(final is not calls and list(final) == list(calls)
+          and list(cluster_final) == list(majority) == ["epithelial"] * 26 and cluster_table.equals(majority_table),
+          "labels: final_classes returns a copy of the calls unchanged, and the cluster majority with its table (QC)")
+    # The diagnostic's V0 follows the label module under test: the call with final_classes, the R0 cluster majority
+    # without it (exports before B7, e.g. e9a73020); its import sets sys.dont_write_bytecode, restored here. The V0
+    # line that FARM_metatoken.md step 5 e expects is the one the diagnostic prints under the call rule
+    write_bytecode = sys.dont_write_bytecode
+    diagnose = load_module("diagnose_cervilla_labels", HERE / "diagnose_cervilla_labels.py")
+    sys.dont_write_bytecode = write_bytecode
+    r0_module = types.SimpleNamespace(cluster_majority=L.cluster_majority)
+    rule, v0_final, _, _ = diagnose.v0_classes(L, calls, clusters, low, L.LABEL_CONSTANTS)
+    rule_r0, v0_final_r0, v0_cluster_r0, _ = diagnose.v0_classes(r0_module, calls, clusters, low, L.LABEL_CONSTANTS)
+    farm = (HERE.parents[1] / "inference" / "FARM_metatoken.md").read_text()
+    check(diagnose.label_rule(L) == rule == diagnose.RULE_CALL and list(v0_final) == list(calls)
+          and diagnose.label_rule(r0_module) == rule_r0 == diagnose.RULE_MAJORITY
+          and list(v0_final_r0) == list(v0_cluster_r0) == ["epithelial"] * 26
+          and f"V0 SELF-CHECK PASS (label rule: {diagnose.RULE_TEXT[diagnose.RULE_CALL]};" in farm,
+          "labels: the diagnostic's V0 rule is the label module's: the call with final_classes (B7), else the cluster "
+          "majority (R0 exports); FARM_metatoken.md step 5 e expects its V0 line of the call rule")
 
     # low-information cells and a missing marker
     a, truth, _ = synthetic_label_section(2, 0.02, 3.0)
@@ -524,6 +593,10 @@ def test_preparation(root: Path, campaign: dict) -> dict:
         niche = adata.obs["niche_class"].astype(str).to_numpy()
         patch_ok.append(float((niche[patch == "tumour"] == "tumour-rich").mean()) >= 0.7)
     check(all(patch_ok), "prep: the cells of a tumour patch are mostly tumour-rich (niche_class)")
+    check(all((adata.obs["cell_class"].astype(str) == adata.obs["cell_class_call"].astype(str)).all()
+              and call_only_qc_ok(adata.obs, json.loads(adata.uns["label_qc"])) for adata in adatas.values()),
+          "prep: the silver files store the call-only labels (B7): cell_class = cell_class_call; label_cluster, with "
+          "call_vs_cluster_agreement as its QC")
 
     # Shared area
     qc = summary["alignment_qc"]

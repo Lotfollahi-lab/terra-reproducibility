@@ -1166,7 +1166,9 @@ def test_section_tables(root: Path):
           'match_candidates.tsv lists candidates for every Cervilla (platform, tumour)')
 
 
-# The R1 state of the committed registry and tables (the rule outcomes and the amendments B1-B6 approved on 2026-12-15)
+# The R1 state of the committed registry and tables (the rule outcomes, the amendments B1-B6 approved on 2026-12-15 and
+# B7, the Cervilla label revision of SPEC 9.4, adopted on 2026-12-17 by the decision rule the user approved at about
+# 05:14 GMT, before the diagnostic's report was read: rule 2)
 R1_REF_LIST = ['1011_batch14', '1011_batch1', '1011_batch15']
 MATCH_CYCLE = {'BK18': 'BK20', 'BK20': 'BK21', 'BK21': 'BK27', 'BK27': 'BK18'}
 MATCH_256 = {'BK18': '1009_batch12', 'BK20': '1009_batch15', 'BK21': '1009_batch2', 'BK27': '1009_batch16'}
@@ -1175,6 +1177,12 @@ MATCH_256 = {'BK18': '1009_batch12', 'BK20': '1009_batch15', 'BK21': '1009_batch
 # re-pins them here if R1-c or R1-d changes them: xmt2 as the claim X Xenium side, or filter {} without the shared area)
 R0_RULES_SHA256 = '2abc5161e3913d84afc96ac15e08da23f69303de54c95a58fbb8c935da0235b4'
 R0_CERVILLA_SHA256 = '6bc80dc47656b73e0874f0d13359526bd6ff1bfaba102124a05398ae6f4424d7'
+# B7's evidence: the sha256 of the diagnostic JSON of job 905746 and of the backed-up step-5 outputs (R0 labels)
+B7_SHA256 = ['86eccc4a99a20fc5619f1e3f9ae6d5947eddac79675ff639e6ecdda665b73b25',  # diagnose_cervilla_labels_905746.json
+             '53783d171699abe33b227a5bac28f18d48a5a539dd2b8d639a08a632ed8071c7',  # cervilla_xc_3p_sections.json
+             '98109129f422abf18c72a65b4a4e3442e8c5e31eef1392a1d8fe847dae1108b8',  # cervilla_xc_3p_label_qc.tsv
+             '91109bafa138de1136b76d77cf905f41f579a79dc29879e34640349d45b0ca6a',  # cervilla_xc_3p_overlap_check.tsv
+             '70a21f639506c962ae2a52ca106a3e515cea1dc84ab372cfb50c6044e1c3b4ad']  # cervilla_xc_3p.done
 
 
 def canonical_sha256(obj) -> str:
@@ -1221,12 +1229,21 @@ def test_r1_state():
           and r1['sesoi_anchor'] == 'harmony' and r1['harmonypy_version'] == '0.0.10'
           and r1['scib_metrics_version'] == '0.5.6'
           and r1['composition_file_path'].endswith('_subsample_train_sub0p1pct_composition.tsv')
-          and r1['cervilla_mt'] is None and r1['shared_area_applied'] is None
-          and [a['id'] for a in r1['amendments']] == ['B1', 'B2', 'B3', 'B4', 'B5', 'B6']
+          and r1['cervilla_mt'] is None and r1['shared_area_applied'] is None and r1['cervilla_labels'] is None
+          and [a['id'] for a in r1['amendments']] == ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7']
           and all(a['change'] and a['reason'] and a['evidence'] for a in r1['amendments'])
           and set(r1['answers']) == {'U1', 'U2', 'U3', 'U7', 'U8', 'U9', 'U14', 'U15', 'U16'},
           'r1: the farm-check and regions report sha256, TERRA commit, SESOI anchor and package versions, the '
-          'composition table; R1-c / R1-d pending (null); amendments B1-B6 with reason and evidence; the answers')
+          'composition table; R1-c / R1-d and cervilla_labels pending (null); amendments B1-B7 with reason and '
+          'evidence; the answers')
+    # B7: the one label revision of SPEC 9.4 (call-only), decided on the diagnostic job 905746 by the rule the user
+    # approved before its report was read; it changes the Cervilla prep, not the section tables or the R0 definitions
+    b7 = r1['amendments'][-1]
+    check('final_classes' in b7['change'] and 'cell_class_call' in b7['change'] and 'before step 6' in b7['change']
+          and '05:14 GMT' in b7['reason'] and 'job 905746' in b7['evidence']
+          and 'No model output read' in b7['evidence'] and all(s in b7['evidence'] for s in B7_SHA256),
+          'B7: call-only Cervilla labels (final_classes, prep rerun before step 6), the pre-approved rule applied to '
+          'job 905746; its evidence holds the sha256 of the diagnostic JSON and of the four backed-up R0-label outputs')
     sha = r1['match_tables_sha256']
     check(set(sha) == {'xhs1022_sections.tsv', 'h2_sections.tsv', 'town_sections.tsv', 'ref_candidates.tsv',
                        'dataset_label_keys.tsv', 'match_candidates.tsv', 'cervilla_sections.tsv'}

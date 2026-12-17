@@ -13,7 +13,7 @@
 # --variants, about 48 us per cell per section, i.e. about 2 min for the 2,619,061 cells of the real sections; the
 # contrast tables at 2,619,061 rows took 25 s and 0.8 GB over a 2.0 GB frame. With the Lustre reads (md5 and X of
 # roughly 7 GB of silver files, a synthetic estimate) and slower farm cores: 5-15 min and under 5 GB expected; 16 GB
-# and 2 h leave a wide margin.
+# and 2 h leave a wide margin. Measured on the farm: job 905746 ran 288 s, LSF Max Memory 1.6 GB.
 #BSUB -G team361
 #BSUB -J diagnose_cervilla_labels                                                      # Job name
 #BSUB -o logs/diagnose_cervilla_labels_%J.out                                          # Standard output (%J = job ID)

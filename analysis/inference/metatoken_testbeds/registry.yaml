@@ -86,12 +86,15 @@ rules:       # applied mechanically to farm facts (never to model outputs); outc
                trained in all 6 runs with batch_value_ok, else priority 2; ties by most index cells"
   R1-g_sesoi_anchor: "harmony (harmonypy on PCA-50 of A0, random_state 0); centring only by an R1 amendment made
                       before any A0 metric is computed, if harmonypy cannot be used on the farm"
-r1:          # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, shared_area_applied, match table
-             #     sha256s, gpu_model, sesoi_anchor + harmonypy version, scib_metrics version, farm check report
-             #     sha256, user answers. R1 candidate (status draft): the rules applied to the farm facts and the
-             #     amendments the user approved on 2026-12-15, all before any embedding; the R1 commit adds R1-c / R1-d
-             #     (Cervilla, FARM_metatoken.md steps 4-5) and sets status registered. The section tables carry them
-             #     (build_section_tables.py, its R1 block)
+r1:          # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, shared_area_applied, cervilla_labels,
+             #     match table sha256s, gpu_model, sesoi_anchor + harmonypy version, scib_metrics version, farm check
+             #     report sha256, user answers. R1 candidate (status draft): the rules applied to the farm facts and the
+             #     amendments (B1-B6, approved by the user on 2026-12-15; B7, the label revision of SPEC 9.4, adopted on
+             #     2026-12-17 by the decision rule the user approved at about 05:14 GMT, before the diagnostic's report
+             #     was read: rule 2), all before any embedding; the R1 commit adds R1-c / R1-d and cervilla_labels
+             #     (Cervilla, FARM_metatoken.md steps 4-5) and sets status registered. The section tables carry the rule
+             #     outcomes and B1-B5 (build_section_tables.py, its R1 block); B7 changes the Cervilla prep, not the
+             #     tables
   # farm checks (step 1): job 284999 on the R0 export 317626bb; P0-13 regions check: job 470563 on the export 8aca05a1
   farm_check_report_sha256: "e76185dd8e4392e761bcd56ab4f110bb4634e50e51bb0bf102ac9053e37a1ce0"
   regions_report_sha256: "17812eab08a059aaede9473d80fd74c35ccb8852220d27d2df2ce8a390cd871d"
@@ -144,6 +147,12 @@ r1:          # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, 
     x5k_colorectal: 81_batch0
   cervilla_mt: null            # R1-c: pending C3/C4 (FARM_metatoken.md steps 4-5)
   shared_area_applied: null    # R1-d: pending C3/C4 (FARM_metatoken.md steps 4-5)
+  cervilla_labels: null        # B7: pending the prep rerun (FARM_metatoken.md step 5, the label revision); recorded at
+                               # the R1 commit: the decision (B7), the diagnostic job 905746 and its JSON sha256, the
+                               # prep rerun job, the export commit it ran from (repro_commit of the revised sections
+                               # JSON; printed by steps 5 c and d), the sha256s of the revised sections JSON / label QC
+                               # TSV / overlap TSV / .done, the cervilla_labels.py sha1, the diagnostic rerun (job, JSON
+                               # sha256)
   match_tables_sha256:         # the section tables of this registration (the MATCH / SWAP / REF tables among them)
     xhs1022_sections.tsv: "d52e04168e91d5762a315e0fcf11f903a55acf40e493c347ed599901c5124d61"
     h2_sections.tsv: "7a3f9f92b17b48a95fe5a576ca1d35d090121f31199c93cac8513d8b9fa19da6"
@@ -159,9 +168,13 @@ r1:          # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, 
   scib_metrics_version: "0.5.6"
   composition_file_path: /lustre/scratch126/cellgen/lotfollahi/DATASETS/tokenizer/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704_subsample_train_sub0p1pct_composition.tsv
   terra_commit: f025864ed030338767e6261f46f663baf6355010
-  amendments:                  # approved by the user on 2026-12-15: facts of the P0-13 regions check
-                               # (regions_report_sha256), made before any embedding; build_section_tables.py writes
-                               # B1-B5 into the section tables
+  amendments:                  # B1-B6 approved by the user on 2026-12-15 (B1-B5: facts of the P0-13 regions check,
+                               # regions_report_sha256; B6: R1-a's test on the town pairs), made before any embedding;
+                               # build_section_tables.py writes B1-B5 into the section tables. B7 adopted on 2026-12-17
+                               # by the decision rule the user approved at about 05:14 GMT, before the diagnostic's
+                               # report was read (rule 2; SPEC 9.4: its one revision, from the step-5 label QC;
+                               # diagnostic job 905746), before any embedding: it changes the Cervilla prep
+                               # (cervilla_labels.py, rerun before step 6), not the section tables
     - id: B1
       change: "h2: 1009_batch8 and 1009_batch9 excluded (role excluded, embed_cap 0; out of h2_5k_vs_256 and
         h2_5k_vs_256_celltype; no match_token_section). BK27 keeps 1009_batch10/11 on the 256-panel side"
@@ -212,6 +225,38 @@ r1:          # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, 
       reason: "R1-a's test applied to the 4 pairs: the 5K and 256-panel niche vocabularies are split as in H2"
       evidence: "farm check labels: 2 / 1 / 2 / 2 niche labels with >= 50 cells on both sections of NL_BK18 / 20 / 21 /
         27"
+    - id: B7
+      change: "Cervilla labels (SPEC 9.4: its one documented revision, from QC only): cell_class = the per-cell call
+        (cell_class_call; cervilla_labels.final_classes). The Leiden clusters are still computed and stored
+        (label_cluster) but no longer rescue Unassigned calls or overwrite calls; their majority is computed for QC only
+        (call_vs_cluster_agreement); niche_class follows from the revised cell_class. No constant, marker, class,
+        threshold, contrast, cell-set, selection or R0-pinned change. The Cervilla prep (FARM_metatoken.md step 5)
+        reruns on the revised code before step 6 (the tokenization); the section tables are unchanged"
+      reason: "the label QC of the prep job 730153 (R0 labels), as measured by the diagnostic job 905746 (A1, A2, A4):
+        the cluster majority erased CosMx Colorectal rare calls (calls overwritten: T_NK 155 of 156, B 102 of 122, mast
+        109 of 115) and made the label source platform-dependent (share of labelled cells that were Unassigned calls
+        given the cluster class (rescued; overwritten calls not counted): CosMx .70 / .14 / .12, xmt1 .16 / .085 / .024,
+        x5k .59 / .44 / .10 for breast / lung / colorectal). The rule, approved by the user on 2026-12-17 (about 05:14
+        GMT) before the diagnostic's report was read: exit 3 (V0 self-check failed) -> stop, decide nothing; else adopt
+        call-only if the diagnostic's E line R1 shows cervilla_cosmx_vs_mt testable with at least as many strata as D's
+        line for the registered labels; else keep the registered labels. Rule 2 applied: call-only adopted"
+      evidence: "diagnostic job 905746 (report 2026-12-17 05:24 UTC, exit 0; diagnose_cervilla_labels.py sha1
+        442e57c0dd79 of 326e756b, run on the export of e9a73020; cervilla_labels.py sha1 c66a85f147db = the prep record
+        of job 730153): V0 SELF-CHECK PASS on 2,619,061 cells. D (registered labels): cervilla_cosmx_vs_mt 3 of 3
+        tumours [Breast 6, Colorectal 5, Lung 8], 19 strata, 29,640 scored cells, testable. E R1 (call-only): 3 of 3
+        [Breast 6, Colorectal 6, Lung 8], 20 strata, 28,008 scored cells, testable; the gain is Colorectal T_NK (153 /
+        371 cells); Breast T_NK (CosMx 11) and Breast B 45, Colorectal B 43, Colorectal mast 74 (xmt1 shared area < 100
+        cells) fail under both rules; niche secondary 7 strata, 8,524 cells. Unassigned U / nU under call-only:
+        cosmx_breast .958/1.000, cosmx_lung .684/.803, cosmx_colorectal .269/.165, xmt1_breast .695/.849, xmt1_lung
+        .376/.258, xmt1_colorectal .166/.108, xmt2_breast .752/.886, xmt2_lung .423/.332, xmt2_colorectal .197/.137,
+        x5k_breast .953/.999, x5k_lung .828/.979, x5k_colorectal .521/.482. No model output read. JSON
+        /nfs/team361/sb75/review_exports/metatoken_label_diagnostic/diagnose_cervilla_labels_905746.json sha256
+        86eccc4a99a20fc5619f1e3f9ae6d5947eddac79675ff639e6ecdda665b73b25. The R0-label step-5 outputs, backed up on
+        2026-12-17 to /nfs/team361/sb75/review_exports/metatoken_label_diagnostic/reviewed_r0_labels, sha256:
+        cervilla_xc_3p_sections.json 53783d171699abe33b227a5bac28f18d48a5a539dd2b8d639a08a632ed8071c7,
+        cervilla_xc_3p_label_qc.tsv 98109129f422abf18c72a65b4a4e3442e8c5e31eef1392a1d8fe847dae1108b8,
+        cervilla_xc_3p_overlap_check.tsv 91109bafa138de1136b76d77cf905f41f579a79dc29879e34640349d45b0ca6a,
+        cervilla_xc_3p.done 70a21f639506c962ae2a52ca106a3e515cea1dc84ab372cfb50c6044e1c3b4ad"
   answers:                     # the user's answers to the open questions of the spec (section 16), 2026-12-15
     U1: "resolved: harmonypy 0.0.10 is installed in the farm venv (P0-9): the SESOI anchor is harmony (R1-g)"
     U2: "xmt1 is the claim X Xenium side (R1-c); xmt2 in the _alt sensitivity contrast"

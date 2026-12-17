@@ -217,8 +217,8 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 4 -M 16G -R "select[mem>16G] rusage[mem=16G] span[hosts=1]" -W 2:00 -o ../../../logs/inference/metatoken_integration/test_C_%J.out -e ../../../logs/inference/metatoken_integration/test_C_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python ../../data_preparation/test_cervilla_platform_data.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_prepare_cervilla_data.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_corpus_eval.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml"
 ```
-**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 294;
-B 159, then 70; C 51, 70, then 140 (as run locally on Python 3.11; the counts can only differ by SKIP lines). The A
+**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 296;
+B 159, then 70; C 51, 80, then 140 (as run locally on Python 3.11; the counts can only differ by SKIP lines). The A
 test's farm-check part needs `config/bronze_to_silver` (added to the export by its line). Report a FAIL line.
 
 ## 3. Cervilla download (C2; farm22 head node, long queue, unattended)
@@ -243,7 +243,7 @@ blocking); the shared-area QC per tumour, with the CosMx reference minimum of th
 alignment), the minimum of its assigned FOVs and their offset. The user reviews `cosmx_fov_table.tsv` and, if needed,
 writes the override TSV for step 5.
 
-## 5. Prep, labels, overlap check (C4; farm22 head node, 1-2 h, UNVERIFIED)
+## 5. Prep, labels, overlap check (C4; farm22 head node; job 730153 ran 66 min)
 
 The labels are fixed here, before any model output is read:
 ```bash
@@ -268,14 +268,17 @@ TSV. It reads no silver `.h5ad` file:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && bash -c "$(git show origin/review/metatoken-integration:analysis/inference/read_cervilla_prep.sh)"
 ```
-The label-QC diagnostic (head node, read-only; about 5-15 min, UNVERIFIED), for the user's label decision before step 6
-(SPEC 9.4: at most one documented revision, from QC only). `diagnose_cervilla_labels.py` recomputes the labels from the
-silver counts with the registered functions of the unchanged export (V0 self-check; exit 3 if the stored labels or their
-provenance do not reproduce), decomposes the Unassigned cells, reports marker detection and the stored Leiden clusters,
-and counts the strata of the four Cervilla contrasts with the builder's selection, for the registered labels (D) and
-the candidate revisions (E). It reads no model output and writes only to
-`/nfs/team361/sb75/review_exports/metatoken_label_diagnostic` (the two fetched files, `FETCHED_COMMIT`, `logs/` and one
-JSON). The line copies the script and its `.lsf` from the fetched branch into that folder and submits from there:
+The label-QC diagnostic (head node, read-only; about 5 min: job 905746 ran 288 s, 1.6 GB), for the label decision
+before step 6 (SPEC 9.4: at most one documented revision, from QC only; made on 2026-12-17, below) and, after the
+revision, as its check. `diagnose_cervilla_labels.py` recomputes the labels from the silver counts with the label
+functions of the export (V0 self-check with the export's rule, named in the V0 line: the per-cell call if
+`cervilla_labels.py` has `final_classes` (amendment B7), else the R0 cluster majority; exit 3 if the stored labels or
+their provenance do not reproduce), decomposes the Unassigned cells, reports marker detection and the stored Leiden
+clusters, and counts the strata of the four Cervilla contrasts with the builder's selection, for the stored labels (D)
+and the candidate revisions (E). It reads no model output and writes only to
+`/nfs/team361/sb75/review_exports/metatoken_label_diagnostic` (the two fetched files, `FETCHED_COMMIT`, `logs/` and a
+JSON per job). The line copies the script and its `.lsf` from the fetched branch into that folder and submits from
+there:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && if { bjobs -o stat -noheader -J diagnose_cervilla_labels 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a diagnose_cervilla_labels job is unfinished (or bjobs failed): wait"; else T=/nfs/team361/sb75/review_exports/metatoken_label_diagnostic && C=$(git rev-parse origin/review/metatoken-integration) && mkdir -p $T/logs && git show $C:analysis/ablation/ablation_pipeline/diagnose_cervilla_labels.py > $T/diagnose_cervilla_labels.py && git show $C:analysis/ablation/ablation_pipeline/diagnose_cervilla_labels.lsf > $T/diagnose_cervilla_labels.lsf && echo $C > $T/FETCHED_COMMIT && cd $T && echo "fetched $C into $T (export REPRO_COMMIT $(cat /nfs/team361/sb75/review_exports/metatoken_integration/REPRO_COMMIT))" && bsub < diagnose_cervilla_labels.lsf; fi
 ```
@@ -283,12 +286,88 @@ Its reader (seconds; rerun until it shows `Successfully completed.` and the `===
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && T=/nfs/team361/sb75/review_exports/metatoken_label_diagnostic && echo "fetched commit $(cat $T/FETCHED_COMMIT 2>/dev/null)" && { bjobs -a -J diagnose_cervilla_labels 2>&1 | tail -n 3; O=$(ls -t $T/logs/diagnose_cervilla_labels_*.out 2>/dev/null | head -n 1); if [ -z "$O" ]; then echo "no diagnose_cervilla_labels .out in $T/logs yet"; else echo "== $O"; grep -E "^FETCHED_COMMIT|Successfully completed|Exited with|TERM_|Max Memory|Run time" "$O"; sed -n "/^=== DIAGNOSE CERVILLA LABELS/,/^=== END DIAGNOSE CERVILLA LABELS/p" "$O"; echo "== ${O%.out}.err (last 25 lines)"; tail -n 25 "${O%.out}.err"; fi; }
 ```
+**Outcome (job 905746, 2026-12-17, on the export of e9a73020; no model output read):** V0 SELF-CHECK PASS on 2,619,061
+cells, exit 0. D (the R0 labels): `cervilla_cosmx_vs_mt` 3 of 3 [Breast 6, Colorectal 5, Lung 8], 19 strata, 29,640
+scored cells; E R1 (call-only): 3 of 3 [Breast 6, Colorectal 6, Lung 8], 20 strata, 28,008 scored cells, testable. The
+rule the user approved before the report was read (exit 3: stop; else call-only if E R1 is testable with at least as
+many strata as D; else keep the R0 labels) adopted call-only: registry amendment B7, the one revision of SPEC 9.4
+(`cell_class` = the per-cell call; the Leiden clusters are stored for QC only). It reruns the prep (below) and the
+tokenization (step 6), in this order:
+
+a. Back up the reviewed step-5 side outputs of job 730153 (2026-12-16): the sections JSON, the label QC, the overlap
+TSV and `.done` (done on 2026-12-17). It must run before the prep rerun, which removes `.done` first and overwrites the
+other outputs. The rerun also replaces the 12 R0 silver files; their md5s stay in the backed-up `.done`:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && D=/nfs/team361/sb75/review_exports/metatoken_label_diagnostic && K=$D/reviewed_r0_labels && if [ -e $K/cervilla_xc_3p.done ]; then echo "backup exists in $K: not overwritten"; else mkdir -p $K && cd /lustre/scratch126/cellgen/lotfollahi/DATASETS/silver && cp -p cervilla_xc_3p_sections.json cervilla_xc_3p_label_qc.tsv cervilla_xc_3p_overlap_check.tsv cervilla_xc_3p.done $K/ && echo "copied to $K"; fi && cd $K && sha256sum cervilla_xc_3p_sections.json cervilla_xc_3p_label_qc.tsv cervilla_xc_3p_overlap_check.tsv cervilla_xc_3p.done $D/diagnose_cervilla_labels_905746.json
+```
+**Expected:** `copied to .../reviewed_r0_labels` on 2026-12-17; any rerun prints `backup exists in ...: not
+overwritten`; then always the same five sums:
+`53783d171699abe33b227a5bac28f18d48a5a539dd2b8d639a08a632ed8071c7` cervilla_xc_3p_sections.json,
+`98109129f422abf18c72a65b4a4e3442e8c5e31eef1392a1d8fe847dae1108b8` cervilla_xc_3p_label_qc.tsv,
+`91109bafa138de1136b76d77cf905f41f579a79dc29879e34640349d45b0ca6a` cervilla_xc_3p_overlap_check.tsv,
+`70a21f639506c962ae2a52ca106a3e515cea1dc84ab372cfb50c6044e1c3b4ad` cervilla_xc_3p.done,
+`86eccc4a99a20fc5619f1e3f9ae6d5947eddac79675ff639e6ecdda665b73b25` diagnose_cervilla_labels_905746.json.
+
+b. Re-export the branch with the revision (the step-0 line):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && E=/nfs/team361/sb75/review_exports/metatoken_integration && mkdir -p $E && git archive origin/review/metatoken-integration analysis/inference analysis/ablation/ablation_pipeline analysis/data_preparation analysis/tokenization/create_tokenized_dataset.py config/cell-graph-tokenizer | tar -x -C $E && git rev-parse origin/review/metatoken-integration > $E/REPRO_COMMIT && echo "exported $(cat $E/REPRO_COMMIT)"
+```
+**Expected:** `exported <commit>` (the revision commit or later).
+
+c. The prep rerun (about 66 min as job 730153, 49 min of it the overlap check), run once. It refuses without the
+backup, on an export without `final_classes`, once the silver outputs are a completed prep of the export's
+`cervilla_labels.py` (`.done` present and the code record of the sections JSON = its sha1: a second run would rewrite
+the outputs that steps 6 and 7 use, with new sums and possibly other Leiden clusters; a failed run, without `.done`, can
+be resubmitted) and while a prep or tokenize job is unfinished:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/corpus_eval && echo "export $(cat ../../../REPRO_COMMIT)" && if [ ! -e /nfs/team361/sb75/review_exports/metatoken_label_diagnostic/reviewed_r0_labels/cervilla_xc_3p.done ]; then echo "no backup of the reviewed step-5 outputs: run the backup line first"; elif ! grep -q "^def final_classes" cervilla_labels.py; then echo "this export predates the label revision: re-export (step 0) first"; elif [ -e /lustre/scratch126/cellgen/lotfollahi/DATASETS/silver/cervilla_xc_3p.done ] && grep -qF "\"cervilla_labels.py\": \"$(sha1sum cervilla_labels.py | cut -d' ' -f1)\"" /lustre/scratch126/cellgen/lotfollahi/DATASETS/silver/cervilla_xc_3p_sections.json; then echo "the silver outputs are already those of this export's cervilla_labels.py (.done present): not rerun"; elif { { bjobs -o stat -noheader -J prepare_cervilla_data 2>&1 || true; }; { bjobs -o stat -noheader -J tokenize_corpus_eval_data 2>&1 || true; }; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a prepare_cervilla_data or tokenize_corpus_eval_data job is unfinished (or bjobs failed): wait"; else bsub -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_cervilla_xc_3p.env" < prepare_cervilla_data.lsf; fi
+```
+**Expected:** `export <commit>` (that of b), then `Job <ID> is submitted to queue <normal>.`; pasted again after the job
+completed: `the silver outputs are already those of this export's cervilla_labels.py (.done present): not rerun`.
+
+d. The step-5 reader (the line above), once the job has ended:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && bash -c "$(git show origin/review/metatoken-integration:analysis/inference/read_cervilla_prep.sh)"
+```
+**Expected:** as in job 730153 (cells, genes, shared area, FOVs, 0 overlap flags, `.done` with 12 + 3 lines) except
+what the revised labels and the rerun change: the sections JSON's `created` and code record (`repro_commit` of b), its
+per-section `cell_class` / `niche_class` counts and the R1-c `labelled` shares of xmt1 (1 minus the new cell_class
+Unassigned share: about .30 / .62 / .83 for Breast / Lung / Colorectal), and the label QC. In the label QC the
+`call_<name>` shares stay those of job 730153 and the `cell_class_<name>` shares equal them, so the cell_class
+Unassigned shares (as the TSV prints them, 4 decimals) are job 730153's call_Unassigned: cosmx_breast 0.9578,
+cosmx_lung 0.684, cosmx_colorectal 0.2695, xmt1_breast 0.6954, xmt1_lung 0.3755, xmt1_colorectal 0.1656, xmt2_breast
+0.752, xmt2_lung 0.4225, xmt2_colorectal 0.1965, x5k_breast 0.9533, x5k_lung 0.8283, x5k_colorectal 0.5214. The
+niche_class Unassigned shares match job 905746's E1 column R1 (3 decimals, so to +-0.001), in the same order: 1.000,
+.803, .165, .849, .258, .108, .886, .332, .137, .999, .979, .482. The Leiden QC fields (n_clusters,
+call_vs_cluster_agreement) are recomputed and only reported.
+
+e. The diagnostic again (about 5 min): the diagnostic line above with guards for the prep rerun. It refuses on an
+export without `final_classes`, unless the prep rerun has completed (`.done` present and the code record of the
+sections JSON = the sha1 of the export's `cervilla_labels.py`), and while a prepare_cervilla_data or
+diagnose_cervilla_labels job is unfinished (or bjobs fails); then its reader (the reader line above, unchanged):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && X=/nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && S=/lustre/scratch126/cellgen/lotfollahi/DATASETS/silver && if ! grep -q "^def final_classes" $X/cervilla_labels.py; then echo "the export predates the label revision: re-export (b) first"; elif [ ! -e $S/cervilla_xc_3p.done ] || ! grep -qF "\"cervilla_labels.py\": \"$(sha1sum $X/cervilla_labels.py | cut -d' ' -f1)\"" $S/cervilla_xc_3p_sections.json; then echo "no completed prep of the export's cervilla_labels.py (.done, code record of the sections JSON): c first, and wait for it to end"; elif { { bjobs -o stat -noheader -J prepare_cervilla_data 2>&1 || true; }; { bjobs -o stat -noheader -J diagnose_cervilla_labels 2>&1 || true; }; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a prepare_cervilla_data or diagnose_cervilla_labels job is unfinished (or bjobs failed): wait"; else T=/nfs/team361/sb75/review_exports/metatoken_label_diagnostic && C=$(git rev-parse origin/review/metatoken-integration) && mkdir -p $T/logs && git show $C:analysis/ablation/ablation_pipeline/diagnose_cervilla_labels.py > $T/diagnose_cervilla_labels.py && git show $C:analysis/ablation/ablation_pipeline/diagnose_cervilla_labels.lsf > $T/diagnose_cervilla_labels.lsf && echo $C > $T/FETCHED_COMMIT && cd $T && echo "fetched $C into $T (export REPRO_COMMIT $(cat /nfs/team361/sb75/review_exports/metatoken_integration/REPRO_COMMIT))" && bsub < diagnose_cervilla_labels.lsf; fi
+```
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && T=/nfs/team361/sb75/review_exports/metatoken_label_diagnostic && echo "fetched commit $(cat $T/FETCHED_COMMIT 2>/dev/null)" && { bjobs -a -J diagnose_cervilla_labels 2>&1 | tail -n 3; O=$(ls -t $T/logs/diagnose_cervilla_labels_*.out 2>/dev/null | head -n 1); if [ -z "$O" ]; then echo "no diagnose_cervilla_labels .out in $T/logs yet"; else echo "== $O"; grep -E "^FETCHED_COMMIT|Successfully completed|Exited with|TERM_|Max Memory|Run time" "$O"; sed -n "/^=== DIAGNOSE CERVILLA LABELS/,/^=== END DIAGNOSE CERVILLA LABELS/p" "$O"; echo "== ${O%.out}.err (last 25 lines)"; tail -n 25 "${O%.out}.err"; fi; }
+```
+**Expected:** `exit 0` and
+`V0 SELF-CHECK PASS (label rule: call, final_classes of the export (amendment B7); ...`,
+A1 `resc` = `ovw` = .000 on all 12 sections, D's primary line
+`units with a qualifying stratum 3 of 3 [Breast 6, Colorectal 6, Lung 8]; strata 20; scored cells 28,008`
+and its niche line
+`units with a qualifying stratum 2 of 3 [Breast 0, Colorectal 3, Lung 4]; strata 7; scored cells 8,524`
+(= job 905746's E R1 line). On any difference: stop and report. Then step 6.
 
 ## 6. Tokenize and check (C5; farm22 head node, 3-6 h, 256 GB, UNVERIFIED)
 
-The line submits only if bjobs on farm22 lists no unfinished tokenize_corpus_eval_data job and refuses if bjobs fails:
+After step 5 with its label revision (a-e), so that the tokenization reads the revised silver files (check (e) requires
+the silver files the dataset recorded to be the current ones, by md5). The line refuses on an export without the label
+revision (`final_classes`), unless the silver outputs are a completed prep of the export's `cervilla_labels.py`
+(`.done` present and the code record of the sections JSON = its sha1), and while bjobs on farm22 lists an unfinished
+prepare_cervilla_data or tokenize_corpus_eval_data job (or fails):
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/corpus_eval && if { bjobs -o stat -noheader -J tokenize_corpus_eval_data 2>&1 || true; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a tokenize_corpus_eval_data job is unfinished (or bjobs failed): wait"; else bsub -M 256GB -R "select[mem>256GB] rusage[mem=256GB] span[hosts=1]" -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_cervilla_xc_3p.env" < tokenize_corpus_eval_data.lsf; fi
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/ablation/corpus_eval && if ! grep -q "^def final_classes" cervilla_labels.py; then echo "this export predates the label revision: step 5 (a-e) first"; elif [ ! -e /lustre/scratch126/cellgen/lotfollahi/DATASETS/silver/cervilla_xc_3p.done ] || ! grep -qF "\"cervilla_labels.py\": \"$(sha1sum cervilla_labels.py | cut -d' ' -f1)\"" /lustre/scratch126/cellgen/lotfollahi/DATASETS/silver/cervilla_xc_3p_sections.json; then echo "the silver outputs are not a completed prep of this export's cervilla_labels.py: step 5 (a-e) first"; elif { { bjobs -o stat -noheader -J prepare_cervilla_data 2>&1 || true; }; { bjobs -o stat -noheader -J tokenize_corpus_eval_data 2>&1 || true; }; } | grep -q -v -E "^(DONE|EXIT)$|is not found|No unfinished job|^$"; then echo "a prepare_cervilla_data or tokenize_corpus_eval_data job is unfinished (or bjobs failed): wait"; else bsub -M 256GB -R "select[mem>256GB] rusage[mem=256GB] span[hosts=1]" -env "all,EVAL_ENV_FILE_PATH=datasets/corpus_eval_cervilla_xc_3p.env" < tokenize_corpus_eval_data.lsf; fi
 ```
 **Expected:** `PASS (a)` ... `PASS (e)`, `PASS (f) special token values`, `Wrote .../corpus_eval_check.json.` and
 `Successfully completed.`. The Cervilla cell set (step 8) requires `corpus_eval_check.json` and
@@ -312,10 +391,17 @@ cell sets; embeddings about ... GB` (`Stored batch values checked on N rows of M
 table: rows, index rows dropped, eligible, selected, label counts; and its line `<set>: N cells of M dataset rows`),
 then `TERRA commit: f025864ed030338767e6261f46f663baf6355010 ...` and `Successfully completed.`. Report the totals.
 
-Inputs of R1: the farm check report (its sha256), the I-4 output, P0-9, the dry-run totals and the user's answers to
-the open questions. I make the registry commit (r1 filled, the rule outcomes applied to `contrasts`, `cell_sets` and the
-section tables, `GPU_MODEL` in metatoken_integration.env equal to `inference.gpu_model`, `status: registered`) and push
-it; then re-export (step 0).
+Inputs of R1: the farm check report (its sha256), the I-4 output, P0-9, the dry-run totals, the user's answers to the
+open questions and, for amendment B7 (`r1.cervilla_labels`), the prep rerun job (step 5 c), the export commit it ran
+from (`repro_commit` of the revised sections JSON; printed by steps 5 c and d), the diagnostic rerun (step 5 e: its job
+and outcome) and the sums of the revised step-5 outputs, of the newest diagnostic JSON and of the label code, from this
+line (head node, seconds; it prints the `repro_commit` line of the sections JSON too):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /lustre/scratch126/cellgen/lotfollahi/DATASETS/silver && sha256sum cervilla_xc_3p_sections.json cervilla_xc_3p_label_qc.tsv cervilla_xc_3p_overlap_check.tsv cervilla_xc_3p.done && grep -F '"repro_commit"' cervilla_xc_3p_sections.json && ls -t /nfs/team361/sb75/review_exports/metatoken_label_diagnostic/diagnose_cervilla_labels_*.json | head -n 1 | xargs -r sha256sum && sha1sum /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline/cervilla_labels.py
+```
+I make the registry commit (r1 filled, the rule outcomes applied to `contrasts`, `cell_sets` and the section tables,
+`GPU_MODEL` in metatoken_integration.env equal to `inference.gpu_model`, `status: registered`) and push it; then
+re-export (step 0).
 
 ## 8. Cell sets (farm22 head node; after R1)
 

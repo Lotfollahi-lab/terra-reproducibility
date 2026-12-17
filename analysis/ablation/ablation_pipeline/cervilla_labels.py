@@ -6,7 +6,8 @@ hMulti_v1 377, Xenium Prime 5K hAtlas_v1.1), with no information from other sect
 and label genes are also in cervilla_marker_table.tsv (with the 10x Ensembl ids); marker_table_problems() checks that
 the two agree. The constants are registered with the code (registration commit R0); the user reviews the label QC
 before any embedding job, and at most one documented revision, from QC only, is allowed (it reruns the preparation and
-the tokenization).
+the tokenization). That revision was made on 2026-12-17 (registry amendment B7, decided on the read-only diagnostic job
+905746): cell_class is the per-cell call (step 5). No constant, marker or class changed.
 
 Steps per section (constants in LABEL_CONSTANTS; markers in MARKERS; every marker is one of LABEL_GENES):
 1. Counts of the label genes (matched by gene symbol, `adata.var_names`, after the corpus harmonization; the
@@ -17,12 +18,15 @@ Steps per section (constants in LABEL_CONSTANTS; markers in MARKERS; every marke
    (positive cells). A marker with fewer than `min_positive_cells` positive cells gets y_g = 0 (logged).
 4. Class score = mean of y over the class's markers. Call = the top class if its score >= `call_min_score` and it beats
    the second class by >= `call_min_margin`; otherwise Unassigned.
-5. Leiden majority: x of the marker genes (the 36 genes of MARKERS), scaled (max 10), PCA (`n_pcs`), kNN
-   (`n_neighbors`), Leiden (`leiden_resolution`, igraph flavour, seed `leiden_seed`). A cluster with
-   >= `cluster_min_assigned` called cells whose most frequent call has a share >= `cluster_min_share` of them gives that
-   class to all its cells (also to its Unassigned and dissenting cells); the cells of every other cluster keep their own
-   call. Low-information cells stay Unassigned. (Checked on synthetic sections: a plain majority of 0.5, or clustering
-   on all 91 genes, erased rare classes such as mast cells in noisy sections; this rule kept them.)
+5. cell_class = the call (final_classes). Leiden clusters are computed for the QC only and stored (label_cluster): x of
+   the marker genes (the 36 genes of MARKERS), scaled (max 10), PCA (`n_pcs`), kNN (`n_neighbors`), Leiden
+   (`leiden_resolution`, igraph flavour, seed `leiden_seed`). The QC field call_vs_cluster_agreement compares the calls
+   with the cluster majority (cluster_majority: a cluster with >= `cluster_min_assigned` called cells whose most
+   frequent call has a share >= `cluster_min_share` of them). R0 gave that majority class to all the cells of such a
+   cluster except the low-information ones (they stayed Unassigned); the label QC of R0 (prep job 730153), as measured
+   by the diagnostic job 905746, showed that it overwrote rare calls (CosMx colorectal: 155 of 156 T_NK calls) and made
+   the label source depend on the platform, so the one revision of SPEC 9.4 (2026-12-17, registry amendment B7) made
+   cell_class the call.
 6. Neighbourhood class: the cell and its 10 nearest cells of the section (`niche_k`, spatial um), without members farther
    than `niche_max_dist_um`; with >= `niche_min_assigned` assigned members, the shares of the groups NICHE_GROUPS decide:
    tumour-rich / stroma-rich / immune-rich (share >= `niche_share`), else mixed; else Unassigned.
@@ -173,9 +177,10 @@ def leiden_clusters(x: sp.csr_matrix, c=LABEL_CONSTANTS) -> np.ndarray:
 
 
 def cluster_majority(calls: np.ndarray, clusters: np.ndarray, low_info: np.ndarray, c=LABEL_CONSTANTS):
-    """Cluster label = most frequent call among its called cells if they are >= cluster_min_assigned and the share is
-    >= cluster_min_share (given to every cell of the cluster); in the other clusters each cell keeps its own call;
-    per-cluster table for the QC report."""
+    """For the QC only (call_vs_cluster_agreement; the label rule of R0, replaced by the call with amendment B7).
+    Cluster label = most frequent call among its called cells if they are >= cluster_min_assigned and the share is
+    >= cluster_min_share (given to every cell of the cluster except the low-information ones, which stay Unassigned);
+    in the other clusters each cell keeps its own call; per-cluster table for the QC report."""
     df = pd.DataFrame({"cluster": clusters, "call": calls})
     rows, label_of = [], {}
     for k, d in df.groupby("cluster", sort=True):
@@ -193,6 +198,14 @@ def cluster_majority(calls: np.ndarray, clusters: np.ndarray, low_info: np.ndarr
                      dtype=object)
     final[low_info] = UNASSIGNED
     return final, pd.DataFrame(rows)
+
+
+def final_classes(calls: np.ndarray, clusters: np.ndarray, low_info: np.ndarray, c=LABEL_CONSTANTS):
+    """The label rule (amendment B7): cell_class = the per-cell call (a copy). Also the cluster majority and its table,
+    for the QC only (cluster_majority). Returns (final, cluster_final, cluster_table)."""
+    cluster_final, cluster_table = cluster_majority(calls, clusters, low_info, c)
+    final = np.asarray(calls, dtype=object).copy()
+    return final, cluster_final, cluster_table
 
 
 def niche_classes(spatial_um: np.ndarray, labels: np.ndarray, c=LABEL_CONSTANTS) -> tuple[np.ndarray, np.ndarray]:
@@ -227,7 +240,7 @@ def label_section(adata, c=LABEL_CONSTANTS, genes=LABEL_GENES) -> tuple[pd.DataF
     calls = call_cells(scores, low_info, c)
     marker_cols = [genes.index(g) for g in sorted({g for m in MARKERS.values() for g in m}) if g in genes]
     clusters = leiden_clusters(x[:, marker_cols], c)
-    final, cluster_table = cluster_majority(calls, clusters, low_info, c)
+    final, cluster_final, cluster_table = final_classes(calls, clusters, low_info, c)
     key = "spatial_um" if "spatial_um" in adata.obsm else "spatial"  # CosMx silver: spatial in px, spatial_um in um
     niche, d10 = niche_classes(np.asarray(adata.obsm[key], dtype=np.float64), final, c)
     obs = pd.DataFrame(index=adata.obs_names)
@@ -245,6 +258,6 @@ def label_section(adata, c=LABEL_CONSTANTS, genes=LABEL_GENES) -> tuple[pd.DataF
           "call_share": {k: float(v) for k, v in pd.Series(calls).value_counts(normalize=True).items()},
           "cell_class_share": {k: float(v) for k, v in pd.Series(final).value_counts(normalize=True).items()},
           "niche_class_share": {k: float(v) for k, v in pd.Series(niche).value_counts(normalize=True).items()},
-          "call_vs_cluster_agreement": float((calls[called] == final[called]).mean()) if called.any() else None,
+          "call_vs_cluster_agreement": float((calls[called] == cluster_final[called]).mean()) if called.any() else None,
           "n_clusters": int(cluster_table.shape[0]), "constants": dict(c)}
     return obs, qc
