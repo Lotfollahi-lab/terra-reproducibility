@@ -1708,3 +1708,1425 @@ def test_special_values_of_terra_tokenized_corpus(tiny, tmp_path):
     assert ann['panel_size'] == str(_tiny_conftest.N_GENES)
     assert ann['batch_value_ok'] is True
     assert len(result['fractions']['train_sub50pct']['rows']) == 15
+
+
+# ==========================================================================
+# Screened populations and size-matched subsets: --exclude_sections,
+# --population_tag, --totals, --match_records (corpus screen spec, sections
+# B and E.3). The toy's decisions screen out 59_batch1 and 1007_batch2:
+# N_pop = 911 - 2 - 284 = 625.
+# ==========================================================================
+
+import collections  # noqa: E402
+
+BASELINE_COMMIT = 'a28925fb'
+SCREEN = DATA_PREPARATION / 'screen_corpus_sections.py'
+DECISION_HEADER = ('section', 'dataset_id', 'split', 'cells', 'decision',
+                   'reason', 'source')
+DECISIONS = [
+    ('23_batch0', '23', 'train', 157, 'keep', '', 'rule'),
+    ('49_batch0', '49', 'validation', 60, 'held_out', '', 'rule'),
+    ('59_batch1', '59', 'train', 2, 'exclude', 'coordinates_nonfinite:0.5',
+     'rule'),
+    ('78_batch3', '78', 'train', 130, 'keep', '', 'rule'),
+    ('1000_batch7', '1000', 'train', 3, 'keep', '', 'rule'),
+    ('1000_batch11', '1000', 'train', 95, 'keep', '', 'rule'),
+    ('1000_batch19', '1000', 'train', 45, 'keep', '', 'rule'),
+    ('1000_batch70', '1000', 'train', 1, 'keep',
+     'reviewed 2026-12-18: one cell, map clean', 'manual'),
+    ('1002_batch1', '1002', 'test', 40, 'held_out', '', 'rule'),
+    ('1002_batch3', '1002', 'test', 90, 'held_out', '', 'rule'),
+    ('1002_batch15', '1002', 'train', 64, 'keep', '', 'rule'),
+    ('1007_batch2', '1007', 'train', 284, 'exclude',
+     'outlier_dataset:tx_median,genes_median', 'rule'),
+    ('1007_batch5', '1007', 'train', 130, 'keep', '', 'rule'),
+]
+SCREENED_OUT = ['59_batch1', '1007_batch2']
+N_POP = 625
+# The subsets of the E.3 call in T order (fractions 0.05 and 0.25 of 625;
+# the totals of the unscreened 5 % and 25 % records), their quotas over the
+# 10 parent sections in natural order and their lambdas (spec E.3)
+QC_SPLITS = {'train_qc_sub5pct': 31, 'train_qc_n46': 46,
+             'train_qc_sub25pct': 156, 'train_qc_n228': 228}
+QC_FRACTIONS = {'train_qc_sub5pct': '0.05', 'train_qc_sub25pct': '0.25'}
+QC_MATCHED = {'train_qc_n46': 'train_sub5pct',
+              'train_qc_n228': 'train_sub25pct'}
+E3_QUOTAS = {31: [7, 0, 6, 1, 5, 2, 1, 3, 0, 6],
+             46: [11, 0, 9, 1, 7, 3, 1, 5, 0, 9],
+             156: [39, 0, 32, 1, 24, 11, 1, 16, 0, 32],
+             228: [57, 0, 48, 1, 35, 16, 1, 23, 0, 47]}
+E3_LAMBDA = {31: Fraction(9, 190), 46: Fraction(9, 128),
+             156: Fraction(47, 190), 228: Fraction(19, 52)}
+E3_TIE_RANKS = [3, 4, 0, 1, 5, 2, 6, 7]
+UNSCREENED_N46 = [7, 1, 6, 1, 5, 2, 1, 3, 14, 6]
+# record fields that name the script's commit or the time of the run
+RUN_FIELDS = {'created', 'script_commit'}
+
+
+def _decisions_text(rows=DECISIONS, header=DECISION_HEADER, end='\n'):
+    lines = ['\t'.join(header)] + ['\t'.join(str(v) for v in row)
+                                   for row in rows]
+    return ''.join(line + end for line in lines)
+
+
+def _write_decisions(path, rows=DECISIONS, **kwargs):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(_decisions_text(rows, **kwargs).encode('utf-8'))
+    return path
+
+
+def _changed(rows, which, remove=False, **values):
+    """The decision rows with the row of section `which` changed (column
+    name = new value) or removed."""
+    out = []
+    for row in rows:
+        if row[0] == which:
+            if remove:
+                continue
+            row = tuple(values.get(c, v) for c, v in zip(DECISION_HEADER,
+                                                         row))
+        out.append(row)
+    return out
+
+
+def _argv(toy, out, *extra, fractions=FRACTIONS, workers=1, layouts=LAYOUTS):
+    """The arguments _run passes; fractions None gives no --fractions."""
+    argv = ['--tokenized_data_folder_path', str(toy['corpus']),
+            '--tokenizer_folder_path', str(toy['tok'])]
+    if fractions is not None:
+        argv += ['--fractions', *fractions]
+    argv += ['--workers', str(workers), *extra]
+    if out is not None:
+        argv += ['--output_folder_path', str(out)]
+    if layouts is not None:
+        argv += ['--layouts', *layouts]
+    return argv
+
+
+def _run_with(module, toy, out, *extra, **kwargs):
+    argv = _argv(toy, out, *extra, **kwargs)
+    return module.run(module.parse_args(argv),
+                      ['subsample_train_split.py', *argv])
+
+
+def _refuses(toy, tmp_path, match, *extra, **kwargs):
+    """A Failure matching `match`, with nothing written."""
+    out = tmp_path / f'refused_{len(list(tmp_path.iterdir()))}'
+    out.mkdir()
+    with pytest.raises(sts.Failure, match=match):
+        _run_with(sts, toy, out, *extra, **kwargs)
+    assert not list(out.iterdir())
+
+
+def _quotas_of(folder, split, sections):
+    table = _read_tsv(_paths(folder, split)['composition'])
+    assert [r['section'] for r in table] == sections
+    return [int(r['n']) for r in table]
+
+
+@pytest.fixture(scope='module')
+def screened(toy, written, tmp_path_factory):
+    """The E.3 call next to the written outputs (the unscreened 5 % and
+    25 % subsets): --exclude_sections with the toy's decisions, FRACTIONS
+    and --match_records of the unscreened records."""
+    out = tmp_path_factory.mktemp('subsample_screened')
+    for p in written['out'].iterdir():
+        shutil.copy(p, out / p.name)
+    decisions = _write_decisions(tmp_path_factory.mktemp('screen')
+                                 / 'decisions.tsv')
+    records = [_paths(out, s)['record'] for s in ('train_sub5pct',
+                                                  'train_sub25pct')]
+    result = _run(toy, out, '--exclude_sections', str(decisions),
+                  '--match_records', *[str(r) for r in records])
+    return {'out': out, 'result': result, 'decisions': decisions,
+            'records': records}
+
+
+# ------------------------------------- 1. byte identity with a28925fb
+
+# a28925fb's files under analysis/data_preparation that the baseline runs
+# need (the script, its imports and the checker)
+BASELINE_FILES = ('subsample_train_split.py', 'save_layout_n_nonzero_tokens.py',
+                  'heldout_batch_ids.py', 'checks/check_subsample_split.py')
+
+
+def _baseline_path(tmp_path, relative):
+    """a28925fb's analysis/data_preparation/<relative>: next to
+    SUBSAMPLE_BASELINE (the path of its subsample_train_split.py, e.g. in a
+    `git archive` export of a28925fb), else `git show` from this repository
+    into tmp_path/baseline (with the script's imports). Skips the test if
+    neither is available; fails instead with REQUIRE_BASELINE=1."""
+    given = os.environ.get('SUBSAMPLE_BASELINE')
+    folder = Path(given).parent if given else tmp_path / 'baseline'
+    if not given and not folder.is_dir():
+        (folder / 'checks').mkdir(parents=True)
+        for base in BASELINE_FILES:
+            try:
+                text = subprocess.run(
+                    ['git', '-C', str(REPO), 'show',
+                     f'{BASELINE_COMMIT}:analysis/data_preparation/{base}'],
+                    capture_output=True, check=True, timeout=120).stdout
+            except (OSError, subprocess.SubprocessError):
+                break
+            (folder / base).write_bytes(text)
+    path = folder / relative
+    if not path.is_file():
+        message = (f'no {BASELINE_COMMIT} baseline {relative}: set '
+                   'SUBSAMPLE_BASELINE to its subsample_train_split.py (in an '
+                   'export of the commit), or run in a clone')
+        if os.environ.get('REQUIRE_BASELINE') == '1':
+            pytest.fail(message)
+        pytest.skip(message)
+    return path
+
+
+def _baseline_module(tmp_path):
+    """a28925fb's subsample_train_split.py, loaded as
+    subsample_train_split_a28925fb. Its import of
+    save_layout_n_nonzero_tokens resolves to the module already loaded
+    (neither branch changes it)."""
+    path = _baseline_path(tmp_path, 'subsample_train_split.py')
+    saved = list(sys.path)
+    try:
+        return _load('subsample_train_split_a28925fb', path)
+    finally:
+        sys.path[:] = saved   # the module put its folder first
+
+
+@pytest.mark.parametrize('extra, fractions', [
+    ((), FRACTIONS),
+    (('--min_per_section', '0', '--seed', '3'), FRACTIONS),
+    (('--allocation', 'tempered', '--alpha', '0.5'), FRACTIONS),
+    (('--min_per_section', '0'), None),    # the default fractions
+], ids=['default', 'min0_seed3', 'tempered', 'default_fractions'])
+def test_byte_identical_to_a28925fb(toy, tmp_path, extra, fractions):
+    """Without the new options every output equals a28925fb's: the job of
+    a28925fb and this one run with the same arguments into the same folder
+    (one after the other); split and list pickles, composition tables and
+    summaries are byte-identical, and the records (subset and lists) differ
+    at most in the fields that name the script's commit or the time
+    (RUN_FIELDS), with their keys in the same order."""
+    baseline = _baseline_module(tmp_path)
+    out = tmp_path / 'out'
+    out.mkdir()
+    _run_with(baseline, toy, out, *extra, fractions=fractions)
+    base_out = tmp_path / 'out_a28925fb'
+    out.rename(base_out)
+    out.mkdir()
+    _run_with(sts, toy, out, *extra, fractions=fractions)
+    names = sorted(p.name for p in out.iterdir())
+    assert names == sorted(p.name for p in base_out.iterdir())
+    assert sum(n.endswith('_composition.tsv') for n in names) == 2
+    assert sum(n.endswith('.pkl.json') for n in names) == 2 * (
+        1 + len(LAYOUTS))
+    import re
+    # a record's top-level line of a field in RUN_FIELDS (indent=2 JSON)
+    run_line = re.compile(r'^  "(%s)": .*$' % '|'.join(sorted(RUN_FIELDS)),
+                          re.M)
+    differing = set()
+    for n in names:
+        old, new = (base_out / n).read_bytes(), (out / n).read_bytes()
+        if not n.endswith('.pkl.json'):
+            assert old == new, n
+            continue
+        # the records: byte-identical once the RUN_FIELDS lines are masked
+        assert run_line.sub(r'  "\1": ...', old.decode()) == \
+            run_line.sub(r'  "\1": ...', new.decode()), n
+        old, new = json.loads(old), json.loads(new)
+        keys = {k for k in set(old) | set(new) if old.get(k) != new.get(k)}
+        assert keys <= RUN_FIELDS, (n, keys)
+        assert list(old) == list(new), n
+        differing |= keys
+    # the fields that differ: none, or those naming the commit or the time
+    assert differing <= RUN_FIELDS, differing
+
+
+def test_checker_output_identical_to_a28925fb(written, screened, tmp_path):
+    """B.8's contract: on a folder of old subsets only, the checker prints
+    what a28925fb's checker prints, line for line; on the folder with the
+    screened subsets as well, a28925fb's checker (which does not discover
+    them) still prints the same."""
+    old_checker = _baseline_path(tmp_path,
+                                 'checks/check_subsample_split.py')
+
+    def check(checker, folder):
+        result = subprocess.run(
+            [sys.executable, str(checker), '--tokenizer_folder_path',
+             str(folder), '--name', NAME, '--no_heldout_file'],
+            capture_output=True, text=True, timeout=300)
+        assert result.returncode == 0, result.stdout[-3000:] + result.stderr
+        return result.stdout
+    expected = check(old_checker, written['out'])
+    assert expected.splitlines()[0] == \
+        "subsets: ['train_sub25pct', 'train_sub5pct']"
+    assert check(CHECKER, written['out']) == expected
+    assert check(old_checker, screened['out']) == expected
+
+
+# --------------------------------------------------- 2. names and tags
+
+def test_screened_and_totals_names_and_refused_tags():
+    p = sts.parse_fraction
+    name = sts.subset_split_name
+    # positional calls: today's names
+    assert name('train', p('0.1'), None, 1, 0) == 'train_sub10pct'
+    assert name('train', p('0.01'), p('0.5'), 1, 0) == 'train_sub1pct_a0p5'
+    assert name('train', p('0.1'), None, 0, 3) == 'train_sub10pct_min0_seed3'
+    assert name('train', p('0.1'), None, 1, 0, tag='qc') == \
+        'train_qc_sub10pct'
+    assert name('train', None, None, 1, 0, total=5_000_000) == \
+        'train_n5000000'
+    assert name('train', None, None, 1, 0, tag='qc', total=9_603_194) == \
+        'train_qc_n9603194'
+    assert name('train', None, p('0.5'), 0, 3, tag='qc', total=46) == \
+        'train_qc_n46_a0p5_min0_seed3'
+    for kwargs in ({'total': 5}, {}):
+        fraction = p('0.1') if kwargs else None
+        with pytest.raises(ValueError, match='exactly one'):
+            name('train', fraction, None, 1, 0, **kwargs)
+
+    def args(*argv):
+        return sts.parse_args(['--tokenized_data_folder_path', 'x',
+                               '--tokenizer_folder_path', 'y', *argv])
+
+    def splits(*argv):
+        fractions, _ = sts._settings(args(*argv))
+        return [f['split'] for f in fractions]
+    assert splits('--exclude_sections', 'd.tsv') == ['train_qc_sub1pct',
+                                                      'train_qc_sub10pct']
+    assert splits('--exclude_sections', 'd.tsv', '--population_tag', 'qc2',
+                  '--fractions', '0.1') == ['train_qc2_sub10pct']
+    # totals alone: no default fractions; with --fractions: both
+    assert splits('--totals', '46') == []
+    assert splits('--match_records', 'r.json') == []
+    assert splits('--totals', '46', '--fractions', '0.1') == \
+        ['train_sub10pct']
+    # an old Namespace (no new attributes) still works
+    old = Namespace(**{k: v for k, v in vars(args()).items()
+                       if k not in ('exclude_sections', 'population_tag',
+                                    'totals', 'match_records',
+                                    'allow_cell_count_mismatch')})
+    old.fractions = ['0.1']
+    assert [f['split'] for f in sts._settings(old)[0]] == ['train_sub10pct']
+    for tag in ('Sub', 'sub1', 'n12', 'a' * 17, 'QC'):
+        with pytest.raises(sts.Failure, match='--population_tag'):
+            splits('--exclude_sections', 'd.tsv', '--population_tag', tag)
+    assert splits('--exclude_sections', 'd.tsv', '--population_tag',
+                  'a' * 16) == [f"train_{'a' * 16}_sub1pct",
+                                f"train_{'a' * 16}_sub10pct"]
+    with pytest.raises(sts.Failure, match='together with --exclude_sections'):
+        splits('--population_tag', 'qc')
+    with pytest.raises(sts.Failure, match='allow_cell_count_mismatch'):
+        splits('--allow_cell_count_mismatch')
+    # the totals requests
+    totals = sts._total_requests(args('--totals', '228', '46'), None, None)
+    assert [(t['split'], t['total'], t['source'], t['matched'])
+            for t in totals] == [('train_n228', 228, 'totals', None),
+                                 ('train_n46', 46, 'totals', None)]
+    assert sts._total_requests(args('--totals', '46', '--seed', '3'), 'qc',
+                               None)[0]['split'] == 'train_qc_n46_seed3'
+    for argv, match in ((('--totals', '0'), "--totals '0'"),
+                        (('--totals', '4.5'), "--totals '4.5'"),
+                        (('--totals', '-3'), "--totals '-3'"),
+                        (('--totals', '46', '46'), 'listed twice')):
+        with pytest.raises(sts.Failure, match=match):
+            sts._total_requests(args(*argv), None, None)
+
+
+# --------------------------------------------- 3. the decisions reader
+
+def test_read_decisions(tmp_path, caplog):
+    path = _write_decisions(tmp_path / 'decisions.tsv')
+    d = sts.read_decisions(str(path))
+    assert d['path'] == os.path.abspath(path)
+    assert d['sha256'] == _sha256(path)
+    assert d['size_bytes'] == path.stat().st_size
+    assert list(d['rows']) == [r[0] for r in DECISIONS]
+    row = d['rows']['1007_batch2']
+    assert (row['cells'], row['decision'], row['split'], row['source']) == (
+        284, 'exclude', 'train', 'rule')
+    assert d['rows']['1000_batch70']['reason'] == \
+        'reviewed 2026-12-18: one cell, map clean'
+    assert d['warnings'] == []
+
+    def rows_of(decisions):
+        return {s: {k: v for k, v in r.items() if k != 'line'}
+                for s, r in decisions['rows'].items()}
+    # accepted: \r\n line ends, extra columns, empty lines
+    crlf = tmp_path / 'crlf.tsv'
+    crlf.write_bytes(_decisions_text(end='\r\n').encode())
+    assert rows_of(sts.read_decisions(str(crlf))) == rows_of(d)
+    extra = _write_decisions(
+        tmp_path / 'extra.tsv', [r + ('x',) for r in DECISIONS],
+        header=DECISION_HEADER + ('note',))
+    assert rows_of(sts.read_decisions(str(extra))) == rows_of(d)
+    blank = tmp_path / 'blank.tsv'
+    blank.write_text(_decisions_text().replace('\n', '\n\n', 3))
+    assert rows_of(sts.read_decisions(str(blank))) == rows_of(d)
+    # warned: a dataset_id that is not the section's prefix
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        w = sts.read_decisions(str(_write_decisions(
+            tmp_path / 'dataset_id.tsv',
+            _changed(DECISIONS, '78_batch3', dataset_id='77'))))
+    assert w['warnings'] == ["78_batch3: dataset_id '77', the section's "
+                             "prefix is '78'"]
+    assert 'whose dataset_id is not the prefix' in caplog.text
+    # refused, each with its message
+    review = _changed(_changed(DECISIONS, '23_batch0', decision='review',
+                               reason='dead_area:tile:0.3'),
+                      '1000_batch11', decision='review',
+                      reason='low_vs_bin:tx_median')
+    cases = {
+        'comment': ('# a comment\n' + _decisions_text(),
+                    'comment lines are not part of the decisions format'),
+        'missing_column': (_decisions_text(
+            [r[:-1] for r in DECISIONS], header=DECISION_HEADER[:-1]),
+            r"missing columns \['source'\]"),
+        'short_line': (_decisions_text() + '2000_batch0\t2000\ttrain\t5\n',
+                       '4 fields, the header has 7'),
+        'decision': (_decisions_text(_changed(DECISIONS, '78_batch3',
+                                              decision='drop')),
+                     "decision 'drop'"),
+        'review': (_decisions_text(review),
+                   r'still hold review rows(.|\n)*23_batch0: '
+                   r'dead_area:tile:0.3\n  1000_batch11: '
+                   r'low_vs_bin:tx_median'),
+        'duplicated': (_decisions_text(DECISIONS + [DECISIONS[3]]),
+                       r'duplicated sections(.|\n)*78_batch3 \(lines 5, 15\)'),
+        'keep_test': (_decisions_text(_changed(DECISIONS, '78_batch3',
+                                               split='test')),
+                      'keep/exclude rows of sections whose split is not '
+                      'train'),
+        'heldout_train': (_decisions_text(_changed(DECISIONS, '49_batch0',
+                                                   split='train')),
+                          'held_out rows whose split is train'),
+        'cells': (_decisions_text(_changed(DECISIONS, '78_batch3',
+                                           cells='12a')),
+                  "cells '12a'"),
+        'source': (_decisions_text(_changed(DECISIONS, '78_batch3',
+                                            source='auto')),
+                   "source 'auto'"),
+        'section_spaces': (_decisions_text(_changed(DECISIONS, '78_batch3',
+                                                    section=' 78_batch3')),
+                           'surrounding spaces'),
+        'empty': ('', 'is empty'),
+    }
+    for case, (text, match) in cases.items():
+        bad = tmp_path / f'{case}.tsv'
+        bad.write_text(text)
+        with pytest.raises(sts.Failure, match=match):
+            sts.read_decisions(str(bad))
+    latin = tmp_path / 'latin1.tsv'
+    latin.write_bytes(_decisions_text().encode() + 'caf\xe9'.encode('latin-1'))
+    with pytest.raises(sts.Failure, match='is not UTF-8 text'):
+        sts.read_decisions(str(latin))
+    with pytest.raises(sts.Failure, match='No such file'):
+        sts.read_decisions(str(tmp_path / 'absent.tsv'))
+
+
+# ------------------------------------------- 4. applying the decisions
+
+def test_apply_decisions(toy, written, tmp_path, caplog):
+    sections, sizes = _parent_sizes(_cell_ids(toy['corpus']))
+    corpus = dict(zip(sections, sizes))
+    corpus.update({'49_batch0': 60, '1002_batch1': 40, '1002_batch3': 90})
+    excluded = sorted(VAL + TEST)
+
+    def apply(rows, allow=False):
+        path = _write_decisions(
+            tmp_path / f'd_{len(list(tmp_path.iterdir()))}.tsv', rows)
+        return sts.apply_decisions(sts.read_decisions(str(path)), sections,
+                                   sizes, corpus, excluded, allow)
+    mask, info = apply(DECISIONS)
+    assert mask.dtype == bool
+    assert mask.tolist() == [s not in SCREENED_OUT for s in sections]
+    assert info['excluded'] == SCREENED_OUT
+    assert info['kept'] == [s for s in sections if s not in SCREENED_OUT]
+    assert info['cell_count_mismatches'] == []
+    assert info['heldout_cell_count_mismatches'] == []
+    all_exclude = [r[:4] + ('exclude',) + r[5:] if r[4] == 'keep' else r
+                   for r in DECISIONS]
+    for rows, match in (
+            (_changed(DECISIONS, '78_batch3', remove=True),
+             r'has no row for 1 sections(.|\n)*78_batch3'),
+            (DECISIONS + [('2000_batch0', '2000', 'train', 5, 'keep', '',
+                           'rule')],
+             'decision rows for sections the parent split does not hold'),
+            (DECISIONS + [('2000_batch0', '2000', 'test', 5, 'held_out', '',
+                           'rule')],
+             'not an excluded batch id of the parent split'),
+            (_changed(DECISIONS, '78_batch3', decision='held_out',
+                      split='test'),
+             'held_out rows for sections of the parent split'),
+            (all_exclude, 'keeps no section'),
+            (_changed(DECISIONS, '78_batch3', cells=131),
+             r"cells are not the section's rows in the corpus(.|\n)*"
+             r'78_batch3: cells 131, corpus rows 130')):
+        with pytest.raises(sts.Failure, match=match):
+            apply(rows)
+    mask, info = apply(_changed(DECISIONS, '78_batch3', cells=131),
+                       allow=True)
+    assert info['cell_count_mismatches'] == [
+        {'section': '78_batch3', 'cells': 131, 'parent_rows': 130}]
+    # warnings only: a held_out row with other cells; nothing excluded
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        mask, info = apply(_changed(DECISIONS, '49_batch0', cells=61))
+    assert info['heldout_cell_count_mismatches'] == [
+        {'section': '49_batch0', 'cells': 61, 'corpus_rows': 60}]
+    assert 'held_out rows whose cells are not their corpus rows' in \
+        caplog.text
+    all_keep = [r[:4] + ('keep', '', 'rule') if r[4] == 'exclude' else r
+                for r in DECISIONS]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        mask, info = apply(all_keep)
+    assert mask.all() and 'the decisions exclude no section' in caplog.text
+    # End to end: decisions that keep every section give today's quotas and
+    # rows (only the names differ)
+    out = tmp_path / 'all_keep'
+    out.mkdir()
+    keep_path = _write_decisions(tmp_path / 'all_keep.tsv', all_keep)
+    result = _run(toy, out, '--exclude_sections', str(keep_path),
+                  layouts=['3x8'])
+    for split in ('train_sub5pct', 'train_sub25pct'):
+        qc = split.replace('train_', 'train_qc_')
+        assert result['fractions'][qc]['rows'].tolist() == \
+            written['result']['fractions'][split]['rows'].tolist()
+        assert _quotas_of(out, qc, sections) == _quotas_of(
+            written['out'], split, sections)
+    # a cells mismatch: refused, or recorded with --allow_cell_count_mismatch
+    mismatch = _write_decisions(tmp_path / 'mismatch.tsv', _changed(
+        DECISIONS, '78_batch3', cells=131))
+    _refuses(toy, tmp_path, "cells are not the section's rows",
+             '--exclude_sections', str(mismatch), layouts=['3x8'])
+    out = tmp_path / 'allowed'
+    out.mkdir()
+    _run(toy, out, '--exclude_sections', str(mismatch),
+         '--allow_cell_count_mismatch', fractions=['0.25'], layouts=['3x8'])
+    record = json.loads(_paths(out, 'train_qc_sub25pct')['record']
+                        .read_text())
+    assert record['screen']['cell_count_mismatches'] == [
+        {'section': '78_batch3', 'cells': 131, 'parent_rows': 130}]
+    assert record['screen']['allow_cell_count_mismatch'] is True
+
+
+# ------------------------------------------------ 5. the screened run
+
+def test_screened_run(toy, written, screened):
+    """The E.3 call: E.3's quotas (recounted from the rows' cell ids and by
+    brute force over the kept sections with dense tie ranks), no row of a
+    screened-out section, the four subsets nested in T order, the
+    composition rows, every screened summary field recomputed from the
+    table and the toy, the records, the lists and run()'s population."""
+    out, result = screened['out'], screened['result']
+    decisions = screened['decisions']
+    cell_ids = _cell_ids(toy['corpus'])
+    sections, sizes = _parent_sizes(cell_ids)
+    kept = [s for s in sections if s not in SCREENED_OUT]
+    kept_sizes = [sizes[sections.index(s)] for s in kept]
+    assert sum(kept_sizes) == N_POP and sum(sizes) == 911
+    tie_keys = {s: sts.tie_key(s, 0) for s in sections}
+    order = sorted(kept, key=lambda s: (tie_keys[s], s))
+    tie_rank = [order.index(s) for s in kept]
+    assert tie_rank == E3_TIE_RANKS
+    assert list(result['fractions']) == list(QC_SPLITS)
+    assert result['population'] == {
+        'kept': kept, 'excluded': SCREENED_OUT, 'N_pop': N_POP,
+        'decisions_sha256': _sha256(decisions)}
+    parent_rows = pickle.loads(toy['parent'].read_bytes())['indices']
+    parent_lists = {k: list(pickle.loads(
+        (toy['tok'] / f'{NAME}_n_nonzero_tokens_train_{k}.pkl').read_bytes()))
+        for k in LAYOUTS}
+    in_pop = [_batch_id(cell_ids[r]) not in SCREENED_OUT for r in parent_rows]
+    decision_rows = {r[0]: r for r in DECISIONS}
+    unscreened = {r['section']: r for r in _read_tsv(
+        _paths(written['out'], 'train_sub5pct')['composition'])}
+    names = list(QC_SPLITS)
+    previous = None
+    for split, total in QC_SPLITS.items():
+        fraction = QC_FRACTIONS.get(split)
+        f = Fraction(fraction) if fraction else Fraction(total, N_POP)
+        paths = _paths(out, split)
+        rows = result['fractions'][split]['rows'].tolist()
+        assert len(rows) == total and rows == sorted(set(rows))
+        selected = [_batch_id(cell_ids[r]) for r in rows]
+        counts = [selected.count(s) for s in sections]
+        assert counts == E3_QUOTAS[total], split
+        assert [counts[sections.index(s)] for s in kept] == brute_quotas(
+            kept_sizes, kept_sizes, [1] * len(kept), total, tie_rank)
+        assert not set(selected) & set(SCREENED_OUT + VAL + TEST)
+        if previous is not None:
+            assert set(previous) <= set(rows)
+        previous = rows
+        # within a section, the cells with the smallest keys
+        for s in ('23_batch0', '1007_batch5'):
+            cells = [c for c in cell_ids if _batch_id(c) == s]
+            keys = sts.row_keys(sts.id64_many(cells), 0)
+            chosen = {cells[i] for i in np.argsort(keys, kind='stable')[
+                :counts[sections.index(s)]]}
+            assert chosen == {cell_ids[r] for r in rows
+                              if _batch_id(cell_ids[r]) == s}
+
+        # ---- the composition table
+        first = paths['composition'].read_text().split('\n')[0]
+        count = (f'{total}' if fraction else
+                 f'{total} rows (matched to {QC_MATCHED[split]})')
+        assert first == (
+            f"# {paths['record'].name}: {split}, {count} of the 625 rows of "
+            f'the screened population (911 rows of {NAME}_precomputed_split_'
+            'train.pkl, 2 sections screened out by decisions.tsv)')
+        table = _read_tsv(paths['composition'])
+        assert list(table[0])[-3:] == ['decision', 'decision_reason',
+                                       'decision_source']
+        assert [r['section'] for r in table] == sections
+        assert [int(r['n']) for r in table] == E3_QUOTAS[total]
+        by = {r['section']: r for r in table}
+        lam = E3_LAMBDA[total]
+        for s, r in by.items():
+            d = decision_rows[s]
+            assert (r['decision'], r['decision_reason'],
+                    r['decision_source']) == (d[4], d[5], d[6])
+            assert (r['first_row'], r['n_row_ranges']) == (
+                unscreened[s]['first_row'], unscreened[s]['n_row_ranges'])
+            n_s = int(r['N_parent'])
+            if s in SCREENED_OUT:
+                assert (r['n'], r['n_over_N'], r['ideal'], r['weight'],
+                        r['webster_quotient'], r['rule'],
+                        r['design_weight']) == (
+                    '0', '0.000000', '0.000', '0', '', 'excluded', '')
+                assert all(r[f'tokens_{k}'] == '0' for k in LAYOUTS)
+                assert all(r[f'exposure_k{k}'] == '0.0000'
+                           for k in (5, 3, 2))
+                continue
+            assert float(r['ideal']) == pytest.approx(float(f * n_s),
+                                                      abs=5e-4)
+            assert int(r['weight']) == n_s
+            assert float(r['webster_quotient']) == pytest.approx(
+                float(lam * n_s), abs=5e-5)
+        assert by['1000_batch70']['rule'] == 'whole'
+        if total in (31, 46):
+            assert by['1000_batch7']['rule'] == 'floor'
+        if total == 228:
+            assert (by['78_batch3']['rule'], by['1007_batch5']['rule']) == (
+                'tie-in', 'tie-out')
+
+        # ---- the summary, every screened field recomputed (C44)
+        summary = json.loads(paths['summary'].read_text())
+        assert (summary['split'], summary['T'], summary['N'],
+                summary['N_parent'], summary['n_sections'],
+                summary['n_sections_parent'],
+                summary['n_sections_excluded']) == (
+            split, total, N_POP, 911, 8, 10, 2)
+        assert summary['screen'] == {
+            'decisions_file': os.path.abspath(decisions),
+            'decisions_sha256': _sha256(decisions), 'population_tag': 'qc'}
+        if fraction:
+            assert (summary['fraction'], summary['fraction_exact']) == (
+                fraction, f'{f.numerator}/{f.denominator}')
+            assert 'total' not in summary and 'total_source' not in summary
+        else:
+            assert summary['fraction'] is None
+            assert summary['fraction_exact'] is None
+            assert (summary['total'], summary['total_source']) == (
+                total, 'match_records')
+        assert summary['lambda'] == f'{lam.numerator}/{lam.denominator}'
+        kq = [(n, q) for s, n, q in zip(sections, sizes, E3_QUOTAS[total])
+              if s not in SCREENED_OUT]
+        covered = [(n, q) for n, q in kq if q]
+        deff = total * sum(n * n / q for n, q in covered) / sum(
+            n for n, _ in covered) ** 2
+        assert summary['kish_deff'] == pytest.approx(deff)
+        assert summary['max_abs_n_minus_fN'] == pytest.approx(
+            float(max(abs(q - f * n) for n, q in kq)), abs=1e-6)
+        assert summary['sections_covered_share'] == pytest.approx(
+            sum(n for n, _ in covered) / N_POP, abs=1e-6)
+        assert summary['rules'] == dict(sorted(collections.Counter(
+            r['rule'] for r in table).items()))
+        assert summary['tied_sections'] == (2 if total == 228 else 0)
+        assert summary['tie_in_sections'] == (1 if total == 228 else 0)
+        for k in (5, 3, 2):
+            exposed = 0.0
+            for n, q in kq:
+                k_s = min(k, n - 1)
+                exposed += n * (1 - math.comb(n - k_s - 1, q)
+                                / math.comb(n, q))
+            e = summary['exposure'][f'k{k}']
+            assert e['neighbours'] == k
+            assert e['exposed_share_bound'] == pytest.approx(
+                exposed / N_POP, abs=2e-6)
+            assert e['exposed_share_bound_of_parent'] == pytest.approx(
+                exposed / 911, abs=2e-6)
+            assert e['context_only_share_bound'] == pytest.approx(
+                (exposed - total) / N_POP, abs=2e-6)
+            assert e['expected_exposed_cells_bound'] == round(exposed)
+            assert e['simple_bound'] == pytest.approx(
+                1 - (1 - float(f)) ** (k + 1), abs=1e-6)
+        for k in LAYOUTS:
+            t = summary['tokens'][k]
+            sub = list(pickle.loads(paths['lengths'][k].read_bytes()))
+            pop = [v for v, ok in zip(parent_lists[k], in_pop) if ok]
+            assert t['subset_sum'] == sum(sub) == sum(
+                int(r[f'tokens_{k}']) for r in table)
+            assert t['parent_sum'] == sum(parent_lists[k])
+            assert t['population_sum'] == sum(pop)
+            assert t['population_mean'] == pytest.approx(
+                sum(pop) / len(pop), abs=1e-4)
+            assert t['ratio'] == pytest.approx(sum(sub) / sum(pop), abs=1e-6)
+            assert t['ratio_parent'] == pytest.approx(
+                sum(sub) / sum(parent_lists[k]), abs=1e-6)
+            assert t['subset_mean'] == pytest.approx(sum(sub) / len(sub),
+                                                     abs=1e-4)
+        for column in ('assay', 'dataset_id', 'tissue'):
+            expected = {}
+            for r in table:
+                g = expected.setdefault(r[column], collections.Counter())
+                g['N_parent'] += int(r['N_parent'])
+                g['n'] += int(r['n'])
+                if r['decision'] == 'keep':
+                    g['n_sections'] += 1
+                    g['N_population'] += int(r['N_parent'])
+                else:
+                    g['n_sections_excluded'] += 1
+            groups = {g['value']: g for g in summary['groups'][column]}
+            assert set(groups) == set(expected)
+            for value, g in groups.items():
+                e = expected[value]
+                assert [g[k] for k in ('n_sections', 'n_sections_excluded',
+                                       'N_parent', 'N_population', 'n')] == [
+                    e[k] for k in ('n_sections', 'n_sections_excluded',
+                                   'N_parent', 'N_population', 'n')]
+                share_pop = e['N_population'] / N_POP
+                share_sub = e['n'] / total
+                assert g['share_population'] == pytest.approx(share_pop,
+                                                              abs=1e-6)
+                assert g['share_parent'] == pytest.approx(
+                    e['N_parent'] / 911, abs=1e-6)
+                assert g['share_subset'] == pytest.approx(share_sub,
+                                                          abs=1e-6)
+                if share_pop:
+                    assert g['ratio'] == pytest.approx(share_sub / share_pop,
+                                                       abs=1e-4)
+                else:   # dataset 59: screened out entirely
+                    assert value == '59' and g['ratio'] is None
+                assert g['ratio_parent'] == pytest.approx(
+                    share_sub / (e['N_parent'] / 911), abs=1e-4)
+
+        # ---- the subset record
+        record = json.loads(paths['record'].read_text())
+        sampling = record['sampling']
+        assert (sampling['T'], sampling['N']) == (total, N_POP)
+        assert sampling['allocation']['lambda'] == \
+            f'{lam.numerator}/{lam.denominator}'
+        if total == 228:
+            assert sampling['allocation']['tied_sections'] == [
+                '78_batch3', '1007_batch5']
+            assert sampling['allocation']['tie_in_sections'] == ['78_batch3']
+        if fraction:
+            assert sampling['fraction'] == fraction
+            assert 'total_source' not in sampling
+        else:
+            matched_path = screened['records'][names.index(split) // 2]
+            matched = json.loads(matched_path.read_text())
+            assert sampling['fraction'] is None
+            assert sampling['fraction_exact'] is None
+            assert (sampling['total'], sampling['total_source']) == (
+                total, 'match_records')
+            assert sampling['matched_record'] == {
+                'path': os.path.abspath(matched_path),
+                'sha256': _sha256(matched_path),
+                'split': QC_MATCHED[split], 'n_rows': total,
+                'terra_commit': matched['terra_commit'], 'warnings': []}
+        screen = record['screen']
+        assert screen == {
+            'decisions_file': os.path.abspath(decisions),
+            'decisions_sha256': _sha256(decisions),
+            'decisions_size_bytes': decisions.stat().st_size,
+            'population_tag': 'qc',
+            'n_sections_parent': 10, 'n_sections_kept': 8,
+            'n_sections_excluded': 2,
+            'n_rows_parent': 911, 'n_rows_kept': 625, 'n_rows_excluded': 286,
+            'excluded_sections': [
+                {'section': '59_batch1', 'cells': 2,
+                 'reason': 'coordinates_nonfinite:0.5', 'source': 'rule'},
+                {'section': '1007_batch2', 'cells': 284,
+                 'reason': 'outlier_dataset:tx_median,genes_median',
+                 'source': 'rule'}],
+            'excluded_sections_sha256': hashlib.sha256(
+                b'59_batch1\n1007_batch2\n').hexdigest(),
+            'n_held_out_sections': 3,
+            'cell_count_mismatches': [], 'allow_cell_count_mismatch': False}
+        assert record['parent']['excluded_batch_ids'] == [
+            '1002_batch1', '1002_batch3', '49_batch0']
+        raw = pickle.loads(paths['split'].read_bytes())
+        assert raw['excluded_batch_ids'] == ['1002_batch1', '1002_batch3',
+                                             '49_batch0']
+        i = names.index(split)
+        assert [c['split'] for c in record['nesting']['contains']] == \
+            names[:i]
+        assert [c['split'] for c in record['nesting']['nested_in']] == \
+            names[i + 1:]
+        assert record['results']['kish_deff'] == summary['kish_deff']
+        # ---- the lists: the subsample block
+        for k in LAYOUTS:
+            list_record = json.loads(Path(f"{paths['lengths'][k]}.json")
+                                     .read_text())
+            block = list_record['subsample']
+            assert block['population_tag'] == 'qc'
+            assert block['decisions_sha256'] == _sha256(decisions)
+            assert block['total'] == (None if fraction else total)
+            assert block['fraction'] == fraction
+            assert block['record'] == paths['record'].name
+
+
+# --------------------------------------- 6. totals and match records
+
+def test_totals_and_match_records(toy, written, screened, tmp_path, caplog):
+    sections, _ = _parent_sizes(_cell_ids(toy['corpus']))
+    decisions = str(screened['decisions'])
+    rec5, rec25 = (str(p) for p in screened['records'])
+    # --totals 46 228 gives the outputs of --match_records, apart from the
+    # fields that name the source
+    out = tmp_path / 'totals'
+    out.mkdir()
+    _run(toy, out, '--exclude_sections', decisions, '--totals', '46', '228')
+    for split in QC_SPLITS:
+        a, b = _paths(screened['out'], split), _paths(out, split)
+        assert a['split'].read_bytes() == b['split'].read_bytes()
+        for k in LAYOUTS:
+            assert a['lengths'][k].read_bytes() == \
+                b['lengths'][k].read_bytes()
+            assert _without(json.loads(Path(f"{a['lengths'][k]}.json")
+                                       .read_text())) == \
+                _without(json.loads(Path(f"{b['lengths'][k]}.json")
+                                    .read_text()))
+        table_a = a['composition'].read_text().split('\n')
+        table_b = b['composition'].read_text().split('\n')
+        sum_a = json.loads(a['summary'].read_text())
+        sum_b = json.loads(b['summary'].read_text())
+        rec_a = _without(json.loads(a['record'].read_text()))
+        rec_b = _without(json.loads(b['record'].read_text()))
+        if split in QC_MATCHED:
+            assert table_a[0].replace(f'matched to {QC_MATCHED[split]}',
+                                      'given with --totals') == table_b[0]
+            table_a, table_b = table_a[1:], table_b[1:]
+            assert (sum_a.pop('total_source'), sum_b.pop('total_source')) \
+                == ('match_records', 'totals')
+            assert (rec_a['sampling'].pop('total_source'),
+                    rec_b['sampling'].pop('total_source')) == (
+                'match_records', 'totals')
+            assert rec_a['sampling'].pop('matched_record')['split'] == \
+                QC_MATCHED[split]
+            assert rec_b['sampling'].pop('matched_record') is None
+        assert table_a == table_b
+        assert sum_a == sum_b
+        assert rec_a == rec_b
+    # without --exclude_sections, --totals 46 alone: train_n46 with today's
+    # unscreened quotas (and rows: the 5 % subset has 46 rows)
+    out = tmp_path / 'unscreened'
+    out.mkdir()
+    result = _run_with(sts, toy, out, '--totals', '46', fractions=None)
+    assert list(result['fractions']) == ['train_n46']
+    assert result['population']['N_pop'] == 911
+    assert result['population']['excluded'] == []
+    assert _quotas_of(out, 'train_n46', sections) == UNSCREENED_N46
+    assert result['fractions']['train_n46']['rows'].tolist() == \
+        written['result']['fractions']['train_sub5pct']['rows'].tolist()
+    paths = _paths(out, 'train_n46')
+    assert paths['composition'].read_text().split('\n')[0] == (
+        f"# {paths['record'].name}: train_n46, 46 rows (given with --totals) "
+        f'of the 911 rows of {NAME}_precomputed_split_train.pkl')
+    assert 'decision' not in _read_tsv(paths['composition'])[0]
+    summary = json.loads(paths['summary'].read_text())
+    assert (summary['fraction'], summary['total'], summary['total_source'],
+            summary['N']) == (None, 46, 'totals', 911)
+    assert 'screen' not in summary and 'N_parent' not in summary
+    record = json.loads(paths['record'].read_text())
+    assert 'screen' not in record
+    assert (record['sampling']['N'], record['sampling']['matched_record']) \
+        == (911, None)
+    block = json.loads(Path(f"{paths['lengths']['3x8']}.json").read_text())[
+        'subsample']
+    assert (block['fraction'], block['population_tag'],
+            block['decisions_sha256'], block['total']) == (None, None, None,
+                                                           46)
+    # refused
+    other_parent = tmp_path / 'other_parent.pkl.json'
+    rec = json.loads(Path(rec5).read_text())
+    rec['parent']['sha256'] = '0' * 64
+    other_parent.write_text(json.dumps(rec))
+    _refuses(toy, tmp_path, r'is not a subset record of this corpus and '
+             r'parent split:\n  parent sha256 000000000000',
+             '--exclude_sections', decisions, '--match_records',
+             str(other_parent))
+    not_json = tmp_path / 'not_json.pkl.json'
+    not_json.write_text('{')
+    _refuses(toy, tmp_path, 'Expecting', '--match_records', str(not_json),
+             fractions=None)
+    _refuses(toy, tmp_path, 'a total is listed twice', '--totals', '46', '46',
+             fractions=None)
+    _refuses(toy, tmp_path, 'a total is listed twice', '--totals', '46',
+             '--match_records', rec5, fractions=None)
+    _refuses(toy, tmp_path, 'identical subsets: train_qc_sub5pct and '
+             'train_qc_n31 both have 31 rows', '--exclude_sections',
+             decisions, '--totals', '31', fractions=['0.05'])
+    _refuses(toy, tmp_path, "--totals '0'", '--totals', '0', fractions=None)
+    _refuses(toy, tmp_path, 'more than the 625 rows of the screened '
+             'population', '--exclude_sections', decisions, '--totals', '626',
+             fractions=None)
+    _refuses(toy, tmp_path, 'more than the 911 rows of the parent split',
+             '--totals', '912', fractions=None)
+    _refuses(toy, tmp_path, 'fewer than the 8 cells that the minimum of 1 per '
+             'section takes from the 8 sections', '--exclude_sections',
+             decisions, '--totals', '7', fractions=None)
+    # an output of the run that is one of its inputs
+    folder = tmp_path / 'replace'
+    shutil.copytree(screened['out'], folder)
+    with pytest.raises(sts.Failure, match='would replace its inputs'):
+        _run_with(sts, toy, folder, '--exclude_sections', decisions,
+                  '--match_records',
+                  str(_paths(folder, 'train_qc_n46')['record']),
+                  '--overwrite', fractions=None)
+    # warnings, recorded in the record, the run going on: a matched record
+    # with another corpus record_sha256 (C35) and another TERRA commit (C25)
+    edited = tmp_path / 'edited.pkl.json'
+    rec = json.loads(Path(rec5).read_text())
+    rec['corpus']['record_sha256'] = 'f' * 64
+    rec['terra_commit'] = 'abc1234'
+    edited.write_text(json.dumps(rec))
+    out = tmp_path / 'warned'
+    out.mkdir()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        _run_with(sts, toy, out, '--exclude_sections', decisions,
+                  '--match_records', str(edited), fractions=None,
+                  layouts=['3x8'])
+    record = json.loads(_paths(out, 'train_qc_n46')['record'].read_text())
+    warnings = record['sampling']['matched_record']['warnings']
+    assert len(warnings) == 2
+    assert warnings[0].startswith('its corpus record_sha256 ffffffffffff...')
+    assert warnings[1] == (
+        f"the matched subset was made with TERRA abc1234, this run uses "
+        f"{record['terra_commit']}: set TERRA_SRC to the same export")
+    assert record['sampling']['matched_record']['terra_commit'] == 'abc1234'
+    assert all(w in caplog.text for w in warnings)
+
+
+# ------------------------------------ 7. TERRA reads the screened splits
+
+def test_terra_accepts_screened_splits(toy, screened, caplog):
+    corpus = datasets.load_from_disk(str(toy['corpus']))
+    for split in QC_SPLITS:
+        paths = _paths(screened['out'], split)
+        rows = screened['result']['fractions'][split]['rows'].tolist()
+        assert load_precomputed_split(str(paths['split']), corpus) == rows
+        args = {'data': {'tokenized_data_folder_path': str(toy['corpus']),
+                         'precomputed_split': str(paths['split']),
+                         'val_batch_ids': VAL, 'test_batch_ids': TEST},
+                'meta': {'cell_pos_enc': 'coord'}}
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            train, val, test = prepare_dataset(args, train_mode=True)
+        assert val is None and test is None
+        assert train._indices.column('indices').to_pylist() == rows
+        assert 'records that it excludes the test and validation batches' \
+            in caplog.text
+
+
+# -------------------------------- 8. validate_split.py on the folder
+
+def test_validate_split_accepts_screened_subsets(toy, screened, tmp_path):
+    folder = tmp_path / 'tokenizer'
+    shutil.copytree(screened['out'], folder)
+    corpus = datasets.load_from_disk(str(toy['corpus']))
+    save_precomputed_split(corpus, list(range(len(corpus))),
+                           str(folder / f'{NAME}_precomputed_split_full.pkl'))
+    result = _validate_split(toy['corpus'], folder)
+    assert result.returncode == 0, (result.stdout[-4000:]
+                                    + result.stderr[-3000:])
+    stale = [line for line in result.stdout.splitlines()
+             if '] stale:' in line]
+    assert not [line for line in stale if line.startswith('[FAIL]')
+                or line.startswith('[WARN]')], stale
+    fits = '[INFO] stale: extra per-layout n_nonzero list fits its split'
+    # the lists of the parent and of the 6 subsets; the parent split and the
+    # 6 subset splits
+    assert sum(line.startswith(fits) for line in stale) == 7 * len(LAYOUTS)
+    assert sum(line.startswith('[INFO] stale: extra split file fits this '
+                               'dataset') for line in stale) == 7
+
+
+# ------------------------------------------------------- 9. the checker
+
+def test_check_screened_subsets(toy, written, screened, tmp_path,
+                                monkeypatch):
+    folder = tmp_path / 'tok'
+    shutil.copytree(screened['out'], folder)
+    old = _check_subsets(written['out'], '--no_heldout_file')
+    assert old.returncode == 0, old.stdout[-3000:] + old.stderr
+    result = _check_subsets(folder, '--no_heldout_file')
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[-1] == 'RESULT: PASS'
+    assert lines[0] == ("subsets: ['train_qc_n228', 'train_qc_n46', "
+                        "'train_qc_sub25pct', 'train_qc_sub5pct', "
+                        "'train_sub25pct', 'train_sub5pct']")
+
+    def of_old_subsets(text):
+        return [line for line in text.splitlines() if line.startswith(
+            ('PASS train_sub', 'FAIL train_sub', 'INFO train_sub'))]
+    # every line of the old subsets as on the old-only folder
+    assert of_old_subsets(result.stdout) == of_old_subsets(old.stdout)
+    # 17 lines per old subset and their nesting line
+    assert len(of_old_subsets(old.stdout)) == 2 * 17 + 1
+    assert [line for line in lines if 'is nested in train_qc' in line] == [
+        'PASS train_qc_sub5pct is nested in train_qc_n46 (rows and quotas)',
+        'PASS train_qc_n46 is nested in train_qc_sub25pct (rows and quotas)',
+        'PASS train_qc_sub25pct is nested in train_qc_n228 (rows and '
+        'quotas)']
+    for split, total in QC_SPLITS.items():
+        fraction = QC_FRACTIONS.get(split)
+        if fraction:
+            f = Fraction(fraction)
+            assert (f'PASS {split}: {total:,} rows = floor(f N + 1/2), f = '
+                    f'{f}, N = 625 (screened population)') in lines
+        else:
+            assert (f'PASS {split}: {total:,} rows = the requested total '
+                    '(match_records)') in lines
+            assert (f'PASS {split}: matched record {NAME}_precomputed_split_'
+                    f'{QC_MATCHED[split]}.pkl.json holds {total:,} rows '
+                    '(sha256)') in lines
+        for text in (
+                'composition table, 10 sections (2 screened out), none held '
+                'out; N_parent sums to train N, n to T; screened out: n = 0, '
+                'rule excluded; kept: min(m, N) <= n <= N',
+                'summary (split, T, N = screened population, N_parent)',
+                'decisions file decisions.tsv has the recorded sha256',
+                'screened-out sections = the exclude rows of the decisions (2 '
+                'sections, 286 parent rows)',
+                'population N = 625 = sum of N_parent of kept sections = '
+                'summary N = record sampling.N'):
+            assert f'PASS {split}: {text}' in lines, text
+    assert not [line for line in lines if line.startswith('INFO train_qc')
+                and 'lengths lists' not in line]
+
+    # discovery (C36): a record of another format and a subset of another
+    # split are not subsets of train
+    decoys = tmp_path / 'decoys'
+    shutil.copytree(screened['out'], decoys)
+    rec = json.loads(_paths(decoys, 'train_qc_sub5pct')['record'].read_text())
+    decoy = dict(rec, format='another_format_v1', split='train_decoy')
+    (decoys / f'{NAME}_precomputed_split_train_decoy.pkl.json').write_text(
+        json.dumps(decoy))
+    nested = dict(rec, split='train_qc_sub25pct_sub5pct',
+                  parent=dict(rec['parent'], split='train_qc_sub25pct'))
+    (decoys / f'{NAME}_precomputed_split_train_qc_sub25pct_sub5pct.pkl.json'
+     ).write_text(json.dumps(nested))
+    result = _check_subsets(decoys, '--no_heldout_file')
+    assert result.returncode == 0, result.stdout[-3000:]
+    assert result.stdout.splitlines()[0] == lines[0]
+
+    # INFO lines: an absent matched record; another TERRA commit
+    info = tmp_path / 'info'
+    shutil.copytree(screened['out'], info)
+    for split, change in (
+            ('train_qc_n46', {'path': str(tmp_path / 'absent' / 'gone.json')}),
+            ('train_qc_n228', {'terra_commit': 'abc1234'})):
+        path = _paths(info, split)['record']
+        rec = json.loads(path.read_text())
+        rec['sampling']['matched_record'].update(change)
+        path.write_text(json.dumps(rec))
+    result = _check_subsets(info, '--no_heldout_file')
+    assert result.returncode == 0, result.stdout[-3000:]
+    info_lines = result.stdout.splitlines()
+    assert 'INFO train_qc_n46: matched record not found, not checked' in \
+        info_lines
+    assert (f"INFO train_qc_n228: TERRA commit {rec['terra_commit']} differs "
+            "from the matched record's abc1234") in info_lines
+
+    # --corpus_path: one recount line per subset, old ones included
+    result = _check_subsets(folder, '--no_heldout_file', '--corpus_path',
+                            str(toy['corpus']))
+    assert result.returncode == 0, result.stdout[-3000:]
+    recount = [line for line in result.stdout.splitlines()
+               if 'rows recounted from the corpus cell ids' in line]
+    assert recount == [
+        f'PASS {s}: rows recounted from the corpus cell ids: n per section = '
+        'the table, no row of a screened-out or held-out section'
+        for s in ['train_qc_n228', 'train_qc_n46', 'train_qc_sub25pct',
+                  'train_qc_sub5pct', 'train_sub25pct', 'train_sub5pct']]
+    # ... from one pass: each arrow file opened once, in the corpus's order
+    import pyarrow as pa
+    checker = _load('check_subsample_split_module', CHECKER)
+    opened = []
+    real_map = pa.memory_map
+
+    def memory_map(path, *args, **kwargs):
+        opened.append(os.path.basename(path))
+        return real_map(path, *args, **kwargs)
+    monkeypatch.setattr(pa, 'memory_map', memory_map)
+    rows = {s: np.sort(screened['result']['fractions'][s]['rows'])
+            for s in QC_SPLITS}
+    counts, found, n_rows = checker.corpus_batch_counts(str(toy['corpus']),
+                                                        rows)
+    monkeypatch.undo()
+    corpus = datasets.load_from_disk(str(toy['corpus']))
+    assert opened == [os.path.basename(f['filename'])
+                      for f in corpus.cache_files]
+    assert n_rows == len(corpus)
+    sections, _ = _parent_sizes(_cell_ids(toy['corpus']))
+    for split, total in QC_SPLITS.items():
+        assert found[split] == total
+        assert [counts[split].get(s, 0) for s in sections] == \
+            E3_QUOTAS[total]
+    with pytest.raises(SystemExit) as stop:
+        monkeypatch.setattr(sys, 'argv', [
+            'check', '--tokenizer_folder_path', str(folder), '--name', NAME,
+            '--corpus_path', str(tmp_path)])
+        checker.main()
+    assert stop.value.code == 2
+
+    # planted failures
+    def failures(change, *extra):
+        copy_folder = tmp_path / f'changed_{len(list(tmp_path.iterdir()))}'
+        shutil.copytree(screened['out'], copy_folder)
+        change(copy_folder)
+        result = _check_subsets(copy_folder, '--no_heldout_file', *extra)
+        assert result.returncode == 1, result.stdout[-3000:]
+        return [line for line in result.stdout.splitlines()
+                if line.startswith('FAIL')]
+    # the decisions file edited after the run
+    edited = tmp_path / 'edited' / 'decisions.tsv'
+    edited.parent.mkdir()
+    edited.write_text(_decisions_text().replace('map clean', 'map ok'))
+    failed = failures(lambda folder: None, '--decisions', str(edited))
+    assert failed == [f'FAIL {s}: decisions file decisions.tsv has the '
+                      'recorded sha256' for s in sorted(QC_SPLITS)]
+
+    def excluded_n(folder):
+        path = _paths(folder, 'train_qc_sub5pct')['composition']
+        lines = path.read_text().split('\n')
+        header = lines[1].split('\t')
+        i = next(k for k, line in enumerate(lines)
+                 if line.startswith('59_batch1\t'))
+        row = lines[i].split('\t')
+        row[header.index('n')] = '1'
+        lines[i] = '\t'.join(row)
+        path.write_text('\n'.join(lines))
+    failed = failures(excluded_n)
+    assert ('FAIL train_qc_sub5pct: composition table, 10 sections (2 '
+            'screened out), none held out; N_parent sums to train N, n to T; '
+            'screened out: n = 0, rule excluded; kept: min(m, N) <= n <= N'
+            ) in failed
+    assert 'FAIL train_qc_sub5pct: quotas_sha256 of the record, recomputed ' \
+        'from the table' in failed
+
+    def total_edited(folder):
+        path = _paths(folder, 'train_qc_n46')['record']
+        rec = json.loads(path.read_text())
+        rec['sampling']['total'] = 47
+        path.write_text(json.dumps(rec))
+    assert failures(total_edited) == [
+        'FAIL train_qc_n46: 46 rows = the requested total (match_records)']
+
+    cell_ids = _cell_ids(toy['corpus'])
+    screened_row = next(i for i, c in enumerate(cell_ids)
+                        if _batch_id(c) == '1007_batch2')
+
+    def swapped(folder):
+        path = _paths(folder, 'train_qc_sub5pct')['split']
+        split = pickle.loads(path.read_bytes())
+        split['indices'] = sorted(split['indices'][1:] + [screened_row])
+        path.write_bytes(pickle.dumps(split))
+    failed = failures(swapped)
+    for text in ('rows_sha256 of the record',
+                 'the subset record names this split file (sha256, size, '
+                 'rows)'):
+        assert f'FAIL train_qc_sub5pct: {text}' in failed
+    assert 'FAIL train_qc_sub5pct is nested in train_qc_n46 (rows and ' \
+        'quotas)' in failed
+    assert not [line for line in failed if 'recounted' in line]
+    failed = failures(swapped, '--corpus_path', str(toy['corpus']))
+    assert ('FAIL train_qc_sub5pct: rows recounted from the corpus cell ids: '
+            'n per section = the table, no row of a screened-out or held-out '
+            'section') in failed
+    assert not [line for line in failed if 'recounted' in line
+                and 'train_qc_sub5pct' not in line]
+
+
+# ------------------------------------------------------- 10. faults
+
+def test_decisions_changed_while_the_job_runs(toy, tmp_path, monkeypatch):
+    """The decisions file changed between the start and the first subset
+    record: a Failure, and that subset has no record (incomplete)."""
+    decisions = _write_decisions(tmp_path / 'decisions.tsv')
+    out = tmp_path / 'out'
+    out.mkdir()
+    real = sts._write_json
+    changed = []
+
+    def write_json(path, obj):
+        # the summary of the first subset is written just before its record
+        if not changed and str(path).endswith('_summary.json'):
+            with open(decisions, 'a') as fh:
+                fh.write('\n')
+            changed.append(path)
+        return real(path, obj)
+    monkeypatch.setattr(sts, '_write_json', write_json)
+    with pytest.raises(sts.Failure, match='train_qc_sub5pct is left without '
+                       'its record'):
+        _run(toy, out, '--exclude_sections', str(decisions), layouts=['3x8'])
+    assert changed
+    paths = _paths(out, 'train_qc_sub5pct', layouts=['3x8'])
+    assert paths['split'].is_file() and not paths['record'].exists()
+    assert not _paths(out, 'train_qc_sub25pct', layouts=['3x8'])[
+        'record'].exists()
+
+
+# --------------------------------------------------------- 11. the LSF
+
+def test_lsf_passes_the_screening_settings(tmp_path):
+    """The job script's command line (C38): unchanged without settings, then
+    with FRACTIONS="" and TOTALS, and with the screening settings (a fake
+    python that logs its arguments, a no-op activate)."""
+    lsf = DATA_PREPARATION / 'subsample_train_split.lsf'
+    subprocess.run(['bash', '-n', str(lsf)], check=True)
+    venv = tmp_path / 'venv'
+    (venv / 'bin').mkdir(parents=True)
+    (venv / 'bin' / 'activate').write_text('')
+    fake = tmp_path / 'fakebin'
+    fake.mkdir()
+    log = tmp_path / 'argv.log'
+    python = fake / 'python'
+    python.write_text(
+        '#!/bin/sh\n'
+        f'for a in "$@"; do printf \'%s\\t\' "$a"; done >> "{log}"\n'
+        f'printf \'\\n\' >> "{log}"\n'
+        'if [ "$1" = "-c" ]; then echo /x/terra/__init__.py; fi\n')
+    python.chmod(0o755)
+
+    def command(**settings):
+        env = {'PATH': os.pathsep.join([str(fake), '/usr/bin', '/bin']),
+               'HOME': str(tmp_path), 'VENV': str(venv), 'CORPUS': '/c',
+               'TOK': '/t', 'OUT': '/o', **settings}
+        subprocess.run(['bash', str(lsf)], cwd=str(DATA_PREPARATION),
+                       env=env, check=True, capture_output=True, text=True,
+                       timeout=60)
+        return log.read_text().splitlines()[-1].split('\t')[:-1]
+    base = ['subsample_train_split.py', '--tokenized_data_folder_path', '/c',
+            '--tokenizer_folder_path', '/t', '--output_folder_path', '/o',
+            '--fractions', '0.01', '0.1', '--layouts', '16x512', '16x256',
+            '10x512', '10x256', '6x256', '--workers', '32', '--seed', '0',
+            '--min_per_section', '1']
+    assert command() == base
+    no_fractions = base[:7] + base[10:]
+    assert command(FRACTIONS='', TOTALS='46 228') == no_fractions + [
+        '--totals', '46', '228']
+    assert command(EXCLUDE_SECTIONS='/d.tsv',
+                   MATCH_RECORDS='/r1.json /r2.json',
+                   ALLOW_CELL_COUNT_MISMATCH='1') == base + [
+        '--exclude_sections', '/d.tsv', '--match_records', '/r1.json',
+        '/r2.json', '--allow_cell_count_mismatch']
+    assert command(POPULATION_TAG='qc2', FRACTIONS='0.2') == (
+        base[:7] + ['--fractions', '0.2'] + base[10:]
+        + ['--population_tag', 'qc2'])
+    # every option it passes exists
+    options = set(vars(sts.parse_args(['--tokenized_data_folder_path', 'x',
+                                       '--tokenizer_folder_path', 'y'])))
+    import re
+    code = '\n'.join(line for line in lsf.read_text().splitlines()
+                     if not line.lstrip().startswith('#'))
+    passed = set(re.findall(r'--([a-z_]+)', code))
+    assert passed >= {'exclude_sections', 'population_tag', 'totals',
+                      'match_records', 'allow_cell_count_mismatch'}
+    assert passed <= options, passed - options
+
+
+# ---------------------------------- 12. the screen and the sampler joined
+
+def _write_h5ad(path, cell_ids, counts, gene_ids, symbols, xy, uns):
+    """A minimal silver .h5ad written with h5py (anndata's encoding): X a
+    canonical int64 CSR matrix with int32 indices, obs and var as groups of
+    1-d string datasets (obs: cell_id; var: ensembl_id, index = symbols),
+    obsm/spatial float32 (n, 2) and string scalars in uns. `counts` is one
+    (columns, values) pair per cell."""
+    import h5py
+    text = h5py.string_dtype('utf-8')
+
+    def encode(node, kind, version):
+        node.attrs['encoding-type'] = kind
+        node.attrs['encoding-version'] = version
+    indptr = np.zeros(len(cell_ids) + 1, dtype=np.int64)
+    indices, data = [], []
+    for i, (cols, vals) in enumerate(counts):
+        order = np.argsort(cols)
+        indices.append(np.asarray(cols)[order])
+        data.append(np.asarray(vals)[order])
+        indptr[i + 1] = indptr[i] + len(cols)
+    with h5py.File(path, 'w') as f:
+        encode(f, 'anndata', '0.1.0')
+        X = f.create_group('X')
+        encode(X, 'csr_matrix', '0.1.0')
+        X.attrs['shape'] = np.array([len(cell_ids), len(gene_ids)],
+                                    dtype=np.int64)
+        X.create_dataset('data', data=np.concatenate(data).astype(np.int64))
+        X.create_dataset('indices',
+                         data=np.concatenate(indices).astype(np.int32))
+        X.create_dataset('indptr', data=indptr.astype(np.int32))
+        for name, index, column, values in (
+                ('obs', cell_ids, 'cell_id', cell_ids),
+                ('var', symbols, 'ensembl_id', gene_ids)):
+            frame = f.create_group(name)
+            encode(frame, 'dataframe', '0.2.0')
+            frame.attrs['_index'] = '_index'
+            frame.attrs.create('column-order', np.array([column],
+                                                        dtype=object),
+                               dtype=text)
+            for key, strings in (('_index', index), (column, values)):
+                d = frame.create_dataset(key, data=np.array(strings,
+                                                            dtype=object),
+                                         dtype=text)
+                encode(d, 'string-array', '0.2.0')
+        for name in ('obsm', 'uns', 'layers', 'obsp', 'varm', 'varp'):
+            encode(f.create_group(name), 'dict', '0.1.0')
+        d = f['obsm'].create_dataset('spatial',
+                                     data=np.asarray(xy, dtype=np.float32))
+        encode(d, 'array', '0.2.0')
+        for key, value in uns.items():
+            d = f['uns'].create_dataset(key, data=value, dtype=text)
+            encode(d, 'string', '0.2.0')
+
+
+@pytest.mark.skipif(not SCREEN.is_file(),
+                    reason='screen_corpus_sections.py is not in this branch')
+def test_screen_decisions_drive_the_sampler(toy, written, tmp_path):
+    """screen_corpus_sections.py measure and decide on silver files of the
+    toy's sections and cells, then the sampler on the decisions.tsv it
+    writes: E.3's quotas. The first decide pass excludes 59_batch1 (one of
+    its 2 cells has no coordinates) and writes no decisions.tsv; with the
+    overrides (exclude 1007_batch2, keep every review row) the composition
+    guard holds it back until its six groups are signed off."""
+    pytest.importorskip('h5py')
+    import zlib
+    root = tmp_path / 'silver'
+    counts_of = collections.Counter()
+    for section, n_cells in ROW_RUNS:
+        counts_of[section] += n_cells
+    gene_ids = [f'ENSG{g + 1:011d}' for g in range(100)]
+    symbols = [f'GENE{g + 1}' for g in range(100)]
+    folders = {}
+    audit = [('section', 'folder', 'root', 'path', 'split', 'verdict',
+              'cells')]
+    split_of = {s: 'validation' for s in VAL}
+    split_of.update({s: 'test' for s in TEST})
+    for section in sorted(counts_of, key=sts.natural_key):
+        dataset_id, batch = section.split('_')
+        folder = f'xfx{dataset_id}'
+        folders.setdefault(folder, []).append(section)
+        (root / folder).mkdir(parents=True, exist_ok=True)
+        n = counts_of[section]
+        counts, xy = [], []
+        for i in range(n):
+            rng = np.random.default_rng([zlib.crc32(section.encode()), i])
+            cols = rng.choice(100, 60, replace=False)
+            vals = np.full(60, 3, dtype=np.int64)
+            vals[rng.choice(60, 20, replace=False)] = 4     # 200 per cell
+            counts.append((cols, vals))
+            xy.append((100.0 + 10 * (i % 20), 100.0 + 10 * (i // 20)))
+        if section == '59_batch1':
+            xy[0] = (np.nan, np.nan)
+        path = root / folder / f'{section}.h5ad'
+        _write_h5ad(path, [f'{section}_{i}' for i in range(n)], counts,
+                    gene_ids, symbols, xy,
+                    {'dataset_id': dataset_id, 'batch': batch,
+                     'assay': 'xenium', 'tissue': 'skin', 'species': 'human',
+                     'condition': 'healthy'})
+        nonfinite = 1 if section == '59_batch1' else 0
+        audit.append((section, folder, str(root), str(path),
+                      split_of.get(section, 'train'), 'clean',
+                      str(n - nonfinite)))
+    names = tmp_path / 'names.txt'
+    names.write_text(''.join(f'{f}\n' for f in folders))
+    heldout = tmp_path / 'heldout.py'
+    heldout.write_text(f'VAL_BATCH_IDS = {VAL!r}\nTEST_BATCH_IDS = {TEST!r}\n')
+    token_dict = tmp_path / 'token_dictionary.pkl'
+    token_dict.write_bytes(pickle.dumps(TOKEN_DICT))
+    audit_tsv = tmp_path / 'audit.tsv'
+    audit_tsv.write_text(''.join('\t'.join(row) + '\n' for row in audit))
+    screen_dir = tmp_path / 'screen'
+
+    def screen(*argv):
+        result = subprocess.run([sys.executable, '-B', str(SCREEN), *argv],
+                                capture_output=True, text=True, timeout=900)
+        assert result.returncode == 0, (result.stdout[-3000:]
+                                        + result.stderr[-3000:])
+        return result
+    screen('measure', '--out_dir', str(screen_dir), '--token_dict',
+           str(token_dict), '--dataset_names', str(names), '--silver_roots',
+           str(root), '--heldout', str(heldout))
+    composition = _paths(written['out'], 'train_sub5pct')['composition']
+    decide = ['decide', '--screen_dir', str(screen_dir), '--overlay_tsv',
+              str(audit_tsv), '--corpus_sections', str(composition),
+              '--no_plots']
+    prefix = screen_dir / 'decide' / 'corpus_screen'
+    final = Path(f'{prefix}_decisions.tsv')
+    proposed = Path(f'{prefix}_decisions_proposed.tsv')
+
+    def rows_of(path):
+        lines = path.read_text().split('\n')
+        assert lines[0].split('\t') == list(DECISION_HEADER)
+        return {line.split('\t')[0]: line.split('\t')
+                for line in lines[1:] if line}
+    screen(*decide)
+    assert not final.exists()
+    rows = rows_of(proposed)
+    assert rows['59_batch1'][4:] == ['exclude', 'coordinates_nonfinite:0.5',
+                                     'rule']
+    assert {s for s, r in rows.items() if r[4] == 'held_out'} == set(
+        VAL + TEST)
+    # (1007_batch2 gets its own exclude row: one row per section)
+    review = [s for s, r in rows.items() if r[4] == 'review'
+              and s != '1007_batch2']
+    overrides = tmp_path / 'overrides.tsv'
+    overrides.write_text(
+        'section\tdecision\treason\n'
+        '1007_batch2\texclude\ttoy: screened out as in the worked example\n'
+        + ''.join(f'{s}\tkeep\ttoy: reviewed, kept\n' for s in review))
+    result = screen(*decide, '--overrides', str(overrides), '--overwrite')
+    assert not final.exists()
+    assert 'DECISIONS NOT WRITTEN:' in result.stdout
+    # the guard triggers exactly these groups (A.4.9: 286 / 911 = 31 % of
+    # the xenium / skin / healthy cells, all of dataset 59, 69 % of 1007,
+    # 31 % of every gene's coverage); the report prints their tokens
+    sign_off = ['assay=xenium', 'tissue=skin', 'condition=healthy',
+                'dataset=59', 'dataset=1007', 'gene=coverage']
+    summary = json.loads(Path(f'{prefix}_summary.json').read_text())
+    assert sorted(summary['guard']['triggered']) == sorted(sign_off)
+    assert summary['decisions_written'] is False
+    assert [r for r in summary['not_written_because']
+            if 'guard' in r] and len(summary['not_written_because']) == 1
+    report = Path(f'{prefix}_report.txt').read_text()
+    assert all(token in report for token in sign_off), report[-3000:]
+    screen(*decide, '--overrides', str(overrides), '--overwrite',
+           '--guard_sign_off', *sign_off)
+    assert final.is_file()
+    assert json.loads(Path(f'{prefix}_summary.json').read_text())[
+        'decisions_written'] is True
+    rows = rows_of(final)
+    assert {s for s, r in rows.items() if r[4] == 'exclude'} == set(
+        SCREENED_OUT)
+    assert rows['1007_batch2'][4:] == [
+        'exclude', 'toy: screened out as in the worked example', 'manual']
+    assert not [s for s, r in rows.items() if r[4] == 'review']
+    # the sampler reads it: E.3's quotas
+    out = tmp_path / 'sampled'
+    out.mkdir()
+    result = _run(toy, out, '--exclude_sections', str(final),
+                  '--match_records', *[str(_paths(written['out'], s)['record'])
+                                       for s in ('train_sub5pct',
+                                                 'train_sub25pct')],
+                  layouts=['3x8'])
+    for split, total in QC_SPLITS.items():
+        assert _quotas_of(out, split, result['sections']) == E3_QUOTAS[total]

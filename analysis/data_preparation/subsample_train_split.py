@@ -33,11 +33,45 @@ What is selected:
   same silver data, and the subsets of every fraction (of this or any later
   call with the same seed, allocation and minimum) are nested.
 
+Screened populations and size-matched subsets (only with these options;
+without them every output is what the script wrote before they existed):
+- --exclude_sections DECISIONS: the decisions TSV of
+  screen_corpus_sections.py decide (<prefix>_decisions.tsv; columns
+  section, dataset_id, split, cells, decision, reason, source). The
+  population becomes the parent rows of the sections it keeps; the sections
+  it excludes are in no subset (they stay in the composition table, with
+  n = 0 and rule 'excluded'). Every parent section needs exactly one keep or
+  exclude row whose cells equal its parent rows (--allow_cell_count_mismatch
+  warns instead); held_out rows are allowed for the parent's excluded batch
+  ids only. The proposed file (decisions_proposed.tsv) is refused: it still
+  holds review rows, which the screen resolves only after the review.
+  Totals, quotas, the tie order (dense over the kept sections, in the order
+  of the full one) and every statistic are those of the population, so a
+  file that excludes nothing gives the quotas and cells of no file. The
+  split names carry --population_tag (default qc): train_qc_sub10pct.
+- --totals N [N ...]: subsets of exactly N rows, named <parent>[_<tag>]_n<N>
+  (e.g. train_n5000000, train_qc_n9603194).
+- --match_records RECORD [RECORD ...]: subsets with as many rows as earlier
+  subsets, read from their records (NAME_precomputed_split_SPLIT.pkl.json),
+  e.g. the screened subsets of exactly the sizes of train_sub1pct and
+  train_sub10pct, for comparisons at the same number of steps. A record must
+  have the subset format and name this corpus (name, rows) and this parent
+  split (split, sha256, rows), else the job stops; another corpus record or
+  TERRA commit only warns (both are kept in the new record).
+- --fractions defaults to 0.01 0.1 only if neither --totals nor
+  --match_records is given.
+All subsets of one call (fractions and totals) are nested in the order of
+their totals T; two requests with one T are refused when totals are given.
+A screened subset's TERRA split keeps the parent's excluded_batch_ids (the
+held-out batches, as train() and validate_split.py expect): screened-out
+sections are absent from its rows, not excluded batches in TERRA's sense.
+
 Outputs, per fraction, in --output_folder_path (default: the tokenizer
 folder, next to the parent's files), with NAME = the corpus folder name
 without '.dataset' and SPLIT = <parent>_sub<100 f>pct (e.g. train_sub1pct,
 train_sub10pct; _a<alpha>, _min<m> and _seed<seed> are appended for
-non-default settings):
+non-default settings; a screened population inserts _<tag> after the parent,
+and a total N replaces _sub<100 f>pct by _n<N>):
   NAME_precomputed_split_SPLIT.pkl
       TERRA's save_precomputed_split of the subset rows (ascending), with
       the corpus's identity record and the parent's excluded_batch_ids, so
@@ -51,16 +85,21 @@ non-default settings):
       per section: dataset, assay, species, tissue and panel size (decoded
       from the corpus's special-value columns with the token dictionary),
       parent and subset cells, inclusion probability, quota rule, row
-      ranges, tokens per layout, context exposure; read it with
+      ranges, tokens per layout, context exposure (screened populations:
+      plus decision, decision_reason and decision_source); read it with
       pandas.read_csv(path, sep='\\t', skiprows=1, quoting=3) (its first
       line is a comment; comment='#' would cut any cell that holds a '#',
       quoting=3 reads quote characters of --section_table values as text)
   NAME_subsample_SPLIT_summary.json
       totals, allocation statistics, context exposure, tokens per layout,
       and the composition by dataset, assay, species, tissue and panel size
+      (screened populations: N is the population, N_parent the parent;
+      shares and ratios against both)
   NAME_precomputed_split_SPLIT.pkl.json
       the subset's record (corpus, parent, sampling settings, results,
-      provenance), written last: a fraction without it is incomplete
+      provenance; screened populations: the decisions file, its sha256 and
+      the excluded sections; totals: the total and the matched record),
+      written last: a fraction without it is incomplete
 
 Checks before anything is written (exit 1 otherwise): the corpus has a
 cell_id column and its files hold its rows; the parent split passes TERRA's
@@ -83,6 +122,18 @@ tables; then the record. Existing outputs are kept unless --overwrite
 before writing and writes nothing (it warns if the output folder is not
 writable). The scan stops with an error if no file result comes for
 SCAN_RESULT_TIMEOUT seconds (e.g. a scanning process was killed).
+With the options above, also before the overwrite guard: the decisions
+file's format (UTF-8, the 7 columns, no comment line, valid values, no
+duplicated section, no review row, keep / exclude only for train and
+held_out never for train), the population tag, the totals (whole numbers
+>= 1, none twice) and the match records (readable JSON with a number of
+rows); once the parent split is read, each match record against it; after
+the scan, the decisions against the parent sections (every one with a keep
+or exclude row of its parent rows, at least one kept, no held_out row for a
+parent section, no row for another section unless held_out and excluded by
+the parent) and each total within [sum of the minima, population rows];
+before each subset record is written, the decisions file's sha256 again (a
+file changed during the job leaves the subset incomplete).
 
 Training on a subset: give the model config the subset split and the list of
 its layout, e.g. with analysis/model_training/make_test_run_configs.py
@@ -104,7 +155,14 @@ neighbours per batch (mask.sample_segments) reads fewer of them (README).
 Harmless for compute savings and paired comparisons on one subset; report it
 for data-scaling claims.
 
-usage (farm22 CPU node, TERRA venv): see subsample_train_split.lsf
+usage (farm22 CPU node, TERRA venv): see subsample_train_split.lsf; e.g.
+the screened subsets of the corpus screen, 1 % and 10 % of the population
+and two of exactly the sizes of train_sub1pct and train_sub10pct
+(train_qc_sub1pct, train_qc_n960319, train_qc_sub10pct, train_qc_n9603194):
+  EXCLUDE_SECTIONS=<screen folder>/decide/corpus_screen_decisions.tsv \\
+  MATCH_RECORDS="$TOK/<NAME>_precomputed_split_train_sub1pct.pkl.json \\
+  $TOK/<NAME>_precomputed_split_train_sub10pct.pkl.json" \\
+  bsub < subsample_train_split.lsf
 """
 import argparse
 import array
@@ -165,6 +223,22 @@ WORKER_ENV = {'TERRA_PREFETCH_THREADS': '0', 'OMP_NUM_THREADS': '1',
 # writes them (TERRA compact.SPECIAL_TOKEN_NAMES)
 SPECIAL_NAMES = ('batch', 'gene_panel', 'assay', 'species', 'tissue')
 ANNOTATIONS = ('assay', 'species', 'tissue', 'panel_size')
+
+# ---- screened populations (--exclude_sections): the decisions TSV of
+# screen_corpus_sections.py decide (its columns, in its order; extra columns
+# are ignored) and the split-name tag of the population
+DECISION_COLUMNS = ('section', 'dataset_id', 'split', 'cells', 'decision',
+                    'reason', 'source')
+DECISION_VALUES = ('keep', 'exclude', 'review', 'held_out')
+DECISION_SPLITS = ('train', 'validation', 'test')
+DECISION_SOURCES = ('rule', 'manual')
+DEFAULT_POPULATION_TAG = 'qc'
+# A tag must not make a screened name read as an unscreened one: _sub...
+# (the fraction subsets, which checks/check_subsample_split.py finds by that
+# prefix) or _n<digits> (the totals)
+POPULATION_TAG_PATTERN = r'[a-z][a-z0-9]{0,15}'
+# Problems listed per kind in a refusal (the review rows: all of them)
+MAX_LISTED = 20
 
 # ---- keys: SplitMix64 finalizer with TERRA's constants
 # (terra/datasets/panel_subsampling.py), own domain and streams
@@ -279,8 +353,19 @@ def target_total(fraction, n):
     return int(math.floor(Fraction(fraction) * n + Fraction(1, 2)))
 
 
-def subset_split_name(parent, fraction, alpha, min_per_section, seed):
-    name = f'{parent}_sub{fraction_tag(fraction)}'
+def subset_split_name(parent, fraction, alpha, min_per_section, seed, *,
+                      tag=None, total=None):
+    """<parent>[_<tag>]_sub<100 f>pct for a fraction f, or
+    <parent>[_<tag>]_n<total> for a total (exactly one of the two), then
+    _a<alpha>, _min<m> and _seed<seed> for non-default settings."""
+    if (fraction is None) == (total is None):
+        raise ValueError('subset_split_name: give exactly one of fraction '
+                         'and total.')
+    name = f'{parent}_{tag}' if tag else parent
+    if total is not None:
+        name += f'_n{int(total)}'
+    else:
+        name += f'_sub{fraction_tag(fraction)}'
     if alpha is not None:
         name += f'_a{decimal_tag(alpha)}'
     if min_per_section != 1:
@@ -786,13 +871,15 @@ def _is_subset(small, large):
 
 
 def _row_problems(rows, total, quotas, parent_rows, stratum_of_code,
-                  sec_all, excluded_code, min_per_section):
+                  sec_all, excluded_code, min_per_section, kept=None):
     """
     What is wrong with the corpus rows `rows` of a subset (empty if
     nothing): their number, order and range, membership in the parent
     split, rows of excluded batches, and the cells per section recounted
     from the rows' own sections (the scan's, by corpus row) against the
-    quotas.
+    quotas. `kept` (a screened population: per parent section, whether it
+    is kept) restricts the sections that need cells to the kept ones and
+    adds rows of screened-out sections as a problem.
     """
     problems = []
     if len(rows) != total:
@@ -812,8 +899,15 @@ def _row_problems(rows, total, quotas, parent_rows, stratum_of_code,
     recount = np.bincount(strata[strata >= 0], minlength=len(quotas))
     if recount.tolist() != list(quotas):
         problems.append('the cells per section are not the quotas')
-    if min_per_section >= 1 and np.any(recount == 0):
+    if kept is None:
+        if min_per_section >= 1 and np.any(recount == 0):
+            problems.append('sections without cells')
+        return problems
+    kept = np.asarray(kept, dtype=bool)
+    if min_per_section >= 1 and np.any(recount[kept] == 0):
         problems.append('sections without cells')
+    if np.any(recount[~kept] > 0):
+        problems.append('rows of screened-out sections')
     return problems
 
 
@@ -898,6 +992,283 @@ def _verify_written_tables(composition_path, summary_path, sections, sizes,
 
 
 # ---------------------------------------------------------------------------
+# Screened populations (--exclude_sections)
+# ---------------------------------------------------------------------------
+
+def _listing(items, limit=MAX_LISTED):
+    """Up to `limit` items, one per line (indented), and how many more."""
+    items = [str(i) for i in items]
+    text = '\n  '.join(items[:limit])
+    if len(items) > limit:
+        text += f'\n  ... and {len(items) - limit} more'
+    return text
+
+
+def read_decisions(path):
+    """
+    The decisions TSV of screen_corpus_sections.py decide (--exclude_sections),
+    read and checked without the corpus, so that a bad file stops the job
+    before the corpus is read: UTF-8; lines split at '\\n' (one trailing
+    '\\r' removed, empty lines skipped); no comment line; a header holding
+    DECISION_COLUMNS (other columns are ignored) and as many fields on every
+    line; a section without surrounding spaces, a decision, split and source
+    of their vocabularies, cells as decimal digits, a reason without a tab or
+    '\\r'; then no duplicated section, no review row, keep / exclude rows only
+    with split train, held_out rows never with split train. A dataset_id
+    other than the section's prefix warns (only section, split, cells and
+    decision are used).
+
+    Returns {path (absolute), sha256, size_bytes, header, rows, warnings}:
+    rows maps each section to its DECISION_COLUMNS values (cells as an int)
+    and its line number.
+    """
+    path = os.path.abspath(path)
+    what = f"--exclude_sections '{path}'"
+    try:
+        with open(path, 'rb') as fh:
+            data = fh.read()
+    except OSError as e:
+        raise Failure(f'{what}: {e}') from None
+    digest, size = _sha256_bytes(data), len(data)
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError as e:
+        raise Failure(f'{what} is not UTF-8 text ({e}): give the decisions '
+                      'TSV of screen_corpus_sections.py decide.') from None
+    lines = []
+    for number, line in enumerate(text.split('\n'), start=1):
+        if line.endswith('\r'):
+            line = line[:-1]
+        if not line:
+            continue
+        if line.startswith('#'):
+            raise Failure(
+                f'{what}, line {number}: comment lines are not part of the '
+                'decisions format (one header line, then one row per '
+                'section): give the decisions TSV of screen_corpus_sections.py '
+                'decide.')
+        lines.append((number, line))
+    if not lines:
+        raise Failure(f'{what} is empty: it needs a header line and one row '
+                      'per section.')
+    header = lines[0][1].split('\t')
+    missing = [c for c in DECISION_COLUMNS if c not in header]
+    twice = [c for c in DECISION_COLUMNS if header.count(c) > 1]
+    if missing or twice:
+        raise Failure(
+            f'{what}: its header does not hold each decisions column once '
+            f'(missing columns {missing}, repeated columns {twice}; needed: '
+            f"{', '.join(DECISION_COLUMNS)}; header: {header}).")
+    column = {c: header.index(c) for c in DECISION_COLUMNS}
+    problems, rows = [], []
+    for number, line in lines[1:]:
+        fields = line.split('\t')
+        if len(fields) != len(header):
+            problems.append(f'line {number}: {len(fields)} fields, the header '
+                            f'has {len(header)}')
+            continue
+        row = {c: fields[column[c]] for c in DECISION_COLUMNS}
+        bad = []
+        section = row['section']
+        if not section or section != section.strip():
+            bad.append(f'section {section!r} (empty, or with surrounding '
+                       'spaces)')
+        if row['decision'] not in DECISION_VALUES:
+            bad.append(f"decision {row['decision']!r} (use "
+                       f"{', '.join(DECISION_VALUES)})")
+        if row['split'] not in DECISION_SPLITS:
+            bad.append(f"split {row['split']!r} (use "
+                       f"{', '.join(DECISION_SPLITS)})")
+        if not re.fullmatch(r'[0-9]+', row['cells']):
+            bad.append(f"cells {row['cells']!r} (decimal digits)")
+        if row['source'] not in DECISION_SOURCES:
+            bad.append(f"source {row['source']!r} (use "
+                       f"{', '.join(DECISION_SOURCES)})")
+        if '\t' in row['reason'] or '\r' in row['reason']:
+            bad.append('a reason with a tab or carriage return')
+        if bad:
+            problems.append(f'line {number} ({section!r}): ' + '; '.join(bad))
+            continue
+        row['cells'] = int(row['cells'])
+        row['line'] = number
+        rows.append(row)
+    if problems:
+        raise Failure(f'{what}: {len(problems)} lines are not valid decision '
+                      'rows:\n  ' + _listing(problems))
+    lines_of = collections.defaultdict(list)
+    for row in rows:
+        lines_of[row['section']].append(row['line'])
+    refusals = []
+    duplicated = sorted((s for s, n in lines_of.items() if len(n) > 1),
+                        key=natural_key)
+    if duplicated:
+        refusals.append(
+            'duplicated sections (one row per section):\n  ' + _listing(
+                f"{s} (lines {', '.join(str(n) for n in lines_of[s])})"
+                for s in duplicated))
+    review = [row for row in rows if row['decision'] == 'review']
+    if review:
+        refusals.append(
+            'the decisions still hold review rows; decide writes '
+            'decisions.tsv only after the review (give the final '
+            f'<prefix>_decisions.tsv, not the proposed one) ({len(review)} '
+            'review rows, with their reasons):\n  ' + '\n  '.join(
+                f"{row['section']}: {row['reason'] or '(no reason)'}"
+                for row in review))
+    not_train = [row for row in rows if row['decision'] in ('keep', 'exclude')
+                 and row['split'] != 'train']
+    if not_train:
+        refusals.append(
+            'keep/exclude rows of sections whose split is not train (only '
+            'training sections are screened; held-out sections are '
+            'held_out):\n  ' + _listing(
+                f"{row['section']}: {row['decision']}, split {row['split']}"
+                for row in not_train))
+    held_train = [row for row in rows if row['decision'] == 'held_out'
+                  and row['split'] == 'train']
+    if held_train:
+        refusals.append(
+            'held_out rows whose split is train (a training section is keep '
+            'or exclude):\n  ' + _listing(row['section']
+                                          for row in held_train))
+    if refusals:
+        raise Failure(f'{what}:\n- ' + '\n- '.join(refusals))
+    warnings = [f"{row['section']}: dataset_id {row['dataset_id']!r}, the "
+                f"section's prefix is {row['section'].split('_')[0]!r}"
+                for row in rows
+                if row['dataset_id'] != row['section'].split('_')[0]]
+    if warnings:
+        logger.warning(f'{what}: {len(warnings)} rows whose dataset_id is not '
+                       'the prefix of their section (only section, split, '
+                       'cells and decision are used):\n  '
+                       + _listing(warnings))
+    return {'path': path, 'sha256': digest, 'size_bytes': size,
+            'header': header, 'rows': {row['section']: row for row in rows},
+            'warnings': warnings}
+
+
+def apply_decisions(decisions, sections, sizes, corpus_counts, excluded_ids,
+                    allow_mismatch):
+    """
+    The decisions (read_decisions) against the parent split, after the
+    scan: `sections` / `sizes` are the parent's sections and rows,
+    `corpus_counts` the corpus rows of every corpus section (by name) and
+    `excluded_ids` the parent's excluded batch ids. Every parent section
+    needs a keep or exclude row; a row for another section must be held_out
+    and name an excluded batch id; no parent section may be held_out; at
+    least one is kept; the cells of keep / exclude rows must equal the
+    section's parent rows (with allow_mismatch: a warning, the rows listed
+    in info); a held_out row whose cells are not its corpus rows warns, and
+    so do decisions that exclude nothing.
+
+    Returns (kept_mask, info): kept_mask is a bool array over `sections`;
+    info = {kept, excluded (sections), cell_count_mismatches (section,
+    cells, parent_rows), heldout_cell_count_mismatches (section, cells,
+    corpus_rows)}.
+    """
+    rows = decisions['rows']
+    what = f"--exclude_sections '{decisions['path']}'"
+    parent = {s: int(n) for s, n in zip(sections, sizes)}
+    missing = [s for s in sections if s not in rows]
+    if missing:
+        raise Failure(f'{what} has no row for {len(missing)} sections of the '
+                      'parent split (each needs keep or exclude):\n  '
+                      + _listing(missing))
+    excluded_set = set(excluded_ids)
+    others = [s for s in sorted(rows, key=natural_key) if s not in parent
+              and not (rows[s]['decision'] == 'held_out'
+                       and s in excluded_set)]
+    if others:
+        raise Failure(
+            f'{what}: decision rows for sections the parent split does not '
+            'hold (only held_out rows of its excluded batch ids may name '
+            'other sections):\n  ' + _listing(
+                f"{s}: {rows[s]['decision']}, split {rows[s]['split']}"
+                + ('' if s in excluded_set else
+                   ', not an excluded batch id of the parent split')
+                for s in others))
+    held = [s for s in sections if rows[s]['decision'] == 'held_out']
+    if held:
+        raise Failure(f'{what}: held_out rows for sections of the parent '
+                      'split (they are training sections: keep or '
+                      'exclude):\n  ' + _listing(held))
+    other = [s for s in sections
+             if rows[s]['decision'] not in ('keep', 'exclude')]
+    if other:
+        raise Failure(f'{what}: parent sections without a keep or exclude '
+                      'decision:\n  ' + _listing(
+                          f"{s}: {rows[s]['decision']}" for s in other))
+    kept_mask = np.array([rows[s]['decision'] == 'keep' for s in sections],
+                         dtype=bool)
+    if not kept_mask.any():
+        raise Failure(f'{what} keeps no section of the parent split: there '
+                      'is no population to sample.')
+    mismatches = [{'section': s, 'cells': rows[s]['cells'],
+                   'parent_rows': parent[s]}
+                  for s in sections if rows[s]['cells'] != parent[s]]
+    if mismatches:
+        text = _listing(f"{m['section']}: cells {m['cells']:,}, corpus rows "
+                        f"{m['parent_rows']:,}" for m in mismatches)
+        if not allow_mismatch:
+            raise Failure(
+                f'{what}: {len(mismatches)} keep/exclude rows whose cells are '
+                "not the section's rows in the corpus (the screen measured "
+                'other silver data than the corpus was tokenized from?); '
+                '--allow_cell_count_mismatch goes on with a warning:\n  '
+                + text)
+        logger.warning(f'{what}: {len(mismatches)} keep/exclude rows whose '
+                       "cells are not the section's rows in the corpus "
+                       '(--allow_cell_count_mismatch: recorded in the subset '
+                       'records):\n  ' + text)
+    heldout_mismatches = [
+        {'section': s, 'cells': rows[s]['cells'],
+         'corpus_rows': int(corpus_counts.get(s, 0))}
+        for s in sorted(rows, key=natural_key)
+        if rows[s]['decision'] == 'held_out'
+        and rows[s]['cells'] != int(corpus_counts.get(s, 0))]
+    if heldout_mismatches:
+        logger.warning(f'{what}: {len(heldout_mismatches)} held_out rows whose '
+                       'cells are not their corpus rows (not used):\n  '
+                       + _listing(f"{m['section']}: cells {m['cells']:,}, "
+                                  f"corpus rows {m['corpus_rows']:,}"
+                                  for m in heldout_mismatches))
+    if kept_mask.all():
+        logger.warning(f'{what}: the decisions exclude no section: the '
+                       'population is the whole parent split (the quotas and '
+                       'cells of a run without --exclude_sections; only the '
+                       'names differ).')
+    info = {'kept': [s for s, k in zip(sections, kept_mask) if k],
+            'excluded': [s for s, k in zip(sections, kept_mask) if not k],
+            'cell_count_mismatches': mismatches,
+            'heldout_cell_count_mismatches': heldout_mismatches}
+    return kept_mask, info
+
+
+def _check_decisions_unchanged(decisions, split):
+    """The decisions file must still be the one read at the start (its
+    sha256) when a subset record names it."""
+    try:
+        with open(decisions['path'], 'rb') as fh:
+            digest = _sha256_bytes(fh.read())
+    except OSError as e:
+        digest = f'unreadable ({e})'
+    if digest != decisions['sha256']:
+        raise Failure(f"the decisions file '{decisions['path']}' changed while "
+                      'the job ran (its sha256 is not that of the file read at '
+                      f'the start): {split} is left without its record '
+                      '(incomplete); run again with --overwrite.')
+
+
+def _source_text(request):
+    """Where a total comes from, for tables and logs."""
+    if request.get('matched'):
+        matched = request['matched']
+        return 'matched to ' + str(matched.get('split') or os.path.basename(
+            matched['path']))
+    return 'given with --totals'
+
+
+# ---------------------------------------------------------------------------
 # Arguments
 # ---------------------------------------------------------------------------
 
@@ -916,11 +1287,38 @@ def parse_args(argv=None):
                    help='The parent split (default: train).')
     p.add_argument('--output_folder_path', default=None,
                    help='Default: --tokenizer_folder_path.')
-    p.add_argument('--fractions', nargs='+', default=list(DEFAULT_FRACTIONS),
+    p.add_argument('--fractions', nargs='+', default=None,
                    metavar='F',
-                   help='Fractions of the parent split, plain decimals '
+                   help='Fractions of the parent split (of the screened '
+                        'population with --exclude_sections), plain decimals '
                         '0 < F <= 1 (default: '
-                        f"{' '.join(DEFAULT_FRACTIONS)}).")
+                        f"{' '.join(DEFAULT_FRACTIONS)}, unless --totals or "
+                        '--match_records is given: then none).')
+    p.add_argument('--exclude_sections', default=None, metavar='DECISIONS',
+                   help='Decisions TSV of screen_corpus_sections.py decide '
+                        '(<prefix>_decisions.tsv): the population becomes the '
+                        'parent rows of its keep sections, and the names get '
+                        '--population_tag (e.g. train_qc_sub10pct).')
+    p.add_argument('--population_tag', default=None, metavar='TAG',
+                   help='Name tag of the screened population (default '
+                        f'{DEFAULT_POPULATION_TAG}; only with '
+                        '--exclude_sections): a lower-case letter, then up to '
+                        '15 lower-case letters or digits, not starting with '
+                        "'sub' and not 'n' plus digits.")
+    p.add_argument('--totals', nargs='+', default=None, metavar='N',
+                   help='Subsets of exactly N rows each (whole numbers >= 1, '
+                        'each once), named <parent>[_<tag>]_n<N>.')
+    p.add_argument('--match_records', nargs='+', default=None,
+                   metavar='RECORD',
+                   help='Subset records (<corpus name>_precomputed_split_'
+                        '<split>.pkl.json) of this corpus and parent split: '
+                        "subsets with each one's number of rows (e.g. the "
+                        'screened subsets of the sizes of train_sub1pct and '
+                        'train_sub10pct).')
+    p.add_argument('--allow_cell_count_mismatch', action='store_true',
+                   help='A keep / exclude row whose cells differ from the '
+                        "section's rows in the corpus warns (and is recorded) "
+                        'instead of stopping the job.')
     p.add_argument('--seed', type=int, default=0,
                    help='Seed of the cell keys and the tie order (default 0; '
                         'another seed gives other cells).')
@@ -970,8 +1368,111 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
+def _population_tag(args):
+    """The name tag of a screened population: --population_tag (default
+    DEFAULT_POPULATION_TAG) with --exclude_sections, else None (refused
+    without --exclude_sections). Attributes are read with getattr, so that
+    Namespaces without the screening options work."""
+    tag = getattr(args, 'population_tag', None)
+    if not getattr(args, 'exclude_sections', None):
+        if tag is not None:
+            raise Failure('--population_tag names a screened population: '
+                          'give it together with --exclude_sections.')
+        return None
+    tag = DEFAULT_POPULATION_TAG if tag is None else str(tag)
+    if (not re.fullmatch(POPULATION_TAG_PATTERN, tag)
+            or tag.startswith('sub') or re.fullmatch(r'n\d+', tag)):
+        raise Failure(
+            f'--population_tag {tag!r}: use a lower-case letter, then up to '
+            '15 lower-case letters or digits, not starting with "sub" (the '
+            'fraction subsets) and not "n" plus digits (the totals), e.g. '
+            f'{DEFAULT_POPULATION_TAG}.')
+    return tag
+
+
+def _total_requests(args, tag, alpha):
+    """
+    The subsets of given sizes, before the overwrite guard (no corpus):
+    --totals (whole numbers >= 1) and the n_rows of each --match_records
+    record (small JSON files; checked against the corpus and the parent
+    split once they are read). A total listed twice is refused. Each request:
+    {kind 'total', text, split, total, source ('totals' or 'match_records'),
+    matched ({path, sha256, split, n_rows, terra_commit} or None), record
+    (the matched record or None), warnings}.
+    """
+    requests = []
+    for text in getattr(args, 'totals', None) or []:
+        text = str(text)
+        if not re.fullmatch(r'[0-9]+', text.strip()) or int(text) < 1:
+            raise Failure(f'--totals {text!r}: give whole numbers of rows >= '
+                          '1, e.g. 9603194.')
+        requests.append({'kind': 'total', 'text': text.strip(),
+                         'total': int(text), 'source': 'totals',
+                         'matched': None, 'record': None, 'warnings': []})
+    for path in getattr(args, 'match_records', None) or []:
+        path = os.path.abspath(path)
+        rec = _read_json(path)
+        n_rows = rec.get('n_rows') if isinstance(rec, dict) else None
+        if type(n_rows) is not int or n_rows < 1:
+            raise Failure(f"--match_records '{path}': not a subset record with "
+                          f'a number of rows (n_rows {n_rows!r}); give the '
+                          '.pkl.json record of a subset of this parent split.')
+        requests.append({
+            'kind': 'total', 'text': str(n_rows), 'total': n_rows,
+            'source': 'match_records',
+            'matched': {'path': path, 'sha256': sha256(path),
+                        'split': rec.get('split'), 'n_rows': n_rows,
+                        'terra_commit': rec.get('terra_commit')},
+            'record': rec, 'warnings': []})
+    values = [r['total'] for r in requests]
+    twice = sorted({v for v in values if values.count(v) > 1})
+    if twice:
+        raise Failure('a total is listed twice (--totals and the n_rows of '
+                      f'--match_records): {twice}; every subset needs its own '
+                      'total.')
+    for r in requests:
+        r['split'] = subset_split_name(args.split, None, alpha,
+                                       args.min_per_section, args.seed,
+                                       tag=tag, total=r['total'])
+    return requests
+
+
+def _match_record_problems(rec, name, n_corpus_rows, parent_split,
+                           parent_sha256, n_parent_rows):
+    """Why a --match_records record is not a subset record of this corpus
+    and parent split (empty if it is)."""
+    def part(key):
+        value = rec.get(key)
+        return value if isinstance(value, dict) else {}
+    corpus, parent, sampling = part('corpus'), part('parent'), part('sampling')
+    problems = []
+    if rec.get('format') != RECORD_FORMAT:
+        problems.append(f"format {rec.get('format')!r}, not {RECORD_FORMAT!r}")
+    if corpus.get('name') != name:
+        problems.append(f"corpus name {corpus.get('name')!r}, this corpus is "
+                        f'{name!r}')
+    if corpus.get('n_rows') != n_corpus_rows:
+        problems.append(f"corpus n_rows {corpus.get('n_rows')!r}, this corpus "
+                        f'has {n_corpus_rows:,}')
+    if parent.get('split') != parent_split:
+        problems.append(f"parent split {parent.get('split')!r}, not "
+                        f'{parent_split!r}')
+    if parent.get('sha256') != parent_sha256:
+        problems.append(f"parent sha256 {str(parent.get('sha256'))[:12]}..., "
+                        f'the parent split is {parent_sha256[:12]}... now')
+    if parent.get('n_rows') != n_parent_rows:
+        problems.append(f"parent n_rows {parent.get('n_rows')!r}, the parent "
+                        f'split has {n_parent_rows:,}')
+    if rec.get('n_rows') != sampling.get('T'):
+        problems.append(f"n_rows {rec.get('n_rows')!r} is not its sampling T "
+                        f"{sampling.get('T')!r}")
+    return problems
+
+
 def _settings(args):
-    """The checked settings: fractions (ascending), names, allocation."""
+    """The checked settings: fractions (ascending), names, allocation. The
+    fractions default to DEFAULT_FRACTIONS unless totals are requested; a
+    screened population inserts its tag into the names."""
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', args.split or ''):
         raise Failure(f'--split {args.split!r}: use letters, digits, _ . -.')
     if args.split.startswith('eval_'):
@@ -996,23 +1497,31 @@ def _settings(args):
             raise Failure(f'--alpha {text!r}: use 0 <= alpha <= 1.')
     elif args.alpha is not None:
         raise Failure('--alpha is the exponent of --allocation tempered.')
-    if not args.fractions:
+    if getattr(args, 'allow_cell_count_mismatch', False) and not getattr(
+            args, 'exclude_sections', None):
+        raise Failure('--allow_cell_count_mismatch applies to the decisions '
+                      'of --exclude_sections.')
+    tag = _population_tag(args)
+    sized = bool(getattr(args, 'totals', None)
+                 or getattr(args, 'match_records', None))
+    texts = getattr(args, 'fractions', None)
+    if texts is None:
+        texts = [] if sized else list(DEFAULT_FRACTIONS)
+    if not texts and not sized:
         raise Failure('--fractions: give at least one fraction.')
-    parsed = [(parse_fraction(t), str(t)) for t in args.fractions]
+    parsed = [(parse_fraction(t), str(t)) for t in texts]
     values = [v for v, _ in parsed]
     if len(set(values)) != len(values):
-        raise Failure(f'--fractions {args.fractions}: a fraction is given '
-                      'twice.')
+        raise Failure(f'--fractions {texts}: a fraction is given twice.')
     parsed.sort(key=lambda p: p[0])
     fractions = []
     for value, text in parsed:
         name = subset_split_name(args.split, value, alpha,
-                                 args.min_per_section, args.seed)
-        fractions.append({'value': value, 'text': text, 'split': name,
-                          'exact': Fraction(value)})
+                                 args.min_per_section, args.seed, tag=tag)
+        fractions.append({'kind': 'fraction', 'value': value, 'text': text,
+                          'split': name, 'exact': Fraction(value)})
     if len({f['split'] for f in fractions}) != len(fractions):
-        raise Failure(f'--fractions {args.fractions}: two fractions have one '
-                      'name.')
+        raise Failure(f'--fractions {texts}: two fractions have one name.')
     return fractions, alpha
 
 
@@ -1030,6 +1539,17 @@ def run(args, command):
                                          read_tokenizer_params)
 
     fractions, alpha = _settings(args)
+    tag = _population_tag(args)
+    totals = _total_requests(args, tag, alpha)
+    exclude_path = getattr(args, 'exclude_sections', None)
+    # read and checked before the overwrite guard (no corpus needed)
+    decisions = read_decisions(exclude_path) if exclude_path else None
+    allow_mismatch = bool(getattr(args, 'allow_cell_count_mismatch', False))
+    screened = decisions is not None
+    # new keys and columns appear only with the screening / totals options
+    extended = screened or bool(totals)
+    # every subset of the call (sorted by T once the population is known)
+    requests = fractions + totals
     corpus = os.path.abspath(args.tokenized_data_folder_path.rstrip('/'))
     name = os.path.basename(corpus).removesuffix('.dataset')
     tok_dir = os.path.abspath(args.tokenizer_folder_path)
@@ -1082,7 +1602,7 @@ def run(args, command):
     parent_lists = {lay['name']: os.path.join(
         tok_dir, f"{name}_n_nonzero_tokens_{args.split}_{lay['name']}.pkl")
         for lay in layouts}
-    for f in fractions:
+    for f in requests:
         split = f['split']
         f['paths'] = {
             'split': os.path.join(out_dir,
@@ -1096,7 +1616,7 @@ def run(args, command):
                 out_dir, f'{name}_subsample_{split}_summary.json'),
         }
         f['paths']['record'] = f['paths']['split'] + '.json'
-    outputs = [p for f in fractions for p in (
+    outputs = [p for f in requests for p in (
         f['paths']['split'], f['paths']['record'], f['paths']['composition'],
         f['paths']['summary'],
         *[q for p in f['paths']['lengths'].values()
@@ -1116,6 +1636,15 @@ def run(args, command):
     if os.path.realpath(parent_path) in {os.path.realpath(p)
                                          for p in outputs}:
         raise Failure('an output would replace the parent split.')
+    output_set = {os.path.realpath(p) for p in outputs}
+    replaced = [f['matched']['path'] for f in totals if f['matched']
+                and os.path.realpath(f['matched']['path']) in output_set]
+    if decisions is not None and os.path.realpath(
+            decisions['path']) in output_set:
+        replaced.append(decisions['path'])
+    if replaced:
+        raise Failure(f'outputs of this run would replace its inputs: '
+                      f'{replaced}.')
     if not os.path.isfile(parent_path):
         raise Failure(f"the parent split '{parent_path}' does not exist.")
     missing = [k for k, p in parent_lists.items()
@@ -1250,6 +1779,41 @@ def run(args, command):
     logger.info(f'parent split {parent_path}: {n_par:,} rows, '
                 f'{len(excluded_ids)} excluded batch ids '
                 f'({time.time() - t0:.0f} s)')
+    # ---- the match records against this corpus and parent split
+    matched = [f for f in totals if f['matched']]
+    if matched:
+        terra_dir = os.path.dirname(os.path.abspath(
+            sys.modules['terra'].__file__))
+        run_terra_commit = _code_commit(terra_dir, os.path.dirname(
+            os.path.dirname(terra_dir)), 'TERRA_COMMIT')
+        for f in matched:
+            rec, path = f['record'], f['matched']['path']
+            problems = _match_record_problems(rec, name, len(ds), args.split,
+                                              parent_sha256, n_par)
+            if problems:
+                raise Failure(f"--match_records '{path}' is not a subset "
+                              'record of this corpus and parent split:\n  '
+                              + '\n  '.join(problems))
+            corpus_part = rec.get('corpus') if isinstance(
+                rec.get('corpus'), dict) else {}
+            if corpus_part.get('record_sha256') != corpus_record_sha256:
+                # as for the parent lists: the record can change without the
+                # rows, which the parent sha256 and n_rows pin
+                f['warnings'].append(
+                    'its corpus record_sha256 '
+                    f"{str(corpus_part.get('record_sha256'))[:12]}... is not "
+                    f"the corpus's {TOKENIZER_PARAMS_FILE} "
+                    f'({str(corpus_record_sha256)[:12]}...): the corpus record '
+                    'changed after the matched subset was made')
+            if rec.get('terra_commit') != run_terra_commit:
+                f['warnings'].append(
+                    f"the matched subset was made with TERRA "
+                    f"{rec.get('terra_commit')}, this run uses "
+                    f'{run_terra_commit}: set TERRA_SRC to the same export')
+            for warning in f['warnings']:
+                logger.warning(f"--match_records '{path}': {warning}")
+            logger.info(f"--match_records '{path}': {f['total']:,} rows "
+                        f"({f['matched']['split']}) -> {f['split']}")
     heldout_note = None
     try:
         from heldout_batch_ids import TEST_BATCH_IDS, VAL_BATCH_IDS
@@ -1407,6 +1971,29 @@ def run(args, command):
                 f'excluded); section sizes {min(sizes):,}-{max(sizes):,}, '
                 f'median {int(np.median(sizes)):,}')
 
+    # ---- the population: the parent sections the decisions keep (all of
+    # them without --exclude_sections)
+    screen_info = None
+    if screened:
+        corpus_counts = dict(zip(names, np.bincount(
+            sec_all, minlength=len(names)).tolist()))
+        kept_mask, screen_info = apply_decisions(
+            decisions, sections, sizes, corpus_counts, excluded_ids,
+            allow_mismatch)
+        del corpus_counts
+    else:
+        kept_mask = np.ones(n_sec, dtype=bool)
+    pop = [s for s in range(n_sec) if kept_mask[s]]
+    screened_out = [s for s in range(n_sec) if not kept_mask[s]]
+    sizes_pop = [sizes[s] for s in pop]
+    n_pop = sum(sizes_pop)
+    screened_out_names = {sections[s] for s in screened_out}
+    if screened:
+        logger.info(f'screened population: {n_pop:,} rows in {len(pop)} kept '
+                    f'sections; {len(screened_out)} sections '
+                    f'({n_par - n_pop:,} rows) screened out by '
+                    f"{os.path.basename(decisions['path'])}")
+
     # ---- keys and the order within each section
     t0 = time.time()
     keys = row_keys(id_all[parent_rows], args.seed)
@@ -1437,26 +2024,74 @@ def run(args, command):
     for r, s in enumerate(sorted(range(n_sec),
                                  key=lambda s: (tie_keys[s], sections[s]))):
         tie_rank[s] = r
-    previous = None
-    for f in fractions:
-        total = target_total(f['exact'], n_par)
-        if total < sum(floors):
+    # the population's: weights and floors per section; tie ranks dense over
+    # the kept sections in the order of the full tie order (all sections
+    # kept: the full ranks, hence the same quotas)
+    weights_pop = [weights[s] for s in pop]
+    floors_pop = [floors[s] for s in pop]
+    tie_rank_pop = [0] * len(pop)
+    for r, i in enumerate(sorted(range(len(pop)),
+                                 key=lambda i: tie_rank[pop[i]])):
+        tie_rank_pop[i] = r
+    population = ('screened population' if screened else 'parent split')
+    for f in requests:
+        if f['kind'] == 'fraction':
+            total = target_total(f['exact'], n_pop)
+            if total < sum(floors_pop):
+                raise Failure(
+                    f"fraction {f['text']}: {total:,} cells are fewer than "
+                    f'the {sum(floors_pop):,} that the minimum of '
+                    f'{args.min_per_section} per section takes from the '
+                    f'{len(pop)} sections; give a larger fraction or a '
+                    'smaller --min_per_section (0: strictly proportional).')
+            if total == 0:
+                raise Failure(f"fraction {f['text']}: {f['text']} of "
+                              f'{n_pop:,} rows rounds to no row.')
+            f['total'] = total
+            continue
+        total = f['total']
+        what = f"total {total:,} ({_source_text(f)})"
+        if total > n_pop:
+            raise Failure(f'{what}: more than the {n_pop:,} rows of the '
+                          f'{population}.')
+        if total < sum(floors_pop):
             raise Failure(
-                f"fraction {f['text']}: {total:,} cells are fewer than the "
-                f'{sum(floors):,} that the minimum of {args.min_per_section} '
-                f'per section takes from the {n_sec} sections; give a larger '
-                'fraction or a smaller --min_per_section (0: strictly '
-                'proportional).')
-        if total == 0:
-            raise Failure(f"fraction {f['text']}: {f['text']} of {n_par:,} "
-                          'rows rounds to no row.')
-        quotas, info = webster(sizes, weights, floors, total, tie_rank)
+                f'{what}: fewer than the {sum(floors_pop):,} cells that the '
+                f'minimum of {args.min_per_section} per section takes from '
+                f'the {len(pop)} sections; give a larger total or a smaller '
+                '--min_per_section (0: strictly proportional).')
+        if total <= 0:
+            raise Failure(f'{what}: a subset needs at least one row.')
+        # the exact fraction of a total, wherever a fraction is used
+        f['exact'] = Fraction(total, n_pop)
+    # nested in the order of T (stable: fractions stay in their order)
+    requests.sort(key=lambda f: f['total'])
+    if totals:
+        for a, b in zip(requests, requests[1:]):
+            if a['total'] == b['total']:
+                raise Failure(f"identical subsets: {a['split']} and "
+                              f"{b['split']} both have {a['total']:,} rows; "
+                              'drop one of the requests.')
+    previous = None
+    for f in requests:
+        quotas_pop, info_pop = webster(sizes_pop, weights_pop, floors_pop,
+                                       f['total'], tie_rank_pop)
+        labels_pop = quota_labels(sizes_pop, weights_pop, floors_pop,
+                                  quotas_pop, info_pop)
+        # back to the parent sections: screened-out sections get no cell
+        quotas = [0] * n_sec
+        labels = ['excluded'] * n_sec
+        for i, s in enumerate(pop):
+            quotas[s] = quotas_pop[i]
+            labels[s] = labels_pop[i]
+        info = {'lambda': info_pop['lambda'],
+                'tied': [pop[i] for i in info_pop['tied']],
+                'tie_in': [pop[i] for i in info_pop['tie_in']]}
         if previous is not None and any(a > b for a, b in zip(previous,
                                                               quotas)):
             raise AssertionError('quotas not nested across fractions.')
         previous = quotas
-        f.update(total=total, quotas=quotas, info=info,
-                 labels=quota_labels(sizes, weights, floors, quotas, info))
+        f.update(quotas=quotas, info=info, labels=labels)
 
     # ---- the subsets and their checks
     t0 = time.time()
@@ -1466,22 +2101,25 @@ def run(args, command):
         # that selected them)
         return _row_problems(rows, f['total'], f['quotas'], parent_rows,
                              remap, sec_all, name_excluded,
-                             args.min_per_section)
-    for f in fractions:
+                             args.min_per_section,
+                             kept=kept_mask if screened else None)
+    for f in requests:
         pos = np.flatnonzero(rank < np.asarray(f['quotas'],
                                                dtype=np.int32)[sec])
         rows = parent_rows[pos]
         problems = row_problems(rows, f)
         if problems:
-            raise Failure(f"fraction {f['text']}: " + '; '.join(problems))
+            label = (f"fraction {f['text']}" if f['kind'] == 'fraction'
+                     else f"total {f['total']:,}")
+            raise Failure(f'{label}: ' + '; '.join(problems))
         f.update(pos=pos, rows=rows)
-    for small, large in zip(fractions, fractions[1:]):
+    for small, large in zip(requests, requests[1:]):
         if not _is_subset(small['rows'], large['rows']):
             raise Failure(f"the {small['split']} rows are not all in "
                           f"{large['split']}.")
     del rank
     # Read-back through the corpus: the cells of evenly spaced subset rows
-    for f in fractions:
+    for f in requests:
         check = f['rows'][_evenly_spaced(len(f['rows']))]
         ids = _cell_ids_at(ds, check)
         if not np.array_equal(id64_many(ids), id_all[check]):
@@ -1493,14 +2131,19 @@ def run(args, command):
                 b in excluded_set for b in back):
             raise Failure(f"{f['split']}: the sections of the rows read back "
                           'are not those of the scan, or excluded.')
+        if any(b in screened_out_names for b in back):
+            raise Failure(f"{f['split']}: rows read back belong to sections "
+                          'the decisions screen out.')
     logger.info(f'subsets selected and checked in {time.time() - t0:.0f} s: '
                 + ', '.join(f"{f['split']} {f['total']:,} rows"
-                            for f in fractions))
+                            for f in requests))
 
     # ---- lengths lists: the parent's at the subsets' positions
     tokens = {}
     parent_tokens = {}
+    pop_tokens = {}
     derived_from = {}
+    pop_pos = np.flatnonzero(kept_mask[sec]) if screened else None
     for lay in layouts:
         t1 = time.time()
         key = lay['name']
@@ -1512,10 +2155,16 @@ def run(args, command):
                           'before the scan).')
         rec = parent_list_records[key]
         parent_tokens[key] = {'sum': stats['sum'], 'mean': stats['mean']}
+        if screened:
+            # the population's tokens (the parent list at its rows)
+            pop_list = full[pop_pos]
+            pop_tokens[key] = {'sum': int(pop_list.sum(dtype=np.int64)),
+                               'mean': float(pop_list.mean())}
+            del pop_list
         derived_from[key] = {'path': parent_lists[key],
                              'size_bytes': os.path.getsize(parent_lists[key]),
                              'sha256': digest, 'created': rec.get('created')}
-        for f in fractions:
+        for f in requests:
             sub = full[f['pos']]
             # the check train() runs on a given list, at its rows
             check = _evenly_spaced(len(sub))
@@ -1580,10 +2229,12 @@ def run(args, command):
             logger.warning(f'--section_table: no row for {len(absent)} '
                            f'sections (e.g. {absent[:3]})')
 
-    # ---- per fraction: composition, summary, exposure
+    # ---- per fraction: composition, summary, exposure (every quantity of
+    # the population: the parent without --exclude_sections; screened-out
+    # sections stay in the table with no cell)
     group_columns = ['dataset_id'] + list(ANNOTATIONS) + [
         f'table_{c}' for c in table_columns]
-    for f in fractions:
+    for f in requests:
         quotas, labels, lam = f['quotas'], f['labels'], f['info']['lambda']
         exact = f['exact']
         rows_tsv = []
@@ -1591,6 +2242,7 @@ def run(args, command):
         exp = {k: exposure(sizes, quotas, k) for k in neighbour_counts}
         for s, section in enumerate(sections):
             n_s, q = sizes[s], quotas[s]
+            out_s = not kept_mask[s]
             row = collections.OrderedDict()
             row['section'] = section
             row['dataset_id'] = section.split('_')[0]
@@ -1603,9 +2255,10 @@ def run(args, command):
             row['N_parent'] = n_s
             row['n'] = q
             row['n_over_N'] = _fmt(q / n_s, 6)
-            row['ideal'] = _fmt(float(exact * n_s), 3)
-            row['weight'] = weights[s]
-            row['webster_quotient'] = _fmt(float(lam * weights[s]), 4)
+            row['ideal'] = _fmt(0.0 if out_s else float(exact * n_s), 3)
+            row['weight'] = 0 if out_s else weights[s]
+            row['webster_quotient'] = ('' if out_s else
+                                       _fmt(float(lam * weights[s]), 4))
             row['rule'] = labels[s]
             row['design_weight'] = _fmt(n_s / q, 4) if q else ''
             row['first_row'] = int(first_row[s])
@@ -1614,41 +2267,67 @@ def run(args, command):
                 row[f'tokens_{key}'] = int(sec_tokens[key][s])
             for k in neighbour_counts:
                 row[f'exposure_k{k}'] = _fmt(exp[k][s], 4)
+            if screened:
+                d = decisions['rows'][section]
+                row['decision'] = d['decision']
+                row['decision_reason'] = d['reason']
+                row['decision_source'] = d['source']
             rows_tsv.append(row)
         f['composition'] = rows_tsv
         n_cov = sum(n for n, q in zip(sizes, quotas) if q)
         f['label_counts'] = dict(sorted(collections.Counter(labels).items()))
-        dev = max(abs(q - exact * n) for n, q in zip(sizes, quotas))
+        dev = max(abs(q - exact * n) for n, q, k in zip(sizes, quotas,
+                                                        kept_mask) if k)
         exposure_summary = {}
         for k in neighbour_counts:
             exposed = sum(n * e for n, e in zip(sizes, exp[k]))
             exposure_summary[f'k{k}'] = {
                 'neighbours': k,
-                'exposed_share_bound': round(exposed / n_par, 6),
+                'exposed_share_bound': round(exposed / n_pop, 6),
                 'expected_exposed_cells_bound': int(round(exposed)),
                 'context_only_share_bound': round(
-                    exposed / n_par - f['total'] / n_par, 6),
+                    exposed / n_pop - f['total'] / n_pop, 6),
                 'simple_bound': round(1 - (1 - float(exact)) ** (k + 1), 6),
             }
+            if screened:
+                exposure_summary[f'k{k}']['exposed_share_bound_of_parent'] = \
+                    round(exposed / n_par, 6)
         token_summary = {}
         for key in sec_tokens:
             sub_sum = int(sec_tokens[key].sum())
-            token_summary[key] = {
-                'subset_sum': sub_sum, 'parent_sum': parent_tokens[key]['sum'],
-                'ratio': round(sub_sum / parent_tokens[key]['sum'], 6)
-                if parent_tokens[key]['sum'] else None,
-                'subset_mean': round(float(f['lengths'][key].mean()), 4),
-                'parent_mean': round(parent_tokens[key]['mean'], 4)}
+            parent_sum = parent_tokens[key]['sum']
+            entry = {'subset_sum': sub_sum, 'parent_sum': parent_sum}
+            if screened:
+                pop_sum = pop_tokens[key]['sum']
+                entry['population_sum'] = pop_sum
+                entry['ratio'] = (round(sub_sum / pop_sum, 6) if pop_sum
+                                  else None)
+                entry['ratio_parent'] = (round(sub_sum / parent_sum, 6)
+                                         if parent_sum else None)
+            else:
+                entry['ratio'] = (round(sub_sum / parent_sum, 6)
+                                  if parent_sum else None)
+            entry['subset_mean'] = round(float(f['lengths'][key].mean()), 4)
+            entry['parent_mean'] = round(parent_tokens[key]['mean'], 4)
+            if screened:
+                entry['population_mean'] = round(pop_tokens[key]['mean'], 4)
+            token_summary[key] = entry
         groups = {}
         for column in group_columns:
             agg = collections.OrderedDict()
-            for row in rows_tsv:
+            for s, row in enumerate(rows_tsv):
                 v = str(row[column])
                 g = agg.setdefault(v, {'n_sections': 0, 'N_parent': 0,
                                        'n': 0, 'sections_floor': 0,
                                        'sections_whole': 0,
-                                       'tokens': collections.Counter()})
-                g['n_sections'] += 1
+                                       'tokens': collections.Counter(),
+                                       'n_sections_excluded': 0,
+                                       'N_population': 0})
+                if kept_mask[s]:
+                    g['n_sections'] += 1
+                    g['N_population'] += row['N_parent']
+                else:
+                    g['n_sections_excluded'] += 1
                 g['N_parent'] += row['N_parent']
                 g['n'] += row['n']
                 g['sections_floor'] += row['rule'] == 'floor'
@@ -1660,32 +2339,61 @@ def run(args, command):
                 g = agg[v]
                 share_parent = g['N_parent'] / n_par
                 share_subset = g['n'] / f['total'] if f['total'] else 0.0
-                entry = {'value': v, 'n_sections': g['n_sections'],
-                         'N_parent': g['N_parent'],
-                         'share_parent': round(share_parent, 6),
-                         'n': g['n'], 'share_subset': round(share_subset, 6),
-                         'ratio': round(share_subset / share_parent, 4),
-                         'sections_floor': g['sections_floor'],
-                         'sections_whole': g['sections_whole']}
+                entry = {'value': v, 'n_sections': g['n_sections']}
+                if screened:
+                    entry['n_sections_excluded'] = g['n_sections_excluded']
+                entry['N_parent'] = g['N_parent']
+                entry['share_parent'] = round(share_parent, 6)
+                if screened:
+                    share_pop = g['N_population'] / n_pop
+                    entry['N_population'] = g['N_population']
+                    entry['share_population'] = round(share_pop, 6)
+                entry['n'] = g['n']
+                entry['share_subset'] = round(share_subset, 6)
+                if screened:
+                    entry['ratio'] = (round(share_subset / share_pop, 4)
+                                      if share_pop else None)
+                    entry['ratio_parent'] = round(share_subset / share_parent,
+                                                  4)
+                else:
+                    entry['ratio'] = round(share_subset / share_parent, 4)
+                entry['sections_floor'] = g['sections_floor']
+                entry['sections_whole'] = g['sections_whole']
                 for key in sec_tokens:
                     sub_sum = token_summary[key]['subset_sum']
                     entry[f'tokens_{key}_share'] = round(
                         g['tokens'][key] / sub_sum, 6) if sub_sum else None
                 out.append(entry)
             groups[column] = out
-        f['summary'] = {
-            'format': SUMMARY_FORMAT,
-            'split': f['split'], 'fraction': f['text'],
-            'fraction_exact': f"{exact.numerator}/{exact.denominator}",
-            'T': f['total'], 'N': n_par, 'n_sections': n_sec,
+        summary = {'format': SUMMARY_FORMAT, 'split': f['split']}
+        if f['kind'] == 'fraction':
+            summary['fraction'] = f['text']
+            summary['fraction_exact'] = (f'{exact.numerator}/'
+                                         f'{exact.denominator}')
+        else:
+            summary.update(fraction=None, fraction_exact=None,
+                           total=f['total'], total_source=f['source'])
+        summary['T'] = f['total']
+        summary['N'] = n_pop
+        if screened:
+            summary['N_parent'] = n_par
+        summary['n_sections'] = len(pop)
+        if screened:
+            summary['n_sections_parent'] = n_sec
+            summary['n_sections_excluded'] = len(screened_out)
+            summary['screen'] = {
+                'decisions_file': decisions['path'],
+                'decisions_sha256': decisions['sha256'],
+                'population_tag': tag}
+        summary.update({
             'allocation': args.allocation,
             'alpha': None if alpha is None else str(alpha),
             'min_per_section': args.min_per_section, 'seed': args.seed,
             'lambda': f"{lam.numerator}/{lam.denominator}",
             'lambda_float': float(lam),
-            'kish_deff': kish_deff(sizes, quotas),
+            'kish_deff': kish_deff(sizes_pop, [quotas[s] for s in pop]),
             'max_abs_n_minus_fN': round(float(dev), 6),
-            'sections_covered_share': round(n_cov / n_par, 6),
+            'sections_covered_share': round(n_cov / n_pop, 6),
             'tied_sections': len(f['info']['tied']),
             'tie_in_sections': len(f['info']['tie_in']),
             'rules': f['label_counts'],
@@ -1694,13 +2402,22 @@ def run(args, command):
                 'Upper bounds (every in-degree = K) of the share of parent '
                 'cells read at least once, as index cell or as one of the K '
                 'neighbours of a selected row, over a run; with '
+                'mask.sample_segments one epoch reads fewer neighbours.'
+                if not screened else
+                'Upper bounds (every in-degree = K) of the share of the '
+                "screened population's cells read at least once, as index "
+                'cell or as one of the K neighbours of a selected row, over '
+                'a run (exposed_share_bound_of_parent: the same cells over '
+                'the parent split; the k-NN graph is built per section '
+                'file, so screened-out sections give no neighbours); with '
                 'mask.sample_segments one epoch reads fewer neighbours.'),
             'tokens': token_summary,
             'annotations_source': annotations_source,
             'groups': groups,
-        }
+        })
+        f['summary'] = summary
         logger.info(
-            f"{f['split']}: {f['total']:,} of {n_par:,} rows, lambda "
+            f"{f['split']}: {f['total']:,} of {n_pop:,} rows, lambda "
             f'{float(lam):.6f}, rules {f["label_counts"]}, Kish deff '
             f"{_fmt(f['summary']['kish_deff'], 6)}, max |n - fN| "
             f'{float(dev):.2f}'
@@ -1711,6 +2428,14 @@ def run(args, command):
                       token_summary.items()))
         for column in ('assay',):
             for g in groups.get(column, []):
+                if screened:
+                    # the population's cells and share
+                    logger.info(
+                        f"  {column} {g['value']}: {g['n_sections']} kept "
+                        f"sections, {g['N_population']:,} -> {g['n']:,} "
+                        f"cells (share {g['share_population']:.4f} -> "
+                        f"{g['share_subset']:.4f})")
+                    continue
                 logger.info(f"  {column} {g['value']}: {g['n_sections']} "
                             f"sections, {g['N_parent']:,} -> {g['n']:,} "
                             f"cells (share {g['share_parent']:.4f} -> "
@@ -1748,17 +2473,47 @@ def run(args, command):
         'excludes_heldout_batch_ids_py': heldout_note,
     }
     quotas_lines = {}
-    for f in fractions:
+    for f in requests:
         quotas_lines[f['split']] = hashlib.sha256(''.join(
             f'{s}\t{n}\t{q}\n' for s, n, q in zip(sections, sizes,
                                                   f['quotas'])).encode()
                                                   ).hexdigest()
+    if screened:
+        # the screened-out sections in natural order (the parent's order)
+        excluded_sections = [
+            {'section': sections[s], 'cells': sizes[s],
+             'reason': decisions['rows'][sections[s]]['reason'],
+             'source': decisions['rows'][sections[s]]['source']}
+            for s in screened_out]
+        screen_block = {
+            'decisions_file': decisions['path'],
+            'decisions_sha256': decisions['sha256'],
+            'decisions_size_bytes': decisions['size_bytes'],
+            'population_tag': tag,
+            'n_sections_parent': n_sec, 'n_sections_kept': len(pop),
+            'n_sections_excluded': len(screened_out),
+            'n_rows_parent': n_par, 'n_rows_kept': n_pop,
+            'n_rows_excluded': n_par - n_pop,
+            'excluded_sections': excluded_sections,
+            'excluded_sections_sha256': hashlib.sha256(''.join(
+                e['section'] + '\n' for e in excluded_sections).encode()
+                ).hexdigest(),
+            'n_held_out_sections': len(excluded_ids),
+            'cell_count_mismatches': screen_info['cell_count_mismatches'],
+            'allow_cell_count_mismatch': allow_mismatch,
+        }
     summary_lines = []
-    for i, f in enumerate(fractions):
+    for i, f in enumerate(requests):
         paths = f['paths']
         rows = f['rows']
+        if f['kind'] == 'fraction':
+            of_rows = (f"({f['text']} of {n_pop:,} screened rows)"
+                       if screened else f"({f['text']} of {n_par:,})")
+        else:
+            of_rows = (f'({_source_text(f)}) of {n_pop:,} '
+                       + ('screened rows' if screened else 'rows'))
         summary_lines.append(
-            f"{f['split']}: {f['total']:,} rows ({f['text']} of {n_par:,}), "
+            f"{f['split']}: {f['total']:,} rows {of_rows}, "
             f"{len(paths['lengths'])} lengths lists\n    {paths['split']}")
         if args.dry_run:
             logger.info(f"[dry run] would write {paths['split']} (+ .json), "
@@ -1801,10 +2556,18 @@ def run(args, command):
                           "not the parent split's.")
         split_size = os.path.getsize(paths['split'])
         split_sha256 = sha256(paths['split'])
-        subsample = {'fraction': f['text'], 'seed': args.seed,
+        subsample = {'fraction': (f['text'] if f['kind'] == 'fraction'
+                                  else None),
+                     'seed': args.seed,
                      'key_version': KEY_VERSION,
                      'allocation_version': ALLOCATION_VERSION,
                      'record': os.path.basename(paths['record'])}
+        if extended:
+            subsample.update({
+                'population_tag': tag if screened else None,
+                'decisions_sha256': (decisions['sha256'] if screened
+                                     else None),
+                'total': f['total'] if f['kind'] == 'total' else None})
         for lay in layouts:
             key = lay['name']
             sub = f['lengths'][key]
@@ -1826,9 +2589,22 @@ def run(args, command):
                 'subsample': subsample,
             })
             _write_json(path + '.json', list_record)
-        header = (f"# {os.path.basename(paths['record'])}: {f['split']}, "
-                  f"{f['total']} of the {n_par} rows of "
-                  f'{os.path.basename(parent_path)}\n')
+        if not extended:
+            header = (f"# {os.path.basename(paths['record'])}: "
+                      f"{f['split']}, {f['total']} of the {n_par} rows of "
+                      f'{os.path.basename(parent_path)}\n')
+        else:
+            count = (f"{f['total']}" if f['kind'] == 'fraction'
+                     else f"{f['total']} rows ({_source_text(f)})")
+            if screened:
+                of = (f'the {n_pop} rows of the screened population ({n_par} '
+                      f'rows of {os.path.basename(parent_path)}, '
+                      f'{len(screened_out)} sections screened out by '
+                      f"{os.path.basename(decisions['path'])})")
+            else:
+                of = f'the {n_par} rows of {os.path.basename(parent_path)}'
+            header = (f"# {os.path.basename(paths['record'])}: "
+                      f"{f['split']}, {count} of {of}\n")
         columns = list(f['composition'][0].keys())
 
         def write_tsv(fh, f=f, header=header, columns=columns):
@@ -1851,12 +2627,47 @@ def run(args, command):
         _verify_written_tables(paths['composition'], paths['summary'],
                                sections, sizes, f)
         contains = [{'split': g['split'], 'checked': True}
-                    for g in fractions[:i]]
+                    for g in requests[:i]]
         nested_in = [{'split': g['split'], 'checked': True}
-                     for g in fractions[i + 1:]]
+                     for g in requests[i + 1:]]
         sel_ids = np.sort(id_all[rows]).astype('<u8')
         info = f['info']
-        _write_json(paths['record'], {
+        if f['kind'] == 'fraction':
+            sampling = {
+                'fraction': f['text'],
+                'fraction_exact': (f"{f['exact'].numerator}/"
+                                   f"{f['exact'].denominator}")}
+        else:
+            sampling = {'fraction': None, 'fraction_exact': None,
+                        'total': f['total'], 'total_source': f['source'],
+                        'matched_record': (
+                            dict(f['matched'], warnings=list(f['warnings']))
+                            if f['matched'] else None)}
+        sampling['T'] = f['total']
+        if extended:
+            sampling['N'] = n_pop
+        sampling.update({
+            'seed': args.seed,
+            'key_version': KEY_VERSION, 'section_rule': SECTION_RULE,
+            'allocation': {
+                'version': ALLOCATION_VERSION,
+                'method': args.allocation,
+                'alpha': None if alpha is None else str(alpha),
+                'weight_scale_bits': (WEIGHT_SCALE_BITS
+                                      if alpha is not None else None),
+                'min_per_section': args.min_per_section,
+                'lambda': (f"{info['lambda'].numerator}/"
+                           f"{info['lambda'].denominator}"),
+                'lambda_float': float(info['lambda']),
+                'rules': f['label_counts'],
+                'tied_sections': [sections[s] for s in info['tied']],
+                'tie_in_sections': [sections[s] for s in info['tie_in']],
+                'tie_rule': TIE_RULE,
+            },
+            'quotas_sha256': quotas_lines[f['split']],
+            'duplicate_keys': duplicate_keys,
+        })
+        subset_record = {
             'format': RECORD_FORMAT,
             'split': f['split'],
             'split_file': os.path.basename(paths['split']),
@@ -1870,30 +2681,11 @@ def run(args, command):
             'cell_set_sha256': _sha256_bytes(sel_ids.tobytes()),
             'parent': parent_info,
             'corpus': corpus_info,
-            'sampling': {
-                'fraction': f['text'],
-                'fraction_exact': (f"{f['exact'].numerator}/"
-                                   f"{f['exact'].denominator}"),
-                'T': f['total'], 'seed': args.seed,
-                'key_version': KEY_VERSION, 'section_rule': SECTION_RULE,
-                'allocation': {
-                    'version': ALLOCATION_VERSION,
-                    'method': args.allocation,
-                    'alpha': None if alpha is None else str(alpha),
-                    'weight_scale_bits': (WEIGHT_SCALE_BITS
-                                          if alpha is not None else None),
-                    'min_per_section': args.min_per_section,
-                    'lambda': (f"{info['lambda'].numerator}/"
-                               f"{info['lambda'].denominator}"),
-                    'lambda_float': float(info['lambda']),
-                    'rules': f['label_counts'],
-                    'tied_sections': [sections[s] for s in info['tied']],
-                    'tie_in_sections': [sections[s] for s in info['tie_in']],
-                    'tie_rule': TIE_RULE,
-                },
-                'quotas_sha256': quotas_lines[f['split']],
-                'duplicate_keys': duplicate_keys,
-            },
+            'sampling': sampling,
+        }
+        if screened:
+            subset_record['screen'] = screen_block
+        subset_record.update({
             'nesting': {'contains': contains, 'nested_in': nested_in},
             'results': {
                 'kish_deff': f['summary']['kish_deff'],
@@ -1912,6 +2704,11 @@ def run(args, command):
                          'numpy': np.__version__,
                          'datasets': datasets.__version__},
         })
+        if screened:
+            # the record names the decisions file: it must still be the one
+            # the population was taken from (else no record: incomplete)
+            _check_decisions_unchanged(decisions, f['split'])
+        _write_json(paths['record'], subset_record)
         # the record, read back, names the split file as it is now
         record_back = _read_json(paths['record'])
         if (record_back.get('split_sha256') != sha256(paths['split'])
@@ -1926,8 +2723,8 @@ def run(args, command):
     print(('\n[dry run: nothing written]\n' if args.dry_run else '\n')
           + 'Subsets of ' + os.path.basename(parent_path) + ':\n  '
           + '\n  '.join(summary_lines))
-    if fractions:
-        f = fractions[-1]
+    if requests:
+        f = requests[-1]
         # the list of the TERRA-96M recipe's layout, if there is one
         example = f['paths']['lengths'].get('10x256') or next(
             iter(f['paths']['lengths'].values()), None)
@@ -1939,14 +2736,23 @@ def run(args, command):
                  else '')
               + '\nIterations per epoch at 8 GPUs x 256: '
               + ', '.join(f"{g['split']} {-(-g['total'] // 8) // 256:,}"
-                          for g in fractions)
+                          for g in requests)
               + ' (schedules count in epochs: README, Data Preparation).')
-    return {'name': name, 'sections': sections, 'sizes': sizes,
-            'parent_rows': parent_rows, 'excluded_batch_ids': excluded_ids,
-            'annotations': annotations, 'annotations_source':
-            annotations_source, 'batch_mismatches': mismatched,
-            'duplicate_keys': duplicate_keys,
-            'fractions': {f['split']: f for f in fractions}}
+    result = {'name': name, 'sections': sections, 'sizes': sizes,
+              'parent_rows': parent_rows, 'excluded_batch_ids': excluded_ids,
+              'annotations': annotations, 'annotations_source':
+              annotations_source, 'batch_mismatches': mismatched,
+              'duplicate_keys': duplicate_keys,
+              # every subset of the call, fractions and totals, in T order
+              'fractions': {f['split']: f for f in requests},
+              # the sampled population (the parent without --exclude_sections)
+              'population': {
+                  'kept': [sections[s] for s in pop],
+                  'excluded': [sections[s] for s in screened_out],
+                  'N_pop': n_pop,
+                  'decisions_sha256': (decisions['sha256'] if screened
+                                       else None)}}
+    return result
 
 
 def main(argv=None):

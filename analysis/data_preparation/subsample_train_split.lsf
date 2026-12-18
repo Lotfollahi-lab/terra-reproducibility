@@ -14,7 +14,8 @@
 # parent's lengths lists at the subsets' positions. farm22 dry run on hst_corpus_110m
 # (2 Dec 2026): 7 min in all, the scan 176 s with 32 processes, 24 GB peak. Writes to
 # $OUT (default $TOK, next to the parent split), per fraction (SPLIT = train_sub1pct,
-# train_sub10pct, ...):
+# train_sub10pct, ...) and per total (SPLIT = train_n5000000, ...; with EXCLUDE_SECTIONS
+# train_qc_sub1pct, train_qc_n9603194, ...: subsets of the sections the decisions keep):
 #   <corpus name>_precomputed_split_SPLIT.pkl (+ .json, the subset record, written last)
 #   <corpus name>_n_nonzero_tokens_SPLIT_<layout>.pkl (+ .json)
 #   <corpus name>_subsample_SPLIT_composition.tsv and _summary.json
@@ -24,7 +25,14 @@
 # checks/check_subsample_split.py (README, Data Preparation).
 # Settings (bsub passes the environment on):
 #   CORPUS, TOK, OUT          corpus, tokenizer folder (parent split and lists), output
-#   FRACTIONS                 default "0.01 0.1"
+#   FRACTIONS                 default "0.01 0.1"; FRACTIONS="" (set but empty) for TOTALS / MATCH_RECORDS only
+#   EXCLUDE_SECTIONS          decisions TSV of screen_corpus_sections.py decide (population = keep sections)
+#   POPULATION_TAG            name tag of a screened population (default qc)
+#   TOTALS                    subsets of exactly these sizes, e.g. "960319 9603194"
+#   MATCH_RECORDS             subset records whose sizes to match, e.g. the train_sub1pct and train_sub10pct .pkl.json
+#   ALLOW_CELL_COUNT_MISMATCH=1
+#                             a keep/exclude row whose cells are not the section's parent rows
+#                             warns instead of stopping the job
 #   SEED                      default 0 (another seed: other cells, e.g. replicates)
 #   MIN_PER_SECTION           default 1 (every section keeps a cell; 0 = proportional)
 #   ALPHA                     tempered allocation N_s ** ALPHA (default: proportional)
@@ -49,7 +57,10 @@ OUT=${OUT:-$TOK}
 CORPUS=${CORPUS:-$D/gold/cell-graph-tokenizer/hst_corpus_110m/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704.dataset}
 VENV=${VENV:-/nfs/team361/sb75/.venvs/terra}
 TERRA_SRC=${TERRA_SRC:-}
-read -ra FRACTION_LIST <<< "${FRACTIONS:-0.01 0.1}"
+if [[ -z "${FRACTIONS+x}" ]]; then FRACTIONS="0.01 0.1"; fi
+read -ra FRACTION_LIST <<< "$FRACTIONS"
+FRACTION_ARGS=()
+if (( ${#FRACTION_LIST[@]} )); then FRACTION_ARGS=(--fractions "${FRACTION_LIST[@]}"); fi
 read -ra LAYOUT_LIST <<< "${LAYOUTS:-16x512 16x256 10x512 10x256 6x256}"
 OPTIONS=(--seed "${SEED:-0}" --min_per_section "${MIN_PER_SECTION:-1}")
 if [[ -n "${ALPHA:-}" ]]; then
@@ -64,6 +75,11 @@ if [[ -n "${SECTION_TABLE:-}" ]]; then
 fi
 [[ "${OVERWRITE:-0}" == 1 ]] && OPTIONS+=(--overwrite)
 [[ "${DRY_RUN:-0}" == 1 ]] && OPTIONS+=(--dry_run)
+if [[ -n "${EXCLUDE_SECTIONS:-}" ]]; then OPTIONS+=(--exclude_sections "$EXCLUDE_SECTIONS"); fi
+if [[ -n "${POPULATION_TAG:-}" ]]; then OPTIONS+=(--population_tag "$POPULATION_TAG"); fi
+if [[ -n "${TOTALS:-}" ]]; then read -ra TOTAL_LIST <<< "$TOTALS"; OPTIONS+=(--totals "${TOTAL_LIST[@]}"); fi
+if [[ -n "${MATCH_RECORDS:-}" ]]; then read -ra MATCH_LIST <<< "$MATCH_RECORDS"; OPTIONS+=(--match_records "${MATCH_LIST[@]}"); fi
+[[ "${ALLOW_CELL_COUNT_MISMATCH:-0}" == 1 ]] && OPTIONS+=(--allow_cell_count_mismatch)
 
 set -euo pipefail
 
@@ -100,7 +116,7 @@ python subsample_train_split.py \
     --tokenized_data_folder_path "$CORPUS" \
     --tokenizer_folder_path "$TOK" \
     --output_folder_path "$OUT" \
-    --fractions "${FRACTION_LIST[@]}" \
+    ${FRACTION_ARGS[@]+"${FRACTION_ARGS[@]}"} \
     --layouts "${LAYOUT_LIST[@]}" \
     --workers "${LSB_DJOB_NUMPROC:-32}" \
     "${OPTIONS[@]}"
