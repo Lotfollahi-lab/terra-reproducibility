@@ -1,0 +1,55 @@
+#!/bin/bash
+#BSUB -G team361
+#BSUB -J "screen_measure[1-158]%40"                                                     # One element per dataset folder (158)
+#BSUB -o ../../logs/data_preparation/screen_corpus_sections/measure_%J_%I.out           # Standard output (%J job, %I element)
+#BSUB -e ../../logs/data_preparation/screen_corpus_sections/measure_%J_%I.err           # Standard error
+#BSUB -q long                                                                           # Queue (CPU; 12 h, as count_genes_per_cell.lsf)
+#BSUB -n 1                                                                              # One core: h5py block reads
+#BSUB -M 8G                                                                             # Memory (estimate about 1 GB at the largest file; the smoke run measures it)
+#BSUB -R "select[mem>8G] rusage[mem=8G]"
+#BSUB -W 12:00                                                                          # Walltime (hh:mm)
+
+# Corpus quality screen, stage 1 (screen_corpus_sections.py measure; read-only on silver): per silver file of one
+# dataset folder of hst_corpus_110m, depth / detection / spatial / provider-QC metrics, cell hashes, tiles, FOVs and a
+# downsample, written to $OUT/shards/shard<i>of158_sections.tsv, .npz and .json (the record, last). Then run stage 2,
+# screen_corpus_sections_decide.lsf, once every element is done.
+# Settings (bsub passes the environment on):
+#   OUT         screen output folder (required); a DATASETS run always gets its own OUT
+#   DATASETS    comma-separated folder names or dataset ids: one job measuring only these (smoke run); submit it as
+#               `bsub -J screen_measure_smoke < screen_corpus_sections_measure.lsf` so that no array is made
+#   N_SHARDS    default 158 (must equal the array size above)
+#   TOKEN_DICT  default $D/tokenizer/token_dictionary_homo_sapiens.pkl
+#   VENV        default /nfs/team361/sb75/.venvs/terra
+#   OVERWRITE=1 replace this element's shard files (a rerun)
+# Submit (farm22 head node, this folder of the export):
+#   mkdir -p ../../logs/data_preparation/screen_corpus_sections && OUT=<folder> bsub < screen_corpus_sections_measure.lsf
+# Rerun element k (shard k-1), e.g. after a failure, with more memory if it hit the limit:
+#   OUT=<folder> OVERWRITE=1 bsub -J "screen_measure[k]" -M 32G -R "select[mem>32G] rusage[mem=32G]" < screen_corpus_sections_measure.lsf
+# Failed elements exit 1 (a file could not be read or a folder is missing: see the .err and the shard TSV).
+# The shard TSV gives seconds and max_rss_mb per file.
+
+D=/lustre/scratch126/cellgen/lotfollahi/DATASETS
+TOKEN_DICT=${TOKEN_DICT:-$D/tokenizer/token_dictionary_homo_sapiens.pkl}
+VENV=${VENV:-/nfs/team361/sb75/.venvs/terra}
+N_SHARDS=${N_SHARDS:-158}
+if [[ -z "${OUT:-}" ]]; then
+    echo "ERROR: set OUT to the screen output folder." >&2
+    exit 2
+fi
+OPTIONS=(--out_dir "$OUT" --token_dict "$TOKEN_DICT")
+if [[ -n "${DATASETS:-}" ]]; then
+    OPTIONS+=(--datasets "$DATASETS")
+elif [[ -n "${LSB_JOBINDEX:-}" && "${LSB_JOBINDEX}" != 0 ]]; then
+    OPTIONS+=(--shard $((LSB_JOBINDEX - 1)) --n_shards "$N_SHARDS" --expect_folders 158)
+else
+    echo "ERROR: not an array element: submit the array, or set DATASETS for one job." >&2
+    exit 2
+fi
+[[ "${OVERWRITE:-0}" == 1 ]] && OPTIONS+=(--overwrite)
+
+set -euo pipefail
+export HDF5_USE_FILE_LOCKING=FALSE OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONUNBUFFERED=1
+COMMIT=$(cat ../../REPRO_COMMIT 2>/dev/null || git rev-parse HEAD 2>/dev/null || echo unknown)
+echo "screen measure: $(hostname), element ${LSB_JOBINDEX:-none}, commit $COMMIT, $(date -u +%FT%TZ)"
+"$VENV/bin/python" -B -c "import sys, h5py, numpy, scipy.spatial; print('python', sys.version.split()[0], 'numpy', numpy.__version__, 'scipy', scipy.__version__, 'h5py', h5py.__version__)" || { echo "ERROR: $VENV lacks h5py / numpy / scipy." >&2; exit 2; }
+"$VENV/bin/python" -B screen_corpus_sections.py measure "${OPTIONS[@]}"

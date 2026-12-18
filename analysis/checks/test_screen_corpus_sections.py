@@ -1,0 +1,1938 @@
+"""
+Tests of analysis/data_preparation/screen_corpus_sections.py (the corpus quality screen: measure, decide), on
+synthetic silver files written with h5py by screen_synthetic_silver.py (fixture R: 86 sections built so that every
+rule of decide fires once and the other sections stay keep; fixture D: duplicates across sections; six files with
+every X and obs layout for exact metrics) and on 53 real rows of the overlay audit (screen_overlay_audit_fixture.py).
+
+- The keys: golden hash values, count codes, vectorized against Python ints.
+- measure: every shard column and per-cell array against a dense numpy reference, the hash blocks against a
+  pure-Python-int hash, tiny block sizes give identical shards, enumeration (names files, roots, symlinks,
+  subfolders, missing folders, --datasets), every usage error, the overwrite guard, section ids and their fallbacks.
+- decide: the 86 pinned decisions of fixture R and the 29 of fixture D (reasons included), the 19 pinned section
+  pairs, near copies, the overlay audit mapping and refusals (synthetic and real rows), TERRA's panel rule,
+  determinism over shard counts and names-file order, shard integrity, failed files, overrides, the composition
+  guard, the final-file conditions, --corpus_sections, robust statistics on hand-computed vectors, plots (and
+  their absence without matplotlib), Python 3.10 grammar and the LSF scripts.
+- Opt-in: SCREEN_STRESS_DIR=<folder> measures a 1,617,614 x 5,000 file with 400 entries per cell (about 8 GB,
+  removed afterwards) in a subprocess; SCREEN_REAL_AUDIT_TSV=<the per-file TSV of audit job 33170> checks the full
+  real audit table (set but unreadable: the test fails, it never skips).
+
+Run:
+  local:   cd <terra-reproducibility> && PYTHONPATH=<terra>/src python -m pytest analysis/checks/test_screen_corpus_sections.py -q -p no:cacheprovider
+  farm22:  from an export $R of review/corpus-screen (git archive), with run_terra_tests.lsf (pytest in an export of
+           TERRA_REF; test 9 compares with TERRA's gene panel registry):
+    cd /nfs/team361/sb75/terra && git fetch origin && cd "$R/analysis/checks" && mkdir -p ../../logs/checks/run_terra_tests && TERRA_REF=f025864e SCREEN_REAL_AUDIT_TSV=/nfs/team361/sb75/review_exports/corpus_overlay_audit/out/corpus_overlay_audit_33170_sections.tsv PYTEST_ARGS="-q -p no:cacheprovider $PWD/test_screen_corpus_sections.py" bsub < run_terra_tests.lsf
+  stress (optional):
+    cd "$R/analysis/checks" && mkdir -p <folder> && TERRA_REF=f025864e SCREEN_STRESS_DIR=<folder> PYTEST_ARGS="-q -p no:cacheprovider $PWD/test_screen_corpus_sections.py -k stress" bsub < run_terra_tests.lsf
+"""
+
+import argparse
+import ast
+import builtins
+import contextlib
+import csv
+import hashlib
+import importlib.util
+import io
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from collections import Counter, OrderedDict
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+DATA_PREPARATION = REPO / 'analysis' / 'data_preparation'
+SCRIPT = DATA_PREPARATION / 'screen_corpus_sections.py'
+MEASURE_LSF = DATA_PREPARATION / 'screen_corpus_sections_measure.lsf'
+DECIDE_LSF = DATA_PREPARATION / 'screen_corpus_sections_decide.lsf'
+SILVER_MODULE = HERE / 'screen_synthetic_silver.py'
+AUDIT_MODULE = HERE / 'screen_overlay_audit_fixture.py'
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+scs = _load('screen_corpus_sections_under_test', SCRIPT)
+sss = _load('screen_synthetic_silver', SILVER_MODULE)
+audit_rows_fixture = _load('screen_overlay_audit_fixture', AUDIT_MODULE)
+
+M64 = (1 << 64) - 1
+NAN = float('nan')
+
+
+# ------------------------------------------------------------------------------------------------------ helpers
+def run_cli(argv):
+    """scs.main in this process: (exit code, stdout, stderr)."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = scs.main([str(a) for a in argv])
+    return code, out.getvalue(), err.getvalue()
+
+
+def measure_cmd(fx, out, *extra, names=None, roots=None):
+    cmd = ['measure', '--out_dir', out, '--token_dict', fx['token_dict'], '--dataset_names',
+           *(names or fx['names_files']), '--silver_roots', *(roots or fx['roots']), '--heldout', fx['heldout']]
+    return cmd + list(extra)
+
+
+def measure_r(fx, out, *extra, **kw):
+    return measure_cmd(fx, out, '--tile_spacings', '5', *extra, **kw)
+
+
+def decide_cmd(screen, prefix, *extra, audit=None):
+    cmd = ['decide', '--screen_dir', screen, '--out_prefix', prefix]
+    cmd += ['--overlay_tsv', audit] if audit else ['--no_overlay_audit']
+    return cmd + list(extra)
+
+
+def read_tsv(path):
+    with open(path, newline='', encoding='utf-8') as fh:
+        return list(csv.DictReader(fh, delimiter='\t', quoting=csv.QUOTE_NONE))
+
+
+def outputs(prefix, name):
+    return Path(f'{prefix}_{name}')
+
+
+def by_section(rows):
+    return OrderedDict((r['section'], r) for r in rows)
+
+
+def g6(v):
+    return format(float(v), '.6g')
+
+
+def is_nan(v):
+    return v is None or (isinstance(v, float) and math.isnan(v))
+
+
+def assert_value(name, got, want, rel=1e-12):
+    if isinstance(want, bool) or isinstance(got, bool):
+        assert got is want or got == want, (name, got, want)
+    elif isinstance(want, str) or want is None:
+        assert (got or '') == (want or ''), (name, got, want)
+    elif isinstance(want, (int, np.integer)) and not isinstance(want, bool):
+        assert not is_nan(got) and int(got) == int(want) and float(got) == float(want), (name, got, want)
+    else:
+        want = float(want)
+        if math.isnan(want):
+            assert is_nan(got), (name, got, want)
+        else:
+            assert not is_nan(got), (name, got, want)
+            got = float(got)
+            assert abs(got - want) <= rel * max(abs(want), 1e-300) or got == want, (name, got, want)
+
+
+def copy_tree_links(src, dst):
+    """A copy of a silver tree whose files are hard links (never modified in place)."""
+    shutil.copytree(src, dst, copy_function=os.link)
+
+
+def py_mix64(z):
+    z &= M64
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & M64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & M64
+    return z ^ (z >> 31)
+
+
+def py_gene_key(gene):
+    return int.from_bytes(hashlib.blake2b(gene.encode('utf-8'), digest_size=8, person=b'terra-screen-g').digest(),
+                          'little')
+
+
+def py_count_code(x):
+    x = float(x)
+    assert math.isfinite(x) and x > 0
+    if x == math.floor(x) and x < 2.0 ** 63:
+        return int(x)
+    return struct.unpack('<Q', struct.pack('<d', x))[0] | (1 << 63)
+
+
+def py_cell_hash(pairs):
+    """A.3.6 by Python ints: pairs of (gene id, count); duplicated genes each contribute an entry."""
+    total = 0
+    for gene, x in pairs:
+        total += py_mix64(py_gene_key(gene) ^ py_mix64(py_count_code(x) ^ 0x9E3779B97F4A7C15))
+    return py_mix64((total % (1 << 64)) ^ 0xC2B2AE3D27D4EB4F)
+
+
+def write_names(path, names, header='# names\n'):
+    Path(path).write_text(header + '\n'.join(names) + '\n')
+    return str(path)
+
+
+def write_composition(path, rows):
+    with open(path, 'w') as fh:
+        fh.write('# composition written by the test\n')
+        fh.write('section\tN_parent\tn\n')
+        for section, n in rows:
+            fh.write(f'{section}\t{n}\t0\n')
+    return str(path)
+
+
+def training_cells(fx):
+    """section -> kept cells of every training section of a fixture description (all files)."""
+    return OrderedDict((s, int(d['kept'].sum())) for s, d in fx['sections'].items() if d['split'] == 'train')
+
+
+# ------------------------------------------------------------------------------------------------------ fixtures
+@pytest.fixture(scope='module')
+def fx_r(tmp_path_factory):
+    """Fixture R, measured as one shard and decided once with its audit (no overrides, no plots)."""
+    base = tmp_path_factory.mktemp('fixture_r')
+    fx = sss.build_fixture_r(base / 'data')
+    screen = base / 'screen1'
+    code, so, se = run_cli(measure_r(fx, screen, '--shard', '0', '--n_shards', '1'))
+    assert code == 0, se
+    prefix = base / 'decide1' / 'corpus_screen'
+    code, so, se = run_cli(decide_cmd(screen, prefix, '--no_plots', audit=fx['audit_tsv']))
+    assert code == 0, se
+    return SimpleNamespace(fx=fx, base=base, screen=screen, prefix=prefix, stdout=so, stderr=se)
+
+
+@pytest.fixture(scope='module')
+def fx_r3(fx_r):
+    """Fixture R measured as three shards."""
+    screen = fx_r.base / 'screen3'
+    for i in range(3):
+        code, so, se = run_cli(measure_r(fx_r.fx, screen, '--shard', i, '--n_shards', 3))
+        assert code == 0, se
+    return screen
+
+
+@pytest.fixture(scope='module')
+def fx_d(tmp_path_factory):
+    """Fixture D, measured and decided with --max_sections_per_hash 4 and an all-clean audit."""
+    base = tmp_path_factory.mktemp('fixture_d')
+    fx = sss.build_fixture_d(base / 'data')
+    screen = base / 'screen'
+    code, so, se = run_cli(measure_cmd(fx, screen, '--shard', '0', '--n_shards', '1'))
+    assert code == 0, se
+    prefix = base / 'decide' / 'corpus_screen'
+    code, so, se = run_cli(decide_cmd(screen, prefix, '--no_plots', '--max_sections_per_hash', 4,
+                                      audit=fx['audit_tsv']))
+    assert code == 0, se
+    return SimpleNamespace(fx=fx, base=base, screen=screen, prefix=prefix, stdout=so, stderr=se)
+
+
+T2_SETTINGS = argparse.Namespace(hash_min_transcripts=20.0, tile_spacings=5.0, tile_min_cells=3,
+                                 dead_tile_factor=0.25, downsample=50000, seed=0, heldout_split={})
+
+
+@pytest.fixture(scope='module')
+def t2(tmp_path_factory):
+    """The six exact-metric files: layout -> (path, folder_info, description)."""
+    base = tmp_path_factory.mktemp('test2')
+    out = OrderedDict()
+    for k, layout in enumerate(sss.TEST2_LAYOUTS):
+        path = base / 'xft9500' / f'xft9500_batch{k}.h5ad'
+        spec = sss.build_test2_file(path, layout)
+        info = {'folder': 'xft9500', 'dataset_id': '9500', 'root': str(base), 'file': path.name, 'file_index': k}
+        out[layout] = (path, info, spec)
+    return out
+
+
+# ------------------------------------------------------------------------------------------------------ 1. keys
+def test_golden_values_and_count_codes():
+    assert (scs.PERSON_GENE, scs.PERSON_SECTION) == (b'terra-screen-g', b'terra-screen-s')
+    assert (scs.STREAM_COUNT, scs.STREAM_CELL, scs.STREAM_SAMPLE) == (
+        0x9E3779B97F4A7C15, 0xC2B2AE3D27D4EB4F, 0x165667B19E3779F9)
+    assert scs.HASH_VERSION == 'blake2b64-splitmix64-cellhash-v1'
+    assert scs.METRICS_VERSION == 'screen-metrics-v2'
+    assert scs.gene_key('ENSG00000141510') == 0x8078474771beef56 == py_gene_key('ENSG00000141510')
+    assert scs.count_code(3) == 3
+    assert scs.count_code(2.5) == 0xc004000000000000
+    for bad in (-1, 0, float('nan'), float('inf')):
+        with pytest.raises(ValueError):
+            scs.count_code(bad)
+    cell = {'ENSG00000141510': 3, 'ENSG00000012048': 1, 'ENSG00000139618': 2.5}
+    assert scs.cell_hash_int(cell) == 0xcac961f9254fd46b == py_cell_hash(cell.items())
+    assert py_cell_hash(reversed(list(cell.items()))) == 0xcac961f9254fd46b
+    assert scs.section_key('1011_batch12') == 0xc37d4b811f10936a
+    rows = np.arange(3, dtype=np.uint64)
+    assert scs.sample_keys(rows, '1011_batch12', 0).tolist() == [
+        0x67896961922f41e2, 0x41c313898da8970c, 0x3043cc763d4e7f93]
+    assert scs.sample_keys(rows, '1011_batch12', 1).tolist() == [
+        0x7dc97b7c2788eabf, 0xb1de2476f794cb57, 0xff444288a6da14da]
+    # vectorized mix64 against Python ints
+    rng = np.random.default_rng(7)
+    z = rng.integers(0, 2 ** 63, 10_000, dtype=np.uint64) * np.uint64(2) + rng.integers(0, 2, 10_000, np.uint64)
+    got = scs.mix64(z)
+    assert got.dtype == np.uint64
+    assert got.tolist() == [py_mix64(int(v)) for v in z.tolist()]
+    assert scs.mix64(z, xor=12345).tolist() == [scs.mix64_int(int(v) ^ 12345) for v in z.tolist()]
+    # count codes: vectorized against scalar, including large and non-integral values
+    values = np.concatenate([rng.integers(1, 10_000, 9_000).astype(np.float64), rng.uniform(0.01, 100, 990),
+                             [2.0 ** 53 + 2, 2.0 ** 63, 0.1, 1e300, 0.5, 1.0, 2.0 ** 62, 3.75, 1e-300, 2.0 ** 64]])
+    codes = scs.count_codes(values)
+    assert codes.dtype == np.uint64
+    assert codes.tolist() == [scs.count_code(v) for v in values.tolist()] == [py_count_code(v) for v in values]
+    with pytest.raises(ValueError):
+        scs.count_codes(np.array([1.0, 0.0]))
+    # order and float32 / float64 storage do not change a cell hash
+    f32 = {g: float(np.float32(x)) for g, x in cell.items()}
+    assert scs.cell_hash_int(f32) == 0xcac961f9254fd46b
+    assert scs.count_codes(np.array([2.5], np.float32)).tolist() == [0xc004000000000000]
+
+
+# ---------------------------------------------------------------------------------------------------- 2. exact metrics
+def _spacing_bruteforce(points):
+    if len(points) < 2:
+        return NAN
+    d = np.sqrt(((points[:, None, :] - points[None, :, :]) ** 2).sum(-1))
+    np.fill_diagonal(d, np.inf)
+    return float(np.median(d.min(axis=1)))
+
+
+def _holes(cells):
+    occupied = set(cells)
+    if not occupied:
+        return 0
+    xs, ys = [c[0] for c in occupied], [c[1] for c in occupied]
+    n = 0
+    for x in range(min(xs), max(xs) + 1):
+        for y in range(min(ys), max(ys) + 1):
+            if (x, y) not in occupied and all(((x + dx, y + dy) in occupied)
+                                              for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))):
+                n += 1
+    return n
+
+
+def _unit_stats(groups, tx_median, min_cells, factor):
+    """Per unit (tile or FOV): cells and np.median tx; the statistics of A.3.4."""
+    keys = sorted(groups)
+    cells = np.array([len(groups[k]) for k in keys], dtype=np.int64)
+    med = np.array([np.median(groups[k]) for k in keys], dtype=np.float64)
+    evaluated = cells >= min_cells
+    dead = evaluated & (med < factor * tx_median)
+    share = float(cells[dead].sum() / cells[evaluated].sum()) if evaluated.any() else NAN
+    ratio = float(np.median(cells[dead] / np.median(cells[evaluated]))) if dead.any() else NAN
+    return keys, cells, med, int(evaluated.sum()), int(dead.sum()), share, ratio
+
+
+def t2_reference(spec, vocab, settings):
+    """Every A.3.4 metric of a test-2 file from its dense matrix and obs, written from the definitions."""
+    X, kept, xy, ids, symbols = spec['X'], spec['kept'], spec['xy'], spec['ids'], spec['symbols']
+    layout, obs = spec['layout'], spec['obs']
+    n, p = X.shape
+    with np.errstate(invalid='ignore'):
+        if spec['x_layout'] == 'dense':
+            stored = X[X != 0]
+        else:
+            stored = np.asarray(spec['stored']['data'], dtype=np.float64)
+        fin_s = np.isfinite(stored)
+        ref = OrderedDict()
+        ref['n_obs'], ref['cells'], ref['filter_pass_column'] = n, int(kept.sum()), True
+        ref['x_format'] = {'csc': 'csc', 'dense': 'dense'}.get(layout, 'csr')
+        ref['x_dtype'] = ('int64' if layout in sss.TEST2_INTEGER else 'float32' if layout == 'csr_float32'
+                          else 'float64')
+        ref['x_entries'] = int(np.count_nonzero(stored != 0))
+        ref['x_noncanonical'] = layout == 'csr_noncanonical'
+        ref['x_stored_zeros'] = int(np.count_nonzero(stored == 0))
+        ref['x_negative'] = int(np.count_nonzero(stored < 0))
+        ref['x_nonfinite'] = int(np.count_nonzero(~fin_s))
+        ref['x_noninteger'] = int(np.count_nonzero(fin_s & (stored != np.floor(np.where(fin_s, stored, 0)))))
+        ref['x_noninteger_share'] = ref['x_noninteger'] / ref['x_entries']
+        # per cell
+        fin = np.isfinite(X)
+        tx = np.where(fin, X, 0).sum(axis=1)
+        tx[(~fin).any(axis=1)] = np.nan
+        posall = fin & (X > 0)
+        vocab_col = np.array([isinstance(g, str) and g in vocab for g in ids])
+        pos = posall & vocab_col[None, :]
+        cell = OrderedDict(tx=tx, g_all=posall.sum(axis=1), g=pos.sum(axis=1), vtx=np.where(pos, X, 0).sum(axis=1),
+                           s=(pos & (X == 1)).sum(axis=1), kept=kept)
+        cell['h'] = np.array([py_cell_hash((ids[c], X[i, c]) for c in np.flatnonzero(pos[i])) for i in range(n)],
+                             dtype=np.uint64)
+    # genes
+    vocab_ids = sorted({g for g, v in zip(ids, vocab_col) if v})
+    seen, dup = set(), 0
+    for g in ids:
+        if isinstance(g, str):
+            dup += g in seen
+            seen.add(g)
+    ref['panel_genes'] = p
+    ref['vocab_panel_genes'] = len(vocab_ids)
+    ref['duplicate_ensembl_columns'] = dup
+    ref['missing_ensembl_columns'] = sum(1 for g in ids if not isinstance(g, str))
+    ref['vocab_gene_set_sha256'] = hashlib.sha256('\n'.join(vocab_ids).encode('utf-8')).hexdigest()
+    gene_total = np.where(posall & kept[:, None], X, 0).sum(axis=0)
+    ref['panel_detected_share'] = np.count_nonzero(gene_total > 0) / p
+    txk, gk = tx[kept], cell['g'][kept]
+    fin_tx = np.isfinite(txk)
+    txf = txk[fin_tx]
+    ref['vocab_tx_share'] = cell['vtx'][kept][fin_tx].sum() / txf.sum()
+    ref['tx_p10'], ref['tx_median'], ref['tx_p90'] = np.quantile(txf, [0.1, 0.5, 0.9])
+    ref['tx_mean'] = txf.mean()
+    ref['genes_p10'], ref['genes_median'], ref['genes_p90'] = np.quantile(gk, [0.1, 0.5, 0.9])
+    ref['genes_mean'] = gk.mean()
+    ref['lt10_share'] = np.mean(gk < 10)
+    ref['floor_share'] = np.mean((gk >= 10) & (gk <= 19))
+    ref['singleton_share'] = cell['s'][kept].sum() / gk.sum()
+    totals, first_symbol = OrderedDict(), {}
+    for c in np.flatnonzero(vocab_col):
+        totals[ids[c]] = totals.get(ids[c], 0.0) + gene_total[c]
+        first_symbol.setdefault(ids[c], symbols[c])
+    order = sorted(totals, key=lambda g: (-totals[g], g))
+    total = sum(totals.values())
+    ref['top1_share'] = totals[order[0]] / total
+    ref['top10_share'] = sum(totals[g] for g in order[:10]) / total
+    ref['top_genes'] = ','.join(f'{g}/{first_symbol[g]}/{g6(totals[g] / total)}' for g in order[:3])
+    ref['tx_per_100_panel_genes'] = 100 * ref['tx_median'] / len(vocab_ids)
+    # coordinates and tiles
+    ref['coordinates'], ref['spatial_dims'] = 'ok', 2
+    xk = xy[kept]
+    fxy = np.isfinite(xk).all(axis=1)
+    pts = xk[fxy]
+    uniq = np.array(sorted({(float(a), float(b)) for a, b in pts}))
+    ref['nonfinite_cells'] = int((~fxy).sum())
+    ref['zero_xy_cells'] = int(((xk[:, 0] == 0) & (xk[:, 1] == 0)).sum())
+    ref['duplicated_xy_cells'] = len(pts) - len(uniq)
+    ref['distinct_positions'] = len(uniq)
+    ref['degenerate'] = len(uniq) < min(len(pts), max(3, math.ceil(0.05 * len(pts))))
+    ref['x_min'], ref['x_max'] = pts[:, 0].min(), pts[:, 0].max()
+    ref['y_min'], ref['y_max'] = pts[:, 1].min(), pts[:, 1].max()
+    ref['spacing'] = _spacing_bruteforce(uniq)
+    size = settings.tile_spacings * ref['spacing']
+    ref['tile_size'] = size
+    use = fxy & fin_tx
+    tiles = {}
+    for (x, y), t in zip(xk[use], txk[use]):
+        key = (int(math.floor((x - ref['x_min']) / size)), int(math.floor((y - ref['y_min']) / size)))
+        tiles.setdefault(key, []).append(t)
+    keys, cells, med, n_eval, n_dead, share, ratio = _unit_stats(tiles, ref['tx_median'], settings.tile_min_cells,
+                                                                 settings.dead_tile_factor)
+    ref['tiles'], ref['tiles_evaluated'], ref['dead_tiles'] = len(keys), n_eval, n_dead
+    ref['dead_tile_cell_share'], ref['dead_cell_ratio'] = share, ratio
+    ref['interior_holes'] = _holes(keys)
+    tile_ref = (keys, cells, med, tiles)
+    # FOVs (labels as strings; kept cells with finite tx)
+    fov_codes = obs['fov']
+    labels = [fov_codes.categories[c] if c >= 0 else None for c in fov_codes.codes]
+    fovs = {}
+    for i in np.flatnonzero(kept & np.isfinite(tx)):
+        if labels[i] is not None:
+            fovs.setdefault(labels[i], []).append(tx[i])
+    fkeys, fcells, fmed, f_eval, f_dead, f_share, _ = _unit_stats(fovs, ref['tx_median'], settings.tile_min_cells,
+                                                                  settings.dead_tile_factor)
+    ref['fov_column'], ref['fovs'], ref['fovs_evaluated'], ref['low_fovs'] = 'fov', len(fkeys), f_eval, f_dead
+    ref['low_fov_cell_share'] = f_share
+    ints = [int(k) for k in fkeys]
+    ref['fov_missing_ids'] = max(ints) - min(ints) + 1 - len(set(ints))
+    ref['fov_qc_column'], ref['fov_qc_values'], ref['cosmx_id_gap_share'] = '', '', NAN
+    # provider transcripts and alignment
+    tc = obs['transcript_counts']
+    prov = np.array([float(tc.categories[c]) if tc.categories[c] != 'n/a' else np.nan for c in tc.codes])
+    pk = prov[kept]
+    ref['provider_tx_column'] = 'transcript_counts'
+    ref['provider_tx_coverage'] = np.mean(np.isfinite(pk))
+    okp = np.isfinite(pk) & (pk > 0) & fin_tx
+    ref['provider_tx_ratio'] = np.median(txk[okp] / pk[okp])
+    both = np.isfinite(pk) & fin_tx
+    assert both.sum() >= 100
+    a, b = txk[both], pk[both]
+    ref['provider_exceed_share'] = np.mean(a > b * (1 + 1e-9) + 1e-9)
+    from scipy.stats import rankdata
+    ref['provider_spearman'] = np.corrcoef(rankdata(a), rankdata(b))[0, 1]
+    ng = np.asarray(obs['n_genes'], dtype=np.float64)[kept]
+    ref['n_genes_below_share'] = np.mean(ng < cell['g_all'][kept])
+    orig = np.asarray(obs['original_cell_id'], dtype=object)
+    index = np.asarray(spec['obs_index'], dtype=object)
+    ref['original_id_match_share'] = np.mean((orig == index)[kept])
+    ref['neg_control_columns'] = ref['other_control_columns'] = ref['control_denominator'] = ''
+    for c in ('ctl_cells', 'ctl_tx_sum', 'ctl_neg_sum', 'ctl_other_sum', 'neg_control_share', 'other_control_share'):
+        ref[c] = NAN
+    # area
+    area = np.asarray(obs['cell_area'], dtype=np.float64)
+    ar = area[kept]
+    fa = np.isfinite(ar)
+    af = ar[fa]
+    ref['area_column'] = 'cell_area'
+    ref['area_coverage'] = np.mean(fa)
+    ref['area_median'] = np.median(af[af > 0])
+    ref['area_tiny_share'] = np.mean(af < 0.25 * ref['area_median'])
+    ref['area_huge_share'] = np.mean(af > 4 * ref['area_median'])
+    ref['area_nonpositive_share'] = np.mean(af <= 0)
+    okd = fin_tx & fa & (np.where(fa, ar, 0) > 0)
+    ref['area_cells'] = int(okd.sum())
+    ref['area_tx_sum'] = txk[okd].sum()
+    ref['area_sum'] = ar[okd].sum()
+    ref['tx_per_area'] = ref['area_tx_sum'] / ref['area_sum']
+    ref['density_median'] = np.median(txk[okd] / ar[okd])
+    nuc = np.asarray(obs['nucleus_area'], dtype=np.float64)
+    okn = kept & np.isfinite(nuc) & np.isfinite(area) & (np.where(np.isfinite(area), area, 0) > 0)
+    ref['nucleus_cell_area_ratio'] = np.median(nuc[okn] / area[okn])
+    ref['segmentation_methods'] = ''
+    # hashes
+    eligible = kept & (cell['vtx'] >= settings.hash_min_transcripts)
+    hu, hm = np.unique(cell['h'][eligible], return_counts=True)
+    ref['hash_eligible'], ref['hash_unique'] = int(eligible.sum()), len(hu)
+    ref['hash_repeats'] = int(eligible.sum()) - len(hu)
+    seen, same = set(), 0
+    for i in np.flatnonzero(eligible & np.isfinite(xy).all(axis=1)):
+        key = (int(cell['h'][i]), float(xy[i, 0]), float(xy[i, 1]))
+        same += key in seen
+        seen.add(key)
+    ref['hash_repeats_same_xy'] = same
+    ref['chance_rate'] = (ref['hash_repeats'] - same) / ref['hash_eligible']
+    ref['downsample_cells'] = int(fxy.sum())
+    notes = {'provider_column_nonnumeric:transcript_counts'}
+    if layout == 'csr':
+        notes.add('read_failed:uns_tissue')
+    if layout == 'csr_noncanonical':
+        notes.update({'x_noncanonical', f"x_stored_zeros:{ref['x_stored_zeros']}"})
+    return ref, cell, (hu.astype(np.uint64), hm), notes, tile_ref
+
+
+def test_exact_metrics_against_dense_reference(t2):
+    vocab = frozenset(sss.test2_vocab())
+    saw_even_tile = False
+    for k, (layout, (path, info, spec)) in enumerate(t2.items()):
+        result = scs.measure_file(str(path), info, vocab, T2_SETTINGS)
+        row, arrays = result['row'], result['arrays']
+        assert row['status'] == 'ok', (layout, row['error'])
+        ref, cell, (hu, hm), notes, (tkeys, tcells, tmed, tiles) = t2_reference(spec, vocab, T2_SETTINGS)
+        # identity
+        assert (row['section'], row['section_source'], row['section_note']) == (f'9500_batch{k}', 'cell_id', '')
+        assert (row['dataset_id'], row['split'], row['folder'], row['file'], row['file_index']) == (
+            '9500', 'train', 'xft9500', path.name, k)
+        assert (row['uns_dataset_id'], row['uns_batch'], row['species'], row['condition']) == (
+            '9500', f'batch{k}', 'human', 'healthy')
+        assert row['assay'] == 'xenium'
+        assert row['tissue'] == ('' if layout == 'csr' else 'skin')
+        for name, want in ref.items():
+            assert_value(f'{layout}:{name}', row[name], want)
+        assert set(filter(None, row['notes'].split(';'))) == notes, (layout, row['notes'])
+        covered = set(ref) | {'section', 'section_source', 'section_note', 'dataset_id', 'folder',
+                              'folder_dataset_id', 'file', 'file_index', 'root', 'split', 'status', 'error',
+                              'uns_dataset_id', 'uns_batch', 'assay', 'tissue', 'species', 'condition', 'seconds',
+                              'max_rss_mb', 'notes'}
+        assert covered == set(scs.SHARD_COLUMNS), set(scs.SHARD_COLUMNS) - covered
+        # per-cell arrays, element by element
+        for name in ('tx', 'g_all', 'g', 'vtx', 's', 'kept'):
+            np.testing.assert_array_equal(arrays[name], cell[name], err_msg=f'{layout}:{name}')
+        assert arrays['h'].dtype == np.uint64
+        # hashes of the cells with pos entries; cells without any have the hash of an empty sum
+        np.testing.assert_array_equal(arrays['h'], cell['h'], err_msg=f'{layout}:h')
+        block = arrays['block']
+        assert block['hashes'].dtype == np.uint64
+        assert block['hashes'].tolist() == hu.tolist()
+        assert block['hash_mult'].tolist() == hm.tolist()
+        # tiles as saved, and the histograms
+        assert list(zip(block['tile_ix'].tolist(), block['tile_iy'].tolist())) == tkeys
+        assert block['tile_cells'].tolist() == tcells.tolist()
+        np.testing.assert_array_equal(block['tile_median_tx'], tmed)
+        for q, col in ((0.1, 'tx_p10'), (0.5, 'tx_median'), (0.9, 'tx_p90')):
+            assert_value(col, scs.hist_quantile(block['txh_values'], block['txh_counts'], q), row[col])
+        for q, col in ((0.1, 'genes_p10'), (0.5, 'genes_median'), (0.9, 'genes_p90')):
+            assert_value(col, scs.hist_quantile(block['gh_values'], block['gh_counts'], q), row[col])
+        # a tile with an even number of cells whose two middle tx differ (the median of an even run)
+        for values in tiles.values():
+            t = sorted(values)
+            if len(t) % 2 == 0 and t[len(t) // 2 - 1] != t[len(t) // 2]:
+                saw_even_tile = True
+    assert saw_even_tile
+    # hist_quantile equals np.quantile on random samples
+    rng = np.random.default_rng(3)
+    for _ in range(300):
+        v = rng.integers(0, 30, rng.integers(1, 60)).astype(float)
+        u, c = np.unique(v, return_counts=True)
+        for q in (0.0, 0.1, 0.37, 0.5, 0.9, 1.0):
+            assert math.isclose(scs.hist_quantile(u, c, q), float(np.quantile(v, q)), rel_tol=0, abs_tol=1e-12)
+
+
+# ------------------------------------------------------------------------------------------------------ 3. tiny blocks
+def _shard_files(screen):
+    shards = Path(screen) / 'shards'
+    tsvs = sorted(shards.glob('*_sections.tsv'))
+    npzs = sorted(shards.glob('*.npz'))
+    assert len(tsvs) == len(npzs) == 1
+    return tsvs[0], npzs[0]
+
+
+def _tsv_without_timing(path):
+    rows = read_tsv(path)
+    for r in rows:
+        r.pop('seconds')
+        r.pop('max_rss_mb')
+    return rows
+
+
+def test_tiny_blocks_give_identical_results(fx_r, t2, tmp_path, monkeypatch):
+    vocab = frozenset(sss.test2_vocab())
+    default = {layout: scs.measure_file(str(path), info, vocab, T2_SETTINGS) for layout, (path, info, _) in t2.items()}
+    monkeypatch.setattr(scs, 'NNZ_BLOCK', 7)
+    monkeypatch.setattr(scs, 'DENSE_BLOCK_VALUES', 1)
+    monkeypatch.setattr(scs, 'ID_CHUNK', 5)
+    for layout, (path, info, _) in t2.items():
+        tiny = scs.measure_file(str(path), info, vocab, T2_SETTINGS)
+        a, b = default[layout], tiny
+        for c in scs.SHARD_COLUMNS:
+            if c in scs.TIMING_COLUMNS:
+                continue
+            va, vb = a['row'][c], b['row'][c]
+            assert (is_nan(va) and is_nan(vb)) or va == vb, (layout, c, va, vb)
+        for name in ('tx', 'g_all', 'g', 'vtx', 's', 'h', 'kept'):
+            np.testing.assert_array_equal(a['arrays'][name], b['arrays'][name])
+        for name, arr in a['arrays']['block'].items():
+            if isinstance(arr, np.ndarray):
+                np.testing.assert_array_equal(arr, b['arrays']['block'][name], err_msg=f'{layout}:{name}')
+    # every fixture R row is longer than a block; 9001_batch3's rows (non-canonical) straddle block edges
+    for s, d in fx_r.fx['sections'].items():
+        nnz = np.count_nonzero(d['X'], axis=1)
+        assert nnz.min() > 7, s
+    screen = tmp_path / 'tiny'
+    code, so, se = run_cli(measure_r(fx_r.fx, screen, '--shard', '0', '--n_shards', '1'))
+    assert code == 0, se
+    record = json.loads((screen / 'shards' / 'shard000of001.json').read_text())
+    assert record['run_settings']['nnz_block'] == 7 and record['run_settings']['dense_block_values'] == 1
+    t_default, n_default = _shard_files(fx_r.screen)
+    t_tiny, n_tiny = _shard_files(screen)
+    assert _tsv_without_timing(t_default) == _tsv_without_timing(t_tiny)
+    with np.load(n_default) as za, np.load(n_tiny) as zb:
+        assert sorted(za.files) == sorted(zb.files)
+        for name in za.files:
+            np.testing.assert_array_equal(za[name], zb[name], err_msg=name)
+            assert za[name].dtype == zb[name].dtype
+
+
+# ------------------------------------------------------------------------------------------------------ 4. enumeration
+def _single_record(screen):
+    records = sorted((Path(screen) / 'shards').glob('*.json'))
+    assert len(records) == 1, records
+    return json.loads(records[0].read_text())
+
+
+def test_enumeration_roots_datasets_usage_and_overwrite_guard(fx_r, tmp_path, monkeypatch):
+    fx = fx_r.fx
+    root_a, root_b = fx['roots']
+    names, cohorts = scs.read_names(fx['names_files'])
+    late = ['xfx9041', 'xfx9050-s1']                      # only in the second names file
+    assert names == [n for n in fx['names'] if n not in late] + late
+    assert cohorts == ['hst_corpus_fixture']
+    assert len(names) == 17 and len(set(names)) == 17
+    folders = {f['folder']: f for f in scs.locate_folders(names, fx['roots'])}
+    assert folders['xfx9007']['root'] == root_a and folders['xfx9007']['also_in'] == [root_b]
+    assert folders['xfx9006']['root'] == root_b and folders['xfx9006']['also_in'] == []
+    assert all(f['status'] == 'ok' for f in folders.values())
+    assert [f['file'] for f in folders['xfx9050-s2']['files']] == [
+        'xfx9050-s2_batch1.h5ad', 'xfx9050-s2_batch2.h5ad', 'xfx9050-s2_batch3.h5ad', 'xfx9050-s2_batch4.h5ad',
+        'xfx9050_part2.h5ad']
+    # a symlinked folder (realpath recorded), a file in a subfolder, an absent folder
+    root_c = tmp_path / 'rootC'
+    real = tmp_path / 'elsewhere' / 'real9061'
+    real.mkdir(parents=True)
+    shutil.copy(Path(root_a) / 'xfx9005' / 'xfx9005_batch0.h5ad', real / 'xfx9061_batch0.h5ad')
+    root_c.mkdir()
+    os.symlink(real, root_c / 'xfx9061')
+    (root_c / 'xfx9062' / 'sub').mkdir(parents=True)
+    shutil.copy(Path(root_a) / 'xfx9012' / 'xfx9012_batch0.h5ad', root_c / 'xfx9062' / 'sub' / 'xfx9062_batch0.h5ad')
+    names_c = write_names(tmp_path / 'names_c.txt', ['xfx9061', 'xfx9062', 'xfx9063'])
+    located = scs.locate_folders(['xfx9061', 'xfx9062', 'xfx9063'], [str(root_c)])
+    assert located[0]['realpath'] == os.path.realpath(real) and located[0]['path'] == str(root_c / 'xfx9061')
+    assert [f['file'] for f in located[1]['files']] == ['sub/xfx9062_batch0.h5ad']
+    assert 'files_below_top_level' in located[1]['notes']
+    assert located[2]['status'] == 'missing'
+    screen = tmp_path / 'screen_c'
+    code, so, se = run_cli(measure_cmd(fx, screen, '--shard', 0, '--n_shards', 1, names=[names_c], roots=[root_c]))
+    assert code == 1, se
+    rows = read_tsv(screen / 'shards' / 'shard000of001_sections.tsv')
+    assert [r['status'] for r in rows] == ['ok', 'ok', 'missing']
+    assert {k for k, v in rows[2].items() if v != ''} == {'folder', 'folder_dataset_id', 'status'}
+    record = _single_record(screen)
+    assert record['status'] == 'failed' and record['counts']['folders_missing'] == 1
+    assert record['folders'][0]['realpath'] == os.path.realpath(real)
+    assert 'files_below_top_level' in record['folders'][1]['notes']
+    # --datasets by folder name and by dataset id (names-file order)
+    code, so, se = run_cli(measure_r(fx, tmp_path / 'ds_name', '--datasets', 'xfx9005'))
+    assert code == 0, se
+    record = _single_record(tmp_path / 'ds_name')
+    assert record['shard_id'].startswith('datasets_') and [f['folder'] for f in record['folders']] == ['xfx9005']
+    code, so, se = run_cli(measure_r(fx, tmp_path / 'ds_id', '--datasets', '9050'))
+    assert code == 0, se
+    assert [f['folder'] for f in _single_record(tmp_path / 'ds_id')['folders']] == ['xfx9050-s2', 'xfx9050-s1']
+    # usage errors exit 2
+    heldout_variants = {
+        'no_val': "TEST_BATCH_IDS = ['9001_batch9']\n",
+        'both': "VAL_BATCH_IDS = ['9041_batch0']\nTEST_BATCH_IDS = ['9041_batch0']\n",
+        'outside': "VAL_BATCH_IDS = ['9041_batch0']\nTEST_BATCH_IDS = ['9001_batch9']\n"
+                   "EXTRA_TEST_BATCH_IDS = ['9001_batch8']\n"}
+    bad_heldout = {}
+    for key, text in heldout_variants.items():
+        bad_heldout[key] = tmp_path / f'heldout_{key}.py'
+        bad_heldout[key].write_text(text)
+    bad_names = write_names(tmp_path / 'names_bad.txt', ['xfx9005', 'nodigits'])
+    usage = [
+        ['--shard', 0, '--n_shards', 1, '--datasets', 'xfx9005'],
+        ['--shard', 0],
+        ['--n_shards', 3],
+        ['--shard', 3, '--n_shards', 3],
+        ['--shard', -1, '--n_shards', 3],
+        ['--shard', 17, '--n_shards', 18],                 # an empty shard
+        ['--datasets', 'xfx9999'],
+        ['--datasets', '9999'],
+        ['--datasets', ','],
+        ['--expect_folders', 158],
+        ['--tile_spacings', 0],
+    ]
+    for k, extra in enumerate(usage):
+        code, so, se = run_cli(measure_r(fx, tmp_path / f'usage{k}', *extra))
+        assert code == 2, (extra, se)
+        assert not (tmp_path / f'usage{k}' / 'shards').exists(), extra
+    for key, path in bad_heldout.items():
+        cmd = measure_r(fx, tmp_path / f'usage_h_{key}', '--datasets', 'xfx9005')
+        cmd[cmd.index('--heldout') + 1] = str(path)
+        code, so, se = run_cli(cmd)
+        assert code == 2, (key, se)
+    for flag, value in (('--heldout', tmp_path / 'absent.py'), ('--token_dict', tmp_path / 'absent.pkl'),
+                        ('--dataset_names', tmp_path / 'absent.txt')):
+        cmd = measure_r(fx, tmp_path / 'usage_absent', '--datasets', 'xfx9005')
+        i = cmd.index(flag)
+        cmd[i + 1] = str(value)
+        if flag == '--dataset_names':
+            del cmd[i + 2]                                   # the second names file
+        code, so, se = run_cli(cmd)
+        assert code == 2, (flag, se)
+    code, so, se = run_cli(measure_r(fx, tmp_path / 'usage_names', '--datasets', 'xfx9005', names=[bad_names]))
+    assert code == 2, se
+    code, so, se = run_cli(['measure', '--out_dir', tmp_path / 'x'])           # argparse: --token_dict missing
+    assert code == 2
+    # decide usage errors exit 2
+    prefix = tmp_path / 'usage_decide' / 'p'
+    for extra in (['--guard_sign_off', 'nokind'], ['--guard_sign_off', 'planet=mars'],
+                  ['--allow_failed_files'], ['--max_plots', -1]):
+        code, so, se = run_cli(decide_cmd(fx_r.screen, prefix, *extra, audit=fx['audit_tsv']))
+        assert code == 2, (extra, se)
+    code, so, se = run_cli(['decide', '--screen_dir', fx_r.screen, '--out_prefix', prefix])
+    assert code == 2                                          # neither --overlay_tsv nor --no_overlay_audit
+    code, so, se = run_cli(['decide', '--screen_dir', fx_r.screen, '--out_prefix', prefix, '--overlay_tsv',
+                            fx['audit_tsv'], '--no_overlay_audit'])
+    assert code == 2                                          # both
+    assert not prefix.parent.exists()
+    # the overwrite guards: measure exits 1 before any silver file is opened, decide before any shard is read
+    opened = []
+
+    def no_open(*args, **kwargs):
+        opened.append(args)
+        raise AssertionError('h5py.File must not be called')
+    monkeypatch.setattr(scs.h5py, 'File', no_open)
+    code, so, se = run_cli(measure_r(fx, fx_r.screen, '--shard', 0, '--n_shards', 1))
+    assert code == 1 and 'shard outputs exist' in se and not opened
+    monkeypatch.undo()
+
+    def no_shards(*args, **kwargs):
+        raise AssertionError('load_shards must not be called')
+    monkeypatch.setattr(scs, 'load_shards', no_shards)
+    code, so, se = run_cli(decide_cmd(fx_r.screen, fx_r.prefix, '--no_plots', audit=fx['audit_tsv']))
+    assert code == 1 and 'decide outputs exist' in se
+
+
+# ------------------------------------------------------------------------------------------------------ 5. section ids
+def _small_file(path, section_ids, uns=None, cell_id=True, n_genes=40, t=60, seed=0):
+    """A small silver file: cells with the given cell-id prefixes (one per cell), P90 genes."""
+    ids = sss.panel_ids(90, n_genes)
+    n = len(section_ids)
+    w = sss.gene_weights('small', str(path), np.arange(n_genes))
+    X = sss.draw_cells(f'small:{path}:{seed}', n, t, w)
+    obs = OrderedDict()
+    if cell_id:
+        obs['cell_id'] = np.array([f'{s}_{i}' for i, s in enumerate(section_ids)], dtype=object)
+    else:
+        obs['other'] = np.arange(n)
+    xy = sss.grid(max(1, int(math.ceil(math.sqrt(max(n, 1))))))[:n] if n else np.zeros((0, 2))
+    sss.write_h5ad(path, X, ids, obs=obs, obs_index=[f'c{i}' for i in range(n)], spatial=xy, uns=uns or {})
+    return X
+
+
+def test_section_ids_fallbacks_and_multi_file_sections(fx_r, tmp_path):
+    root = tmp_path / 'rootS'
+    vocab = frozenset(sss.panel_ids(90, 200))
+    settings = argparse.Namespace(hash_min_transcripts=20.0, tile_spacings=25.0, tile_min_cells=20,
+                                  dead_tile_factor=0.25, downsample=50000, seed=0, heldout_split={})
+    uns = {'dataset_id': '9201', 'batch': 'batch0', 'assay': 'xenium', 'tissue': 'skin', 'species': 'human',
+           'condition': 'healthy'}
+    cases = OrderedDict([
+        ('xfs9201_batch0.h5ad', dict(ids=['9201_batch0'] * 30, uns=uns)),
+        ('xfs9201_batch1.h5ad', dict(ids=['9201_batch1'] * 30, uns=dict(uns, batch='batch7'))),
+        ('xfs9201_part3.h5ad', dict(ids=[], uns=dict(uns, batch='batch3'))),
+        ('xfs9201_batch4.h5ad', dict(ids=[], uns=dict(uns, dataset_id=''))),
+        ('xfs9201_batch5.h5ad', dict(ids=['9201_batch5'] * 20 + ['9201_batch6'] * 10, uns=dict(uns, batch='batch5'))),
+        ('xfs9201_batch8.h5ad', dict(ids=['9201_batch8'] * 30, uns=dict(uns, batch='batch8'), cell_id=False)),
+    ])
+    rows = {}
+    for k, (name, c) in enumerate(cases.items()):
+        path = root / 'xfs9201' / name
+        _small_file(path, c['ids'], uns=c['uns'], cell_id=c.get('cell_id', True))
+        info = {'folder': 'xfs9201', 'dataset_id': '9201', 'root': str(root), 'file': name, 'file_index': k}
+        rows[name] = scs.measure_file(str(path), info, vocab, settings)['row']
+    r = rows['xfs9201_batch0.h5ad']
+    assert (r['section'], r['section_source'], r['section_note'], r['notes']) == ('9201_batch0', 'cell_id', '', '')
+    r = rows['xfs9201_batch1.h5ad']
+    assert (r['section'], r['section_source']) == ('9201_batch1', 'cell_id')
+    assert r['notes'] == 'section_id_mismatch:uns=9201_batch7'
+    r = rows['xfs9201_part3.h5ad']
+    assert (r['section'], r['section_source'], r['cells'], r['status']) == ('9201_batch3', 'uns', 0, 'ok')
+    r = rows['xfs9201_batch4.h5ad']
+    assert (r['section'], r['section_source'], r['status']) == ('9201_batch4', 'file', 'ok')
+    r = rows['xfs9201_batch5.h5ad']
+    assert (r['section'], r['section_note']) == ('9201_batch5', 'several_ids:9201_batch5,9201_batch6')
+    r = rows['xfs9201_batch8.h5ad']
+    assert (r['status'], r['section'], r['section_source']) == ('error', '9201_batch8', 'uns')
+    assert "no 'cell_id'" in r['error']
+    # decide refuses a file with two prefixes
+    names = write_names(tmp_path / 'names_s1.txt', ['xfs9201'])
+    root1 = tmp_path / 'rootS1'
+    (root1 / 'xfs9201').mkdir(parents=True)
+    for name in ('xfs9201_batch0.h5ad', 'xfs9201_batch5.h5ad'):
+        shutil.copy(root / 'xfs9201' / name, root1 / 'xfs9201' / name)
+    fx_s = dict(token_dict=fx_r.fx['token_dict'], heldout=fx_r.fx['heldout'])
+    code, so, se = run_cli(measure_cmd(fx_s, tmp_path / 'screen_s1', names=[names], roots=[root1]))
+    assert code == 0, se
+    code, so, se = run_cli(decide_cmd(tmp_path / 'screen_s1', tmp_path / 'ds1' / 'p'))
+    assert code == 1 and 'several sections' in se
+    # a failed file whose section comes from uns: a review row section_id_fallback:uns;unreadable
+    root2 = tmp_path / 'rootS2'
+    for k in range(4):
+        _small_file(root2 / 'xfs9202' / f'xfs9202_batch{k}.h5ad', [f'9202_batch{k}'] * 30,
+                    uns=dict(uns, dataset_id='9202', batch=f'batch{k}'))
+    _small_file(root2 / 'xfs9202' / 'xfs9202_part8.h5ad', ['9202_batch8'] * 30,
+                uns=dict(uns, dataset_id='9202', batch='batch8'), cell_id=False)
+    names2 = write_names(tmp_path / 'names_s2.txt', ['xfs9202'])
+    code, so, se = run_cli(measure_cmd(fx_s, tmp_path / 'screen_s2', names=[names2], roots=[root2]))
+    assert code == 1
+    comp = write_composition(tmp_path / 'comp_s2.tsv', [(f'9202_batch{k}', 30) for k in range(4)]
+                             + [('9202_batch8', 77)])
+    code, so, se = run_cli(decide_cmd(tmp_path / 'screen_s2', tmp_path / 'ds2' / 'p', '--no_plots',
+                                      '--allow_failed_files', '--corpus_sections', comp))
+    assert code == 0, se
+    dec = by_section(read_tsv(outputs(tmp_path / 'ds2' / 'p', 'decisions_proposed.tsv')))
+    assert (dec['9202_batch8']['decision'], dec['9202_batch8']['reason'], dec['9202_batch8']['cells']) == (
+        'review', 'section_id_fallback:uns;unreadable', '77')
+    # multi-file sections: a repeated cell id across the two files, and a file touched after measure
+    d = fx_r.fx['sections']['9050_batch0']
+    names3 = write_names(tmp_path / 'names_9050.txt', ['xfx9050-s1', 'xfx9050-s2'])
+    for variant in ('repeat', 'touch'):
+        vroot = tmp_path / f'root_{variant}'
+        for folder in ('xfx9050-s1', 'xfx9050-s2'):
+            shutil.copytree(Path(fx_r.fx['roots'][0]) / folder, vroot / folder)
+        if variant == 'repeat':
+            (folder1, file1, rows1), (folder2, file2, rows2) = d['files']
+            mod = dict(d)
+            mod['cell_numbers'] = d['cell_numbers'].copy()
+            mod['cell_numbers'][rows1[0]] = d['cell_numbers'][rows2[0]]
+            os.remove(vroot / folder1 / file1)
+            sss.write_section_file(str(vroot / folder1 / file1), mod, rows1)
+        screen = tmp_path / f'screen_{variant}'
+        code, so, se = run_cli(measure_r(fx_r.fx, screen, names=[names3], roots=[vroot]))
+        assert code == 0, se
+        if variant == 'touch':
+            p = vroot / 'xfx9050-s1' / 'xfx9050_part1.h5ad'
+            st = p.stat()
+            os.utime(p, (st.st_atime, st.st_mtime + 10))
+        code, so, se = run_cli(decide_cmd(screen, tmp_path / f'd_{variant}' / 'p', '--no_plots'))
+        assert code == 1, se
+        assert ('corpus integrity' if variant == 'repeat' else 'changed since measure') in se, se
+    # the pooled record of 9050_batch0 against a dense reference over both files
+    sec = by_section(read_tsv(outputs(fx_r.prefix, 'sections.tsv')))['9050_batch0']
+    V = d['V']
+    tx = d['X'].sum(axis=1).astype(float)
+    g = (V > 0).sum(axis=1)
+    assert (sec['cells'], sec['n_obs'], sec['n_files']) == ('1800', '1800', '2')
+    assert sec['files'] == 'xfx9050-s1/xfx9050_part1.h5ad,xfx9050-s2/xfx9050_part2.h5ad'
+    for col, q in (('tx_p10', 0.1), ('tx_median', 0.5), ('tx_p90', 0.9)):
+        assert float(sec[col]) == pytest.approx(float(g6(np.quantile(tx, q))), rel=1e-6)
+    for col, q in (('genes_p10', 0.1), ('genes_median', 0.5), ('genes_p90', 0.9)):
+        assert float(sec[col]) == pytest.approx(float(g6(np.quantile(g, q))), rel=1e-6)
+    assert float(sec['tx_mean']) == pytest.approx(tx.mean(), rel=1e-5)
+    eligible = V.sum(axis=1) >= 20
+    assert int(sec['hash_eligible']) == int(eligible.sum())
+    assert int(sec['hash_unique']) == len(np.unique(V[eligible], axis=0))
+    assert (float(sec['x_min']), float(sec['x_max']), float(sec['y_min']), float(sec['y_max'])) == (10, 39, 10, 69)
+    assert (float(sec['spacing']), sec['nonfinite_cells'], sec['coordinates']) == (1.0, '0', 'ok')
+    assert sec['section_source'] == 'cell_id'
+
+
+# ---------------------------------------------------------------------------------------------------- 6. rule outcomes
+def _profile_r(fx, section):
+    """profile_r of a section of a one-panel unit (A.4.4), from the dense matrices."""
+    unit = [s for s in fx['sections'] if s.split('_')[0] == section.split('_')[0]]
+    cpm = {}
+    for s in unit:
+        d = fx['sections'][s]
+        tot = np.where(d['V'][d['kept']] > 0, d['V'][d['kept']], 0).sum(axis=0).astype(float)
+        cpm[s] = 1e6 * tot / tot.sum()
+    peers = np.array([cpm[s] for s in unit if s != section])
+    sel = np.median(peers, axis=0) >= 10
+    return float(np.corrcoef(np.log1p(cpm[section][sel]), np.median(np.log1p(peers[:, sel]), axis=0))[0, 1])
+
+
+def fixture_r_reasons(fx):
+    """The expected reasons of fixture R with the computed parts filled in."""
+    S = fx['sections']
+    from scipy.stats import rankdata
+    d = S['9007_batch0']
+    Vk = d['V'][d['kept']]
+    tot = np.where(Vk > 0, Vk, 0).sum(axis=0).astype(float)
+    top1 = tot.max() / tot.sum()
+    assert int(np.argmax(tot)) == 0
+    d = S['9007_batch2']
+    nz = d['X'][d['X'] != 0]
+    nonint = np.count_nonzero(nz != np.floor(nz)) / len(nz)
+    d = S['9020_batch3']
+    tx, prov = d['X'].sum(axis=1).astype(float), np.asarray(d['obs']['transcript_counts'], dtype=float)
+    exceed = np.mean(tx > prov * (1 + 1e-9) + 1e-9)
+    rho = np.corrcoef(rankdata(tx), rankdata(prov))[0, 1]
+    d = S['9020_batch4']
+    below = np.mean(np.asarray(d['obs']['n_genes']) < (d['X'] > 0).sum(axis=1))
+    fill = {'profile_r': g6(_profile_r(fx, '9001_batch7')), 'top1_share': g6(top1),
+            'x_noninteger_share': g6(nonint), 'provider_exceed': g6(exceed), 'provider_spearman': g6(rho),
+            'n_genes_below': g6(below)}
+    out = OrderedDict()
+    for s, (decision, reason) in sss.FIXTURE_R_EXPECTED.items():
+        reason = (reason.replace('<profile_r>', fill['profile_r']).replace('<top1_share>', fill['top1_share'])
+                  .replace('<x_noninteger_share>', fill['x_noninteger_share'])
+                  .replace('<provider_exceed>', fill['provider_exceed'])
+                  .replace('<provider_spearman>', fill['provider_spearman'])
+                  .replace('<n_genes_below>', fill['n_genes_below']))
+        assert '<' not in reason, reason
+        out[s] = (decision, reason)
+    return out
+
+
+def expected_r_rows(fx):
+    reasons = fixture_r_reasons(fx)
+    rows = []
+    for s in sorted(fx['sections'], key=scs.natural_key):
+        d = fx['sections'][s]
+        decision, reason = reasons[s]
+        rows.append([s, s.split('_')[0], d['split'], str(int(d['kept'].sum())), decision, reason, 'rule'])
+    return rows
+
+
+def test_rule_outcomes_of_fixture_r(fx_r):
+    fx = fx_r.fx
+    text = outputs(fx_r.prefix, 'decisions_proposed.tsv').read_text()
+    lines = [ln.split('\t') for ln in text.rstrip('\n').split('\n')]
+    assert lines[0] == list(scs.DECISION_COLUMNS)
+    expected = expected_r_rows(fx)
+    assert len(lines) == 87
+    for got, want in zip(lines[1:], expected):
+        assert got == want, (got, want)
+    cells = {r[0]: int(r[3]) for r in expected}
+    assert cells['9050_batch0'] == 1800 and cells['9013_batch5'] == 948 and cells['9004_batch0'] == 810
+    assert not outputs(fx_r.prefix, 'decisions.tsv').exists()
+    summary = json.loads(outputs(fx_r.prefix, 'summary.json').read_text())
+    assert summary['decisions_written'] is False
+    reasons = summary['not_written_because']
+    assert reasons[0].startswith('no --overrides') and reasons[1].startswith('27 review rows remain')
+    assert len(reasons) == 2
+    out_lines = fx_r.stdout.rstrip('\n').split('\n')
+    assert out_lines[-3:] == ['DECISIONS NOT WRITTEN:'] + reasons
+    pairs = outputs(fx_r.prefix, 'section_pairs.tsv').read_text().rstrip('\n').split('\n')
+    assert len(pairs) == 1 and pairs[0].split('\t') == list(scs.PAIR_COLUMNS)
+    near = read_tsv(outputs(fx_r.prefix, 'near_copies.tsv'))
+    assert [(r['section_a'], r['section_b'], r['tagged']) for r in near] == [('9040_batch0', '9041_batch0', 'true')]
+    report = outputs(fx_r.prefix, 'report.txt').read_text()
+    assert 'filter_pass: absent in 84 of 87 files' in report
+    secs = by_section(read_tsv(outputs(fx_r.prefix, 'sections.tsv')))
+    for s, r in secs.items():
+        if s.startswith('9030_'):
+            assert 'unit_panel_merged' in r['notes'].split(';'), s
+    assert summary['guard']['triggered'] == []
+    for s in ('9007_batch0', '9007_batch1', '9007_batch3'):
+        assert (secs[s]['top1_share_basis'], secs[s]['top1_share_n_peers']) == ('dataset', '4'), s
+    for s in ('9006_batch0', '9006_batch1', '9006_batch2'):
+        assert secs[s]['tx_median_basis'] == 'bin', s
+    assert secs['9005_batch0']['tx_median_basis'] == 'panel'
+    assert summary['counts']['files_without_filter_pass'] == 84
+    assert summary['reasons']['audit_overlay'] == {'sections': 1, 'cells': 900}
+    by = summary['counts']['by_split_decision']['train']
+    assert by['exclude']['cells'] == 5448 and sum(v['cells'] for v in by.values()) == 76287
+
+
+# ------------------------------------------------------------------------------------------------------ 7. overlay
+def _audit_case(tmp_path, name, rows):
+    path = tmp_path / f'audit_{name}.tsv'
+    sss.write_audit_tsv(path, rows)
+    return path
+
+
+def _audit_row(k, verdict, folder='xfa9300', root='/r', section=None, split='train', cells='100', file=None):
+    file = file or f'{folder}_batch{k}.h5ad'
+    return OrderedDict([('section', section or f'9300_batch{k}'), ('dataset_id', '9300'), ('folder', folder),
+                        ('root', root), ('path', f'{root}/{folder}/{file}'), ('split', split),
+                        ('held_out', 'false'), ('verdict', verdict), ('cells', cells)])
+
+
+def _file(k, folder='xfa9300', section=None, split='train', cells=100, nonfinite=0, coordinates='ok', file=None):
+    return {'folder': folder, 'file': file or f'{folder}_batch{k}.h5ad', 'section': section or f'9300_batch{k}',
+            'split': split, 'cells': cells, 'nonfinite_cells': nonfinite, 'coordinates': coordinates,
+            'file_index': k}
+
+
+def test_overlay_mapping_and_refusals(tmp_path):
+    verdicts = list(scs.VERDICTS)
+    rows = [_audit_row(k, v) for k, v in enumerate(verdicts)]
+    audit = scs.read_overlay_audit(_audit_case(tmp_path, 'all', rows))
+    assert len(audit) == len(verdicts)
+    join = scs.join_overlay_audit(audit, [_file(k) for k in range(len(verdicts))])
+    excl, review, note, nothing = set(), set(), set(), set()
+    for k, v in enumerate(verdicts):
+        e = join[f'9300_batch{k}']
+        assert e['verdict'] == v
+        if e['tags'] == ['audit_overlay']:
+            excl.add(v)
+        elif e['tags'] == [f'audit_{v}']:
+            review.add(v)
+        elif e['notes'] == [f'audit_{v}']:
+            note.add(v)
+        else:
+            assert (e['tags'], e['notes']) == ([], []), (v, e)
+            nothing.add(v)
+    assert excl == {'overlay'}
+    assert review == {'fov_local', 'overlay_unconfirmed', 'close_pairs', 'duplicated_rows', 'no_coordinates',
+                      'unreadable', 'error'}
+    assert note == {'outputs_side_by_side', 'not_comparable', 'key_not_corroborated', 'conflict', 'fov_border_pairs'}
+    assert nothing == {'clean'}
+    assert excl | review | note | nothing == set(verdicts)
+    # two-file sections
+    for pair, verdict, note_text in ((('clean', 'no_coordinates'), 'no_coordinates',
+                                      'audit_file_verdicts:clean,no_coordinates'),
+                                     (('close_pairs', 'conflict'), 'close_pairs',
+                                      'audit_file_verdicts:close_pairs,conflict')):
+        rows = [_audit_row(0, pair[0], file='a_part1.h5ad', section='9300_batch0'),
+                _audit_row(1, pair[1], folder='xfa9300-s2', file='a_part2.h5ad', section='9300_batch0')]
+        audit = scs.read_overlay_audit(_audit_case(tmp_path, '_'.join(pair), rows))
+        join = scs.join_overlay_audit(audit, [_file(0, file='a_part1.h5ad', section='9300_batch0'),
+                                              _file(1, folder='xfa9300-s2', file='a_part2.h5ad',
+                                                    section='9300_batch0')])
+        e = join['9300_batch0']
+        assert e['verdict'] == verdict and note_text in e['notes'], e
+        assert e['tags'] == [f'audit_{verdict}']
+    # refusals
+    rows = [_audit_row(0, 'clean'), _audit_row(1, 'clean')]
+    audit = scs.read_overlay_audit(_audit_case(tmp_path, 'two', rows))
+    files = [_file(0), _file(1), _file(2)]
+    with pytest.raises(scs.Failure, match='no overlay audit row'):
+        scs.join_overlay_audit(audit, files)
+    join = scs.join_overlay_audit(audit, files, allow_missing=True)
+    assert join['9300_batch2']['tags'] == ['audit_missing'] and len(join.missing) == 1
+    with pytest.raises(scs.Failure, match='two rows'):
+        scs.read_overlay_audit(_audit_case(tmp_path, 'dup', [_audit_row(0, 'clean'), _audit_row(0, 'overlay')]))
+    with pytest.raises(scs.Failure, match='split'):
+        scs.join_overlay_audit(audit, [_file(0, split='test'), _file(1)])
+    with pytest.raises(scs.Failure, match='section'):
+        scs.join_overlay_audit(audit, [_file(0, section='9300_batch7'), _file(1)])
+    weird = scs.read_overlay_audit(_audit_case(tmp_path, 'weird', [_audit_row(0, 'weird')]))
+    with pytest.raises(scs.Failure, match='unknown verdict'):
+        scs.join_overlay_audit(weird, [_file(0)])
+    bad = _audit_row(0, 'clean')
+    bad['path'] = '/elsewhere/xfa9300/xfa9300_batch0.h5ad'
+    with pytest.raises(scs.Failure, match='not below its root'):
+        scs.read_overlay_audit(_audit_case(tmp_path, 'outside', [bad]))
+    bad = _audit_row(0, 'clean')
+    bad['path'] = '/r/xfa9301/xfa9300_batch0.h5ad'
+    with pytest.raises(scs.Failure, match='not in its folder'):
+        scs.read_overlay_audit(_audit_case(tmp_path, 'folder', [bad]))
+    # an hst_corpus_110m/ level below the root is accepted
+    ok = _audit_row(0, 'clean')
+    ok['path'] = '/r/hst_corpus_110m/xfa9300/xfa9300_batch0.h5ad'
+    assert list(scs.read_overlay_audit(_audit_case(tmp_path, 'cohort', [ok]))) == [('xfa9300', 'xfa9300_batch0.h5ad')]
+    # the cells check: a mismatch is a note; an empty audit cells skips it
+    rows = [_audit_row(0, 'clean', cells='95'), _audit_row(1, 'clean', cells='')]
+    audit = scs.read_overlay_audit(_audit_case(tmp_path, 'cells', rows))
+    join = scs.join_overlay_audit(audit, [_file(0, cells=100, nonfinite=3), _file(1, cells=100, nonfinite=3)])
+    assert join['9300_batch0']['notes'] == ['audit_cells_mismatch:0:97/95']
+    assert join['9300_batch1']['notes'] == []
+    assert scs.section_verdict(['clean', 'unreadable', 'conflict']) == 'conflict'
+    assert scs.section_verdict(['clean', 'unreadable']) == 'unreadable'
+    with pytest.raises(ValueError):
+        scs.section_verdict(['weird'])
+
+
+# ------------------------------------------------------------------------------------------------------ 8. real rows
+def _stand_ins(audit):
+    files = []
+    for k, ((folder, rel), row) in enumerate(audit.items()):
+        cells = row['cells'].strip()
+        files.append({'folder': folder, 'file': rel, 'section': row['section'], 'split': row['split'],
+                      'cells': int(cells) if cells else NAN, 'nonfinite_cells': 0,
+                      'coordinates': 'ok' if cells else 'missing', 'file_index': 0})
+    return files
+
+
+TRAINING_OVERLAYS = {'1003_batch0', '1004_batch0', '1005_batch0', '1011_batch12', '1011_batch13'}
+
+
+def _training_overlays(join, audit):
+    split = {row['section']: row['split'] for row in audit.values()}
+    return {s for s, e in join.items() if 'audit_overlay' in e['tags'] and split[s] == 'train'}
+
+
+def test_real_audit_rows(tmp_path):
+    path = audit_rows_fixture.write(tmp_path / 'audit_real_53.tsv')
+    header = audit_rows_fixture.HEADER.split('\t')
+    assert len(header) == 62 and len(audit_rows_fixture.ROWS) == 53
+    assert all(len(r.split('\t')) == 62 for r in audit_rows_fixture.ROWS)
+    audit = scs.read_overlay_audit(path)
+    assert len(audit) == 53
+    join = scs.join_overlay_audit(audit, _stand_ins(audit))
+    assert join['1004_batch0']['verdict'] == 'overlay' and join['1011_batch12']['verdict'] == 'overlay'
+    assert join['22_batch0']['verdict'] == 'close_pairs'
+    assert join['1009_batch2']['verdict'] == 'key_not_corroborated'
+    e = join['47_batch0']
+    assert e['verdict'] == 'clean' and len(e['rows']) == 2
+    assert not any(n.startswith('audit_file_verdicts') for n in e['notes'])
+    assert _training_overlays(join, audit) == TRAINING_OVERLAYS
+    assert Counter(r['verdict'] for r in audit.values()) == Counter(
+        {'conflict': 24, 'close_pairs': 12, 'overlay': 9, 'clean': 4, 'not_comparable': 3,
+         'key_not_corroborated': 1})
+    real = os.environ.get('SCREEN_REAL_AUDIT_TSV')
+    if real:                                                 # set: must be readable (never skipped)
+        raw = Path(real).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == audit_rows_fixture.FULL_FILE_SHA256
+        lines = set(raw.decode('utf-8').split('\n'))
+        assert all(r in lines for r in audit_rows_fixture.ROWS)
+        full = scs.read_overlay_audit(real)
+        assert len(full) == 636
+        assert len({r['section'] for r in full.values()}) == 635
+        assert Counter(r['verdict'] for r in full.values()) == Counter(
+            {'clean': 587, 'conflict': 24, 'close_pairs': 12, 'overlay': 9, 'not_comparable': 3,
+             'key_not_corroborated': 1})
+        join = scs.join_overlay_audit(full, _stand_ins(full))
+        assert _training_overlays(join, full) == TRAINING_OVERLAYS
+        assert join['47_batch0']['verdict'] == 'clean' and len(join['47_batch0']['rows']) == 2
+
+
+# ------------------------------------------------------------------------------------------------------ 9. panel rule
+def test_panel_rule_equals_terra_registry():
+    gene_panels = pytest.importorskip('terra.tokenizers.gene_panels')
+    g = [f'ENSG{i:011d}' for i in range(700)]
+    sets = OrderedDict([
+        ('A', g[0:100]), ('B', g[0:101]), ('C', g[0:102]),          # A~B, B~C reach 0.99, A~C does not
+        ('D', g[200:400]), ('E', g[200:398]),                         # 198/200 = 0.99 exactly
+        ('F', g[200:397] + [g[398]]),                                 # D~F 0.99, E~F 197/199 below
+        ('G', g[500:600]), ('H', g[500:598])])                        # 98/100: separate
+    n_obs = OrderedDict([('A', 500), ('B', 300), ('C', 900), ('D', 100), ('E', 100), ('F', 250), ('G', 10),
+                         ('H', 40)])
+    gene_sets = OrderedDict((k, frozenset(v)) for k, v in sets.items())
+    ours = scs.panel_groups(gene_sets, n_obs, '0.99')
+    token_dict = OrderedDict([('<pad>', 0), ('<mask>', 1), ('spv_example', 2)])
+    for gene in g:
+        token_dict[gene] = len(token_dict)
+    batches = [gene_panels.BatchGenes(batch_key=f'{k}_batch0', gene_ids=tuple(v), n_var_rows=len(v),
+                                      n_cells=n_obs[k], dataset=k, file=f'{k}.h5ad') for k, v in sets.items()]
+    build = gene_panels.build_registry(batches, dict(token_dict), cohort='screen_test', jaccard_threshold='0.99',
+                                       linkage='complete')
+    theirs = {}
+    for panel in build.registry['panels']:
+        for key in panel['batches']:
+            theirs[key.split('_')[0]] = panel['id']
+    assert ours == theirs
+    assert ours['B'] == ours['C'] != ours['A']
+    assert ours['G'] != ours['H']
+    assert len(set(ours.values())) == len(set(theirs.values()))
+    # the unit merge at 0.9 joins 300 and 294 genes; 0.99 keeps them apart
+    p1 = frozenset(sss.panel_ids(1, 300))
+    p1m6 = frozenset(sorted(p1)[:294])
+    unit = scs.panel_groups({'P1': p1, 'P1m6': p1m6}, {'P1': 3, 'P1m6': 3}, '0.9')
+    assert unit['P1'] == unit['P1m6']
+    sep = scs.panel_groups({'P1': p1, 'P1m6': p1m6}, {'P1': 3, 'P1m6': 3}, '0.99')
+    assert sep['P1'] != sep['P1m6']
+
+
+# ------------------------------------------------------------------------------------------------------ shared helpers
+DECIDE_TSVS = ('sections.tsv', 'files.tsv', 'datasets.tsv', 'section_pairs.tsv', 'near_copies.tsv',
+               'gene_coverage.tsv', 'decisions_proposed.tsv')
+
+
+def _summary(prefix):
+    return json.loads(outputs(prefix, 'summary.json').read_text())
+
+
+def _summary_core(prefix, drop_names=False):
+    s = _summary(prefix)
+    for key in ('inputs', 'outputs', 'provenance'):
+        s.pop(key)
+    if drop_names:
+        s['settings']['metric_settings'].pop('names_files')
+    return s
+
+
+def assert_same_decide(prefix_a, prefix_b, drop_names=False):
+    for name in DECIDE_TSVS:
+        assert outputs(prefix_a, name).read_bytes() == outputs(prefix_b, name).read_bytes(), name
+    assert _summary_core(prefix_a, drop_names) == _summary_core(prefix_b, drop_names)
+
+
+def _last_lines(stdout, n):
+    return stdout.rstrip('\n').split('\n')[-n:]
+
+
+def _write_overrides(path, rows, newline='\n'):
+    with open(path, 'w', newline='', encoding='utf-8') as fh:
+        fh.write('section\tdecision\treason' + newline)
+        for r in rows:
+            fh.write('\t'.join(r) + newline)
+    return str(path)
+
+
+@pytest.fixture(scope='module')
+def fx_fail(fx_r):
+    """Fixture R plus a failed file: xfx9002/xfx9002_batch9.h5ad = the first half of the bytes of 9002_batch4's file,
+    in a hard-linked copy of the silver tree, measured as one shard (exit 1); its audit TSV has the file's row
+    (verdict unreadable, as the audit gives for a file it cannot read)."""
+    fx = fx_r.fx
+    base = fx_r.base / 'failed'
+    roots = []
+    for root in fx['roots']:
+        dst = base / Path(root).name
+        copy_tree_links(root, dst)
+        roots.append(str(dst))
+    raw = (Path(roots[0]) / 'xfx9002' / 'xfx9002_batch4.h5ad').read_bytes()
+    (Path(roots[0]) / 'xfx9002' / 'xfx9002_batch9.h5ad').write_bytes(raw[:len(raw) // 2])
+    root_a = fx['roots'][0]
+    rows = list(fx['audit_rows']) + [OrderedDict([
+        ('section', '9002_batch9'), ('dataset_id', '9002'), ('folder', 'xfx9002'), ('root', root_a),
+        ('path', os.path.join(root_a, 'xfx9002', 'xfx9002_batch9.h5ad')), ('split', 'train'), ('held_out', 'false'),
+        ('verdict', 'unreadable'), ('cells', '')])]
+    audit = sss.write_audit_tsv(str(base / 'audit_failed.tsv'), rows)
+    screen = base / 'screen'
+    code, so, se = run_cli(measure_r(fx, screen, '--shard', 0, '--n_shards', 1, roots=roots))
+    return SimpleNamespace(screen=screen, roots=roots, audit_tsv=audit, code=code, stderr=se)
+
+
+@pytest.fixture(scope='module')
+def guard_inputs(fx_r):
+    """The overrides of tests 13 and 14: exclude the 6 sections of 9004, keep every other review row."""
+    rows = []
+    for r in read_tsv(outputs(fx_r.prefix, 'decisions_proposed.tsv')):
+        if r['dataset_id'] == '9004':
+            rows.append((r['section'], 'exclude', 'guard test: the CosMx lung dataset is dropped'))
+        elif r['decision'] == 'review':
+            rows.append((r['section'], 'keep', 'reviewed: acceptable'))
+    path = _write_overrides(fx_r.base / 'overrides_guard.tsv', rows)
+    return SimpleNamespace(path=path, rows=rows, tokens=['assay=cosmx', 'tissue=lung', 'dataset=9004', 'gene=coverage'])
+
+
+# ------------------------------------------------------------------------------------------------------ 10. determinism
+def test_sharding_and_names_order_are_deterministic(fx_r, fx_r3, tmp_path):
+    fx = fx_r.fx
+    assert len(list((Path(fx_r3) / 'shards').glob('*.json'))) == 3
+    p3 = tmp_path / 'd3' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_r3, p3, '--no_plots', audit=fx['audit_tsv']))
+    assert code == 0, se
+    assert_same_decide(fx_r.prefix, p3)
+    # a permuted names-file order (one file, reversed; the cohort reference kept), measured as two shards
+    names = scs.read_names(fx['names_files'])[0]
+    permuted = write_names(tmp_path / 'names_permuted.txt', ['hst_corpus_fixture'] + names[::-1])
+    screen = tmp_path / 'screen_permuted'
+    for i in range(2):
+        code, so, se = run_cli(measure_r(fx, screen, '--shard', i, '--n_shards', 2, names=[permuted]))
+        assert code == 0, se
+    pp = tmp_path / 'dp' / 'p'
+    code, so, se = run_cli(decide_cmd(screen, pp, '--no_plots', audit=fx['audit_tsv']))
+    assert code == 0, se
+    assert _summary(pp)['settings']['metric_settings']['names_files'] != _summary(
+        fx_r.prefix)['settings']['metric_settings']['names_files']
+    assert_same_decide(fx_r.prefix, pp, drop_names=True)
+
+
+# ------------------------------------------------------------------------------------------------- 11. shard integrity
+def _copy_screen(src, dst):
+    shutil.copytree(src, dst)
+    return Path(dst)
+
+
+def _rewrite_npz(screen, change):
+    """Apply change(arrays) to the only shard NPZ of `screen` and write its new sha256 into the record."""
+    shards = Path(screen) / 'shards'
+    record_path = sorted(shards.glob('*.json'))[0]
+    record = json.loads(record_path.read_text())
+    npz = shards / record['outputs']['npz']['file']
+    with np.load(npz) as z:
+        arrays = {k: z[k] for k in z.files}
+    change(arrays)
+    with open(npz, 'wb') as fh:
+        np.savez(fh, **arrays)
+    record['outputs']['npz']['sha256'] = hashlib.sha256(npz.read_bytes()).hexdigest()
+    record['outputs']['npz']['size_bytes'] = npz.stat().st_size
+    record_path.write_text(json.dumps(record, indent=1))
+
+
+def test_shard_integrity_and_failed_files(fx_r, fx_r3, fx_fail, tmp_path):
+    fx = fx_r.fx
+
+    def decide(screen, name, *extra, audit=fx['audit_tsv']):
+        return run_cli(decide_cmd(screen, tmp_path / name / 'p', '--no_plots', *extra, audit=audit))
+
+    # a missing shard: refused; accepted with --allow_partial, which never writes decisions.tsv
+    partial = _copy_screen(fx_r3, tmp_path / 'partial')
+    for p in (partial / 'shards').glob('shard001of003*'):
+        p.unlink()
+    code, so, se = decide(partial, 'partial_refused')
+    assert code == 1 and '6 of 17 folders have no shard' in se, se
+    code, so, se = decide(partial, 'partial_ok', '--allow_partial')
+    assert code == 0, se
+    summary = _summary(tmp_path / 'partial_ok' / 'p')
+    assert summary['partial'] == {'partial': True, 'missing_folders': [
+        'xfx9002', 'xfx9005', 'xfx9010', 'xfx9013', 'xfx9040', 'xfx9050-s1']}
+    assert summary['decisions_written'] is False
+    assert summary['not_written_because'][-1].startswith('--allow_partial')
+    assert not outputs(tmp_path / 'partial_ok' / 'p', 'decisions.tsv').exists()
+    # a changed TSV (sha256)
+    changed = _copy_screen(fx_r.screen, tmp_path / 'changed')
+    tsv = next((changed / 'shards').glob('*_sections.tsv'))
+    text = tsv.read_text()
+    assert '\txenium\t' in text
+    tsv.write_text(text.replace('\txenium\t', '\tXenium\t', 1))
+    code, so, se = decide(changed, 'changed_d')
+    assert code == 1 and 'changed since the record was written (sha256)' in se, se
+
+    # an NPZ block whose file entry or length does not match its row (the record's sha256 rewritten to match)
+    def wrong_file(arrays):
+        files = arrays['block_files'].copy()
+        files[3] = files[4]
+        arrays['block_files'] = files
+
+    def short_hashes(arrays):
+        off = arrays['hash_offsets'].copy()
+        off[1] -= 1
+        arrays['hash_offsets'] = off
+    for name, change, message in (('npz_file', wrong_file, 'block 3 (xfx9001/xfx9001_batch3.h5ad): the block is of'),
+                                  ('npz_length', short_hashes, 'hash entries, the TSV row gives hash_unique')):
+        screen = _copy_screen(fx_r.screen, tmp_path / name)
+        _rewrite_npz(screen, change)
+        code, so, se = decide(screen, name + '_d')
+        assert code == 1 and message in se, (name, se)
+    # a shard measured with another --hash_min_transcripts
+    other = _copy_screen(fx_r3, tmp_path / 'other_setting')
+    code, so, se = run_cli(measure_r(fx, other, '--shard', 1, '--n_shards', 3, '--hash_min_transcripts', 30,
+                                     '--overwrite'))
+    assert code == 0, se
+    code, so, se = decide(other, 'other_setting_d')
+    assert code == 1 and 'measured with different settings (hash_min_transcripts)' in se, se
+    # a folder in two shards: a datasets_ shard and a shard file in one folder
+    two = _copy_screen(fx_r3, tmp_path / 'two_shards')
+    code, so, se = run_cli(measure_r(fx, two, '--datasets', 'xfx9005'))
+    assert code == 0, se
+    code, so, se = decide(two, 'two_shards_d')
+    assert code == 1 and 'the folder xfx9005 is in two shards' in se, se
+    # accepted: one shard rerun with --overwrite (only run_settings, timing and provenance differ)
+    rerun = _copy_screen(fx_r3, tmp_path / 'rerun')
+    old = json.loads((rerun / 'shards' / 'shard002of003.json').read_text())
+    code, so, se = run_cli(measure_r(fx, rerun, '--shard', 2, '--n_shards', 3, '--overwrite'))
+    assert code == 0, se
+    new = json.loads((rerun / 'shards' / 'shard002of003.json').read_text())
+    for key in ('metric_settings', 'folders', 'folders_all', 'counts', 'status', 'shard_id'):
+        assert new[key] == old[key], key
+    assert new['run_settings'] != old['run_settings'] and new['run_settings']['overwrite'] is True
+    code, so, se = decide(rerun, 'rerun_d')
+    assert code == 0, se
+    assert_same_decide(fx_r.prefix, tmp_path / 'rerun_d' / 'p')
+    # a 3-folder shard whose middle folder is missing: the missing row has no block; blocks 0 and 1 are verified
+    # against the rows of the first and the third folder
+    names = write_names(tmp_path / 'names_gap.txt', ['xfx9005', 'xfx9099', 'xfx9012'])
+    gap = tmp_path / 'gap'
+    code, so, se = run_cli(measure_r(fx, gap, names=[names]))
+    assert code == 1 and 'MISSING xfx9099' in se
+    rows = read_tsv(gap / 'shards' / 'all_sections.tsv')
+    assert [(r['folder'], r['status']) for r in rows[:3]] == [('xfx9005', 'ok'), ('xfx9099', 'missing'),
+                                                              ('xfx9012', 'ok')]
+    with np.load(gap / 'shards' / 'all.npz') as z:
+        assert z['block_files'].tolist() == [r['file'] for r in rows if r['status'] != 'missing']
+        assert z['block_sections'].tolist()[:2] == ['9005_batch0', '9012_batch0']
+    shards = scs.load_shards(str(gap), allow_partial=False)
+    blocks = [r for r in shards['rows'] if r['status'] != 'missing']
+    assert [(r['_block']['section'], r['_block']['file']) for r in blocks[:2]] == [
+        ('9005_batch0', 'xfx9005_batch0.h5ad'), ('9012_batch0', 'xfx9012_batch0.h5ad')]
+    assert not shards['partial'] and '_block' not in [r for r in shards['rows'] if r['status'] == 'missing'][0]
+    code, so, se = decide(gap, 'gap_refused')
+    assert code == 1 and '1 failed files or folders' in se and 'xfx9099 (folder) [missing]' in se, se
+    comp = write_composition(tmp_path / 'comp_gap.tsv', [(s, n) for s, n in training_cells(fx).items()
+                                                         if s.split('_')[0] in ('9005', '9012')])
+    code, so, se = decide(gap, 'gap_ok', '--allow_failed_files', '--corpus_sections', comp)
+    assert code == 0, se
+    summary = _summary(tmp_path / 'gap_ok' / 'p')
+    assert summary['failed']['unresolved_failed_files'] == ['xfx9099 (folder) [missing]']
+    assert summary['not_written_because'][-1].startswith('1 unresolved failed files: xfx9099 (folder)')
+    # a failed file: xfx9002_batch9.h5ad, the first half of 9002_batch4's bytes
+    assert fx_fail.code == 1
+    record = _single_record(fx_fail.screen)
+    assert record['status'] == 'failed' and record['counts']['files_failed'] == 1
+    row = [r for r in read_tsv(fx_fail.screen / 'shards' / 'shard000of001_sections.tsv')
+           if r['file'] == 'xfx9002_batch9.h5ad']
+    assert len(row) == 1
+    assert (row[0]['status'], row[0]['section'], row[0]['section_source'], row[0]['split']) == (
+        'error', '9002_batch9', 'file', 'train')
+    code, so, se = decide(fx_fail.screen, 'fail_refused', audit=fx_fail.audit_tsv)
+    assert code == 1 and '1 failed files or folders' in se and 'xfx9002/xfx9002_batch9.h5ad [error' in se, se
+    code, so, se = decide(fx_fail.screen, 'fail_usage', '--allow_failed_files', audit=fx_fail.audit_tsv)
+    assert code == 2 and '--allow_failed_files needs --corpus_sections' in se
+    comp = write_composition(tmp_path / 'comp_fail.tsv', list(training_cells(fx).items()) + [('9002_batch9', 900)])
+    code, so, se = decide(fx_fail.screen, 'fail_ok', '--allow_failed_files', '--corpus_sections', comp,
+                          audit=fx_fail.audit_tsv)
+    assert code == 0, se
+    dec = by_section(read_tsv(outputs(tmp_path / 'fail_ok' / 'p', 'decisions_proposed.tsv')))
+    r = dec['9002_batch9']
+    assert (r['decision'], r['cells'], r['source']) == ('review', '900', 'rule')
+    assert r['reason'] == 'audit_unreadable;section_id_fallback:file;unreadable'
+    assert _summary(tmp_path / 'fail_ok' / 'p')['failed']['unreadable_sections'] == ['9002_batch9']
+
+
+# ------------------------------------------------------------------------------------------------------ 12. overrides
+def _section_info(prefix):
+    return OrderedDict((r['section'], {'split': r['split'], 'dataset_id': r['dataset_id'],
+                                       'rule_decision': r['rule_decision']})
+                       for r in read_tsv(outputs(prefix, 'sections.tsv')))
+
+
+def test_overrides(fx_r, fx_d, tmp_path):
+    fx = fx_r.fx
+    rule = by_section(read_tsv(outputs(fx_r.prefix, 'decisions_proposed.tsv')))
+    # a section row flips a rule decision; a dataset row resolves the dataset's review rows; \r\n line ends
+    path = _write_overrides(tmp_path / 'ov1.tsv', [('9001_batch6', 'keep', 'low depth, but a sparse tissue'),
+                                                    ('dataset:9002', 'keep', 'two depth groups by design')],
+                            newline='\r\n')
+    assert b'\r\n' in Path(path).read_bytes()
+    prefix = tmp_path / 'ov1' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_r.screen, prefix, '--no_plots', '--overrides', path, audit=fx['audit_tsv']))
+    assert code == 0, se
+    dec = by_section(read_tsv(outputs(prefix, 'decisions_proposed.tsv')))
+    assert rule['9001_batch6']['decision'] == 'exclude'
+    assert (dec['9001_batch6']['decision'], dec['9001_batch6']['reason'], dec['9001_batch6']['source']) == (
+        'keep', 'low depth, but a sparse tissue', 'manual')
+    for k in (3, 4, 5):
+        s = f'9002_batch{k}'
+        assert rule[s]['decision'] == 'review'
+        assert (dec[s]['decision'], dec[s]['reason'], dec[s]['source']) == ('keep', 'two depth groups by design',
+                                                                            'manual')
+    assert {s for s in dec if dec[s] != rule[s]} == {'9001_batch6', '9002_batch3', '9002_batch4', '9002_batch5'}
+    secs = by_section(read_tsv(outputs(prefix, 'sections.tsv')))
+    assert (secs['9001_batch6']['rule_decision'], secs['9001_batch6']['decision_source']) == ('exclude', 'manual')
+    summary = _summary(prefix)
+    assert summary['inputs']['overrides']['rows'] == 2
+    manual_cells = sum(int(rule[s]['cells']) for s in ('9001_batch6', '9002_batch3', '9002_batch4', '9002_batch5'))
+    assert summary['reasons']['manual_keep'] == {'sections': 4, 'cells': manual_cells}
+    assert summary['not_written_because'] == ['24 review rows remain (e.g. 9001_batch5, 9001_batch7, 9001_batch8, '
+                                              '9003_batch2, 9003_batch7)']
+    # a header-only file is accepted and resolves nothing
+    path = _write_overrides(tmp_path / 'ov_empty.tsv', [])
+    prefix = tmp_path / 'ov_empty' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_r.screen, prefix, '--no_plots', '--overrides', path, audit=fx['audit_tsv']))
+    assert code == 0, se
+    assert outputs(prefix, 'decisions_proposed.tsv').read_bytes() == outputs(
+        fx_r.prefix, 'decisions_proposed.tsv').read_bytes()
+    # refusals
+    info = _section_info(fx_r.prefix)
+    cases = [
+        ('held_out', [('9041_batch0', 'keep', 'x')], '9041_batch0 is held out (validation)'),
+        ('unknown', [('9001_batch77', 'keep', 'x')], "'9001_batch77' is not a measured training section"),
+        ('dup_section', [('9001_batch5', 'keep', 'x'), ('9001_batch5', 'exclude', 'y')],
+         'line 3: a second row for 9001_batch5'),
+        ('dup_dataset', [('dataset:9002', 'keep', 'x'), ('dataset:9002', 'keep', 'y')],
+         'line 3: a second row for dataset:9002'),
+        ('no_review', [('dataset:9050', 'keep', 'x')], 'dataset:9050 matches no training review row'),
+        ('bad_decision', [('9001_batch5', 'drop', 'x')], "line 2: decision 'drop' (keep or exclude)"),
+        ('empty_reason', [('9001_batch5', 'keep', '  ')], 'line 2: 9001_batch5 has an empty reason'),
+    ]
+    for name, rows, message in cases:
+        path = _write_overrides(tmp_path / f'bad_{name}.tsv', rows)
+        with pytest.raises(scs.Failure, match=re.escape(message)):
+            scs.read_overrides(path, info)
+    code, so, se = run_cli(decide_cmd(fx_r.screen, tmp_path / 'ov_bad' / 'p', '--no_plots', '--overrides',
+                                      tmp_path / 'bad_held_out.tsv', audit=fx['audit_tsv']))
+    assert code == 1 and 'the overrides are refused' in se
+    assert not outputs(tmp_path / 'ov_bad' / 'p', 'decisions_proposed.tsv').exists()
+    # the manual pass on fixture D
+    fxd = fx_d.fx
+    path = _write_overrides(tmp_path / 'ov_d.tsv', [('9109_batch0', 'keep', 'the validation section is the copy'),
+                                                     ('9101_batch0', 'exclude', 'the origin of the chain is dropped')])
+    prefix = tmp_path / 'ov_d' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', '--max_sections_per_hash', 4, '--overrides',
+                                      path, audit=fxd['audit_tsv']))
+    assert code == 0, se
+    dec = by_section(read_tsv(outputs(prefix, 'decisions_proposed.tsv')))
+    secs = by_section(read_tsv(outputs(prefix, 'sections.tsv')))
+    rule_d = by_section(read_tsv(outputs(fx_d.prefix, 'sections.tsv')))
+    assert (dec['9109_batch0']['decision'], dec['9109_batch0']['source']) == ('keep', 'manual')
+    assert 'duplicate_kept_manually:9108_batch0' in secs['9109_batch0']['notes'].split(';')
+    assert (dec['9101_batch0']['decision'], dec['9101_batch0']['source']) == ('exclude', 'manual')
+    assert (dec['9101_batch1']['decision'], dec['9101_batch1']['reason'], dec['9101_batch1']['source']) == (
+        'keep', '', 'rule')
+    assert (dec['9101_batch2']['decision'], dec['9101_batch2']['reason'], dec['9101_batch2']['source']) == (
+        'exclude', 'duplicate_of:9101_batch1', 'rule')
+    assert 'duplicate_few_eligible:9101_batch0:0.25' in rule_d['9110_batch0']['all_reasons'].split(';')
+    assert 'duplicate_few_eligible' not in secs['9110_batch0']['all_reasons']
+    pairs = {(r['section_a'], r['section_b']): r['relation'] for r in read_tsv(outputs(prefix, 'section_pairs.tsv'))}
+    assert pairs[('9108_batch0', '9109_batch0')] == 'duplicate_blocked_b'
+    assert pairs[('9101_batch1', '9101_batch2')] == 'duplicate_excluded_b'
+
+
+# ------------------------------------------------------------------------------------------------------ 13. guard
+def _guard_expected(fx, excluded):
+    """Excluded share of the training cells per guard token, from the fixture description."""
+    total, lost = Counter(), Counter()
+    for s, d in fx['sections'].items():
+        if d['split'] != 'train':
+            continue
+        n = int(d['kept'].sum())
+        for token in (f"assay={d['assay']}", f"tissue={d['tissue'].replace(' ', '_')}",
+                      f"condition={d['condition']}", f"dataset={d['dataset_id']}"):
+            total[token] += n
+            lost[token] += n if s in excluded else 0
+    return {t: lost[t] / total[t] for t in total}
+
+
+def test_composition_guard(fx_r, guard_inputs, tmp_path):
+    fx = fx_r.fx
+
+    def decide(name, *extra):
+        prefix = tmp_path / name / 'p'
+        code, so, se = run_cli(decide_cmd(fx_r.screen, prefix, '--no_plots', '--overrides', guard_inputs.path, *extra,
+                                          audit=fx['audit_tsv']))
+        assert code == 0, se
+        return prefix, so
+    prefix, so = decide('none_signed')
+    summary = _summary(prefix)
+    guard = summary['guard']
+    assert sorted(guard['triggered']) == sorted(guard_inputs.tokens)
+    dec = by_section(read_tsv(outputs(prefix, 'decisions_proposed.tsv')))
+    excluded = {s for s, r in dec.items() if r['decision'] == 'exclude'}
+    rule_excluded = {s for s, (d, _) in sss.FIXTURE_R_EXPECTED.items() if d == 'exclude'}
+    assert excluded == rule_excluded | {f'9004_batch{k}' for k in range(6)}
+    assert not any(r['decision'] == 'review' for r in dec.values())
+    expected = _guard_expected(fx, excluded)
+    groups = {g['token']: g for g in guard['groups']}
+    assert set(groups) == set(expected)
+    for token, share in expected.items():
+        assert groups[token]['excluded_share'] == pytest.approx(share, abs=1e-6), token
+        assert groups[token]['triggered'] is (token in guard_inputs.tokens), token
+    assert [round(100 * groups[t]['excluded_share'], 1) for t in ('assay=xenium', 'tissue=skin', 'condition=healthy',
+                                                                 'dataset=9013')] == [7.7, 10.1, 14.4, 25.5]
+    assert 'tissue=lymph_node' in groups
+    assert groups['dataset=9004']['by_tag'] == {'manual': 1.0}
+    assert summary['not_written_because'] == ['triggered guard groups not signed off: ' + ' '.join(guard['triggered'])]
+    assert _last_lines(so, 2) == ['DECISIONS NOT WRITTEN:'] + summary['not_written_because']
+    report = outputs(prefix, 'report.txt').read_text()
+    assert all(token in report for token in guard_inputs.tokens)
+    coverage = read_tsv(outputs(prefix, 'gene_coverage.tsv'))
+    lost_all = {r['gene'] for r in coverage if r['share_lost'] == '1'}
+    assert lost_all == set(sss.panel_vocab('P4')) and len(lost_all) == 900
+    assert all(float(r['share_lost']) < 1 for r in coverage if r['gene'] not in lost_all)
+    assert guard['gene']['genes_over'] == 900 and guard['gene']['triggered'] is True
+    # three of the four sign-offs: not written; all four: written
+    for k in (0, 3):
+        three = [t for i, t in enumerate(guard_inputs.tokens) if i != k]
+        prefix, so = decide(f'three_{k}', '--guard_sign_off', *three)
+        assert not outputs(prefix, 'decisions.tsv').exists()
+        assert _summary(prefix)['not_written_because'] == [
+            f'triggered guard groups not signed off: {guard_inputs.tokens[k]}']
+    prefix, so = decide('all_signed', '--guard_sign_off', *guard_inputs.tokens)
+    assert outputs(prefix, 'decisions.tsv').exists()
+    assert _last_lines(so, 1) == ['decisions.tsv WRITTEN']
+    assert _summary(prefix)['guard']['unsigned'] == []
+
+
+# ------------------------------------------------------------------------------------------------------ 14. final file
+def test_final_file_conditions(fx_r, fx_fail, guard_inputs, tmp_path):
+    fx = fx_r.fx
+    sign = ['--guard_sign_off', *guard_inputs.tokens]
+    full = ['--overrides', guard_inputs.path, *sign]
+
+    def run(name, screen, *extra, audit=fx['audit_tsv']):
+        prefix = tmp_path / name / 'p'
+        code, so, se = run_cli(decide_cmd(screen, prefix, '--no_plots', *extra, audit=audit))
+        assert code == 0, (name, se)
+        return prefix, _summary(prefix), so
+    prefix_q, summary, so = run('qualifying', fx_r.screen, *full)
+    final = outputs(prefix_q, 'decisions.tsv')
+    assert summary['decisions_written'] is True and summary['not_written_because'] == []
+    rows = scs.read_decisions_contract(str(final), final=True)
+    assert len(rows) == 86 and not any(r['decision'] == 'review' for r in rows)
+    assert {r['section'] for r in rows if r['source'] == 'manual'} == {r[0] for r in guard_inputs.rows}
+    assert final.read_bytes() == outputs(prefix_q, 'decisions_proposed.tsv').read_bytes()
+    assert _last_lines(so, 2) == [f'final decisions: {final}', 'decisions.tsv WRITTEN']
+    with pytest.raises(scs.Failure, match='is a review row'):
+        scs.read_decisions_contract(str(outputs(fx_r.prefix, 'decisions_proposed.tsv')), final=True)
+    assert len(scs.read_decisions_contract(str(outputs(fx_r.prefix, 'decisions_proposed.tsv')))) == 86
+    # each condition violated in turn
+    one_less = _write_overrides(tmp_path / 'ov_one_less.tsv', [r for r in guard_inputs.rows if r[0] != '9005_batch0'])
+    comp = write_composition(tmp_path / 'comp_without_failed.tsv', list(training_cells(fx).items()))
+    cases = [
+        ('no_overrides', fx_r.screen, sign, fx['audit_tsv'], 'no --overrides: decisions.tsv is written only'),
+        ('review_left', fx_r.screen, ['--overrides', one_less, *sign], fx['audit_tsv'],
+         '1 review rows remain (e.g. 9005_batch0)'),
+        ('unsigned', fx_r.screen, ['--overrides', guard_inputs.path, '--guard_sign_off', *guard_inputs.tokens[:3]],
+         fx['audit_tsv'], 'triggered guard groups not signed off: gene=coverage'),
+        ('partial_flag', fx_r.screen, [*full, '--allow_partial'], fx['audit_tsv'],
+         '--allow_partial (a partial screen is never final)'),
+        ('unresolved', fx_fail.screen, [*full, '--allow_failed_files', '--corpus_sections', comp], fx_fail.audit_tsv,
+         '1 unresolved failed files: xfx9002/xfx9002_batch9.h5ad [error'),
+        ('no_audit', fx_r.screen, full, None, '--no_overlay_audit (the overlay audit was not used)'),
+    ]
+    for name, screen, extra, audit, reason in cases:
+        prefix, summary, so = run(name, screen, *extra, audit=audit)
+        reasons = summary['not_written_because']
+        assert not outputs(prefix, 'decisions.tsv').exists(), name
+        assert summary['decisions_written'] is False, name
+        assert any(r.startswith(reason) for r in reasons), (name, reasons)
+        assert len(reasons) == (2 if name == 'no_overrides' else 1), (name, reasons)
+        assert _last_lines(so, len(reasons) + 1) == ['DECISIONS NOT WRITTEN:'] + reasons
+    # --overwrite: an old decisions.tsv is deleted when the new run does not qualify
+    code, so, se = run_cli(decide_cmd(fx_r.screen, prefix_q, '--no_plots', *full, '--allow_partial', '--overwrite',
+                                      audit=fx['audit_tsv']))
+    assert code == 0, se
+    assert not final.exists() and outputs(prefix_q, 'decisions_proposed.tsv').exists()
+
+
+# ------------------------------------------------------------------------------------------------- 15. corpus sections
+def test_corpus_sections_check(fx_r, tmp_path):
+    fx = fx_r.fx
+    cells = training_cells(fx)
+    assert cells['9050_batch0'] == 1800
+
+    def run(name, rows):
+        comp = write_composition(tmp_path / f'{name}.tsv', rows)
+        return run_cli(decide_cmd(fx_r.screen, tmp_path / name / 'p', '--no_plots', '--corpus_sections', comp,
+                                  audit=fx['audit_tsv']))
+    code, so, se = run('match', list(cells.items()))
+    assert code == 0, se
+    assert _summary(tmp_path / 'match' / 'p')['inputs']['corpus_sections']['rows'] == len(cells)
+    bad = OrderedDict([
+        ('extra', (list(cells.items()) + [('9001_batch42', 900)],
+                   'sections of the composition that the screen did not measure: 9001_batch42')),
+        ('missing', ([(s, n) for s, n in cells.items() if s != '9013_batch2'],
+                     f"9013_batch2 ({cells['9013_batch2']} cells) is not in the composition")),
+        ('n_parent', ([(s, n + (s == '9050_batch0')) for s, n in cells.items()],
+                      '9050_batch0: N_parent 1801, the screen counts 1800 cells')),
+        ('held_out', (list(cells.items()) + [('9041_batch0', 900)],
+                      'held-out sections in the composition: 9041_batch0')),
+    ])
+    for name, (rows, message) in bad.items():
+        code, so, se = run(name, rows)
+        assert code == 1 and '--corpus_sections does not match the screen' in se and message in se, (name, se)
+
+
+# ------------------------------------------------------------------------------------------------------ 16. duplicates
+FIXTURE_D_DECISIONS = OrderedDict([
+    ('9101_batch0', ('review', 'shares_cells:9101_batch2:150,9110_batch0:100')),
+    ('9101_batch1', ('exclude', 'duplicate_of:9101_batch0')),
+    ('9101_batch2', ('review', 'shares_cells:9101_batch0:150')),
+    ('9102_batch0', ('keep', '')),
+    ('9102_batch1', ('exclude', 'duplicate_of:9102_batch0')),
+    ('9102_batch2', ('exclude', 'duplicate_of:9102_batch0')),
+    *[(f'9103_batch{k}', ('keep', '')) for k in range(5)],
+    *[(f'9104_batch{k}', ('keep', '')) for k in range(3)],
+    ('9105_batch0', ('review', 'within_section_copies:0.1;shares_cells:9105_batch1:150')),
+    ('9105_batch1', ('review', 'shares_cells:9105_batch0:150')),
+    ('9105_batch2', ('keep', '')),
+    ('9105_batch3', ('keep', '')),
+    ('9106_batch0', ('review', 'duplicate_rows:0.047619')),
+    ('9107_batch0', ('keep', '')),
+    *[(f'9107_batch{k}', ('exclude', 'duplicate_of:9107_batch0')) for k in (1, 2, 3)],
+    ('9108_batch0', ('held_out', '')),
+    ('9109_batch0', ('exclude', 'duplicate_of:9108_batch0')),
+    ('9109_batch1', ('review', 'shares_heldout_cells:9108_batch0:5')),
+    ('9110_batch0', ('review', 'duplicate_few_eligible:9101_batch0:0.25')),   # its depth tags are not pinned
+    ('9111_batch0', ('keep', '')),
+    ('9111_batch1', ('keep', '')),
+])
+DUPLICATE_FAMILY = ('duplicate_of', 'shares_cells', 'shares_heldout_cells', 'duplicate_few_eligible',
+                    'within_section_copies', 'duplicate_rows', 'duplicate_kept_manually')
+# section_a, section_b, shared, share_a, share_b, relation (expected_chance 0 and beyond_chance true unless 9104)
+FIXTURE_D_PAIRS = [
+    ('9101_batch0', '9101_batch1', 300, '0.75', '0.75', 'duplicate_excluded_b'),
+    ('9101_batch0', '9101_batch2', 150, '0.375', '0.375', 'partial'),
+    ('9101_batch0', '9110_batch0', 100, '0.25', '1', 'duplicate_blocked_b'),
+    ('9101_batch1', '9101_batch2', 250, '0.625', '0.625', 'partial'),
+    ('9102_batch0', '9102_batch1', 240, '0.6', '0.6', 'duplicate_excluded_b'),
+    ('9102_batch0', '9102_batch2', 240, '0.6', '0.6', 'duplicate_excluded_b'),
+    ('9102_batch1', '9102_batch2', 240, '0.6', '0.6', 'partial'),
+    ('9104_batch0', '9104_batch1', 100, '0.25', '0.25', 'chance'),
+    ('9104_batch0', '9104_batch2', 100, '0.25', '0.25', 'chance'),
+    ('9104_batch1', '9104_batch2', 100, '0.25', '0.25', 'chance'),
+    ('9105_batch0', '9105_batch1', 150, '0.375', '0.375', 'partial'),
+    ('9107_batch0', '9107_batch1', 400, '1', '1', 'duplicate_excluded_b'),
+    ('9107_batch0', '9107_batch2', 400, '1', '1', 'duplicate_excluded_b'),
+    ('9107_batch0', '9107_batch3', 400, '1', '1', 'duplicate_excluded_b'),
+    ('9107_batch1', '9107_batch2', 400, '1', '1', 'partial'),
+    ('9107_batch1', '9107_batch3', 400, '1', '1', 'partial'),
+    ('9107_batch2', '9107_batch3', 400, '1', '1', 'partial'),
+    ('9108_batch0', '9109_batch0', 260, '0.65', '0.65', 'duplicate_excluded_b'),
+    ('9108_batch0', '9109_batch1', 5, '0.0125', '0.0125', 'heldout_sharing'),
+]
+
+
+def test_duplicates_of_fixture_d(fx_d):
+    pairs = read_tsv(outputs(fx_d.prefix, 'section_pairs.tsv'))
+    got = [(r['section_a'], r['section_b'], int(r['shared']), r['share_a'], r['share_b'], r['relation'],
+            r['expected_chance'], r['beyond_chance']) for r in pairs]
+    want = [p + (('196', 'false') if p[0].startswith('9104') else ('0', 'true')) for p in FIXTURE_D_PAIRS]
+    assert got == want
+    dec = by_section(read_tsv(outputs(fx_d.prefix, 'decisions_proposed.tsv')))
+    assert list(dec) == list(FIXTURE_D_DECISIONS)
+    for s, (decision, reason) in FIXTURE_D_DECISIONS.items():
+        assert dec[s]['decision'] == decision, (s, dec[s])
+        if s == '9110_batch0':
+            family = [t for t in dec[s]['reason'].split(';') if t.split(':')[0] in DUPLICATE_FAMILY]
+            assert ';'.join(family) == reason, dec[s]['reason']
+        else:
+            assert dec[s]['reason'] == reason, (s, dec[s]['reason'])
+    secs = by_section(read_tsv(outputs(fx_d.prefix, 'sections.tsv')))
+    for k in range(5):
+        s = secs[f'9103_batch{k}']
+        assert s['hash_common_cells'] == '30'
+        assert (s['tx_median_basis'], s['tx_median_n_peers']) == ('dataset', '4')
+    for k in range(4):
+        assert secs[f'9105_batch{k}']['tx_median_basis'] == 'panel'
+    assert secs['9101_batch0']['hash_common_cells'] == '0'
+    assert _summary(fx_d.prefix)['pairs']['rows'] == 19
+
+
+# ------------------------------------------------------------------------------------------------------ 17. near copies
+def test_near_copies(fx_r, fx_d, tmp_path):
+    near = read_tsv(outputs(fx_r.prefix, 'near_copies.tsv'))
+    assert [(r['section_a'], r['section_b'], r['same_dataset'], r['tagged']) for r in near] == [
+        ('9040_batch0', '9041_batch0', 'false', 'true')]
+    assert float(near[0]['profile_r']) >= 0.995 and 0.8 <= float(near[0]['cells_ratio']) <= 1.25
+    near_d = read_tsv(outputs(fx_d.prefix, 'near_copies.tsv'))
+    pairs = {(r['section_a'], r['section_b']) for r in near_d}
+    assert pairs == {('9111_batch0', '9111_batch1')} | {(f'9107_batch{i}', f'9107_batch{j}')
+                                                        for i in range(4) for j in range(i + 1, 4)}
+    assert all(r['same_dataset'] == 'true' and r['tagged'] == 'false' for r in near_d)
+    assert all('possible_copy' not in r['reason'] for r in read_tsv(outputs(fx_d.prefix, 'decisions_proposed.tsv')))
+    # candidates need the cells and bounding-box ratios: two-folder screens of xfx9040 and xfx9041
+    fx = fx_r.fx
+    names = write_names(tmp_path / 'names_near.txt', ['xfx9040', 'xfx9041'])
+    for variant in ('original', 'first450'):
+        root = tmp_path / f'root_{variant}'
+        for folder in ('xfx9040', 'xfx9041'):
+            shutil.copytree(Path(fx['roots'][0]) / folder, root / folder, copy_function=os.link)
+        if variant == 'first450':
+            path = root / 'xfx9040' / 'xfx9040_batch0.h5ad'
+            os.remove(path)                                   # the hard link only; the fixture file stays
+            sss.write_section_file(str(path), fx['sections']['9040_batch0'], np.arange(450))
+        screen = tmp_path / f'screen_{variant}'
+        code, so, se = run_cli(measure_r(fx, screen, names=[names], roots=[root]))
+        assert code == 0, se
+        prefix = tmp_path / f'near_{variant}' / 'p'
+        code, so, se = run_cli(decide_cmd(screen, prefix, '--no_plots'))
+        assert code == 0, se
+        near = read_tsv(outputs(prefix, 'near_copies.tsv'))
+        dec = by_section(read_tsv(outputs(prefix, 'decisions_proposed.tsv')))
+        if variant == 'original':
+            assert [(r['section_a'], r['section_b'], r['tagged']) for r in near] == [
+                ('9040_batch0', '9041_batch0', 'true')]
+            assert 'possible_copy:9041_batch0' in dec['9040_batch0']['reason'].split(';')
+        else:
+            assert near == []
+            assert dec['9040_batch0']['cells'] == '450' and 'possible_copy' not in dec['9040_batch0']['reason']
+
+
+# ----------------------------------------------------------------------------------------------- 18. robust statistics
+ROBUST_CASES = [
+    # case, value, peers, metric whose spec applies, threshold overrides, n_peers, peer median, z, flag
+    ('V1', 50, [100, 130, 160, 200, 250, 310], 'tx_median', {}, 6, 178.885438, -2.6296, ''),
+    ('V2', 30, [100, 130, 160, 200, 250, 310], 'tx_median', {}, 6, 178.885438, -3.6834, 'low'),
+    ('V3', 0.6, [0.02, 0.05, 0.08, 0.12, 0.20, 0.25], 'floor_share', {}, 6, 0.1, 5.1884, 'high'),
+    ('V4', 0.35, [0.02, 0.05, 0.08, 0.12, 0.20, 0.25], 'floor_share', {}, 6, 0.1, 2.5942, ''),
+    ('V4b', 0.35, [0.1] * 6, 'floor_share', {}, 6, 0.1, 6.25, 'high'),          # the floor alone
+    ('V5', 30, [100, 130, NAN, 160, 200, 250, NAN, 310], 'tx_median', {}, 6, 178.885438, -3.6834, 'low'),
+    ('V6', 60, [195, 200, 205, 210, 190], 'tx_median', {}, 5, 200, -6.0199, 'low'),
+    ('V7a', 40, [100, 105, 95, 42, 38], 'tx_median', {}, 5, 95, -4.325, 'low'),
+    ('V7b', 40, [100, 105, 95, 40, 42, 38], 'tx_median', {}, 6, 63.166447, -0.6726, ''),
+    ('V7c', 100, [105, 95, 40, 42, 38], 'tx_median', {}, 5, 42, 4.3375, ''),
+    ('V8', 110, [200, 201, 199, 202, 198], 'tx_median', {'log_mad_floor': 0.01}, 5, 200, -59.7837, ''),
+]
+
+
+def test_robust_statistics():
+    args = scs.decide_defaults()
+    assert (args.z_low, args.ratio_low, args.log_mad_floor, args.share_mad_floor, args.floor_share_min_diff) == (
+        3.0, 0.5, 0.2, 0.04, 0.15)
+    for case, value, peers, metric, extra, n, median, z, flag in ROBUST_CASES:
+        res = scs.robust_flags(value, peers, scs.METRIC_SPECS[metric], scs.decide_defaults(**extra))
+        assert res['n_peers'] == n, case
+        assert res['peer_median'] == pytest.approx(median, rel=1e-6), case
+        assert abs(res['z'] - z) < 1e-4, (case, res['z'])
+        assert res['flag'] == flag, case
+    # V1: the MAD scale exceeds the floor
+    q = np.log([100, 130, 160, 200, 250, 310])
+    assert 1.4826 * np.median(np.abs(q - np.median(q))) == pytest.approx(0.484756, abs=1e-5)
+    nothing = scs.robust_flags(NAN, [1, 2, 3], scs.METRIC_SPECS['tx_median'], args)
+    assert math.isnan(nothing['z']) and nothing['flag'] == '' and nothing['n_peers'] == 3
+    alone = scs.robust_flags(5, [NAN], scs.METRIC_SPECS['tx_median'], args)
+    assert alone['n_peers'] == 0 and math.isnan(alone['z'])
+    # profile_gate
+    peers = [0.996, 0.995, 0.997, 0.994, 0.996]
+    threshold, passed = scs.profile_gate(0.97, peers, args)
+    assert threshold == pytest.approx(0.976, abs=1e-12) and passed is False
+    assert scs.profile_gate(0.98, peers, args)[1] is True
+    peers = [0.99, 0.97, 0.95, 0.99, 0.93]
+    threshold, passed = scs.profile_gate(0.90, peers, args)
+    assert threshold == pytest.approx(0.881044, abs=1e-6) and passed is True
+    assert scs.profile_gate(0.85, peers, args)[1] is False
+    threshold, passed = scs.profile_gate(0.99, [0.99, NAN, 0.98], args)     # two finite peers
+    assert math.isnan(threshold) and passed is False
+    assert scs.profile_gate(NAN, [0.996, 0.995, 0.997], args)[1] is False
+
+
+# ------------------------------------------------------------------------------------------------------ 19. plots
+def test_plots_with_matplotlib(fx_r, tmp_path):
+    pytest.importorskip('matplotlib')
+    fx = fx_r.fx
+    prefix = tmp_path / 'plots' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_r.screen, prefix, audit=fx['audit_tsv']))
+    assert code == 0, se
+    plots = Path(f'{prefix}_plots')
+    index = read_tsv(plots / 'index.tsv')
+    secs = read_tsv(outputs(prefix, 'sections.tsv'))
+    want = {s['section'] for s in secs if s['decision'] in ('exclude', 'review')
+            or s['audit_verdict'] in ('overlay', 'fov_local')}
+    assert len(want) == 33
+    assert {r['section'] for r in index if r['kind'] == 'section'} == want
+    assert {r['assay'] for r in index if r['kind'] == 'metric'} == {'xenium', 'cosmx'}
+    assert {p.name for p in plots.glob('*.png')} == {r['file'] for r in index}
+    for r in index:
+        assert (plots / r['file']).read_bytes()[:8] == b'\x89PNG\r\n\x1a\n', r['file']
+    assert (plots / 'index.html').is_file()
+    assert _summary(prefix)['plots'] == len(index)
+    for name in DECIDE_TSVS:
+        assert outputs(prefix, name).read_bytes() == outputs(fx_r.prefix, name).read_bytes(), name
+
+
+def test_plots_without_matplotlib(fx_r, tmp_path, monkeypatch):
+    fx = fx_r.fx
+    real_import = builtins.__import__
+
+    def blocked(name, *args, **kwargs):
+        if name == 'matplotlib' or name.startswith('matplotlib.'):
+            raise ImportError(f'{name} is blocked by the test')
+        return real_import(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, '__import__', blocked)
+    prefix = tmp_path / 'noplots' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_r.screen, prefix, audit=fx['audit_tsv']))
+    monkeypatch.undo()
+    assert code == 0, se
+    assert 'warning: matplotlib cannot be imported (ImportError: matplotlib is blocked by the test)' in se
+    for name in DECIDE_TSVS + ('summary.json', 'report.txt'):
+        assert outputs(prefix, name).is_file(), name
+    assert not Path(f'{prefix}_plots').exists()
+    for name in DECIDE_TSVS:
+        assert outputs(prefix, name).read_bytes() == outputs(fx_r.prefix, name).read_bytes(), name
+    assert _summary(prefix)['plots'] == 0
+
+
+# ------------------------------------------------------------------------------------------------------ 20. hygiene
+NEWER_ATTRIBUTES = {('datetime', 'UTC'), ('hashlib', 'file_digest'), ('typing', 'Self'), ('enum', 'StrEnum')}
+
+
+def _newer_api_uses(tree):
+    """Uses of the 3.11+ stdlib APIs of spec 0.2 in a module's AST."""
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and (
+                node.value.id, node.attr) in NEWER_ATTRIBUTES:
+            found.append(f'{node.value.id}.{node.attr}')
+        elif isinstance(node, ast.ImportFrom):
+            found += [f'{node.module}.{a.name}' for a in node.names if (node.module, a.name) in NEWER_ATTRIBUTES]
+            if node.module == 'tomllib':
+                found.append('tomllib')
+        elif isinstance(node, ast.Import):
+            found += [a.name for a in node.names if a.name == 'tomllib']
+        elif isinstance(node, ast.Name) and node.id in ('ExceptionGroup', 'BaseExceptionGroup'):
+            found.append(node.id)
+        elif type(node).__name__ == 'TryStar':
+            found.append('except*')
+    return found
+
+
+def test_python_310_and_lsf():
+    for path in (SCRIPT, Path(__file__), SILVER_MODULE, AUDIT_MODULE):
+        tree = ast.parse(path.read_text(), filename=str(path), feature_version=(3, 10))
+        assert _newer_api_uses(tree) == [], path
+    probe = ast.parse('import tomllib\nx = datetime.UTC\ntry:\n    pass\nexcept ExceptionGroup:\n    pass\n')
+    assert _newer_api_uses(probe) == ['tomllib', 'datetime.UTC', 'ExceptionGroup']
+    parser = scs.build_parser()
+    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    required = {
+        'measure': {'out_dir', 'token_dict', 'datasets', 'shard', 'n_shards', 'expect_folders', 'overwrite'},
+        'decide': {'screen_dir', 'out_prefix', 'overlay_tsv', 'no_overlay_audit', 'corpus_sections', 'overrides',
+                   'guard_sign_off', 'allow_partial', 'allow_failed_files', 'allow_missing_audit_rows', 'no_plots',
+                   'overwrite'}}
+    for lsf, command in ((MEASURE_LSF, 'measure'), (DECIDE_LSF, 'decide')):
+        subprocess.run(['bash', '-n', str(lsf)], check=True)
+        text = lsf.read_text()
+        code = '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
+        passed = set(re.findall(r'--([a-z_]+)', code))
+        options = {s[2:] for s in sub.choices[command]._option_string_actions if s.startswith('--')}
+        assert passed == required[command], passed ^ required[command]
+        assert passed <= options, passed - options
+        assert f'screen_corpus_sections.py {command}' in code
+        assert 'HDF5_USE_FILE_LOCKING=FALSE' in code and '#BSUB -G team361' in text
+    measure = MEASURE_LSF.read_text()
+    for line in ('#BSUB -J "screen_measure[1-158]%40"', 'HDF5_USE_FILE_LOCKING=FALSE', '--expect_folders 158',
+                 '--n_shards "$N_SHARDS"', 'N_SHARDS=${N_SHARDS:-158}',
+                 'mkdir -p ../../logs/data_preparation/screen_corpus_sections'):
+        assert line in measure, line
+    # the file-locking default comes before every import of h5py and count_genes_per_cell
+    lines = SCRIPT.read_text().splitlines()
+    first = next(i for i, ln in enumerate(lines) if ln.startswith("os.environ.setdefault('HDF5_USE_FILE_LOCKING', "
+                                                                  "'FALSE')"))
+    imports = [i for i, ln in enumerate(lines)
+               if re.match(r'\s*(import h5py|from h5py\b|import count_genes_per_cell|from count_genes_per_cell\b)', ln)]
+    assert len(imports) >= 2 and min(imports) > first
+    # no anndata / pandas, matplotlib only inside the plot function
+    source = SCRIPT.read_text()
+    assert not re.search(r'^\s*(import|from) (anndata|pandas)\b', source, re.M)
+    mpl = [i for i, ln in enumerate(lines) if re.match(r'\s*(import|from) matplotlib', ln)]
+    plot_start = next(i for i, ln in enumerate(lines) if ln.startswith('def make_plots('))
+    plot_end = next(i for i, ln in enumerate(lines) if i > plot_start and ln.startswith('def '))
+    assert mpl and all(plot_start < i < plot_end for i in mpl)
+
+
+# ------------------------------------------------------------------------------------------------------ 21. stress
+@pytest.mark.skipif(not os.environ.get('SCREEN_STRESS_DIR'), reason='opt-in: SCREEN_STRESS_DIR=<folder>')
+def test_stress_largest_file():
+    base = Path(os.environ['SCREEN_STRESS_DIR']) / f'screen_stress_{os.getpid()}'
+    folder = base / 'silver' / 'xst9990'
+    folder.mkdir(parents=True)
+    try:
+        started = time.time()
+        nnz, ids = sss.write_big_csr(str(folder / 'xst9990_batch0.h5ad'), 1_617_614, 5000, 400, '9990_batch0')
+        written = time.time() - started
+        assert nnz == 647_045_600
+        names = write_names(base / 'names.txt', ['xst9990'])
+        token_dict = sss.write_token_dict(str(base / 'token_dictionary.pkl'), ids)
+        heldout = sss.write_heldout(str(base / 'heldout.py'), [], [])
+        out = base / 'screen'
+        cmd = [sys.executable, '-B', str(SCRIPT), 'measure', '--out_dir', str(out), '--token_dict', token_dict,
+               '--dataset_names', names, '--silver_roots', str(base / 'silver'), '--heldout', heldout]
+        started = time.time()
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        seconds = time.time() - started
+        assert proc.returncode == 0, proc.stderr[-3000:]
+        row = read_tsv(out / 'shards' / 'all_sections.tsv')[0]
+        print(f'stress: {nnz} entries written in {written:.0f} s; measure took {seconds:.0f} s (the row: '
+              f'{row["seconds"]} s), max_rss_mb {row["max_rss_mb"]}')
+        assert row['status'] == 'ok' and int(row['cells']) == 1_617_614 and int(row['x_entries']) == nnz
+        assert float(row['max_rss_mb']) < 3000
+    finally:
+        shutil.rmtree(base, ignore_errors=True)

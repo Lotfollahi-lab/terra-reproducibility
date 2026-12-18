@@ -1,0 +1,57 @@
+#!/bin/bash
+#BSUB -G team361
+#BSUB -J screen_decide                                                                  # Job name
+#BSUB -o ../../logs/data_preparation/screen_corpus_sections/decide_%J.out               # Standard output (ends with the decision status)
+#BSUB -e ../../logs/data_preparation/screen_corpus_sections/decide_%J.err               # Standard error (progress)
+#BSUB -q normal                                                                         # Queue (CPU)
+#BSUB -n 1                                                                              # One core
+#BSUB -M 32G                                                                            # Memory (estimate about 5 GB for the hash join of 112.6 M cells)
+#BSUB -R "select[mem>32G] rusage[mem=32G]"
+#BSUB -W 4:00                                                                           # Walltime (hh:mm)
+
+# Corpus quality screen, stage 2 (screen_corpus_sections.py decide): pools the files of each section, compares the
+# sections with their peers, joins the overlay audit and the cell hashes, and writes the section table, the proposed
+# decisions, the report and the plots to $OUT_PREFIX*. decisions.tsv is written only with OVERRIDES that resolve every
+# review row, every triggered guard group signed off, no partial or failed input and the overlay audit used; otherwise
+# the last lines of stdout are "DECISIONS NOT WRITTEN:" and the reasons.
+# Settings (bsub passes the environment on):
+#   OUT               the measure folder (required)
+#   OUT_PREFIX        default $OUT/decide/corpus_screen
+#   OVERLAY_TSV       the overlay audit's per-file TSV (bdfd393b; job 33170), or NO_OVERLAY_AUDIT=1 (never final)
+#   CORPUS_SECTIONS   a sampler composition TSV for the cells check, e.g. $TOK/<name>_subsample_train_sub10pct_composition.tsv
+#   OVERRIDES         the reviewed overrides TSV (section or dataset:<id> rows; A.4.9)
+#   GUARD_SIGN_OFF    space-separated KIND=VALUE tokens, copied from the report (values never hold spaces)
+#   ALLOW_PARTIAL=1, ALLOW_FAILED_FILES=1, ALLOW_MISSING_AUDIT_ROWS=1, NO_PLOTS=1, OVERWRITE=1
+#   VENV              default /nfs/team361/sb75/.venvs/terra
+# Submit (farm22 head node, this folder of the export):
+#   mkdir -p ../../logs/data_preparation/screen_corpus_sections && OUT=<folder> OVERLAY_TSV=<audit TSV> bsub < screen_corpus_sections_decide.lsf
+
+VENV=${VENV:-/nfs/team361/sb75/.venvs/terra}
+if [[ -z "${OUT:-}" ]]; then
+    echo "ERROR: set OUT to the measure folder." >&2
+    exit 2
+fi
+OUT_PREFIX=${OUT_PREFIX:-$OUT/decide/corpus_screen}
+OPTIONS=()
+if [[ -n "${OVERLAY_TSV:-}" ]]; then OPTIONS+=(--overlay_tsv "$OVERLAY_TSV"); fi
+[[ "${NO_OVERLAY_AUDIT:-0}" == 1 ]] && OPTIONS+=(--no_overlay_audit)
+if [[ -n "${CORPUS_SECTIONS:-}" ]]; then OPTIONS+=(--corpus_sections "$CORPUS_SECTIONS"); fi
+if [[ -n "${OVERRIDES:-}" ]]; then OPTIONS+=(--overrides "$OVERRIDES"); fi
+if [[ -n "${GUARD_SIGN_OFF:-}" ]]; then read -ra SIGN_OFF_LIST <<< "$GUARD_SIGN_OFF"; OPTIONS+=(--guard_sign_off "${SIGN_OFF_LIST[@]}"); fi
+[[ "${ALLOW_PARTIAL:-0}" == 1 ]] && OPTIONS+=(--allow_partial)
+[[ "${ALLOW_FAILED_FILES:-0}" == 1 ]] && OPTIONS+=(--allow_failed_files)
+[[ "${ALLOW_MISSING_AUDIT_ROWS:-0}" == 1 ]] && OPTIONS+=(--allow_missing_audit_rows)
+[[ "${NO_PLOTS:-0}" == 1 ]] && OPTIONS+=(--no_plots)
+[[ "${OVERWRITE:-0}" == 1 ]] && OPTIONS+=(--overwrite)
+
+set -euo pipefail
+export HDF5_USE_FILE_LOCKING=FALSE OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONUNBUFFERED=1 MPLBACKEND=Agg
+COMMIT=$(cat ../../REPRO_COMMIT 2>/dev/null || git rev-parse HEAD 2>/dev/null || echo unknown)
+echo "screen decide: $(hostname), commit $COMMIT, $(date -u +%FT%TZ)"
+"$VENV/bin/python" -B -c "import sys, h5py, numpy, scipy.spatial; print('python', sys.version.split()[0], 'numpy', numpy.__version__, 'scipy', scipy.__version__, 'h5py', h5py.__version__)" || { echo "ERROR: $VENV lacks h5py / numpy / scipy." >&2; exit 2; }
+"$VENV/bin/python" -B screen_corpus_sections.py decide --screen_dir "$OUT" --out_prefix "$OUT_PREFIX" ${OPTIONS[@]+"${OPTIONS[@]}"}
+if [[ -f "${OUT_PREFIX}_decisions.tsv" ]]; then
+    echo "decisions.tsv WRITTEN: ${OUT_PREFIX}_decisions.tsv"
+else
+    echo "decisions.tsv NOT WRITTEN (reasons above and in ${OUT_PREFIX}_report.txt); the proposal is ${OUT_PREFIX}_decisions_proposed.tsv"
+fi
