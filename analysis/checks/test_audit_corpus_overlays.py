@@ -18,7 +18,9 @@ two cells of one tissue nearly coincide (as real centroids); an overlay lays a s
   random 'cell_type' (overlay by Histology, although the one-section dataset sets its own close-pair baseline); 9009,
   three overlaid samples two of which share a Histology value (the third is the separate layer); 9010, a near-duplicate
   patch (cells segmented twice keep their cell_type: enriched, not separable); the overlay without metadata
-  (9001_batch3) gets a random cell_type that must not be separable
+  (9001_batch3) gets a random cell_type that must not be separable; 9011, a clean section whose 110 scattered
+  artifact pairs always join two segmentation methods stays clean (below the 0.1 % floor the test does not run;
+  without the floor the artifacts would name 'layers')
 - X is deleted from every file: the audit never reads it
 
   local:  python -m pytest analysis/checks/test_audit_corpus_overlays.py -q
@@ -33,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -223,9 +226,18 @@ def build(root):
     obs = plain_obs(20000 + len(twice))
     obs['cell_type'] = pd.Categorical(np.concatenate([types, types[twice]]))
     write_section(d / 'adata_batch1.h5ad', xy, obs, 9010, 1)
+    # 9011: a clean section whose 110 scattered artifact pairs (0.09 % of the cells close, below the 0.1 % floor)
+    # always join two segmentation methods: the test does not run, so no overlay (the 47_batch0 case)
+    base = tissue(250000, (0, 5000, 0, 5000), 39)
+    method = np.random.default_rng(40).choice(['boundary stain', 'interior stain', 'nucleus expansion'], 250000)
+    pick = np.sort(np.random.default_rng(41).choice(np.flatnonzero(method == 'boundary stain'), 110, replace=False))
+    xy = np.vstack([base, base[pick] + np.array([0.4, 0.0])])
+    obs = plain_obs(250110)
+    obs['segmentation_method'] = pd.Categorical(np.concatenate([method, ['nucleus expansion'] * 110]))
+    write_section(roots[0] / 'xhb9011-1b_1p' / 'adata_batch0.h5ad', xy, obs, 9011, 0)
     names = root / 'names.txt'
     names.write_text('xht9001-9b_1p\nchx9002-2b_1p\nxhz9003-2b_1p\nxhm9005-1b_1p\nxhh9008-1b_1p\nxhh9009-1b_1p\n'
-                     'xhm9010-2b_1p\n')
+                     'xhm9010-2b_1p\nxhb9011-1b_1p\n')
     additional = root / 'names_additional.txt'
     additional.write_text('hst_corpus_90m\nxhd9004-3b_1p\n')
     split = root / 'split.txt'
@@ -318,7 +330,7 @@ def test_verdicts():
                 '9002_batch0': 'fov_local', '9002_batch1': 'clean', '9003_batch0': 'unreadable',
                 '9003_batch1': 'no_coordinates', '9004_batch0': 'overlay', '9004_batch1': 'key_not_corroborated',
                 '9004_batch2': 'clean', '9006_batch0': 'clean', '9008_batch0': 'overlay', '9009_batch0': 'overlay',
-                '9010_batch0': 'clean', '9010_batch1': 'close_pairs'}
+                '9010_batch0': 'clean', '9010_batch1': 'close_pairs', '9011_batch0': 'clean'}
     assert verdict == expected, {s: (verdict.get(s), v) for s, v in expected.items() if verdict.get(s) != v}
     flagged = {e['section'] for e in summary['flagged']}
     assert flagged == {'9001_batch2', '9001_batch3', '9001_batch4', '9001_batch6', '9002_batch0', '9004_batch0',
@@ -376,7 +388,7 @@ def test_inputs_split_and_totals():
     assert audited['xhq9006-1b_1p']['origin'] == 'split file'
     assert audited['chx9002-2b_1p']['root'].endswith('r3/silver')
     assert set(summary['split_sections_not_found']) == {'9001_batch99', '9007_batch0'}
-    assert summary['repeated_section_ids'] == [] and len(rows) == 21
+    assert summary['repeated_section_ids'] == [] and len(rows) == 22
     t = summary['totals']
     assert t['flagged_sections'] == 9 and t['flagged_train_sections'] == 8
     flagged_train = sum(int(rows[s]['cells']) for s in ('9001_batch2', '9001_batch3', '9001_batch4', '9001_batch6',
@@ -436,10 +448,28 @@ def test_hardcore_verdicts():
     # annotations of overlaid tissue and duplicated cells are no layers
     for s in ('9001_batch3', '9010_batch1'):
         assert rows[s]['hardcore_key'] == '' and int(rows[s]['hardcore_tested']) >= 1, s
+    # artifact pairs at the baseline rate: not tested (the 47_batch0 case), whatever their pattern
+    r = rows['9011_batch0']
+    assert r['verdict'] == 'clean' and r['hardcore_tested'] == '0' and int(r['close_cells_own']) == 220
     entry = {e['section']: e for e in summary['flagged']}['9008_batch0']
     assert list(entry['hardcore']) == ['Histology'] and entry['hardcore']['Histology']['separable']
     assert 'hard-core test' in entry['findings'][0]['text']
     assert 'hardcore' in summary['rules']
+
+
+def test_hardcore_floor():
+    setup_run(workers=2)
+    roots = _STATE['inputs'][0]
+    task = OrderedDict([('path', str(roots[0] / 'xhb9011-1b_1p' / 'adata_batch0.h5ad')), ('folder', 'xhb9011-1b_1p'),
+                        ('dataset_id', '9011'), ('root', str(roots[0]))])
+    assert aco.audit_section(task)['hardcore_tested'] == 0
+    floor = aco.HARDCORE_MIN_SHARE
+    try:  # without the floor the cross-method artifact pairs pass the test: the floor is what keeps 9011 clean
+        aco.HARDCORE_MIN_SHARE = 0.0
+        result = aco.audit_section(task)['hardcore']['segmentation_method']
+        assert result['separable'] and result['same'] == 0 and result['close_pairs'] == 220
+    finally:
+        aco.HARDCORE_MIN_SHARE = floor
 
 
 def test_sequential_run_agrees():

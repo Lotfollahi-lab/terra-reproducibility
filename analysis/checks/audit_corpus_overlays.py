@@ -34,8 +34,9 @@ first copy, is a duplicated row, reported apart):
                  foreign neighbours) and of each region, which corroborate an overlay or turn border contact into a
                  partial overlay. A column name alone decides nothing: an anatomical annotation interlocks, but its
                  mixed cells have no close pairs (INFO, not corroborated).
-  hard-core test cells of one acquisition never nearly coincide. On the close pairs at the section's own spacing
-                 (d1 < 0.25 x its median), every categorical obs column (any name, 2-256 values: e.g. Histology,
+  hard-core test cells of one acquisition never nearly coincide. Where >= 0.1 % of the cells have a close partner
+                 at the section's own spacing (d1 < 0.25 x its median; clean sections: about 0.01 %, artifacts),
+                 every categorical obs column (any name, 2-256 values: e.g. Histology,
                  replicate) and every acquisition key is tested: the close pairs that join two cells of the same value
                  against the number independence predicts. A value with >= 20 expected and <= 0.2 x that observed is
                  a separate layer; a column whose separate values hold >= 10 % of the close pairs names the overlaid
@@ -129,6 +130,9 @@ MAX_PAIR_REGIONS = 400         # core-box overlaps among the largest 400 regions
 # if its separate values hold >= HARDCORE_MIN_COVER of the close pairs. Annotations of overlaid tissue pair at about
 # the independence rate, duplicated cells (one cell segmented twice) above it.
 HARDCORE_MIN_CLOSE = 20        # close pairs with a value on both cells, at least
+HARDCORE_MIN_SHARE = 0.001     # and >= 0.1 % of the cells close: the test names the layers of excess close pairs (clean
+                               # sections: about 0.0001, the few close pairs are segmentation artifacts that can pair
+                               # across, e.g., Xenium segmentation methods; the weakest corpus overlay: 0.0039)
 HARDCORE_MIN_EXPECTED = 20     # same-value pairs expected under independence for a value to be tested
 HARDCORE_DEPLETION = 0.2       # a separate layer: observed same-value pairs <= 0.2 x expected
 HARDCORE_MIN_COVER = 0.1       # a separable column: its separate values hold >= 10 % of the close pairs
@@ -766,7 +770,7 @@ def audit_section(task):
     if query is not None and query[1].shape[1] >= 2:
         nn = query[0][:, 1]
         close = query[1][:, 1] < mfc.REGION_CLOSE * float(np.median(query[1][:, 1]))
-        if close.sum() >= HARDCORE_MIN_CLOSE:
+        if close.sum() >= HARDCORE_MIN_CLOSE and close.mean() >= HARDCORE_MIN_SHARE:
             for name, (column_codes, categories) in meta['categorical'].items():
                 if len(column_codes) == n_file:
                     tests[name] = (column_codes[keep][distinct], categories)
@@ -1465,7 +1469,8 @@ def write_outputs(args, facts, blocks, split, names, cohorts, folders, missing, 
                      f'mixed cells (>= {mfc.REGION_FOREIGN_CELL:.0%} foreign) or a region as a geometry outlier, or '
                      f'by the {HARDCORE}; not corroborated: none of these among >= {mfc.REGION_JUDGE_CELLS} mixed '
                      'cells'),
-            ('hardcore', f'close pairs at the own spacing (d1 < {mfc.REGION_CLOSE} x the section median d1); per '
+            ('hardcore', f'sections with >= {HARDCORE_MIN_SHARE:.1%} of the cells close at the own spacing (d1 < '
+                         f'{mfc.REGION_CLOSE} x the section median d1); per '
                          f'column (categorical columns of any name with 2-{MAX_SAMPLE_VALUES} values, at most '
                          f'{MAX_SAMPLE_COLUMNS} per file, and the acquisition keys; FOV / tile columns left out) the '
                          'same-value close pairs against independence (held x the value share among the partners); '
