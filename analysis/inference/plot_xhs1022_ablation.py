@@ -6,6 +6,10 @@ tables of summarize_xhs1022_ablation.py (run it first): runs.tsv (one line per e
 --figures_folder_path (default <eval folder>/figures), for each clustering protocol (--protocols):
 - kmeans: k-means with k = number of niche labels (runs.tsv NMI, ARI; summarized with --clustering kmeans);
 - kgrid: the benchmarks' Leiden k-grid, the mean over the matched k of k = 3, 5, 10, 15, 20 (NMI_kgrid, ARI_kgrid).
+  The scan skips a k that no resolution step gives exactly, and which k it skips differs between runs; the scores
+  depend on k (on average they rise with it). So the bars (means of each run's mean over its own matched k) are not
+  comparable between variants whose runs matched other k, and each paired difference (a run minus its reference's
+  run of the same seed) is taken over the k both runs matched (xhs1022_kgrid.py).
 
 Figures (--formats, default pdf and png):
 - xhs1022_ablations_<protocol>: the Supp. Fig. 3 layout. One row per category (tokenizer, sequence length, expression
@@ -24,10 +28,14 @@ Figures (--formats, default pdf and png):
   A first group, the mini-corpus check, is shifted_log minus the base. These runs have the same index cells and tokens
   up to distance ties, in another data order, so the difference is expected within seed noise. The figure shows the
   mean and SD (ddof 1) over the pairs, dots per pair, and a grey band of the pooled SD of the paired differences.
+  For the k-grid, a pair's difference is the mean of the per-k differences (runs.tsv NMI_k<k>, ARI_k<k>) over the k
+  both runs matched; a pair whose runs matched k but none in common is left out.
 - xhs1022_<category>_<protocol>: each category row of the first figure on its own.
 
 Tables:
-- paired_differences_<protocol>.tsv: the numbers of the differences figure.
+- paired_differences_<protocol>.tsv: the numbers of the differences figure; for the k-grid also the shared k of each
+  pair (shared_k, in the order of replicates: 3,10,15;10,15,20), the fewest (n_shared_k_min) and the replicates left
+  out for want of a shared k (no_shared_k).
 - missing_<protocol>.tsv: the manifest rows without a score of the protocol in a selected scope, with their state
   and the reason.
 
@@ -42,7 +50,7 @@ Statistics and marks:
   - mini-corpus variants: a dagger;
   - per-file statistics (*, runs.tsv per_file_statistics): from mini-corpus files in training, from full sections in
     the evaluation;
-  - k-grid means over fewer k than the grid (section sign; runs.tsv kgrid_n_matched).
+  - k-grid means over fewer k than the grid (section sign, bars only; runs.tsv kgrid_n_matched).
 - A run without a value for a metric (e.g. scored before the k-grid existed, legacy file name; or no k of the grid
   matched) counts as not evaluated for it.
 - Captions state the protocol, the cells and how many of the runs shown have scores.
@@ -99,12 +107,13 @@ from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import Patch, Rectangle  # noqa: E402
 from matplotlib.ticker import MaxNLocator  # noqa: E402
 from matplotlib.transforms import Bbox  # noqa: E402
+from xhs1022_kgrid import format_k, matched_k, shared_k_difference  # noqa: E402
 
 SCOPES = ('psoriasis', 'eczema', 'all')
 SCOPE_TITLES = {'psoriasis': 'Psoriasis', 'eczema': 'Eczema', 'all': 'All Sections'}
 # Protocol: (title, runs.tsv column per metric)
 PROTOCOLS = {'kmeans': ('k-means, k = number of niche labels', {'NMI': 'NMI', 'ARI': 'ARI'}),
-             'kgrid': ('Leiden k-grid, mean over k = 3, 5, 10, 15, 20', {'NMI': 'NMI_kgrid', 'ARI': 'ARI_kgrid'})}
+             'kgrid': ('Leiden k-grid, k = 3, 5, 10, 15, 20', {'NMI': 'NMI_kgrid', 'ARI': 'ARI_kgrid'})}
 METRICS = ('NMI', 'ARI')
 BASE_VARIANT = 'base'
 # The base's tokenization (shifted-log values) trained on the mini-corpus: the reference of the mini-corpus rows
@@ -246,7 +255,9 @@ def read_tables(eval_folder_path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
         path = eval_folder_path / f'{name}.tsv'
         if not path.is_file():
             raise FileNotFoundError(f'{path} does not exist: run summarize_xhs1022_ablation.py first.')
-        table = pd.read_csv(path, sep='\t', dtype={'run_id': str, 'variant': str, 'category': str, 'label': str})
+        # k lists as text (a column of single k would be read as numbers)
+        table = pd.read_csv(path, sep='\t', dtype={'run_id': str, 'variant': str, 'category': str, 'label': str,
+                                                   'k_grid': str, 'kgrid_matched': str})
         missing = [column for column in columns if column not in table.columns and column != 'source']
         if missing:
             raise ValueError(f'{path} lacks the columns {missing}: written by another version of '
@@ -279,6 +290,15 @@ def protocol_problem(runs: pd.DataFrame, protocol: str) -> str:
             return (f'runs.tsv holds {sorted(methods)} scores in NMI/ARI (summarize_xhs1022_ablation.py --clustering): '
                     'the kmeans protocol needs --clustering kmeans; plot the Leiden k-grid alone with --protocols '
                     'kgrid.')
+    if protocol == 'kgrid':
+        # The paired differences need the matched k and the per-k scores of every run with a k-grid mean
+        has_means = any(pd.to_numeric(runs[column], errors='coerce').notna().any() for column in columns)
+        per_k = [column for column in runs.columns if column.startswith(('NMI_k', 'ARI_k'))
+                 and column.rsplit('_k', 1)[1].isdigit()]
+        if has_means and ('kgrid_matched' not in runs.columns or not per_k):
+            return ('runs.tsv has k-grid means but no kgrid_matched or per-k columns (NMI_k<k>, ARI_k<k>), which the '
+                    'paired k-grid differences need (written by an older summarize_xhs1022_ablation.py: run it again, '
+                    'or leave out --protocols kgrid).')
     return ''
 
 
@@ -807,8 +827,9 @@ def metatoken_sentence(runs: pd.DataFrame, variants: pd.DataFrame, full: bool) -
     return text
 
 
-def protocol_sentence(runs: pd.DataFrame, protocol: str, shown: list, scopes: list) -> str:
-    """The k-means k per scope; for the k-grid, the runs averaging fewer k and those without a value."""
+def protocol_sentence(runs: pd.DataFrame, protocol: str, shown: list, scopes: list, bars: bool = True) -> str:
+    """The k-means k per scope; for the k-grid, the runs averaging fewer k (`bars`: in a figure of bars) and those
+    without a value."""
     part = runs[runs['variant'].isin(shown) & runs['scope'].isin(scopes)]
     if protocol == 'kmeans':
         labels = []
@@ -819,9 +840,12 @@ def protocol_sentence(runs: pd.DataFrame, protocol: str, shown: list, scopes: li
                 labels.append(f'{SCOPE_TITLES.get(scope, scope).lower()} {int(counts.mode().iloc[0])}')
         return f" k-means k (niche labels): {', '.join(labels)}." if labels else ''
     text = ''
-    if short_kgrid_mask(part, 'NMI_kgrid').any() or short_kgrid_mask(part, 'ARI_kgrid').any():
+    if bars and (short_kgrid_mask(part, 'NMI_kgrid').any() or short_kgrid_mask(part, 'ARI_kgrid').any()):
         text += (f' {KGRID_MARK} the k-grid mean of some runs is over fewer than the {k_grid_size(runs)} k (runs.tsv '
-                 'kgrid_matched); not comparable with the others.')
+                 'kgrid_matched). Bars average the k each run matched, and the scores depend on k (on average they '
+                 'rise with it), so bars over other k are not comparable: the paired-differences figure compares each '
+                 "run with its reference's run of the same seed over the k both matched (a run that shares no matched "
+                 'k with it is left out).')
     if 'kgrid_n_matched' in part.columns:
         none = part.loc[pd.to_numeric(part['kgrid_n_matched'], errors='coerce') == 0, 'run_id'].nunique()
         if none:
@@ -863,8 +887,9 @@ def tokenizer_text(variants: pd.DataFrame) -> str:
     return ' '.join(parts)
 
 
-def differences_text(variants: pd.DataFrame, groups: list) -> str:
-    """The differences figure's references, for the variants and groups it shows."""
+def differences_text(variants: pd.DataFrame, groups: list, protocol: str = 'kmeans') -> str:
+    """The differences figure's references, for the variants and groups it shows, and its marks (for the k-grid, a
+    pair counts in n=k/N only if its runs share a matched k)."""
     text = 'Differences paired by replicate (same seed): corpus rows minus the base'
     mini = [variant for variant in variants.index
             if variants.at[variant, 'source'] == MINI_SOURCE and variant != MINI_BASE_VARIANT]
@@ -878,21 +903,23 @@ def differences_text(variants: pd.DataFrame, groups: list) -> str:
         text += (f' {MINI_CHECK_TITLE}: Shifted Log{MINI_MARK} minus the base, the same index cells and tokens up to '
                  'distance ties, in another data order: expected within seed noise; a clear difference calls for care '
                  f'with every {MINI_MARK} comparison.')
+    counted = ('pairs with both runs scored and a matched k in common' if protocol == 'kgrid'
+               else 'pairs with both runs scored')
     return text + (' Diamonds: mean over the pairs; error bars: SD (ddof 1); dots: pairs by replicate; grey band: '
                    '\u00b1 the SD of the paired differences pooled over the variants with two or more pairs; n=k/N: '
-                   "pairs with both runs scored, of the N planned; n/a: no pair. The summary's variants.tsv pairs "
-                   'every variant with the base.')
+                   f"{counted}, of the N planned, in the row's panel with the fewest; n/a: no pair. The summary's "
+                   'variants.tsv pairs every variant with the base.')
 
 
 def caption(protocol: str, runs: pd.DataFrame, variants: pd.DataFrame, status: pd.DataFrame, complete: set,
-            shown: list, scopes: list, parts: list, hint: bool = True) -> str:
+            shown: list, scopes: list, parts: list, hint: bool = True, bars: bool = True) -> str:
     """A figure's caption: the data and protocol, `parts`, the per-file, k-grid and cell notes of the variants it
-    shows, and its coverage (`hint`: with what n=k/N of the bar labels means)."""
+    shows, and its coverage (`hint`: with what n=k/N of the bar labels means; `bars`: a figure of bars)."""
     text = [f'xhs1022: 36 held-out labelled skin sections (niche_type labels); {PROTOCOLS[protocol][0]}.'] + parts
     if any(has_per_file_statistics(runs, variant) for variant in shown):
         text.append(f'{PER_FILE_MARK} per-file statistics from mini-corpus files in training, from the full sections '
                     'in the evaluation.')
-    text.append(protocol_sentence(runs, protocol, shown, scopes).strip())
+    text.append(protocol_sentence(runs, protocol, shown, scopes, bars).strip())
     if cells_differ(runs[runs['variant'].isin(shown)], scopes):
         text.append(CELLS_TEXT)
     text.append(coverage_sentence(status, complete, shown, hint))
@@ -980,8 +1007,31 @@ def difference_groups(variants: pd.DataFrame) -> list:
     return groups
 
 
+def run_lines(runs: pd.DataFrame, variant: str, scope: str) -> dict:
+    """replicate -> the runs.tsv line of the variant's run in `scope`."""
+    part = runs[(runs['variant'] == variant) & (runs['scope'] == scope)]
+    return {int(replicate): line for replicate, (_, line) in zip(part['replicate'], part.iterrows())}
+
+
+def kgrid_pairs(runs: pd.DataFrame, variant: str, reference: str | None, scope: str, metric: str) -> tuple:
+    """The k-grid differences of a variant's runs to its reference's runs of the same replicate, each over the k both
+    runs matched (xhs1022_kgrid.py): {replicate: difference}, {replicate: shared k} and the replicates whose two runs
+    matched k but none in common (left out)."""
+    lines = run_lines(runs, variant, scope)
+    reference_lines = run_lines(runs, reference, scope) if reference else {}
+    differences, shared, unshared = {}, {}, []
+    for replicate in sorted(set(lines) & set(reference_lines)):
+        difference, ks = shared_k_difference(lines[replicate], reference_lines[replicate], metric)
+        if ks:
+            differences[replicate], shared[replicate] = difference, ks
+        elif matched_k(lines[replicate]) and matched_k(reference_lines[replicate]):
+            unshared.append(replicate)
+    return differences, shared, unshared
+
+
 def paired_differences(runs: pd.DataFrame, variants: pd.DataFrame, protocol: str, scopes: list) -> pd.DataFrame:
-    """Per variant (but the base), scope and metric: the differences to its reference paired by replicate."""
+    """Per variant (but the base), scope and metric: the differences to its reference paired by replicate; for the
+    k-grid, each over the k both runs matched."""
     columns = PROTOCOLS[protocol][1]
     records = []
     for _, members in difference_groups(variants):
@@ -993,13 +1043,16 @@ def paired_differences(runs: pd.DataFrame, variants: pd.DataFrame, protocol: str
             for scope in scopes:
                 for metric in METRICS:
                     column = columns[metric]
-                    values = values_by_replicate(runs, variant, scope, column)
-                    reference_values = values_by_replicate(runs, reference, scope, column) if reference else {}
-                    pairs = sorted(set(values) & set(reference_values))
-                    differences = np.array([values[replicate] - reference_values[replicate]
-                                            for replicate in pairs], dtype=float)
-                    short = has_short_kgrid(runs, variant, [scope], column) or bool(
-                        reference and has_short_kgrid(runs, reference, [scope], column))
+                    shared, unshared = {}, []
+                    if protocol == 'kgrid':
+                        by_replicate, shared, unshared = kgrid_pairs(runs, variant, reference, scope, metric)
+                    else:
+                        values = values_by_replicate(runs, variant, scope, column)
+                        reference_values = values_by_replicate(runs, reference, scope, column) if reference else {}
+                        by_replicate = {replicate: values[replicate] - reference_values[replicate]
+                                        for replicate in set(values) & set(reference_values)}
+                    pairs = sorted(by_replicate)
+                    differences = np.array([by_replicate[replicate] for replicate in pairs], dtype=float)
                     records.append({
                         'category': variants.at[variant, 'category'], 'variant': variant,
                         'label': variants.at[variant, 'label'], 'source': source, 'reference': reference or '',
@@ -1010,10 +1063,16 @@ def paired_differences(runs: pd.DataFrame, variants: pd.DataFrame, protocol: str
                         'sd_difference': float(differences.std(ddof=1)) if len(pairs) > 1 else math.nan,
                         'replicates': ','.join(str(replicate) for replicate in pairs),
                         'differences': ','.join(f'{value:.6g}' for value in differences),
-                        'per_file_statistics': per_file, 'kgrid_short': short})
-    return pd.DataFrame(records, columns=['category', 'variant', 'label', 'source', 'reference', 'scope', 'metric',
-                                          'column', 'n_pairs', 'n_planned_pairs', 'mean_difference', 'sd_difference',
-                                          'replicates', 'differences', 'per_file_statistics', 'kgrid_short'])
+                        'per_file_statistics': per_file,
+                        'shared_k': ';'.join(format_k(shared[replicate]) for replicate in pairs if replicate in shared),
+                        'n_shared_k_min': min((len(ks) for ks in shared.values()), default=math.nan),
+                        'no_shared_k': ','.join(str(replicate) for replicate in unshared)})
+    table = pd.DataFrame(records, columns=['category', 'variant', 'label', 'source', 'reference', 'scope', 'metric',
+                                           'column', 'n_pairs', 'n_planned_pairs', 'mean_difference', 'sd_difference',
+                                           'replicates', 'differences', 'per_file_statistics', 'shared_k',
+                                           'n_shared_k_min', 'no_shared_k'])
+    table['n_shared_k_min'] = pd.to_numeric(table['n_shared_k_min'], errors='coerce').astype('Int64')
+    return table
 
 
 def difference_label(variant: str, table: pd.DataFrame) -> str:
@@ -1026,12 +1085,54 @@ def difference_label(variant: str, table: pd.DataFrame) -> str:
         label += MINI_MARK
     if rows['per_file_statistics'].any():
         label += PER_FILE_MARK
-    if rows['kgrid_short'].any():
-        label += KGRID_MARK
     if variant == MINI_BASE_VARIANT:
         label += ' vs. base'
     fewest, planned = int(rows['n_pairs'].min()), int(record['n_planned_pairs'])
     return label + (f' (n={fewest}/{planned})' if fewest < planned else '')
+
+
+def shared_k_counts(table: pd.DataFrame, scope: str, n_grid: int) -> tuple:
+    """The k-grid pairs of a scope's NMI panels (NMI and ARI share the k): (compared over all k of the grid,
+    compared, compared over a single k, left out for want of a shared k). `table`: the in-memory table of
+    paired_differences() (text columns), not one read back from its TSV."""
+    part = table[(table['metric'] == METRICS[0]) & (table['scope'] == scope)]
+    sizes = [len(parse_list(ks, int)) for text in part['shared_k'].fillna('') for ks in str(text).split(';')
+             if ks.strip()]
+    unshared = sum(len(parse_list(text, int)) for text in part['no_shared_k'].fillna(''))
+    return sum(size == n_grid for size in sizes), len(sizes), sum(size == 1 for size in sizes), unshared
+
+
+def join_and(items: list) -> str:
+    return items[0] if len(items) == 1 else ', '.join(items[:-1]) + ' and ' + items[-1]
+
+
+def shared_k_sentence(table: pd.DataFrame, scopes: list, n_grid: int) -> str:
+    """The k-grid pairs of the differences figure: over how many k they compare, and those left out for want of a
+    shared k; per scope panel if the figure has several (the runs match k per scope), each pair once (in its NMI
+    panel: NMI and ARI share the k)."""
+    counts = [(scope,) + shared_k_counts(table, scope, n_grid) for scope in scopes]
+    counts = [count for count in counts if count[2] or count[4]]
+    if not counts:
+        return ''
+    text = 'Leiden k-grid: each pair is compared over the k both runs matched (paired_differences_kgrid.tsv shared_k)'
+    if len(scopes) == 1:
+        _, full, compared, single, unshared = counts[0]
+        if compared:
+            text += f': {full} of {compared} pairs over all {n_grid} k'
+            if single:
+                text += f', {single} over a single k'
+        if unshared:
+            text += f"; {unshared} {'pair' if unshared == 1 else 'pairs'} without a shared k left out"
+        return text + '.'
+    names = [SCOPE_TITLES.get(count[0], count[0]).lower() for count in counts]
+    text += f'. Pairs over all {n_grid} k: ' + ', '.join(
+        f'{name} {full} of {compared}' for name, (_, full, compared, _, _) in zip(names, counts))
+    if any(count[3] for count in counts):
+        text += '; over a single k: ' + join_and([f'{name} {count[3]}' for name, count in zip(names, counts)])
+    if any(count[4] for count in counts):
+        text += '; left out for want of a shared k: ' + join_and([f'{name} {count[4]}'
+                                                                   for name, count in zip(names, counts)])
+    return text + '.'
 
 
 def pooled_difference_sd(table: pd.DataFrame, scope: str, metric: str) -> float:
@@ -1072,12 +1173,15 @@ def differences_figure(table: pd.DataFrame, variants: pd.DataFrame, runs: pd.Dat
     width = 2.0 + 2.6 * len(scopes)
     handles = replicate_handles(runs)
     shown = list(variants.index)
-    parts = [differences_text(variants, groups)]
+    parts = [differences_text(variants, groups, protocol)]
+    if protocol == 'kgrid':
+        parts.append(shared_k_sentence(table, scopes, k_grid_size(runs)))
     if any(variants.at[variant, 'source'] == MINI_SOURCE for variant in shown):
         parts.append(MINI_TEXT)
     parts.append(metatoken_sentence(runs, variants, full=False))
     text, caption_height, beside = caption_layout(
-        caption(protocol, runs, variants, status, complete, shown, scopes, parts, hint=False), width, handles)
+        caption(protocol, runs, variants, status, complete, shown, scopes, parts, hint=False, bars=False), width,
+        handles)
     fig, title_text, subfigures, caption_subfigure = figure_with_rows(title, [height], width, caption_height)
     panel = subfigures[0]
     panel.set_facecolor('white')

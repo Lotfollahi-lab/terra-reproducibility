@@ -73,6 +73,7 @@ MINI_VARIANTS = (
         NORMALIZATION_LABELS)])
 SCOPE_CELLS = {'all': (565132, 15), 'psoriasis': (231451, 12), 'eczema': (333681, 14)}
 SCOPE_LEVELS = {'all': 0.52, 'psoriasis': 0.57, 'eczema': 0.49}
+K_GRID = (3, 5, 10, 15, 20)
 
 
 def check(condition, message):
@@ -110,9 +111,11 @@ def synthetic_campaign(folder: Path, not_trained=(), unscored=(), legacy=(), per
     - `not_trained`, `unscored`: no scores (not trained; trained);
     - `legacy`: no k-grid and no metatoken record (legacy file name: special_tokens null, no pad ratio);
     - `per_file`: per_file_statistics True;
-    - `short_kgrid`: a k-grid mean over 4 of the 5 k;
+    - `short_kgrid`: a k-grid mean over 4 of the 5 k (5, 10, 15, 20);
     - `partial`: no scores for replicate 3 (trained);
-    - `cells_differ`: replicate 1 scored on 2 cells fewer."""
+    - `cells_differ`: replicate 1 scored on 2 cells fewer.
+    The per-k scores (NMI_k<k>, ARI_k<k>) rise with k, as on the farm; the k-grid means are their means over the
+    matched k."""
     rng = np.random.default_rng(seed)
     rows = manifest_rows(sources)
     runs, status = [], []
@@ -125,18 +128,24 @@ def synthetic_campaign(folder: Path, not_trained=(), unscored=(), legacy=(), per
             continue
         legacy_row = row['variant'] in legacy
         status.append({**row, 'state': plot.LEGACY_STATE if legacy_row else 'evaluated', 'detail': ''})
-        matched = '5,10,15,20' if row['variant'] in short_kgrid else '3,5,10,15,20'
+        matched = () if legacy_row else (5, 10, 15, 20) if row['variant'] in short_kgrid else K_GRID
         for scope, (n_cells, n_labels) in SCOPE_CELLS.items():
             nmi = SCOPE_LEVELS[scope] + effect(row['variant']) + rng.normal(0, 0.01)
             ari = nmi / 2 + rng.normal(0, 0.008)
             fewer = 2 if row['variant'] in cells_differ and row['replicate'] == 1 else 0
+            per_k = {}
+            for k in K_GRID:
+                per_k[f'NMI_k{k}'] = (nmi - 0.03 + (k - 10) / 200 + rng.normal(0, 0.005)) if k in matched else math.nan
+                per_k[f'ARI_k{k}'] = (ari - 0.02 + (k - 10) / 400 + rng.normal(0, 0.004)) if k in matched else math.nan
             runs.append({**row, 'scope': scope, 'n_cells': n_cells - fewer, 'n_labels': n_labels,
                          'cluster_key': f'neighborhood_emb_kmeans_k{n_labels}', 'NMI': nmi, 'ARI': ari,
-                         'NMI_kgrid': math.nan if legacy_row else nmi - 0.03 + rng.normal(0, 0.01),
-                         'ARI_kgrid': math.nan if legacy_row else ari - 0.02 + rng.normal(0, 0.008),
-                         'kgrid_n_matched': math.nan if legacy_row else len(matched.split(',')),
-                         'k_grid': '' if legacy_row else '3,5,10,15,20',
-                         'kgrid_matched': '' if legacy_row else matched, 'clustering': clustering,
+                         'NMI_kgrid': (float(np.mean([per_k[f'NMI_k{k}'] for k in matched])) if matched
+                                       else math.nan),
+                         'ARI_kgrid': (float(np.mean([per_k[f'ARI_k{k}'] for k in matched])) if matched
+                                       else math.nan),
+                         'kgrid_n_matched': math.nan if legacy_row else len(matched),
+                         'k_grid': '' if legacy_row else ','.join(map(str, K_GRID)),
+                         'kgrid_matched': ','.join(map(str, matched)), **per_k, 'clustering': clustering,
                          'special_tokens': ('null' if legacy_row else '[]' if row['variant'] == 'no_metatk'
                                             else '["batch"]'),
                          'special_token_pad_ratio': (math.nan if legacy_row else
@@ -277,6 +286,13 @@ def test_statistics(root: Path):
           and plot.KGRID_MARK in plot.protocol_sentence(zero, 'kgrid', ['04_mask'], list(plot.SCOPES))
           and plot.KGRID_MARK not in plot.protocol_sentence(zero, 'kgrid', ['05_mask'], list(plot.SCOPES)),
           'k-grid caption notes only for the variants a figure shows')
+    check("the paired-differences figure compares each run with its reference's run of the same seed over the k both "
+          'matched (a run that shares no matched k with it is left out)'
+          in plot.protocol_sentence(zero, 'kgrid', ['04_mask'], list(plot.SCOPES))
+          and plot.KGRID_MARK not in plot.protocol_sentence(zero, 'kgrid', ['04_mask'], list(plot.SCOPES), bars=False)
+          and '1 runs matched no k of the grid' in plot.protocol_sentence(zero, 'kgrid', ['05_mask'],
+                                                                          list(plot.SCOPES), bars=False),
+          'k-grid caption: the bar note points to the shared-k differences; the differences figure has no bar note')
     # Captions
     check(plot.metatoken_settings(runs) == (['no_metatk', 'metatoken_dropout'], ['08_mask']),
           'metatoken: in distribution without the token or with padding; legacy records unknown')
@@ -310,6 +326,17 @@ def test_statistics(root: Path):
     check("has no ['NMI_kgrid', 'ARI_kgrid']" in plot.protocol_problem(runs.drop(columns=['NMI_kgrid', 'ARI_kgrid']),
                                                                        'kgrid'),
           'protocols: an older runs.tsv without k-grid columns')
+    per_k_columns = [column for column in runs.columns if column.startswith(('NMI_k', 'ARI_k'))
+                     and column.rsplit('_k', 1)[1].isdigit()]
+    without_per_k = runs.drop(columns=per_k_columns)
+    check(len(per_k_columns) == 10
+          and 'no kgrid_matched or per-k columns' in plot.protocol_problem(runs.drop(columns=['kgrid_matched']),
+                                                                           'kgrid')
+          and 'no kgrid_matched or per-k columns' in plot.protocol_problem(without_per_k, 'kgrid')
+          and plot.protocol_problem(without_per_k, 'kmeans') == ''
+          and plot.protocol_problem(without_per_k.assign(NMI_kgrid=math.nan, ARI_kgrid=math.nan), 'kgrid') == '',
+          'protocols: k-grid means without the matched k or per-k scores cannot be paired (not a problem without '
+          'k-grid means)')
 
 
 def test_differences(root: Path):
@@ -359,13 +386,126 @@ def test_differences(root: Path):
           and plot.difference_label('seurat_no_norm_rank', table) == 'Seurat v3' + plot.MINI_MARK + ' (n=0/3)'
           and plot.difference_label('pearson_residuals', table) == 'Pearson Residuals' + plot.MINI_MARK
           + plot.PER_FILE_MARK + ' (n=2/3)', 'difference labels: marks, n=k/N when pairs are missing')
+    # k grid: each pair over the k both runs matched (nz_mean matched 5, 10, 15, 20; shifted_log all five)
     kgrid = plot.paired_differences(runs, variants, 'kgrid', list(plot.SCOPES))
-    check(plot.KGRID_MARK in plot.difference_label('nz_mean', kgrid)
-          and plot.KGRID_MARK not in plot.difference_label('mean', kgrid), 'difference labels: k-grid mark')
+    record = kgrid[(kgrid['variant'] == 'nz_mean') & (kgrid['scope'] == 'all') & (kgrid['metric'] == 'NMI')].iloc[0]
+    lines = runs[(runs['variant'] == 'nz_mean') & (runs['scope'] == 'all')].set_index('replicate')
+    reference = runs[(runs['variant'] == 'shifted_log') & (runs['scope'] == 'all')].set_index('replicate')
+    expected = np.array([np.mean([lines.at[replicate, f'NMI_k{k}'] - reference.at[replicate, f'NMI_k{k}']
+                                  for k in (5, 10, 15, 20)]) for replicate in (1, 3)])
+    of_means = np.array([lines.at[replicate, 'NMI_kgrid'] - reference.at[replicate, 'NMI_kgrid']
+                         for replicate in (1, 3)])
+    check(record['n_pairs'] == 2 and record['replicates'] == '1,3' and record['shared_k'] == '5,10,15,20;5,10,15,20'
+          and record['n_shared_k_min'] == 4 and record['no_shared_k'] == ''
+          and math.isclose(record['mean_difference'], expected.mean())
+          and math.isclose(record['sd_difference'], expected.std(ddof=1))
+          and abs(record['mean_difference'] - of_means.mean()) > 0.005,
+          'k-grid differences: per pair over the k both runs matched, not the difference of the k-grid means')
+    record = kgrid[(kgrid['variant'] == 'mean') & (kgrid['scope'] == 'eczema') & (kgrid['metric'] == 'ARI')].iloc[0]
+    lines = runs[(runs['variant'] == 'mean') & (runs['scope'] == 'eczema')].set_index('replicate')
+    reference = runs[(runs['variant'] == 'shifted_log') & (runs['scope'] == 'eczema')].set_index('replicate')
+    of_means = [lines.at[replicate, 'ARI_kgrid'] - reference.at[replicate, 'ARI_kgrid'] for replicate in (1, 3)]
+    check(record['shared_k'] == '3,5,10,15,20;3,5,10,15,20'
+          and math.isclose(record['mean_difference'], float(np.mean(of_means))),
+          'k-grid differences: equal to the difference of the k-grid means when both runs matched every k')
+    check(plot.KGRID_MARK not in plot.difference_label('nz_mean', kgrid)
+          and table['shared_k'].eq('').all() and table['n_shared_k_min'].isna().all()
+          and table['no_shared_k'].eq('').all(),
+          'difference labels without the k-grid mark; k-means differences have no shared k')
+    # Pairs whose runs matched k but none in common are left out (mean rep 1 matched 3, shifted_log rep 1 5 and 10)
+    odd = runs.copy()
+    for variant, keep in (('mean', (3,)), ('shifted_log', (5, 10))):
+        rows = (odd['variant'] == variant) & (odd['replicate'] == 1)
+        odd.loc[rows, 'kgrid_matched'] = ','.join(map(str, keep))
+        for k in K_GRID:
+            if k not in keep:
+                odd.loc[rows, [f'NMI_k{k}', f'ARI_k{k}']] = math.nan
+    odd_table = plot.paired_differences(odd, variants, 'kgrid', list(plot.SCOPES))
+    record = odd_table[(odd_table['variant'] == 'mean') & (odd_table['scope'] == 'eczema')
+                       & (odd_table['metric'] == 'ARI')].iloc[0]
+    check(record['n_pairs'] == 1 and record['replicates'] == '3' and record['no_shared_k'] == '1'
+          and plot.difference_label('mean', odd_table) == 'Mean' + plot.MINI_MARK + ' (n=1/3)',
+          'k-grid differences: a pair whose runs matched k but none in common is left out')
+    record = odd_table[(odd_table['variant'] == 'shifted_log') & (odd_table['scope'] == 'all')
+                       & (odd_table['metric'] == 'NMI')].iloc[0]
+    check(record['shared_k'] == '5,10;3,5,10,15,20' and record['n_shared_k_min'] == 2,
+          'k-grid differences: the shared k of each pair, in the order of the replicates, and the fewest')
+    sentence = plot.shared_k_sentence(pd.DataFrame({
+        'metric': ['NMI', 'NMI', 'ARI'], 'scope': ['all', 'all', 'all'],
+        'shared_k': ['3,5,10,15,20;10', '5,10', '3,5,10,15,20;10'], 'no_shared_k': ['2', '', '2']}), ['all'], 5)
+    check(sentence == 'Leiden k-grid: each pair is compared over the k both runs matched (paired_differences_kgrid.tsv '
+                      'shared_k): 1 of 3 pairs over all 5 k, 1 over a single k; 1 pair without a shared k left out.'
+          and plot.shared_k_sentence(table, list(plot.SCOPES), 5) == '',
+          'shared-k sentence: pairs over all k, over one k, left out (each pair once); none for k-means')
+    sentence = plot.shared_k_sentence(pd.DataFrame({
+        'metric': ['NMI', 'NMI', 'NMI', 'ARI'], 'scope': ['psoriasis', 'all', 'all', 'all'],
+        'shared_k': ['3,5,10,15,20;5', '3,5;10', '5,10', '3,5;10'], 'no_shared_k': ['', '2', '', '2']}),
+        list(plot.SCOPES), 5)
+    check(sentence == 'Leiden k-grid: each pair is compared over the k both runs matched (paired_differences_kgrid.tsv '
+                      'shared_k). Pairs over all 5 k: psoriasis 1 of 2, all sections 0 of 3; over a single k: '
+                      'psoriasis 1 and all sections 1; left out for want of a shared k: psoriasis 0 and all sections '
+                      '1.',
+          'shared-k sentence of several scopes: per scope panel (the runs match k per scope), every count named by '
+          'its scope; scopes without pairs left out')
+    groups = plot.difference_groups(variants)
+    check("n=k/N: pairs with both runs scored, of the N planned, in the row's panel with the fewest"
+          in plot.differences_text(variants, groups)
+          and "n=k/N: pairs with both runs scored and a matched k in common, of the N planned, in the row's panel with "
+          'the fewest' in plot.differences_text(variants, groups, 'kgrid'),
+          'differences caption: a k-grid pair counts in n=k/N only if its runs share a matched k; the row label gives '
+          'the fewest over its panels')
+    fig = plot.differences_figure(odd_table, variants, odd, status,
+                                  plot.complete_runs(odd, ['NMI_kgrid', 'ARI_kgrid'], list(plot.SCOPES)), 'kgrid',
+                                  list(plot.SCOPES), 'k-grid differences')
+    text = ' '.join(fig.caption_string.split())  # the caption is wrapped
+    check('each pair is compared over the k both runs matched' in text and plot.KGRID_MARK not in text
+          and 'Pairs over all 5 k: ' in text and 'left out for want of a shared k' in text
+          and 'pairs with both runs scored and a matched k in common' in text,
+          'differences figure caption: the shared k per scope and the k-grid n=k/N, not the note of the bar figures')
+    matplotlib.pyplot.close(fig)
     part = table[(table['scope'] == 'all') & (table['metric'] == 'NMI') & (table['n_pairs'] > 1)]
     expected = math.sqrt(((part['n_pairs'] - 1) * part['sd_difference'] ** 2).sum() / (part['n_pairs'] - 1).sum())
     check(math.isclose(plot.pooled_difference_sd(table, 'all', 'NMI'), expected),
           'pooled SD of the paired differences')
+
+
+def test_kgrid_helpers(root: Path):
+    """xhs1022_kgrid.py: k lists, matched and shared k, differences over the shared k."""
+    from xhs1022_kgrid import format_k, matched_k, parse_k, per_k_score, shared_k, shared_k_difference
+    check(parse_k('3,10,15') == (3, 10, 15) and parse_k(15.0) == (15,) and parse_k(np.int64(15)) == (15,)
+          and parse_k('20.0') == (20,) and parse_k(' 5, 3 ,5') == (3, 5) and parse_k(math.nan) == ()
+          and parse_k('') == () and parse_k(None) == () and parse_k('nan') == () and format_k((3, 10)) == '3,10',
+          'k lists: text, numbers (a column of single k), empty values')
+    try:
+        parse_k('3.5')
+        raised = False
+    except ValueError:
+        raised = True
+    check(raised, 'k lists: a k that is not a whole number is refused')
+    a = {'kgrid_matched': '3,5,10', 'NMI_k3': 0.4, 'ARI_k3': 0.2, 'NMI_k5': 0.5, 'ARI_k5': 0.25, 'NMI_k10': 0.6,
+         'ARI_k10': math.nan}
+    b = {'kgrid_matched': '5,10,15', 'NMI_k5': 0.45, 'ARI_k5': 0.2, 'NMI_k10': 0.5, 'ARI_k10': 0.3, 'NMI_k15': 0.7,
+         'ARI_k15': 0.4}
+    check(matched_k(a) == (3, 5) and matched_k(b) == (5, 10, 15) and shared_k(a, b) == (5,)
+          and math.isnan(per_k_score(a, 'NMI', 20)) and math.isnan(per_k_score({'NMI_k3': ''}, 'NMI', 3)),
+          'matched k: the k of kgrid_matched with finite NMI and ARI scores')
+    difference, ks = shared_k_difference(a, b, 'NMI')
+    check(ks == (5,) and math.isclose(difference, 0.05) and math.isclose(shared_k_difference(b, a, 'ARI')[0], -0.05),
+          'difference over the shared k, in both directions')
+    c = {'kgrid_matched': '20', 'NMI_k20': 0.7, 'ARI_k20': 0.4}
+    difference, ks = shared_k_difference(a, c, 'ARI')
+    check(ks == () and math.isnan(difference) and shared_k_difference({}, {}, 'NMI')[1] == (),
+          'no shared k: no difference (also without the columns)')
+    # A runs.tsv whose k lists are all single k: read as text, and its lines (pandas Series) work
+    folder = root / 'kgrid'
+    runs, _ = synthetic_campaign(folder)
+    runs['kgrid_matched'] = '20'
+    runs.to_csv(folder / 'runs.tsv', sep='\t', index=False)
+    plain = pd.read_csv(folder / 'runs.tsv', sep='\t')
+    read, _ = plot.read_tables(folder)
+    check(plain['kgrid_matched'].dtype != object and read['kgrid_matched'].map(type).eq(str).all()
+          and matched_k(read.iloc[0]) == (20,) and matched_k(plain.iloc[0]) == (20,),
+          'single-k lists: read as text by read_tables, numbers parsed too; pandas Series lines')
 
 
 def test_layout(root: Path):
@@ -455,12 +595,20 @@ def test_script(root: Path):
           f'figures: {len(expected)} files (pdf and png of 10 figures per protocol)')
     check((figures / 'paired_differences_kmeans.tsv').is_file() and (figures / 'paired_differences_kgrid.tsv').is_file(),
           'paired differences tables')
+    kgrid = pd.read_csv(figures / 'paired_differences_kgrid.tsv', sep='\t', dtype={'shared_k': str})
+    kmeans = pd.read_csv(figures / 'paired_differences_kmeans.tsv', sep='\t')
+    with_pairs = kgrid[kgrid['n_pairs'] > 0]
+    check({'shared_k', 'n_shared_k_min', 'no_shared_k'} <= set(kgrid.columns) and 'kgrid_short' not in kgrid.columns
+          and with_pairs['shared_k'].notna().all()
+          and (with_pairs['shared_k'].str.count(';') + 1 == with_pairs['n_pairs']).all()
+          and kmeans['shared_k'].isna().all(),
+          'paired differences tables: the shared k of every k-grid pair; none for k-means')
     output = result.stdout
     check(output.startswith('status.tsv of 20'), 'report: the time status.tsv was written')
     check('k-means, k = number of niche labels: 130 of 139 runs have scores' in output
           and 'not trained: 6 (rows 84, 85, 108, 109, 132, 133)' in output
           and 'trained, not evaluated: 3 (rows 11, 38, 58)' in output, 'coverage report: k-means, by state with rows')
-    check('Leiden k-grid, mean over k = 3, 5, 10, 15, 20: 124 of 139 runs' in output
+    check('Leiden k-grid, k = 3, 5, 10, 15, 20: 124 of 139 runs' in output
           and f'{plot.LEGACY_STATE}: 6 (rows 16, 17, 43, 44, 63, 64)' in output,
           'coverage report: legacy rows lack the k-grid')
     check('DRY_RUN=1 bash submit_corpus_ablation_array.sh datasets/corpus_sub0p1pct.env 84,85,108,109,132,133' in output
@@ -514,6 +662,14 @@ def test_errors(root: Path):
           and 'Traceback' not in result.stderr, 'error: an older runs.tsv without k-grid columns, no traceback')
     result = run_script('--artifact_folder_path', folder / 'old', '--protocols', 'kmeans', '--formats', 'png')
     check(result.returncode == 0, 'an older runs.tsv: the k-means protocol works')
+    runs, status = synthetic_campaign(folder / 'no_per_k' / 'eval_xhs1022')
+    runs.drop(columns=[f'{metric}_k{k}' for metric in ('NMI', 'ARI') for k in K_GRID]).to_csv(
+        folder / 'no_per_k' / 'eval_xhs1022' / 'runs.tsv', sep='\t', index=False)
+    result = run_script('--artifact_folder_path', folder / 'no_per_k')
+    check(result.returncode != 0 and 'no kgrid_matched or per-k columns' in result.stderr
+          and 'Traceback' not in result.stderr
+          and not (folder / 'no_per_k' / 'eval_xhs1022' / 'figures').exists(),
+          'error before any figure: k-grid means without per-k scores cannot be paired')
 
 
 def main():
@@ -525,6 +681,7 @@ def main():
     try:
         test_statistics(root)
         test_differences(root)
+        test_kgrid_helpers(root)
         test_layout(root)
         test_script(root)
         test_errors(root)

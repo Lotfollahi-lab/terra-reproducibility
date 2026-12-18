@@ -6,8 +6,9 @@ record has this method) for every row of the campaign's manifest.tsv, and writes
 <artifact folder>/eval_xhs1022):
 - runs.tsv: one line per evaluated run and scope (all, psoriasis, eczema): index, run_id, category, variant, label,
   replicate, source, scope, n_cells, n_labels, cluster_key, NMI, ARI (k-means with as many clusters as niche labels),
-  NMI_kgrid, ARI_kgrid (the benchmarks' Leiden protocol: the mean over the k grid 3, 5, 10, 15, 20 of the scores at the
-  lowest resolution giving exactly k clusters; kgrid_n_matched k, k_grid the grid, kgrid_matched the matched k),
+  NMI_kgrid, ARI_kgrid (the benchmarks' Leiden protocol: the mean, over the k of the grid 3, 5, 10, 15, 20 that the
+  scan matched, of the scores at the lowest resolution giving exactly k clusters; a k that no resolution step gives
+  is skipped; kgrid_n_matched the number of matched k, k_grid the grid, kgrid_matched the matched k),
   NMI_k<k>, ARI_k<k> per k, the clustering and the run's metatoken setting (infer() pads metatokens, which is out of
   the training distribution for runs trained with special_token_pad_ratio 0, e.g. the base), the tokenized dataset the
   cells were read from (the corpus for corpus rows; for mini-corpus rows the sections tokenized with the run's
@@ -19,11 +20,19 @@ record has this method) for every row of the campaign's manifest.tsv, and writes
   evaluation (printed as a note). Not flagged: corpus runs, and mini-corpus runs whose training dataset was tokenized
   with the statistics of the full source files (file_statistics), which take full-section statistics in both;
 - variants.tsv: per variant and scope, the number of runs, and for each metric (NMI, ARI, NMI_kgrid, ARI_kgrid) the
-  number of runs with a value, the mean and sd (n - 1), the differences
-  of the means to the base's (unpaired) and the differences paired by replicate (the campaign gives replicate r of
-  every variant the seed 1000 r): mean and sd of variant minus base over the replicates both have, n_pairs; and
-  kgrid_n_matched_min, the fewest matched k of a run's k-grid mean (a warning is printed when the runs of a scope
-  average other k);
+  number of runs with a value, the mean and sd (n - 1), the difference to the base unpaired (diff_to_base; NMI, ARI:
+  of the means) and paired by replicate (the campaign gives replicate r of every variant the seed 1000 r): mean and
+  sd of variant minus base over the replicates both have (k-grid: whose two runs share a matched k, see below),
+  n_pairs; and kgrid_n_matched_min, the fewest matched k of a run's k-grid mean (a warning is printed when the runs of
+  a scope average other k). The k-grid means of the runs (NMI_kgrid_mean, ARI_kgrid_mean) average the k each run
+  matched; the scores depend on k (on average they rise with it), so the k-grid differences to the base are taken
+  over the k both runs matched (xhs1022_kgrid.py): NMI_kgrid_paired_diff averages, per replicate, the per-k
+  differences over the k the variant's and the base's run of that replicate share, and NMI_kgrid_diff_to_base
+  averages these shared-k differences over the pairs of a variant's run and a base run (any replicates) that share a
+  matched k (for runs that matched every k, the difference of the means); kgrid_shared_k lists the shared k per
+  replicate (1:3,10,15|2:10,15,20); kgrid_pairs_no_shared_k counts the replicates whose two runs matched k but none in
+  common (left out of the paired differences), kgrid_cross_pairs_no_shared_k the pairs of a variant's run and a base
+  run of any replicates that did (left out of NMI_kgrid_diff_to_base);
 - status.tsv: every manifest row with its state and detail: evaluated; evaluated (no k-grid, legacy file name) (in the
   k-means tables); evaluated on an older checkpoint or other data (the record's checkpoint bytes and mtime are not
   those of the file <write_tag>-latest.pth.tar resolves to, or a mini-corpus row was scored on another tokenized
@@ -53,6 +62,7 @@ import pandas as pd
 from submit_xhs1022_ablation_eval import (DEFAULT_EVAL_DATASET_NAME, DEFAULT_MINICORPUS_NAME, FILE_STATISTICS_KEY,
                                           PROVENANCE_FILE_NAME, eval_data_of, read_params, read_scores, stale_reasons,
                                           write_tag_of)
+from xhs1022_kgrid import K_GRID_COLUMNS, format_k, matched_k, shared_k_difference
 
 DATASET_NAME = 'xhs1022-55b_1p'
 SCOPES = ('all', 'psoriasis', 'eczema')
@@ -60,7 +70,7 @@ BASE_VARIANT = 'base'
 RUN_COLUMNS = ['index', 'run_id', 'category', 'variant', 'label', 'replicate', 'source']
 METRICS = ('NMI', 'ARI', 'NMI_kgrid', 'ARI_kgrid')
 METRIC_BLOCKS = (('k-means, k = number of niche labels', 'NMI', 'ARI'),
-                 ('Leiden k-grid, mean over k = 3, 5, 10, 15, 20', 'NMI_kgrid', 'ARI_kgrid'))
+                 ('Leiden k-grid, mean over the matched k of k = 3, 5, 10, 15, 20', 'NMI_kgrid', 'ARI_kgrid'))
 EVALUATED = 'evaluated'
 LEGACY = 'evaluated (no k-grid, legacy file name)'
 STALE = 'evaluated on an older checkpoint or other data'
@@ -188,9 +198,37 @@ def collect(rows: list[dict], epoch_tag: str, dataset_name: str, clustering: str
             pd.DataFrame(status, columns=RUN_COLUMNS + ['state', 'detail']))
 
 
+def replicate_key(replicate: str) -> tuple:
+    """Sort key of a replicate (numeric order: 2 before 10)."""
+    return (0, int(replicate), '') if replicate.isdigit() else (1, 0, replicate)
+
+
+def kgrid_pairs(lines: dict, base_lines: dict) -> tuple[list, list, int]:
+    """The k-grid pairs of a variant's runs with the base's runs of the same replicate (`lines`, `base_lines`:
+    replicate -> runs.tsv line): the replicates whose two runs share a matched k, those k for each, and the number of
+    replicates whose two runs matched k but none in common (xhs1022_kgrid.py)."""
+    replicates, shared, unshared = [], [], 0
+    for replicate in sorted(set(lines) & set(base_lines), key=replicate_key):
+        line, base_line = lines[replicate], base_lines[replicate]
+        ks = sorted(set(matched_k(line)) & set(matched_k(base_line)))
+        if ks:
+            replicates.append(replicate)
+            shared.append(ks)
+        elif matched_k(line) and matched_k(base_line):
+            unshared += 1
+    return replicates, shared, unshared
+
+
 def summarize(scores: pd.DataFrame, rows: list[dict]) -> pd.DataFrame:
     """Per variant and scope: runs, mean and sd of NMI and ARI, differences to the base (unpaired, and paired by
-    replicate), the fewest matched k of the k-grid means."""
+    replicate; the k-grid differences over the k both runs matched), the fewest matched k of the k-grid means. Refuses
+    more than one run per variant, scope and replicate, as the figures do."""
+    duplicated = scores.duplicated(['variant', 'scope', 'replicate'], keep=False)
+    if duplicated.any():
+        examples = '; '.join(f"variant {line['variant']}, scope {line['scope']}, replicate {line['replicate']}: "
+                             f"{line['run_id']}" for line in scores[duplicated].head(4).to_dict('records'))
+        raise ValueError('more than one evaluated run per variant, scope and replicate (a variant and replicate '
+                         f'listed twice in the manifest?), e.g. {examples}.')
     order = {}
     for row in rows:  # the manifest's order of the variants (the plan's), base first
         order.setdefault(row['variant'], (row['variant'] != BASE_VARIANT, int(row['index'])))
@@ -199,29 +237,52 @@ def summarize(scores: pd.DataFrame, rows: list[dict]) -> pd.DataFrame:
     for (variant, scope), group in scores.groupby(['variant', 'scope'], sort=False):
         record = {'category': group['category'].iloc[0], 'variant': variant, 'label': group['label'].iloc[0],
                   'scope': scope, 'n': int(len(group))}
-        base_scope = base_runs[base_runs['scope'] == scope].set_index('replicate')
+        base_lines_table = base_runs[base_runs['scope'] == scope]
+        base_scope = base_lines_table.set_index('replicate')
         paired = group.set_index('replicate').join(base_scope[list(METRICS)], rsuffix='_base', how='inner')
+        lines = {str(line['replicate']): line for line in group.to_dict('records')}
+        base_lines = {str(line['replicate']): line for line in base_lines_table.to_dict('records')}
+        pair_replicates, pair_k, unshared = kgrid_pairs(lines, base_lines)
+        cross_unshared = sum(1 for line in lines.values() for base_line in base_lines.values()
+                             if matched_k(line) and matched_k(base_line)
+                             and not set(matched_k(line)) & set(matched_k(base_line)))
         for metric in METRICS:
             values = pd.to_numeric(group[metric], errors='coerce').dropna()
             record[f'{metric}_n'] = int(len(values))
             record[f'{metric}_mean'] = float(values.mean()) if len(values) else math.nan
             record[f'{metric}_sd'] = float(values.std(ddof=1)) if len(values) > 1 else math.nan
-            base_values = (pd.to_numeric(base_scope[metric], errors='coerce').dropna() if not base_scope.empty
-                           else pd.Series(dtype=float))
-            record[f'{metric}_diff_to_base'] = (record[f'{metric}_mean'] - float(base_values.mean())
-                                                if len(base_values) and len(values) else math.nan)
-            differences = (pd.to_numeric(paired[metric], errors='coerce')
-                           - pd.to_numeric(paired[f'{metric}_base'], errors='coerce')).dropna()
+            if metric in K_GRID_COLUMNS:
+                # Over the k both runs matched: per replicate, and over the pairs of a variant's and a base run (any
+                # replicates) that share a matched k
+                per_k = K_GRID_COLUMNS[metric]
+                differences = pd.Series([shared_k_difference(lines[replicate], base_lines[replicate], per_k)[0]
+                                         for replicate in pair_replicates], dtype=float)
+                every_pair = [shared_k_difference(line, base_line, per_k)[0]
+                              for line in lines.values() for base_line in base_lines.values()]
+                every_pair = [value for value in every_pair if not math.isnan(value)]
+                record[f'{metric}_diff_to_base'] = (float(sum(every_pair) / len(every_pair)) if every_pair
+                                                    else math.nan)
+            else:
+                base_values = (pd.to_numeric(base_scope[metric], errors='coerce').dropna() if not base_scope.empty
+                               else pd.Series(dtype=float))
+                record[f'{metric}_diff_to_base'] = (record[f'{metric}_mean'] - float(base_values.mean())
+                                                    if len(base_values) and len(values) else math.nan)
+                differences = (pd.to_numeric(paired[metric], errors='coerce')
+                               - pd.to_numeric(paired[f'{metric}_base'], errors='coerce')).dropna()
             record[f'{metric}_n_pairs'] = int(len(differences))
             record[f'{metric}_paired_diff'] = float(differences.mean()) if len(differences) else math.nan
             record[f'{metric}_paired_sd'] = float(differences.std(ddof=1)) if len(differences) > 1 else math.nan
         matched = pd.to_numeric(group['kgrid_n_matched'], errors='coerce').dropna()
         record['kgrid_n_matched_min'] = int(matched.min()) if len(matched) else None
+        record['kgrid_shared_k'] = '|'.join(f'{replicate}:{format_k(ks)}'
+                                            for replicate, ks in zip(pair_replicates, pair_k))
+        record['kgrid_pairs_no_shared_k'] = unshared
+        record['kgrid_cross_pairs_no_shared_k'] = cross_unshared
         records.append(record)
     columns = ['category', 'variant', 'label', 'scope', 'n'] + [
         f'{metric}_{part}' for metric in METRICS
         for part in ('n', 'mean', 'sd', 'diff_to_base', 'n_pairs', 'paired_diff', 'paired_sd')] + [
-        'kgrid_n_matched_min']
+        'kgrid_n_matched_min', 'kgrid_shared_k', 'kgrid_pairs_no_shared_k', 'kgrid_cross_pairs_no_shared_k']
     table = pd.DataFrame(records, columns=columns)
     table['kgrid_n_matched_min'] = table['kgrid_n_matched_min'].astype('Int64')
     table['_order'] = table['variant'].map(lambda variant: order.get(variant, (True, 10 ** 9)))
@@ -257,6 +318,10 @@ def kgrid_warnings(scores: pd.DataFrame) -> list[str]:
     if scores.empty:
         return warnings
     with_grid = scores[scores['k_grid'].fillna('').astype(str) != '']
+    # k-means NMI / ARI have k = number of niche labels in every run; the Leiden search (--clustering leiden) can stop
+    # at its cap with another number of clusters
+    methods = set(scores['clustering'].fillna('').astype(str)) if 'clustering' in scores.columns else set()
+    comparable = ' (the k-means NMI / ARI columns are)' if methods == {'kmeans'} else ''
     for scope, part in with_grid.groupby('scope', sort=False):
         combinations = part.fillna({'kgrid_matched': ''}).groupby(['k_grid', 'kgrid_matched'], sort=True)
         if len(combinations) > 1:
@@ -264,8 +329,13 @@ def kgrid_warnings(scores: pd.DataFrame) -> list[str]:
                                f"({matched or 'none'}): {len(group)} runs"
                                for (k_grid, matched), group in combinations)
             warnings.append(f'WARNING scope {scope}: the Leiden k-grid means of the runs are over different k '
-                            f'({detail}). Their NMI_kgrid / ARI_kgrid average other sets of k; compare the per-k '
-                            'columns of runs.tsv (NMI_k<k>, ARI_k<k>).')
+                            f'({detail}). Their NMI_kgrid / ARI_kgrid average other sets of k, so the k-grid means '
+                            'and sds of variants.tsv (NMI_kgrid_mean/_sd, ARI_kgrid_mean/_sd) are not comparable '
+                            f'between variants{comparable}; its k-grid differences to the base compare two runs over '
+                            'the k both matched (the shared k per replicate: kgrid_shared_k) and leave out the pairs '
+                            'without a shared k (kgrid_pairs_no_shared_k for the paired differences, '
+                            'kgrid_cross_pairs_no_shared_k for diff_to_base), and runs.tsv has the per-k scores '
+                            '(NMI_k<k>, ARI_k<k>).')
     return warnings
 
 
@@ -281,8 +351,9 @@ def print_report(table: pd.DataFrame, status: pd.DataFrame, rows: list[dict], ca
         for title, nmi, ari in METRIC_BLOCKS:
             if part[f'{nmi}_n'].sum() == 0:
                 continue
+            note = '; each k-grid difference over the k both runs matched' if nmi in K_GRID_COLUMNS else ''
             print(f'\nxhs1022, scope {scope}, {title}: mean ± sd over replicates; difference to the base paired by '
-                  'replicate (mean over the pairs, their number in brackets)')
+                  f'replicate (mean over the pairs, their number in brackets){note}')
             print(f"  {'category':<20} {'variant':<26} {'n':>2}  {'NMI':<16} {'dNMI':>12}  {'ARI':<16} {'dARI':>12}")
             for record in part.to_dict('records'):
                 print(f"  {record['category']:<20} {record['variant']:<26} {record[f'{nmi}_n']:>2}  "

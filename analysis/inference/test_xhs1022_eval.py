@@ -403,9 +403,10 @@ def write_manifest(root: Path, rows):
 
 def write_scores(run_folder: Path, values, clustering='kmeans', legacy=False, trained=True, k_grid=None,
                  data=None, n_cells=100, checkpoint=None, matched=(3, 5), mtime=None) -> Path:
-    """values: scope -> (NMI, ARI); k_grid: scope -> (NMI mean, ARI mean) over the grid 3, 5, of which the k `matched`
-    are matched; data: the record's data paths; checkpoint: the record's checkpoint (eval_utils.checkpoint_identity);
-    mtime: the file's modification time."""
+    """values: scope -> (NMI, ARI); k_grid: scope -> (NMI, ARI) of the grid 3, 5: the scores are these minus 0.01 at
+    k 3 and plus 0.01 at k 5, at the k `matched`, and the means are over those (as eval_utils.leiden_k_grid; the means
+    over both k are the given values); data: the record's data paths; checkpoint: the record's checkpoint
+    (eval_utils.checkpoint_identity); mtime: the file's modification time."""
     run_folder.mkdir(parents=True, exist_ok=True)
     if trained:
         (run_folder / 'training_complete').write_text('trained\n')
@@ -418,8 +419,11 @@ def write_scores(run_folder: Path, values, clustering='kmeans', legacy=False, tr
             per_k = [{'k': k, 'resolution': 0.01 * k if k in matched else None,
                       'NMI': grid_nmi + offset if k in matched else None,
                       'ARI': grid_ari + offset if k in matched else None} for k, offset in ((3, -0.01), (5, 0.01))]
-            score['leiden_k_grid'] = {'k_grid': [3, 5], 'n_matched': len(matched), 'NMI_mean': grid_nmi,
-                                      'ARI_mean': grid_ari, 'per_k': per_k}
+            found = [entry for entry in per_k if entry['resolution'] is not None]
+            score['leiden_k_grid'] = {
+                'k_grid': [3, 5], 'n_matched': len(found),
+                'NMI_mean': sum(entry['NMI'] for entry in found) / len(found) if found else None,
+                'ARI_mean': sum(entry['ARI'] for entry in found) / len(found) if found else None, 'per_k': per_k}
         scores.append(score)
     name = (f'ep299_xhs1022-55b_1p_niche_scores.json' if legacy
             else f'ep299_xhs1022-55b_1p_niche_scores_{clustering}.json')
@@ -557,8 +561,14 @@ def test_summarize(root: Path):
           'kgrid_n_matched_min')
     check('trained, not evaluated: row 3 08_mask_rep1' in result.stdout
           and 'evaluated before training finished (scores of an unfinished checkpoint): row 7' in result.stdout
-          and 'Leiden k-grid, mean over k' in result.stdout and 'k-means, k = number' in result.stdout,
-          'pending rows, unfinished scores and both metric blocks are printed')
+          and 'Leiden k-grid, mean over the matched k' in result.stdout and 'k-means, k = number' in result.stdout
+          and 'each k-grid difference over the k both runs matched' in result.stdout,
+          'pending rows, unfinished scores and both metric blocks are printed (k grid: shared-k differences)')
+    mask05 = variants[(variants['variant'] == '05_mask') & (variants['scope'] == 'all')].iloc[0]
+    check(mask05['NMI_kgrid_n_pairs'] == 1 and abs(mask05['NMI_kgrid_paired_diff'] - 0.03) < 1e-9
+          and abs(mask05['ARI_kgrid_diff_to_base'] - 0.03) < 1e-9 and mask05['kgrid_shared_k'] == '2:3,5'
+          and mask05['kgrid_pairs_no_shared_k'] == 0 and mask05['kgrid_cross_pairs_no_shared_k'] == 0,
+          'k grid: replicate 2 paired with the base over the k both runs matched (kgrid_shared_k)')
     check('trained, not evaluated: row 8 mean_rep1' in result.stdout and 'not evaluable' not in result.stdout,
           'trained mini-corpus rows are listed as pending (they are scored on xhs1022 tokenized as they were)')
     check('evaluated (no k-grid, legacy file name; in the k-means tables only): row 1 base_rep1' in result.stdout
@@ -578,6 +588,33 @@ def test_summarize(root: Path):
           '(k grid 3,5, 1 matched (3): 1 runs; k grid 3,5, 2 matched (3,5): 2 runs)' in result.stdout
           and mask05['kgrid_n_matched_min'] == 1,
           'runs whose k-grid means average other k are reported; variants.tsv gives the fewest matched k')
+    check('are not comparable between variants (the k-means NMI / ARI columns are)' in result.stdout
+          and 'kgrid_pairs_no_shared_k for the paired differences, kgrid_cross_pairs_no_shared_k for diff_to_base'
+          in result.stdout,
+          'k-grid warning: the k-means columns are comparable; the counts of the pairs left out are named')
+    check(abs(mask05['NMI_kgrid_mean'] - 0.42) < 1e-9 and abs(mask05['NMI_kgrid_paired_diff'] - 0.03) < 1e-9
+          and abs(mask05['NMI_kgrid_diff_to_base'] - 0.03) < 1e-9 and abs(mask05['ARI_kgrid_paired_diff'] - 0.03) < 1e-9
+          and mask05['kgrid_shared_k'] == '2:3' and 'kgrid_shared_k' in result.stdout,
+          'k grid: a run that matched fewer k is compared with the base over the k both matched (0.42 - 0.39 at k 3, '
+          'not 0.42 - 0.40 of the means)')
+    # No k in common: base replicate 2 matched k 5 only, 05_mask replicate 2 k 3 only
+    write_scores(folder[4], {'all': (0.54, 0.34), 'psoriasis': (0.57, 0.37), 'eczema': (0.47, 0.27)},
+                 k_grid={'all': (0.40, 0.20), 'psoriasis': (0.41, 0.21), 'eczema': (0.42, 0.22)}, matched=(5,))
+    result = run_summary(artifact)
+    variants = pd.read_csv(output / 'variants.tsv', sep='\t')
+    mask05 = variants[(variants['variant'] == '05_mask') & (variants['scope'] == 'all')].iloc[0]
+    mask03 = variants[(variants['variant'] == '03_mask') & (variants['scope'] == 'all')].iloc[0]
+    check(result.returncode == 0 and mask05['NMI_kgrid_n_pairs'] == 0 and np.isnan(mask05['NMI_kgrid_paired_diff'])
+          and np.isnan(mask05['NMI_kgrid_diff_to_base']) and mask05['kgrid_pairs_no_shared_k'] == 1
+          and pd.isna(mask05['kgrid_shared_k']) and mask05['NMI_kgrid_n'] == 1,
+          'k grid: two runs that matched no k in common are no pair (counted in kgrid_pairs_no_shared_k)')
+    check(abs(mask03['NMI_kgrid_diff_to_base'] - (0.46 - 0.41)) < 1e-9 and mask03['kgrid_pairs_no_shared_k'] == 0
+          and mask03['NMI_kgrid_n_pairs'] == 0 and mask03['kgrid_cross_pairs_no_shared_k'] == 0
+          and mask05['kgrid_cross_pairs_no_shared_k'] == 1,
+          'k grid: the unpaired difference over the pairs of a variant and a base run with a shared k, each over its '
+          'shared k (kgrid_cross_pairs_no_shared_k counts the others)')
+    write_scores(folder[4], {'all': (0.54, 0.34), 'psoriasis': (0.57, 0.37), 'eczema': (0.47, 0.27)},
+                 k_grid={'all': (0.40, 0.20), 'psoriasis': (0.41, 0.21), 'eczema': (0.42, 0.22)})
     write_scores(folder[12], scores12, k_grid=grid12, checkpoint=current)
     write_scores(folder[9], three, data=mini_data, n_cells=98)
     result = run_summary(artifact)
@@ -596,6 +633,57 @@ def test_summarize(root: Path):
     result = run_summary(artifact, '--clustering', 'leiden')
     check(result.returncode == 0 and pd.read_csv(output / 'runs.tsv', sep='\t')['run_id'].tolist()
           == ['08_mask_rep1_abcdef03'], '--clustering leiden reads only the leiden scores')
+
+
+def test_summarize_shared_k(root: Path):
+    """k-grid differences to the base when the runs of each replicate share a matched k but two runs of other
+    replicates do not; a variant and replicate listed twice."""
+    artifact = root / 'artifacts' / 'shared_k'
+    artifact.mkdir(parents=True)
+    rows = write_manifest(artifact, [('base', 'base', 'Base', 1, 'corpus'), ('base', 'base', 'Base', 2, 'corpus'),
+                                     ('03_mask', 'masking_ratio', '0.3', 1, 'corpus'),
+                                     ('03_mask', 'masking_ratio', '0.3', 2, 'corpus')])
+    folder = {int(row['index']): Path(row['run_folder_path']) for row in rows}
+    # write_scores: the scores at k 3 and 5 are the k-grid value minus and plus 0.01
+    for index, grid, matched in ((1, 0.40, (3,)), (2, 0.42, (3, 5)), (3, 0.50, (3, 5)), (4, 0.46, (5,))):
+        write_scores(folder[index], {'all': (0.5, 0.3)}, k_grid={'all': (grid, grid - 0.2)}, matched=matched)
+    result = run_summary(artifact)
+    check(result.returncode == 0, f'the summary runs ({result.stderr.strip()[-300:]})')
+    variants = pd.read_csv(artifact / 'eval_xhs1022' / 'variants.tsv', sep='\t')
+    mask = variants[variants['variant'] == '03_mask'].iloc[0]
+    base = variants[variants['variant'] == 'base'].iloc[0]
+    # Replicate 1 over k 3 (0.49 - 0.39), replicate 2 over k 5 (0.47 - 0.43); unpaired also 03_mask rep 1 with base
+    # rep 2 over k 3 and 5 (0.08); 03_mask rep 2 (k 5) and base rep 1 (k 3) share no k
+    check(mask['NMI_kgrid_n_pairs'] == 2 and abs(mask['NMI_kgrid_paired_diff'] - 0.07) < 1e-9
+          and mask['kgrid_shared_k'] == '1:3|2:5' and mask['kgrid_pairs_no_shared_k'] == 0
+          and abs(mask['NMI_kgrid_diff_to_base'] - (0.10 + 0.08 + 0.04) / 3) < 1e-9
+          and mask['kgrid_cross_pairs_no_shared_k'] == 1,
+          'k grid: the unpaired difference leaves out a pair of runs of other replicates without a shared k and '
+          'counts it (kgrid_cross_pairs_no_shared_k), while every replicate is paired')
+    check(base['kgrid_cross_pairs_no_shared_k'] == 0 and abs(base['NMI_kgrid_diff_to_base']) < 1e-12
+          and abs(base['NMI_kgrid_paired_diff']) < 1e-12,
+          'k grid: the base differs from itself by zero (pairs of its runs in both orders)')
+    # The same runs scored with --clustering leiden: NMI / ARI are not k-means scores
+    for index, grid, matched in ((1, 0.40, (3,)), (2, 0.42, (3, 5)), (3, 0.50, (3, 5)), (4, 0.46, (5,))):
+        write_scores(folder[index], {'all': (0.5, 0.3)}, clustering='leiden', k_grid={'all': (grid, grid - 0.2)},
+                     matched=matched)
+    result = run_summary(artifact, '--clustering', 'leiden')
+    check(result.returncode == 0
+          and 'WARNING scope all: the Leiden k-grid means of the runs are over different k' in result.stdout
+          and 'k-means NMI / ARI' not in result.stdout,
+          'k-grid warning with --clustering leiden: the NMI / ARI columns are not called k-means columns')
+    duplicated = root / 'artifacts' / 'duplicated'
+    duplicated.mkdir(parents=True)
+    rows = write_manifest(duplicated, [('base', 'base', 'Base', 1, 'corpus'),
+                                       ('03_mask', 'masking_ratio', '0.3', 1, 'corpus'),
+                                       ('03_mask', 'masking_ratio', '0.3', 1, 'corpus')])
+    for row in rows:
+        write_scores(Path(row['run_folder_path']), {'all': (0.5, 0.3)}, k_grid={'all': (0.4, 0.2)})
+    result = run_summary(duplicated)
+    check(result.returncode != 0 and 'more than one evaluated run per variant, scope and replicate' in result.stderr
+          and '03_mask_rep1_abcdef02' in result.stderr and '03_mask_rep1_abcdef03' in result.stderr
+          and not (duplicated / 'eval_xhs1022' / 'variants.tsv').exists(),
+          'a variant and replicate listed twice is refused (as by the figures), before any table is written')
 
 
 def test_summarize_file_statistics(root: Path):
@@ -1685,6 +1773,7 @@ def main():
     test_score_niches()
     test_leiden_k_grid()
     test_summarize(root)
+    test_summarize_shared_k(root)
     test_summarize_file_statistics(root)
     test_check_eval_tokenization(root)
     test_eval_helpers(root)
