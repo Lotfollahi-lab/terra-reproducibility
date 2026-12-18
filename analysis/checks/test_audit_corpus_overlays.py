@@ -14,6 +14,11 @@ two cells of one tissue nearly coincide (as real centroids); an overlay lays a s
 - 9004 (only in the additional names file): a partial overlay by slide_id / section_id whose section close share stays
   below 0.01 while its mixed cells corroborate, beside an interlocking 'region' column; an interlocking column alone
 - 9006 (in no names file, found through the split file); 9005 (listed, no folder); 9007 (split file only, no folder)
+- hard-core test: 9008, one section of two overlaid tumours named by a 'Histology' column (no key token) beside a
+  random 'cell_type' (overlay by Histology, although the one-section dataset sets its own close-pair baseline); 9009,
+  three overlaid samples two of which share a Histology value (the third is the separate layer); 9010, a near-duplicate
+  patch (cells segmented twice keep their cell_type: enriched, not separable); the overlay without metadata
+  (9001_batch3) gets a random cell_type that must not be separable
 - X is deleted from every file: the audit never reads it
 
   local:  python -m pytest analysis/checks/test_audit_corpus_overlays.py -q
@@ -125,7 +130,9 @@ def build(root):
     write_section(a / 'adata_batch2.h5ad', xy, pd.DataFrame(index=names), 9001, 2)
     # 9001_batch3: two tissues overlaid, no metadata
     xy = np.vstack([tissue(2500, (0, 500, 0, 500), 5), tissue(2000, (50, 450, 50, 450), 6, angle=0.5)])
-    write_section(a / 'adata_batch3.h5ad', xy, plain_obs(4500), 9001, 3)
+    obs = plain_obs(4500)
+    obs['cell_type'] = pd.Categorical(np.random.default_rng(50).choice(['T', 'B', 'KC', 'FB', 'EC', 'MC'], 4500))
+    write_section(a / 'adata_batch3.h5ad', xy, obs, 9001, 3)
     # 9001_batch4: a small second tissue over one corner of a large section (below 1 % of the section's cells close)
     xy = np.vstack([tissue(20000, (0, 1414, 0, 1414), 7), tissue(300, (100, 270, 100, 270), 8, angle=0.4)])
     write_section(a / 'adata_batch4.h5ad', xy, plain_obs(20300), 9001, 4)
@@ -192,8 +199,33 @@ def build(root):
     # 9006: in no names file, held out in the split file (root 2)
     write_section(roots[1] / 'xhq9006-1b_1p' / 'adata_batch0.h5ad', tissue(2000, (0, 450, 0, 450), 24),
                   plain_obs(2000), 9006, 0)
+    # 9008: two tumours overlaid in one single-section dataset, named by Histology only (+ a random cell_type)
+    xy = np.vstack([tissue(3000, (0, 550, 0, 550), 30), tissue(2400, (40, 520, 30, 500), 31, angle=0.4)])
+    obs = plain_obs(5400)
+    obs['Histology'] = pd.Categorical(['Adenocarcinoma'] * 3000 + ['Squamous cell carcinoma'] * 2400)
+    obs['cell_type'] = pd.Categorical(np.random.default_rng(32).choice(['T', 'B', 'tumour', 'FB', 'EC'], 5400))
+    write_section(roots[0] / 'xhh9008-1b_1p' / 'adata_batch0.h5ad', xy, obs, 9008, 0)
+    # 9009: three samples overlaid, two of them labelled alike (the third is the separate layer)
+    xy = np.vstack([tissue(6000, (0, 775, 0, 775), 33), tissue(6000, (20, 795, 10, 785), 34, angle=0.5),
+                    tissue(5000, (40, 747, 40, 747), 35, angle=1.1)])
+    obs = plain_obs(17000)
+    obs['Histology'] = pd.Categorical(['Squamous'] * 12000 + ['Adenocarcinoma'] * 5000)
+    write_section(roots[0] / 'xhh9009-1b_1p' / 'adata_batch0.h5ad', xy, obs, 9009, 0)
+    # 9010: a clean section; a section with 250 cells segmented twice (0.3 apart, same cell_type)
+    d = roots[0] / 'xhm9010-2b_1p'
+    types = np.random.default_rng(36).choice(['T', 'B', 'KC', 'FB', 'EC', 'MC'], 20000)
+    obs = plain_obs(20000)
+    obs['cell_type'] = pd.Categorical(types)
+    write_section(d / 'adata_batch0.h5ad', tissue(20000, (0, 1414, 0, 1414), 37), obs, 9010, 0)
+    base = tissue(20000, (0, 1414, 0, 1414), 38)
+    twice = np.flatnonzero((base[:, 0] < 300) & (base[:, 1] < 300))[:250]
+    xy = np.vstack([base, base[twice] + np.array([0.3, 0.0])])
+    obs = plain_obs(20000 + len(twice))
+    obs['cell_type'] = pd.Categorical(np.concatenate([types, types[twice]]))
+    write_section(d / 'adata_batch1.h5ad', xy, obs, 9010, 1)
     names = root / 'names.txt'
-    names.write_text('xht9001-9b_1p\nchx9002-2b_1p\nxhz9003-2b_1p\nxhm9005-1b_1p\n')
+    names.write_text('xht9001-9b_1p\nchx9002-2b_1p\nxhz9003-2b_1p\nxhm9005-1b_1p\nxhh9008-1b_1p\nxhh9009-1b_1p\n'
+                     'xhm9010-2b_1p\n')
     additional = root / 'names_additional.txt'
     additional.write_text('hst_corpus_90m\nxhd9004-3b_1p\n')
     split = root / 'split.txt'
@@ -231,7 +263,7 @@ def test_key_kind():
     acquisition = ['Xenium slide number', 'Xenium region number2', 'xenium_id', 'slide_id', 'slideID', 'section_id',
                    'slide_and_section_id', 'sample', 'sample_id', 'library_id', 'Run_Tissue_name', 'tma_core', 'batch',
                    'region', 'patient', 'donor_id', 'ROI']
-    fov = ['fov', 'FOV', 'fov_id', 'FOV_name', 'field_of_view']
+    fov = ['fov', 'FOV', 'fov_id', 'FOV_name', 'field_of_view', 'tile', 'tile_id']
     none = ['CenterX_local_px', 'CenterY_global_px', 'x_FOV_px', 'fov_x', 'score', 'niche_type', 'region_type',
             'cell_type', 'cell_id', 'original_cell_id', 'filter_pass', 'transcript_counts', 'cell_area', 'Annotation',
             'x_slide_mm', 'leiden']
@@ -285,10 +317,12 @@ def test_verdicts():
                 '9001_batch6': 'overlay', '9001_batch7': 'not_comparable', '9001_batch8': 'clean',
                 '9002_batch0': 'fov_local', '9002_batch1': 'clean', '9003_batch0': 'unreadable',
                 '9003_batch1': 'no_coordinates', '9004_batch0': 'overlay', '9004_batch1': 'key_not_corroborated',
-                '9004_batch2': 'clean', '9006_batch0': 'clean'}
+                '9004_batch2': 'clean', '9006_batch0': 'clean', '9008_batch0': 'overlay', '9009_batch0': 'overlay',
+                '9010_batch0': 'clean', '9010_batch1': 'close_pairs'}
     assert verdict == expected, {s: (verdict.get(s), v) for s, v in expected.items() if verdict.get(s) != v}
     flagged = {e['section'] for e in summary['flagged']}
-    assert flagged == {'9001_batch2', '9001_batch3', '9001_batch4', '9001_batch6', '9002_batch0', '9004_batch0'}
+    assert flagged == {'9001_batch2', '9001_batch3', '9001_batch4', '9001_batch6', '9002_batch0', '9004_batch0',
+                       '9008_batch0', '9009_batch0', '9010_batch1'}
 
 
 def test_deciding_evidence():
@@ -342,11 +376,11 @@ def test_inputs_split_and_totals():
     assert audited['xhq9006-1b_1p']['origin'] == 'split file'
     assert audited['chx9002-2b_1p']['root'].endswith('r3/silver')
     assert set(summary['split_sections_not_found']) == {'9001_batch99', '9007_batch0'}
-    assert summary['repeated_section_ids'] == [] and len(rows) == 17
+    assert summary['repeated_section_ids'] == [] and len(rows) == 21
     t = summary['totals']
-    assert t['flagged_sections'] == 6 and t['flagged_train_sections'] == 5
+    assert t['flagged_sections'] == 9 and t['flagged_train_sections'] == 8
     flagged_train = sum(int(rows[s]['cells']) for s in ('9001_batch2', '9001_batch3', '9001_batch4', '9001_batch6',
-                                                        '9004_batch0'))
+                                                        '9004_batch0', '9008_batch0', '9009_batch0', '9010_batch1'))
     assert t['flagged_train_cells'] == flagged_train
     d = summary['datasets']['9001']
     assert d['geometry_outliers'] == ['9001_batch2', '9001_batch3', '9001_batch6'] and d['clusters'] == ['9001_batch4']
@@ -355,6 +389,57 @@ def test_inputs_split_and_totals():
     assert summary['datasets']['9002']['fov_local'] == ['9002_batch0']
     assert {u['section'] for u in summary['unauditable']} == {'9003_batch0', '9003_batch1'}
     assert summary['provenance']['helpers'].endswith('metatoken_farm_checks.py')
+
+
+def test_hardcore_statistic():
+    rng = np.random.default_rng(0)
+    n = 4000
+    close = np.ones(n, dtype=bool)
+    # two overlaid samples: every close partner comes from the other sample
+    codes = np.r_[np.zeros(2000, dtype=np.int64), np.ones(2000, dtype=np.int64)]
+    nn = np.r_[rng.integers(2000, 4000, 2000), rng.integers(0, 2000, 2000)]
+    r = aco.hardcore_test(codes, ['A', 'B'], nn, close)
+    assert r['separable'] and r['same'] == 0 and r['depletion'] == 0.0 and r['cover'] == 1.0
+    assert [v[0] for v in r['separate']] == ['A', 'B']
+    # an annotation independent of the partner's: depletion near 1, not separable
+    codes = rng.integers(0, 5, n)
+    r = aco.hardcore_test(codes, list('abcde'), rng.integers(0, n, n), close)
+    assert not r['separable'] and 0.8 < r['depletion'] < 1.2
+    # a cell segmented twice keeps its annotation: enriched, not separable
+    nn = np.arange(n) ^ 1
+    codes = np.repeat(rng.integers(0, 5, n // 2), 2)
+    r = aco.hardcore_test(codes, list('abcde'), nn, close)
+    assert not r['separable'] and r['depletion'] > 3
+    # one value laid over two others that share a label: adeno pairs only with squamous, squamous with either
+    codes = np.r_[np.zeros(1000, dtype=np.int64), np.ones(3000, dtype=np.int64)]
+    nn = np.r_[rng.integers(1000, 4000, 1000),
+               np.where(rng.random(3000) < 0.5, rng.integers(0, 1000, 3000), rng.integers(1000, 4000, 3000))]
+    r = aco.hardcore_test(codes, ['adeno', 'squamous'], nn, close)
+    assert r['separable'] and [v[0] for v in r['separate']] == ['adeno'] and 0.2 < r['depletion'] < 0.9
+    # too few close pairs, values missing on one side
+    assert aco.hardcore_test(codes, ['a', 'b'], nn, np.arange(n) < 10) is None
+    codes[::2] = -1
+    r = aco.hardcore_test(codes, ['a', 'b'], np.arange(n) ^ 1, close)
+    assert r is None
+
+
+def test_hardcore_verdicts():
+    summary, rows = setup_run(workers=2)
+    # 1005 pattern: a one-section dataset (it sets its own close-pair baseline) named by Histology only
+    r = rows['9008_batch0']
+    assert r['key'] == 'Histology' and r['hardcore_key'] == 'Histology' and 'hard-core test' in r['corroborated_by']
+    assert float(r['hardcore_depletion']) < 0.1 and r['geometry_outlier'] == 'false'
+    assert 'Adenocarcinoma' in r['hardcore_separate'] and 'cell_type' not in r['hardcore_key']
+    # 1004 pattern: two of three samples share a value; the third is the separate layer
+    r = rows['9009_batch0']
+    assert r['key'] == 'Histology' and r['hardcore_separate'].startswith('Adenocarcinoma:')
+    # annotations of overlaid tissue and duplicated cells are no layers
+    for s in ('9001_batch3', '9010_batch1'):
+        assert rows[s]['hardcore_key'] == '' and int(rows[s]['hardcore_tested']) >= 1, s
+    entry = {e['section']: e for e in summary['flagged']}['9008_batch0']
+    assert list(entry['hardcore']) == ['Histology'] and entry['hardcore']['Histology']['separable']
+    assert 'hard-core test' in entry['findings'][0]['text']
+    assert 'hardcore' in summary['rules']
 
 
 def test_sequential_run_agrees():

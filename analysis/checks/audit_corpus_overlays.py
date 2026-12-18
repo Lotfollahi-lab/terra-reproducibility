@@ -34,6 +34,15 @@ first copy, is a duplicated row, reported apart):
                  foreign neighbours) and of each region, which corroborate an overlay or turn border contact into a
                  partial overlay. A column name alone decides nothing: an anatomical annotation interlocks, but its
                  mixed cells have no close pairs (INFO, not corroborated).
+  hard-core test cells of one acquisition never nearly coincide. On the close pairs at the section's own spacing
+                 (d1 < 0.25 x its median), every categorical obs column (any name, 2-256 values: e.g. Histology,
+                 replicate) and every acquisition key is tested: the close pairs that join two cells of the same value
+                 against the number independence predicts. A value with >= 20 expected and <= 0.2 x that observed is
+                 a separate layer; a column whose separate values hold >= 10 % of the close pairs names the overlaid
+                 samples (separable) and is scored as a key, and corroborates its overlay (or turns border contact
+                 into a partial overlay) without a dataset baseline: single-section datasets and other units are
+                 judged too. Annotations of overlaid tissue pair at about the independence rate, a cell segmented
+                 twice above it; FOV and tile columns are left out (border duplicates pair across tiles).
   FOV frames     a FOV column (fov, FOV, fov_id, field of view; its regions need only >= 50 cells): FOV core boxes
                  stacked over the section's box (the sum of the FOV box areas >= 1.5 x the section box's area, with a
                  median pairwise FOV box overlap >= 0.5) means FOV-local coordinates, every FOV in one frame (e.g.
@@ -97,10 +106,10 @@ COHORT_REFERENCE = re.compile(r'^hst_corpus_')                 # a names file ma
 
 # Key columns, found by the tokens of their names (split at non-letters and camel case, lower case)
 KEY_TOKENS = frozenset({'slide', 'slides', 'region', 'regions', 'section', 'sections', 'xenium', 'run', 'roi', 'core',
-                        'cores', 'tma', 'capture', 'acquisition', 'tile', 'library', 'chip', 'sample', 'samples',
+                        'cores', 'tma', 'capture', 'acquisition', 'library', 'chip', 'sample', 'samples',
                         'specimen', 'block', 'donor', 'patient', 'subject', 'individual', 'replicate', 'puck', 'batch',
                         'experiment', 'placement', 'position'})
-FOV_TOKENS = frozenset({'fov', 'fovs'})
+FOV_TOKENS = frozenset({'fov', 'fovs', 'tile', 'tiles'})       # imaging tiles: FOV treatment (side by side)
 SKIP_TOKENS = frozenset({'x', 'y', 'z', 'px', 'um', 'mm', 'centroid', 'center', 'centre', 'area', 'count', 'counts',
                          'score', 'scores', 'prob', 'probability', 'confidence', 'distance', 'size', 'width', 'height',
                          'mean', 'median', 'std', 'total', 'fraction', 'pct', 'percent', 'log', 'norm', 'umap', 'pca',
@@ -111,6 +120,21 @@ FOV_STACKED = 1.5              # FOV-local: sum of the FOV core-box areas >= 1.5
 FOV_PAIR_OVERLAP = 0.5         # ... and a median pairwise FOV core-box overlap >= 0.5 (tiled FOVs: ~0)
 FOV_MAX_BOXES = 400            # pairwise FOV overlaps over at most this many FOVs (a fixed random subset)
 MAX_PAIR_REGIONS = 400         # core-box overlaps among the largest 400 regions of a key at most (whole-slide FOV keys)
+# Within-sample hard-core test. Cells of one acquisition never nearly coincide, so where samples lie over each other
+# in one frame, a cell's close partner (own spacing: nearest-neighbour distance < 0.25 x the section's median) comes
+# from another sample. Per column (categorical columns of any name, and the key columns; FOV and tile columns are
+# left out: their border duplicates pair across FOVs too), the close pairs that join two cells of the same value are
+# compared with the number independence of the two cells' values predicts. A value is a separate layer if that
+# number is >= HARDCORE_MIN_EXPECTED and it holds <= HARDCORE_DEPLETION of it; a column names the layers (separable)
+# if its separate values hold >= HARDCORE_MIN_COVER of the close pairs. Annotations of overlaid tissue pair at about
+# the independence rate, duplicated cells (one cell segmented twice) above it.
+HARDCORE_MIN_CLOSE = 20        # close pairs with a value on both cells, at least
+HARDCORE_MIN_EXPECTED = 20     # same-value pairs expected under independence for a value to be tested
+HARDCORE_DEPLETION = 0.2       # a separate layer: observed same-value pairs <= 0.2 x expected
+HARDCORE_MIN_COVER = 0.1       # a separable column: its separate values hold >= 10 % of the close pairs
+MAX_SAMPLE_VALUES = 256        # columns with 2-256 values are tested
+MAX_SAMPLE_COLUMNS = 64        # categorical columns read per file at most
+HARDCORE = 'hard-core test'    # the evidence name of the test
 FRAME_TOLERANCE = 1e-4         # obsm spatial = an affine map of a column pair per axis: RMS residual <= 1e-4 x range
 LOCAL_PAIRS = (('CenterX_local_px', 'CenterY_local_px'), ('x_FOV_px', 'y_FOV_px'), ('x_local_px', 'y_local_px'))
 GLOBAL_PAIRS = (('CenterX_global_px', 'CenterY_global_px'), ('x_global_px', 'y_global_px'),
@@ -144,7 +168,8 @@ TSV_COLUMNS = ('section', 'dataset_id', 'folder', 'split', 'held_out', 'verdict'
                'cluster_x', 'cluster_y', 'usable_keys', 'key', 'key_regions', 'foreign_mean', 'core_overlap',
                'mixed_cells', 'mixed_close_share', 'partial', 'corroboration', 'fov_key', 'fovs', 'fov_stacking',
                'fov_pair_overlap_median', 'frame', 'repeated_ids', 'candidate_columns', 'evidence', 'notes', 'root',
-               'path', 'seconds')
+               'path', 'seconds', 'corroborated_by', 'hardcore_tested', 'hardcore_key', 'hardcore_depletion',
+               'hardcore_close_pairs', 'hardcore_cover', 'hardcore_separate')
 num, fmt, short = mfc.num, mfc.fmt, mfc.short
 
 
@@ -281,11 +306,16 @@ def read_section(path):
     """What the audit reads of a silver file: the obs names, the obs column names, the key columns (key_kind, at most
     MAX_KEY_COLUMNS), the skin check's acquisition columns, filter_pass, original_cell_id, the CosMx local / global
     coordinate columns, the first silver cell_id; obsm['spatial'] (x_centroid / y_centroid without it) and
-    obsm['spatial_fov']; the uns scalars dataset_id, batch, assay, tissue. Never X. Old encodings: anndata's backed
-    reader."""
+    obsm['spatial_fov']; the uns scalars dataset_id, batch, assay, tissue; and the codes and categories of the
+    categorical obs columns with 2-MAX_SAMPLE_VALUES categories (at most MAX_SAMPLE_COLUMNS, FOV / tile columns left
+    out) for the hard-core test. Never X. Old encodings: anndata's backed reader."""
     import numpy as np
     import pandas as pd
-    out = OrderedDict([('notes', [])])
+    out = OrderedDict([('notes', []), ('categorical', OrderedDict())])
+
+    def sample_column(c, n_categories):
+        return (2 <= n_categories <= MAX_SAMPLE_VALUES and key_kind(c) != 'fov'
+                and len(out['categorical']) < MAX_SAMPLE_COLUMNS)
 
     def select(columns):
         kinds = OrderedDict((c, key_kind(c)) for c in columns)
@@ -311,6 +341,12 @@ def read_section(path):
                 wanted += [c for c in ('x_centroid', 'y_centroid') if c in columns and c not in wanted]
             data = OrderedDict((c, read_elem(g[c])) for c in wanted if c in g)
             out['obs'] = pd.DataFrame(data, index=pd.Index(names))
+            for c in columns:  # categorical columns: codes and categories only
+                item = g.get(c)
+                if (isinstance(item, h5py.Group) and 'codes' in item and 'categories' in item
+                        and sample_column(c, item['categories'].shape[0])):
+                    out['categorical'][c] = (np.asarray(item['codes'][:], dtype=np.int64),
+                                             [_text(x) for x in item['categories'][:]])
             out['first_cell_id'] = h5_first_value(g['cell_id']) if 'cell_id' in g else None
             out['obsm_keys'] = obsm_keys
             out['spatial'] = np.asarray(read_elem(f['obsm']['spatial'])) if 'spatial' in obsm_keys else None
@@ -332,6 +368,11 @@ def read_section(path):
                 wanted += [c for c in ('x_centroid', 'y_centroid') if c in a.obs.columns and c not in wanted]
             out['obs'] = a.obs[wanted].copy()
             out['obs'].index = a.obs_names.astype(str)
+            for c in a.obs.columns:
+                column = a.obs[c]
+                if isinstance(column.dtype, pd.CategoricalDtype) and sample_column(str(c), len(column.cat.categories)):
+                    out['categorical'][str(c)] = (column.cat.codes.to_numpy().astype(np.int64),
+                                                  [str(x) for x in column.cat.categories])
             out['first_cell_id'] = str(a.obs['cell_id'].iloc[0]) if 'cell_id' in a.obs and a.n_obs else None
             out['obsm_keys'] = list(a.obsm.keys())
             out['spatial'] = np.asarray(a.obsm['spatial']) if 'spatial' in a.obsm else None
@@ -524,6 +565,36 @@ def key_tier(name, kind):
     return 0 if name == 'obs_names' else 1 if name in mfc.ACQUISITION_KEYS else 3 if kind == 'ids' else 2
 
 
+def hardcore_test(codes, categories, nn, close):
+    """The hard-core test of one column (HARDCORE_*): codes of the distinct cells (-1: no value), every cell's nearest
+    neighbour nn and the close cells. Per value: the close pairs of its cells (held), those whose partner holds the
+    same value (same) and the number independence predicts (held x the share of the value among the partners). None
+    with fewer than HARDCORE_MIN_CLOSE close pairs with a value on both cells; else OrderedDict(close_pairs, same,
+    expected, depletion = same / expected, separable, cover = the separate values' share of the close pairs,
+    separate = [[value, held, same, expected], ...] largest first)."""
+    import numpy as np
+    i = np.flatnonzero(close)
+    a, b = codes[i], codes[nn[i]]
+    ok = (a >= 0) & (b >= 0)
+    a, b = a[ok], b[ok]
+    n = len(a)
+    if n < HARDCORE_MIN_CLOSE:
+        return None
+    k = int(max(a.max(), b.max())) + 1
+    held = np.bincount(a, minlength=k)
+    expected = held * (np.bincount(b, minlength=k) / n)
+    same = np.bincount(a[a == b], minlength=k)
+    separate = (expected >= HARDCORE_MIN_EXPECTED) & (same <= HARDCORE_DEPLETION * expected)
+    order = np.flatnonzero(separate)[np.argsort(-held[separate], kind='stable')]
+    covered = int(held[separate].sum())
+    return OrderedDict([
+        ('close_pairs', n), ('same', int(same.sum())), ('expected', round(float(expected.sum()), 1)),
+        ('depletion', num(float(same.sum() / expected.sum())) if expected.sum() > 0 else None),
+        ('separable', bool(covered >= max(HARDCORE_MIN_CLOSE, HARDCORE_MIN_COVER * n))), ('cover', num(covered / n)),
+        ('separate', [[categories[v] if v < len(categories) else str(v), int(held[v]), int(same[v]),
+                       round(float(expected[v]), 1)] for v in order[:TOP_REGIONS]])])
+
+
 def audit_section(task):
     """The facts of one silver section file (run in a worker): name, split-independent counts, the cells as TERRA
     tokenizes them (filter_pass == 1) and their coordinates (obsm spatial, every column; else x/y_centroid), duplicated
@@ -633,7 +704,8 @@ def audit_section(task):
                 fact['overlap'] = [[pairs[i[p]]['value'], pairs[j[p]]['value'], num(float(overlap[p]))]
                                    for p in ranked]
         f['keys'][name] = fact
-    for name, (kind, columns, values, placeholders) in keys.items():
+    def evaluate(name, kind, columns, values, placeholders):
+        """A key's regions, usability and (score) codes / core-box overlaps."""
         valid = int(values.notna().sum())
         coverage = valid / m if m else 0.0
         regions, cell_region, n_strays, strays, n_values = region_table(
@@ -650,6 +722,9 @@ def audit_section(task):
         if placeholders:
             fact['placeholders'] = dict(placeholders.most_common(5))
         score(name, fact, cell_region)
+        return fact
+    for name, (kind, columns, values, placeholders) in keys.items():
+        evaluate(name, kind, columns, values, placeholders)
     # The repeated Xenium cell ids: copies within one value of the keys that split the section (FOV keys too: CosMx
     # numbers its cells per FOV)
     split = [k for k, kf in f['keys'].items() if kf['usable'] and kf['n_values'] >= 2]
@@ -684,6 +759,36 @@ def audit_section(task):
     query, key_d1 = None, OrderedDict()
     if coords is not None and m >= 2:
         query = mfc.knn_query(coords, max(mfc.REGION_K, mfc.REGION_SPACING_K) if codes else mfc.REGION_SPACING_K)
+    # The hard-core test on the close pairs at the section's own spacing: the categorical columns (any name) and the
+    # acquisition keys with 2-MAX_SAMPLE_VALUES values; a separable column that is no key yet is scored as one
+    f['hardcore'], f['hardcore_tested'] = OrderedDict(), 0
+    tests = OrderedDict()
+    if query is not None and query[1].shape[1] >= 2:
+        nn = query[0][:, 1]
+        close = query[1][:, 1] < mfc.REGION_CLOSE * float(np.median(query[1][:, 1]))
+        if close.sum() >= HARDCORE_MIN_CLOSE:
+            for name, (column_codes, categories) in meta['categorical'].items():
+                if len(column_codes) == n_file:
+                    tests[name] = (column_codes[keep][distinct], categories)
+            for name, (kind, columns, values, _) in keys.items():
+                if kind == 'acquisition' and name not in tests:
+                    column_codes, uniques = pd.factorize(np.asarray(values, dtype=object))
+                    if 2 <= len(uniques) <= MAX_SAMPLE_VALUES:
+                        tests[name] = (np.asarray(column_codes, dtype=np.int64), [str(u) for u in uniques])
+            f['hardcore_tested'] = len(tests)
+            for name, (column_codes, categories) in tests.items():
+                result = hardcore_test(column_codes, categories, nn, close)
+                if result:
+                    f['hardcore'][name] = result
+    for name in [k for k, r in f['hardcore'].items() if r['separable']]:
+        if name not in f['keys']:
+            column_codes, categories = tests[name]
+            labels = np.asarray(categories, dtype=object)
+            values = mfc.key_values(np.where(column_codes >= 0, labels[np.clip(column_codes, 0, None)], None))
+            evaluate(name, 'acquisition', [name], values, Counter())
+        f['keys'][name]['hardcore'] = f['hardcore'][name]
+    if codes and query is not None and query[1].shape[1] < min(mfc.REGION_K + 1, m):
+        query = mfc.knn_query(coords, max(mfc.REGION_K, mfc.REGION_SPACING_K))  # the graph needs 16 neighbours
     if codes and query is not None:
         neighbours = mfc.knn_neighbours(coords, query=query)
         for name, c in codes.items():
@@ -775,17 +880,20 @@ def judge_keys(f, spacing, median_close):
 
 
 def decide_overlay(f, judged):
-    """The overlay verdict of a section from its keys (see judge_keys; judged False: spacing not comparable, the close
-    pairs say nothing)."""
+    """The overlay verdict of a section from its keys (see judge_keys; judged False: spacing not comparable, so the
+    dataset's close pairs say nothing). A separable key of the hard-core test corroborates on its own (its close pairs
+    join cells of different values only; the test needs no dataset baseline), also turning border contact into a
+    partial overlay."""
     overlaid, corroborated = [], []
     for k, kf in f['keys'].items():
         if kf['kind'] == 'fov' or kf.get('conflict') or not kf['usable']:
             continue
+        hard = bool((kf.get('hardcore') or {}).get('separable'))
         if kf.get('contaminated'):
             overlaid.append(k)
-            if judged and (kf.get('mixed_corroborate') or kf.get('best_group')):
+            if hard or (judged and (kf.get('mixed_corroborate') or kf.get('best_group'))):
                 corroborated.append(k)
-        elif judged and kf.get('contact') and kf.get('mixed_corroborate'):
+        elif kf.get('contact') and (hard or (judged and kf.get('mixed_corroborate'))):
             kf.update(contaminated=True, contact=False, partial=True)
             overlaid.append(k)
             corroborated.append(k)
@@ -799,11 +907,15 @@ def decide_overlay(f, judged):
     kf = f['keys'][key]
     f.update(key=key, foreign_mean=kf['foreign_mean'], foreign_share=kf['foreign_share'], overlay=kf['overlay'],
              partial=bool(kf.get('partial')))
-    if not judged:
+    hard = [k for k in corroborated if (f['keys'][k].get('hardcore') or {}).get('separable')]
+    if corroborated or (judged and f.get('geometry_outlier')):
+        f['corroboration'] = mfc.REGION_CORROBORATE
+        f['corroborated_by'] = (([HARDCORE] if hard else [])
+                                + (['dataset close pairs'] if judged and (f.get('geometry_outlier') or
+                                                                          len(hard) < len(corroborated)) else []))
+    elif not judged:
         f['corroboration'] = (f"{mfc.REGION_NOT_COMPARABLE} (spacing {fmt(f.get('spacing_rel'), 2)} x the "
                               "dataset's)")
-    elif f.get('geometry_outlier') or corroborated:
-        f['corroboration'] = mfc.REGION_CORROBORATE
     elif (kf.get('mixed_cells') or 0) >= mfc.REGION_JUDGE_CELLS:
         f['corroboration'], f['judged_not'] = mfc.REGION_NOT_CORROBORATE[kf['kind']], True
     else:
@@ -914,9 +1026,21 @@ def key_text(f, k):
     if kf.get('best_group'):
         b = kf['best_group']
         text += f"; region {b['value']} close {fmt(b['close_share'], 4)} ({b['close_cells']} close)"
+    if kf.get('hardcore'):
+        text += f'; {hardcore_text(kf["hardcore"])}'
     return text + (' -> partial overlay' if kf.get('partial') else ' -> overlay' if kf.get('contaminated') else
                    ' -> conflict with the obs names' if kf.get('conflict') else
                    ' -> border contact' if kf.get('contact') else '')
+
+
+def hardcore_text(result):
+    """'hard-core test: <same> same-value close pairs where independence predicts <expected> (depletion ..) among
+    <n> close pairs; separate layers: <value> (<same> of <expected>), ...'"""
+    layers = ', '.join(f'{v} ({same} of {expected:.0f})' for v, _, same, expected in result['separate'][:4])
+    return (f"{HARDCORE}: {result['same']} same-value close pairs where independence predicts "
+            f"{result['expected']:.0f} (depletion {fmt(result['depletion'], 2)}) among {result['close_pairs']} close "
+            'pairs' + (f"; separate layers: {layers} ({fmt(result['cover'], 2)} of the close pairs)"
+                       if layers else ''))
 
 
 def close_text(f):
@@ -966,8 +1090,9 @@ def assign_verdict(f, block):
             bare = [k for k in others if k not in backed]
             also = ((f"; also overlaid: {', '.join(backed)}" if backed else '')
                     + (f"; overlaid, its mixed cells without close pairs: {', '.join(bare)}" if bare else ''))
+            by = f" ({', '.join(f['corroborated_by'])})" if f.get('corroborated_by') else ''
             findings.append((kind, key_text(f, f['key']) + also
-                             + f"; section close pairs {close_text(f)} -> {f['corroboration']}"))
+                             + f"; section close pairs {close_text(f)} -> {f['corroboration']}{by}"))
         if f.get('fov_local'):
             findings.append(('fov_local', fov_text(f)))
         geometry = (f.get('geometry_outlier') or (f.get('close_high') and block.get('dataset_wide'))
@@ -981,8 +1106,11 @@ def assign_verdict(f, block):
                    'close share against its own spacing (spacing not comparable)' if f.get('close_high_own') else
                    'a cluster of close cells in one part')
             border = [k for k, kf in f['keys'].items() if kf['kind'] == 'fov' and kf.get('mixed_corroborate')]
+            layers = [k for k, r in (f.get('hardcore') or {}).items() if r['separable'] and k not in f['overlay_keys']]
             findings.append(('close_pairs', f'{why}: {close_text(f)}'
                              + ('' if f.get('contaminated') else '; no key shows an overlay')
+                             + ''.join(f'; {k}: {hardcore_text(f["hardcore"][k])} (its regions show no overlay: '
+                                       'separate layers in a small part)' for k in layers)
                              + (f"; the cells where FOVs meet hold close pairs ({', '.join(border)}: fov_border_pairs)"
                                 if border else '')))
         dup = f.get('duplicated') or {}
@@ -1020,6 +1148,7 @@ def assign_verdict(f, block):
 # --------------------------------------------------------------------------------------------------------- outputs
 def tsv_row(f):
     kf = f['keys'].get(f.get('key')) if f.get('key') else None
+    hard = hardcore_columns(f)
     c = f.get('cluster') or {}
     fov = f['keys'].get(f.get('fov_key')) if f.get('fov_key') else {}
     dup = f.get('duplicated') or {}
@@ -1050,9 +1179,24 @@ def tsv_row(f):
         ('frame', f.get('frame')), ('repeated_ids', f.get('repeated_ids')),
         ('candidate_columns', ','.join(f.get('candidate_columns', []))),
         ('evidence', ' | '.join(x['text'] for x in f.get('findings', []))), ('notes', '; '.join(f.get('notes', []))),
-        ('root', f['root']), ('path', f['path']), ('seconds', f.get('seconds'))])
+        ('root', f['root']), ('path', f['path']), ('seconds', f.get('seconds')),
+        ('corroborated_by', ','.join(f.get('corroborated_by') or [])), ('hardcore_tested', f.get('hardcore_tested')),
+        ('hardcore_key', hard[0] if hard else None),
+        ('hardcore_depletion', f['hardcore'][hard[0]]['depletion'] if hard else None),
+        ('hardcore_close_pairs', f['hardcore'][hard[0]]['close_pairs'] if hard else None),
+        ('hardcore_cover', f['hardcore'][hard[0]]['cover'] if hard else None),
+        ('hardcore_separate', '; '.join(f'{v}:{same}/{expected:.0f}' for v, _, same, expected
+                                        in f['hardcore'][hard[0]]['separate']) if hard else None)])
     assert tuple(row) == TSV_COLUMNS
     return row
+
+
+def hardcore_columns(f):
+    """The separable columns of the hard-core test, the deciding key first, then by depletion."""
+    results = f.get('hardcore') or {}
+    return sorted((k for k, r in results.items() if r['separable']),
+                  key=lambda k: (k != f.get('key'), results[k]['depletion'] if results[k]['depletion'] is not None
+                                 else 1.0, k))
 
 
 def tsv_value(v):
@@ -1083,6 +1227,8 @@ def entry(f):
         ('close_share_own', f.get('close_share_own')), ('dataset_close_median', f.get('dataset_close_median')),
         ('dataset_spacing', f.get('dataset_spacing')), ('spacing_rel', f.get('spacing_rel')),
         ('cluster', f.get('cluster')), ('frame', f.get('frame')), ('frame_matches', f.get('frame_matches')),
+        ('corroborated_by', f.get('corroborated_by')),
+        ('hardcore', OrderedDict((k, f['hardcore'][k]) for k in hardcore_columns(f))),
         ('keys', keys), ('duplicated', f.get('duplicated')), ('notes', f.get('notes')), ('path', f['path'])])
 
 
@@ -1316,8 +1462,17 @@ def write_outputs(args, facts, blocks, split, names, cohorts, folders, missing, 
                      f'values for >= {mfc.REGION_COVERAGE:.0%}, <= {mfc.REGION_MAX_STRAYS:.0%} strays; overlay: '
                      f'foreign-neighbour fraction >= {mfc.REGION_CONTAMINATED} and core-box ({mfc.REGION_CORE[0]:.0%}-'
                      f'{mfc.REGION_CORE[1]:.0%}) overlap >= {mfc.REGION_OVERLAY}; corroborated by the section, the '
-                     f'mixed cells (>= {mfc.REGION_FOREIGN_CELL:.0%} foreign) or a region as a geometry outlier; not '
-                     f'corroborated: none among >= {mfc.REGION_JUDGE_CELLS} mixed cells'),
+                     f'mixed cells (>= {mfc.REGION_FOREIGN_CELL:.0%} foreign) or a region as a geometry outlier, or '
+                     f'by the {HARDCORE}; not corroborated: none of these among >= {mfc.REGION_JUDGE_CELLS} mixed '
+                     'cells'),
+            ('hardcore', f'close pairs at the own spacing (d1 < {mfc.REGION_CLOSE} x the section median d1); per '
+                         f'column (categorical columns of any name with 2-{MAX_SAMPLE_VALUES} values, at most '
+                         f'{MAX_SAMPLE_COLUMNS} per file, and the acquisition keys; FOV / tile columns left out) the '
+                         'same-value close pairs against independence (held x the value share among the partners); '
+                         f'a separate layer: >= {HARDCORE_MIN_EXPECTED} expected and <= {HARDCORE_DEPLETION} x that '
+                         f'observed; separable: separate values hold >= {HARDCORE_MIN_COVER:.0%} of >= '
+                         f'{HARDCORE_MIN_CLOSE} close pairs; a separable column is scored as a key and corroborates '
+                         'its overlay or border contact (partial overlay) without a dataset baseline'),
             ('fov_local', f'a FOV key with >= 2 FOVs whose core-box areas sum to >= {FOV_STACKED} x the section '
                           f'box with a median pairwise FOV box overlap >= {FOV_PAIR_OVERLAP}, or obsm spatial an '
                           f'affine map (RMS <= {FRAME_TOLERANCE} x range) of the local columns ' + ', '.join(
