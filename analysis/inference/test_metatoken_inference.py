@@ -139,9 +139,9 @@ def test_scripts():
         check(result.returncode == 0, f'bash -n {name}')
     import yaml
     registry = yaml.safe_load((TESTBEDS / 'registry.yaml').read_text())
-    check(registry['format'] == 'terra_metatoken_registry_v1' and registry['status'] == 'draft'
+    check(registry['format'] == 'terra_metatoken_registry_v1' and registry['status'] == 'registered'
           and registry['r1'] and registry['r1']['ref_list'] and registry['r2'] == {},
-          'the committed registry is the R1 candidate (status still draft, r1 filled, r2 empty)')
+          'the committed registry is the R1 registration (status registered, r1 filled, r2 empty)')
     check(registry['runs']['seeds'] == [1000, 2000, 3000] and registry['runs']['base_seeds'] == [1000, 2000, 3000]
           and registry['runs']['arms'] == {'A0': 'no_metatk', 'A1': 'base', 'A2': 'metatoken_dropout'}
           and registry['inference']['terra_commit'] == COMMIT and registry['inference']['batch_size'] == 128
@@ -1168,13 +1168,14 @@ def test_section_tables(root: Path):
 
 # The R1 state of the committed registry and tables (the rule outcomes, the amendments B1-B6 approved on 2026-12-15 and
 # B7, the Cervilla label revision of SPEC 9.4, adopted on 2026-12-17 by the decision rule the user approved at about
-# 05:14 GMT, before the diagnostic's report was read: rule 2)
+# 05:14 GMT, before the diagnostic's report was read: rule 2), registered by the R1 commit (status registered) with
+# R1-c, R1-d, the Cervilla MATCH of R1-f and the Cervilla labels that the user kept (r1.cervilla_labels)
 R1_REF_LIST = ['1011_batch14', '1011_batch1', '1011_batch15']
 MATCH_CYCLE = {'BK18': 'BK20', 'BK20': 'BK21', 'BK21': 'BK27', 'BK27': 'BK18'}
 MATCH_256 = {'BK18': '1009_batch12', 'BK20': '1009_batch15', 'BK21': '1009_batch2', 'BK27': '1009_batch16'}
 # Canonical sha256 (sorted-key JSON) of parts of the R0 registry (317626bb) that R1 must not change: the rules block and
-# the Cervilla definitions (cell_sets.cervilla and the cervilla_* contrasts; R1-c / R1-d come with the R1 commit, which
-# re-pins them here if R1-c or R1-d changes them: xmt2 as the claim X Xenium side, or filter {} without the shared area)
+# the Cervilla definitions (cell_sets.cervilla and the cervilla_* contrasts; R1-c (xmt1) and R1-d (the shared area)
+# leave them as registered at R0)
 R0_RULES_SHA256 = '2abc5161e3913d84afc96ac15e08da23f69303de54c95a58fbb8c935da0235b4'
 R0_CERVILLA_SHA256 = '6bc80dc47656b73e0874f0d13359526bd6ff1bfaba102124a05398ae6f4424d7'
 # B7's evidence: the sha256 of the diagnostic JSON of job 905746 and of the backed-up step-5 outputs (R0 labels)
@@ -1183,6 +1184,35 @@ B7_SHA256 = ['86eccc4a99a20fc5619f1e3f9ae6d5947eddac79675ff639e6ecdda665b73b25',
              '98109129f422abf18c72a65b4a4e3442e8c5e31eef1392a1d8fe847dae1108b8',  # cervilla_xc_3p_label_qc.tsv
              '91109bafa138de1136b76d77cf905f41f579a79dc29879e34640349d45b0ca6a',  # cervilla_xc_3p_overlap_check.tsv
              '70a21f639506c962ae2a52ca106a3e515cea1dc84ab372cfb50c6044e1c3b4ad']  # cervilla_xc_3p.done
+# R1-a's recheck on the 17 primaries that B1 leaves (job 718168): the sha256 of its report farm_checks_r1a_17.json
+R1A_17_REPORT_SHA256 = '8f05eea2ff8fde7fe96efa68811cc91989e01b4097193bf51939688e31d1fb68'
+# R1-f, Cervilla: r1.cervilla_match (= cervilla_sections.tsv match_token_section since R1) and that table's sha256
+R1_CERVILLA_MATCH = {'cosmx_breast': '59_batch2', 'cosmx_lung': '59_batch2', 'cosmx_colorectal': '61_batch0',
+                     'xmt1_breast': '29_batch0', 'xmt1_lung': '29_batch0', 'xmt1_colorectal': '29_batch0',
+                     'xmt2_breast': '28_batch0', 'xmt2_lung': '28_batch0', 'xmt2_colorectal': '28_batch0',
+                     'x5k_breast': '81_batch0', 'x5k_lung': '1021_batch0', 'x5k_colorectal': '81_batch0'}
+R1_CERVILLA_TABLE_SHA256 = 'a0a32fb79cb4e864ea8f45daa8f9c84e545b2b19e4ef195845a0ff250c3cc343'
+# The registered Cervilla labels (r1.cervilla_labels; B7, kept by the user on 2026-12-18): the stored outputs of the
+# prep rerun 70450 (export 638245c2, on an AVX-512 host), the diagnostic 905746 that decided B7 and its rerun 125394;
+# SPEC 9.4's one label revision is used
+R1_CERVILLA_LABELS = {
+    'decision': 'B7', 'spec_revision_used': True, 'diagnostic_job': 905746, 'diagnostic_json_sha256': B7_SHA256[0],
+    'prep_job': 70450, 'prep_date': '2026-12-18', 'prep_host': 'node-10-4-1',
+    'export_commit': '638245c2735571f5a17c32b26443814d33ebd945',
+    'label_code_sha1': 'ad8cf50d5d39b2e31987e320ada4f9a60665542f',
+    'outputs_sha256': {
+        'cervilla_xc_3p_sections.json': 'cd3dac2219d6071b4dd01424209f2346fc0a13e5445086c5b6aa24480e764f64',
+        'cervilla_xc_3p_label_qc.tsv': '1687ff913873f6a0d6a55f4586dc7fa769bdcd1c95a5d41b6e35bb61b22bad74',
+        'cervilla_xc_3p_overlap_check.tsv': 'c1d806e41cc10682a8003d70b0baca145de578fbcef96532aef138bb646509cb',
+        'cervilla_xc_3p.done': '0a35624bdcad20eb7982bcf42f0ecd1e782aa48c8401f263c25bc23f4eacd679'},
+    'diagnostic_rerun_job': 125394,
+    'diagnostic_rerun_json_sha256': '62077136d87fa053950f43d33dfc06c6dc960dc2b0982688b6034d321eb39093',
+    'model_output_read': False}
+# ... and its text fields (the rerun's outcome, the CPU dependence of 19 calls, the contrasts affected, the decision,
+# the V0 recheck note); the canonical sha256 of the whole mapping pins them as registered
+R1_CERVILLA_LABEL_TEXTS = ('diagnostic_rerun_outcome', 'cpu_dependence', 'affects', 'user_decision', 'v0_recheck')
+R1_CERVILLA_LABELS_SHA256 = 'ea8f9dd17322cc601d02261cfaf574fa7b251c0a274b311621123e2ae60ee086'
+CERVILLA_LABEL_CODE = REPO_ROOT / 'analysis' / 'ablation' / 'ablation_pipeline' / 'cervilla_labels.py'
 
 
 def canonical_sha256(obj) -> str:
@@ -1190,9 +1220,11 @@ def canonical_sha256(obj) -> str:
 
 
 def test_r1_state():
-    """The R1 candidate: registry.yaml (status draft, r1 filled; label keys, gpu_model, TG4 batches) and the section
-    tables as build_section_tables.py's R1 block writes them, read the way the consumers read them (the farm checks'
-    sets, metatoken_cellsets targets and table values, metatoken_modes lookups)."""
+    """The R1 registration: registry.yaml (status registered, r1 filled; label keys, gpu_model, TG4 batches; R1-c,
+    R1-d and the registered Cervilla labels), the section tables as build_section_tables.py's R1 block writes them, and
+    cervilla_sections.tsv with the Cervilla MATCH of R1-f that the R1 commit set from r1.cervilla_match (the script
+    does not write that table), read the way the consumers read them (the farm checks' sets, metatoken_cellsets targets
+    and table values, metatoken_modes lookups)."""
     import yaml
     import metatoken_farm_checks as fc
     registry = yaml.safe_load((TESTBEDS / 'registry.yaml').read_text())
@@ -1208,15 +1240,17 @@ def test_r1_state():
     cervilla = {'cell_set': registry['cell_sets']['cervilla'],
                 'contrasts': {k: v for k, v in contrasts.items() if k.startswith('cervilla')}}
     check(canonical_sha256(registry['rules']) == R0_RULES_SHA256 and canonical_sha256(cervilla) == R0_CERVILLA_SHA256
-          and registry['status'] == 'draft' and registry['r2'] == {},
-          'R1 candidate: the rules block and the Cervilla definitions are those of R0 (sha256 pins); status draft')
+          and registry['status'] == 'registered' and registry['r2'] == {},
+          'R1: the rules block and the Cervilla definitions are those of R0 (sha256 pins); status registered, r2 empty')
     # R1-a, B6: the label keys
     check(registry['cell_sets']['h2']['quota_label'] == contrasts['h2_5k_vs_256']['label_key'] == r1['h2_label_key']
           == 'cell_type' and contrasts['h2_5k_vs_256_celltype']['label_key'] == 'niche_type'
           and r1['h2_label_fact'] == {'primary_sections': 19, 'niche_type': 3, 'cell_type': 15}
-          and 'h2_label_fact_after_b1' in r1,
+          and r1['h2_label_fact_after_b1'] == {'primary_sections': 17, 'niche_type': 3, 'cell_type': 15}
+          and r1['h2_label_fact_after_b1_report_sha256'] == R1A_17_REPORT_SHA256,
           'R1-a: H2 label cell_type (h2 quota label and h2_5k_vs_256, which stays nested), niche_type in the '
-          'secondary; the fact on the 19 R0 primaries (3 vs 15 labels) and a field for its recheck on the 17 after B1')
+          'secondary; the fact on the 19 R0 primaries (3 vs 15 labels) and its recheck on the 17 after B1 (job '
+          '718168: 3 vs 15, report sha256)')
     check(contrasts['town_pairs']['label_key'] == registry['mechanism']['label_key'] == 'cell_type'
           and registry['cell_sets']['town']['quota_label'] == 'niche_type'
           and all(c['label_key'] == 'niche_type' for k, c in contrasts.items() if k.startswith('xhs1022')),
@@ -1229,13 +1263,40 @@ def test_r1_state():
           and r1['sesoi_anchor'] == 'harmony' and r1['harmonypy_version'] == '0.0.10'
           and r1['scib_metrics_version'] == '0.5.6'
           and r1['composition_file_path'].endswith('_subsample_train_sub0p1pct_composition.tsv')
-          and r1['cervilla_mt'] is None and r1['shared_area_applied'] is None and r1['cervilla_labels'] is None
+          and r1['cervilla_mt'] == 'xmt1' and r1['shared_area_applied'] is True
           and [a['id'] for a in r1['amendments']] == ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7']
           and all(a['change'] and a['reason'] and a['evidence'] for a in r1['amendments'])
           and set(r1['answers']) == {'U1', 'U2', 'U3', 'U7', 'U8', 'U9', 'U14', 'U15', 'U16'},
           'r1: the farm-check and regions report sha256, TERRA commit, SESOI anchor and package versions, the '
-          'composition table; R1-c / R1-d and cervilla_labels pending (null); amendments B1-B7 with reason and '
-          'evidence; the answers')
+          'composition table; R1-c xmt1, R1-d true; amendments B1-B7 with reason and evidence; the answers')
+    # R1-c, R1-d: the outcomes the R0 Cervilla definitions were written for (claim X compares CosMx with xmt1 in the
+    # shared area; xmt2 stays in the _alt contrast), so the R0_CERVILLA_SHA256 pin above holds unchanged
+    check(contrasts['cervilla_cosmx_vs_mt']['batches'] == contrasts['cervilla_cosmx_vs_mt_niche']['batches']
+          == ['cosmx', r1['cervilla_mt']] and contrasts['cervilla_cosmx_vs_mt_alt']['batches'] == ['cosmx', 'xmt2']
+          and contrasts['cervilla_cosmx_vs_mt']['filter'] == contrasts['cervilla_cosmx_vs_mt_niche']['filter']
+          == {'in_shared_area': r1['shared_area_applied']}
+          and registry['cell_sets']['cervilla']['eligibility'] == ['in_shared_area'],
+          'R1-c / R1-d: the claim X contrasts compare cosmx with r1.cervilla_mt (xmt1) inside the shared area '
+          '(filter in_shared_area true), xmt2 in cervilla_cosmx_vs_mt_alt, as registered at R0')
+    # The registered Cervilla labels (B7, kept by the user): the stored outputs of the prep rerun 70450 (sha256), the
+    # label code of this tree (sha1 of the prep record), the rerun 125394 of the diagnostic and the CPU dependence of
+    # its 19 x5k_colorectal calls
+    labels = r1['cervilla_labels']
+    check({k: labels.get(k) for k in R1_CERVILLA_LABELS} == R1_CERVILLA_LABELS
+          and set(labels) == set(R1_CERVILLA_LABELS) | set(R1_CERVILLA_LABEL_TEXTS)
+          and canonical_sha256(labels) == R1_CERVILLA_LABELS_SHA256
+          and hashlib.sha1(CERVILLA_LABEL_CODE.read_bytes()).hexdigest() == labels['label_code_sha1']
+          and all(s in labels['diagnostic_rerun_outcome']
+                  for s in ('exit 3', 'only on x5k_colorectal', 'differ in 19 cells', '2,619,042 of 2,619,061',
+                            '20 strata, 28,008', '7 strata, 8,524'))
+          and all(s in labels['cpu_dependence'] for s in ('183,704 of 3,000,000', 'call_min_score 0.20'))
+          and labels['affects'].startswith('only the secondary cervilla_mt_vs_5k')
+          and all(s in labels['user_decision'] for s in ("'Keep, then step 6'", '17:44 GMT'))
+          and all(s in labels['v0_recheck'] for s in ('AVX-512', 'node-10-4-1', 'AMD EPYC 7713', '19 x5k_colorectal')),
+          'r1.cervilla_labels: B7 (diagnostic 905746; SPEC 9.4 revision used), the stored labels of prep 70450 (export '
+          '638245c2, node-10-4-1; the sha256 of its 4 outputs; cervilla_labels.py sha1 = this tree), the rerun 125394 '
+          '(exit 3: V0 differs only in 19 x5k_colorectal calls, the CPU path), the user decision keep, the V0 recheck '
+          'note; no model output read; the canonical sha256 of the mapping')
     # B7: the one label revision of SPEC 9.4 (call-only), decided on the diagnostic job 905746 by the rule the user
     # approved before its report was read; it changes the Cervilla prep, not the section tables or the R0 definitions
     b7 = r1['amendments'][-1]
@@ -1247,9 +1308,9 @@ def test_r1_state():
     sha = r1['match_tables_sha256']
     check(set(sha) == {'xhs1022_sections.tsv', 'h2_sections.tsv', 'town_sections.tsv', 'ref_candidates.tsv',
                        'dataset_label_keys.tsv', 'match_candidates.tsv', 'cervilla_sections.tsv'}
-          and all(sha256(TESTBEDS / name) == value for name, value in sha.items() if value is not None)
-          and [name for name, value in sha.items() if value is None] == ['cervilla_sections.tsv'],
-          'r1.match_tables_sha256 are the committed tables (cervilla_sections.tsv pending R1-c / R1-d)')
+          and all(sha256(TESTBEDS / name) == value for name, value in sha.items())
+          and sha['cervilla_sections.tsv'] == R1_CERVILLA_TABLE_SHA256,
+          'r1.match_tables_sha256 are the committed tables (all 7; cervilla_sections.tsv with the MATCH of R1-f)')
     # R1-e, R1-f: the REF rows; the MATCH of h2_sections.tsv is r1.h2_match (REF_b written as its row), the MATCH cycle
     # unchanged (1009_batch2 the token of the BK20 256-panel sections)
     tables_df = {s: mc.read_table(TESTBEDS / f'{s}_sections.tsv') for s in ('xhs1022', 'h2', 'town')}
@@ -1269,17 +1330,38 @@ def test_r1_state():
     check([r['section'] for r in match_rows] == list(MATCH_256.values()) == sets['MATCH256']
           and all(r['role'] == 'target' and r['embed_cap'] == '0' for r in refs) and sets['REF'][:3] == R1_REF_LIST,
           'ref_candidates.tsv: the 4 MATCH_256 donors (1009_batch2 included) and the REF order of R1-e')
-    # The R1 commit writes r1.cervilla_match into cervilla_sections.tsv (match_token_section, with R1-c / R1-d) and
-    # changes the last condition below to compare the column with r1.cervilla_match (test_prepare_cervilla_data.py
-    # does that by itself once the registry status is not draft)
+    # R1-f, Cervilla: the R1 commit wrote r1.cervilla_match into cervilla_sections.tsv (match_token_section; the other
+    # columns as at R0); test_prepare_cervilla_data.py compares the column with r1.cervilla_match too
     cervilla_rows = list(csv.DictReader(open(TESTBEDS / 'cervilla_sections.tsv'), delimiter='\t'))
     candidates = fc.read_match_candidates(TESTBEDS / 'match_candidates.tsv')
-    check(list(r1['cervilla_match']) == [r['section'] for r in cervilla_rows]
+    check(r1['cervilla_match'] == R1_CERVILLA_MATCH
+          and list(r1['cervilla_match']) == [r['section'] for r in cervilla_rows]
           and all(r1['cervilla_match'][r['section']] in [s for _, secs in candidates[(r['platform'], r['tumour'])]
                                                          for s in secs] for r in cervilla_rows)
-          and not any(r['match_token_section'] for r in cervilla_rows),
-          'r1.cervilla_match: one candidate of match_candidates.tsv per Cervilla section (cervilla_sections.tsv is '
-          'unchanged: its match_token_section comes with R1-c / R1-d)')
+          and {r['section']: r['match_token_section'] for r in cervilla_rows} == r1['cervilla_match'],
+          'R1-f, Cervilla: r1.cervilla_match, one candidate of match_candidates.tsv per Cervilla section, is the '
+          'match_token_section of cervilla_sections.tsv')
+    # ... read the way the cell-set builder and the keep modes read it: the 6 MATCH targets of the 12 sections, and
+    # MATCH fed with r1.cervilla_match (the stored keys are the borrowed slots)
+    cervilla_df = mc.read_table(TESTBEDS / 'cervilla_sections.tsv')
+    cervilla_targets = mc.target_sections(registry, {'cervilla': cervilla_df}, True)
+    slots = list(cervilla_df['borrowed_slot'])
+    keys = sorted({f'spv_{s}' for s in cervilla_targets} | set(slots))
+    cervilla_dict = {'<pad>': 0, '<mask>': 1, '<cls_0>': 2, **{key: 3 + i for i, key in enumerate(keys)}}
+    cervilla_rows_df = pd.DataFrame({'section': list(cervilla_df['section']), 'spv_key': slots,
+                                     'batch_value': [cervilla_dict[k] - mm.spv_subtract(cervilla_dict) for k in slots]})
+    cervilla_lookups = mm.build_lookups(cervilla_rows_df, {'cervilla': cervilla_df}, registry, cervilla_dict,
+                                        'cervilla')
+    check(set(cervilla_targets) == set(R1_REF_LIST) | set(R1_CERVILLA_MATCH.values())
+          and all(cervilla_targets[t].count('MATCH cervilla') == list(R1_CERVILLA_MATCH.values()).count(t)
+                  for t in set(R1_CERVILLA_MATCH.values()))
+          and all(mc.table_values('cervilla', cervilla_df, registry, s)['match_token_section'] == t
+                  for s, t in R1_CERVILLA_MATCH.items())
+          and list(cervilla_lookups) == [f'REF-{s}' for s in R1_REF_LIST] + ['MATCH']
+          and {e['section']: e['fed_key'] for e in cervilla_lookups['MATCH'].entries}
+          == {s: f'spv_{t}' for s, t in R1_CERVILLA_MATCH.items()},
+          'the consumers on the R1 Cervilla table: metatoken_cellsets targets (REF x3 and the 6 MATCH targets) and '
+          'table values, metatoken_modes.build_lookups (REF x3, MATCH fed with r1.cervilla_match)')
     # B1: claim P keeps 17 primary sections (6 x 5K, 11 x 256), every H2 donor on both panels
     primaries = with_role(h2, 'primary')
     check(primaries == sets['H2_PRIMARY'] and len(primaries) == 17

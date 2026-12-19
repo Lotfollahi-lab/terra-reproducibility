@@ -23,8 +23,9 @@ tech_batch and panel (xhs1022). The table functions derive the R0 tables (the re
 by check_r0); apply_r1 then applies the R1 block (registry.yaml r1): the rule outcomes (R1-f writes the 5K H2
 sections' alias REF_b as its REF row; R1-b, all town sections labelled, changes no table) and the amendments B1-B5
 approved at R1 (sections excluded after the P0-13 regions check), each with its reason in the rows it changes;
-check_r1 checks the result. The R0 tables are in the git history. cervilla_sections.tsv is static (the Cervilla data
-side) and not written here.
+check_r1 checks the result. The R0 tables are in the git history. cervilla_sections.tsv (the Cervilla data side) is not
+written here: it is maintained by hand, and its match_token_section column is R1-f's r1.cervilla_match, set by the R1
+commit (test_r1_state and test_prepare_cervilla_data.py check it).
 
 Nothing here reads data; farm facts (labels, slides, trained rows, index cells) are left to metatoken_farm_checks.py,
 which reads these tables back and checks them.

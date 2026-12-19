@@ -7,7 +7,7 @@
 #                         tables (before any embedding job; the cell-set builder and the embedding job refuse draft);
 #   R2 status calibrated  r2: the calibration sha256 and the seeds decision (before any token arm is read).
 format: terra_metatoken_registry_v1
-status: draft            # draft (R0: rules) -> registered (R1: farm outcomes) -> calibrated (R2: seeds + calibration)
+status: registered       # draft (R0: rules) -> registered (R1: farm outcomes) -> calibrated (R2: seeds + calibration)
 claims:
   X: {status: active, primary_contrast: cervilla_cosmx_vs_mt}   # status not_tested only by a recorded user decision
   P: {status: active, primary_contrast: h2_5k_vs_256}
@@ -88,13 +88,17 @@ rules:       # applied mechanically to farm facts (never to model outputs); outc
                       before any A0 metric is computed, if harmonypy cannot be used on the farm"
 r1:          # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, shared_area_applied, cervilla_labels,
              #     match table sha256s, gpu_model, sesoi_anchor + harmonypy version, scib_metrics version, farm check
-             #     report sha256, user answers. R1 candidate (status draft): the rules applied to the farm facts and the
-             #     amendments (B1-B6, approved by the user on 2026-12-15; B7, the label revision of SPEC 9.4, adopted on
-             #     2026-12-17 by the decision rule the user approved at about 05:14 GMT, before the diagnostic's report
-             #     was read: rule 2), all before any embedding; the R1 commit adds R1-c / R1-d and cervilla_labels
-             #     (Cervilla, FARM_metatoken.md steps 4-5) and sets status registered. The section tables carry the rule
-             #     outcomes and B1-B5 (build_section_tables.py, its R1 block); B7 changes the Cervilla prep, not the
-             #     tables
+             #     report sha256, user answers. Registered by the R1 commit (status registered), before any embedding
+             #     job of this test and with none of its embeddings or metrics read (the P0 farm checks of step 1 read
+             #     model-derived facts: P0-1 the trained special_value_embed rows of the 6 token runs, P0-12 the
+             #     xhs1022 NMI / ARI of the corpus-ablation runs in runs.tsv): the rules applied to the farm facts of
+             #     FARM_metatoken.md steps 1-5 and the amendments (B1-B6, approved by the user on 2026-12-15; B7, the
+             #     label revision of SPEC 9.4, adopted on 2026-12-17 by the decision rule the user approved at about
+             #     05:14 GMT, before the diagnostic's report was read: rule 2). The section tables carry the rule
+             #     outcomes and B1-B5 (build_section_tables.py, its R1 block) and R1-f's Cervilla MATCH
+             #     (cervilla_sections.tsv match_token_section = cervilla_match, written by the R1 commit: the script
+             #     does not write that table); B7 changes the Cervilla prep, not the tables. cervilla_labels: the labels
+             #     that the B7 prep rerun stored, kept by the user on 2026-12-18
   # farm checks (step 1): job 284999 on the R0 export 317626bb; P0-13 regions check: job 470563 on the export 8aca05a1
   farm_check_report_sha256: "e76185dd8e4392e761bcd56ab4f110bb4634e50e51bb0bf102ac9053e37a1ce0"
   regions_report_sha256: "17812eab08a059aaede9473d80fd74c35ccb8852220d27d2df2ce8a390cd871d"
@@ -102,8 +106,11 @@ r1:          # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, 
                                # (the section tables' label_key columns name each row's label source, R0 text, and
                                # the registered metatoken_decision.py docstring says niche_type: these keys decide)
   h2_label_fact: {primary_sections: 19, niche_type: 3, cell_type: 15}   # labels with >= 100 cells on both panels
-  h2_label_fact_after_b1: null # the same counts on the 17 primary sections that B1 leaves (cell_type expected to stay):
-                               # farm checks --checks labels,proposals on the R1 tables, recorded at the R1 commit
+  h2_label_fact_after_b1: {primary_sections: 17, niche_type: 3, cell_type: 15}   # the same counts on the 17 primary
+                               # sections that B1 leaves: cell_type stays (h2_label_key). Farm checks --checks
+                               # labels,proposals on the R1 tables: job 718168 (node-13-20, 2026-12-16, export
+                               # e9a73020), report farm_checks_r1a_17.json
+  h2_label_fact_after_b1_report_sha256: "8f05eea2ff8fde7fe96efa68811cc91989e01b4097193bf51939688e31d1fb68"
   town_labelled_sections: [1000_batch1, 1000_batch4, 1000_batch5, 1000_batch7, 1000_batch8, 1000_batch9,
                            1000_batch10, 1000_batch12, 1000_batch13, 1000_batch14, 1000_batch17, 1000_batch18,
                            1000_batch20, 1000_batch21, 1000_batch23, 1000_batch24, 1000_batch25, 1000_batch26,
@@ -133,8 +140,8 @@ r1:          # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, 
     1009_batch13: 1009_batch15
     1009_batch14: 1009_batch15
   cervilla_match:              # R1-f, Cervilla (match_candidates.tsv: priority 1 if trained in all 6 token runs with
-    cosmx_breast: 59_batch2    # batch_value_ok, else priority 2; ties by most index cells); cervilla_sections.tsv
-    cosmx_lung: 59_batch2      # match_token_section is written with R1-c / R1-d
+    cosmx_breast: 59_batch2    # batch_value_ok, else priority 2; ties by most index cells) = cervilla_sections.tsv
+    cosmx_lung: 59_batch2      # match_token_section (written by the R1 commit, with R1-c / R1-d)
     cosmx_colorectal: 61_batch0
     xmt1_breast: 29_batch0
     xmt1_lung: 29_batch0
@@ -145,14 +152,84 @@ r1:          # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, 
     x5k_breast: 81_batch0
     x5k_lung: 1021_batch0
     x5k_colorectal: 81_batch0
-  cervilla_mt: null            # R1-c: pending C3/C4 (FARM_metatoken.md steps 4-5)
-  shared_area_applied: null    # R1-d: pending C3/C4 (FARM_metatoken.md steps 4-5)
-  cervilla_labels: null        # B7: pending the prep rerun (FARM_metatoken.md step 5, the label revision); recorded at
-                               # the R1 commit: the decision (B7), the diagnostic job 905746 and its JSON sha256, the
-                               # prep rerun job, the export commit it ran from (repro_commit of the revised sections
-                               # JSON; printed by steps 5 c and d), the sha256s of the revised sections JSON / label QC
-                               # TSV / overlap TSV / .done, the cervilla_labels.py sha1, the diagnostic rerun (job, JSON
-                               # sha256)
+  cervilla_mt: xmt1            # R1-c: the xmt1 QC passes (no tumour below 5 % of the cells; panel hMulti_v1). Inspect
+                               # job 721179: 33 / 40 / 26 % of the xmt1 cells read (Breast / Lung / Colorectal); prep
+                               # job 70450 (as job 730153): 0.330 / 0.404 / 0.266 of 960,507 kept cells, kept of read
+                               # 0.951 / 0.964 / 0.965, hMulti_v1 (377 genes). The Cervilla contrasts stay as at R0
+  shared_area_applied: true    # R1-d: the alignment QC passes for all 3 tumours (xmt1 / CosMx cells inside the FOV
+                               # boxes in [0.8, 1.6]). Prep job 70450 (as job 730153): Breast 131,670 / 112,045 =
+                               # 1.1752 (65 of 65 FOVs), Lung 108,277 / 90,243 = 1.1998 (55 of 55), Colorectal 110,710 /
+                               # 102,080 = 1.0845 (48 of 49), offsets 0 um; inspect job 721179: 1.207 / 1.204 / 1.126.
+                               # The contrasts keep their R0 filter in_shared_area
+  cervilla_labels:             # B7 (FARM_metatoken.md step 5 a-e): the registered Cervilla labels are the stored labels
+                               # of the prep rerun (job 70450), pinned by outputs_sha256 and kept by the user
+    decision: B7               # call-only (cell_class = cell_class_call), adopted on 2026-12-17 by the pre-approved
+                               # rule (rule 2) on the diagnostic job 905746
+    spec_revision_used: true   # B7 is the one documented label revision that SPEC 9.4 allows: none is left
+    diagnostic_job: 905746     # export e9a73020 (the R0 labels of prep job 730153): V0 SELF-CHECK PASS, exit 0
+    diagnostic_json_sha256: "86eccc4a99a20fc5619f1e3f9ae6d5947eddac79675ff639e6ecdda665b73b25"
+    prep_job: 70450            # step 5 c (farm22, queue normal): 12:20:14-13:14:14 GMT, 3,241 s, 9.2 GB; overlap check
+                               # 1,781 pairs, 0 flags; .done 12 silver + 3 output lines
+    prep_date: "2026-12-18"
+    prep_host: node-10-4-1     # lshosts model Intel_Platinum (Intel Xeon Platinum; AVX-512 inferred from that model)
+    export_commit: "638245c2735571f5a17c32b26443814d33ebd945"   # = repro_commit of the revised sections JSON (created
+                                                                # 2026-12-18T12:30:38+00:00)
+    # The prep read the export's cervilla_sections.tsv, the pre-R1 table (md5 cfe8fbcd68dafcd6228574d3920c5741; the prep
+    # records the md5 of the table it reads as the sections JSON's inputs.sections_table_md5). R1 changed only its
+    # match_token_section column, which the prep does not read
+    label_code_sha1: "ad8cf50d5d39b2e31987e320ada4f9a60665542f"   # cervilla_labels.py of the export (R0: c66a85f147db)
+    outputs_sha256:            # the revised step-5 outputs (the sums line of FARM_metatoken.md step 7). The .done and
+                               # the sections JSON record the md5 of each of the 12 silver files: R1 pins those md5s
+                               # through these sha256s only (their values are not copied here)
+      cervilla_xc_3p_sections.json: "cd3dac2219d6071b4dd01424209f2346fc0a13e5445086c5b6aa24480e764f64"
+      cervilla_xc_3p_label_qc.tsv: "1687ff913873f6a0d6a55f4586dc7fa769bdcd1c95a5d41b6e35bb61b22bad74"
+      cervilla_xc_3p_overlap_check.tsv: "c1d806e41cc10682a8003d70b0baca145de578fbcef96532aef138bb646509cb"
+      cervilla_xc_3p.done: "0a35624bdcad20eb7982bcf42f0ecd1e782aa48c8401f263c25bc23f4eacd679"
+    diagnostic_rerun_job: 125394   # step 5 e (diagnose_cervilla_labels.py sha1 8157c42fc316 of 638245c2): 2026-12-18
+                                   # 17:33-17:39 GMT, 340 s, 1.8 GB, node-14-27 (lshosts model EPYC7713: AMD EPYC
+                                   # 7713, no AVX-512)
+    diagnostic_rerun_json_sha256: "62077136d87fa053950f43d33dfc06c6dc960dc2b0982688b6034d321eb39093"
+    diagnostic_rerun_outcome: "exit 3: V0 SELF-CHECK FAIL only on x5k_colorectal, where cell_class_call and cell_class
+      differ in 19 cells and niche_class in 7 (2,619,042 of 2,619,061 calls equal; cpu_dependence); label_gene_counts,
+      the 8 scores (exact at their stored float32 precision) and nn10 equal, q99 432 of 432 within 1e-9 (418 exact; the
+      14 others match by count the 1-ulp differences of xmt1_breast 5, xmt1_lung 6 and xmt2_breast 3 between the R0
+      prep and job 70450); provenance = the prep record (REPRO_COMMIT, cervilla_labels.py sha1, md5 12 of 12, constants
+      12 of 12). Otherwise as predicted: A1 resc = ovw = .000 on all 12 sections; D (the stored labels):
+      cervilla_cosmx_vs_mt 3 of 3 [Breast 6, Colorectal 6, Lung 8], 20 strata, 28,008 scored cells, testable, and
+      cervilla_cosmx_vs_mt_niche 2 of 3 [Breast 0, Colorectal 3, Lung 4], 7 strata, 8,524 (= job 905746's E R1); first
+      values for the B7 labels: cervilla_cosmx_vs_mt_alt 3 of 3 [7, 8, 8], 23 strata, 29,458; cervilla_mt_vs_5k 3 of 3
+      [6, 8, 8], 22 strata, 37,202"
+    cpu_dependence: "19 x5k_colorectal cells are myeloid in the stored labels and not when recomputed on an AMD EPYC
+      7713 node: job 125394 prints myeloid 2,197 (.0070) and Unassigned .521, matching job 730153's call shares
+      (myeloid .0070, Unassigned .5214), so by count the 19 recompute to Unassigned (stored: myeloid 2,216 (.0071),
+      Unassigned .5213). Shown, at the level of counts: the call path has no randomness and its inputs agree in the two
+      preps (all 12 sections: n_cells, per-marker n_positive, low-information share; x5k_colorectal's q99
+      bit-identical), their call counts differ only there (myeloid +19, Unassigned -19), and the node type differs: job
+      70450 ran on node-10-4-1 (lshosts model Intel_Platinum, AVX-512 inferred from the model), jobs 730153, 905746 and
+      125394 on lshosts model EPYC7713 nodes (AMD EPYC 7713, no AVX-512). On farm22-head1 (Intel Xeon Gold 6242,
+      avx512f) float64 np.log1p of the farm venv (numpy 2.2.6) differs between the AVX-512 dispatch and
+      NPY_DISABLE_CPU_FEATURES=AVX512* in 183,704 of 3,000,000 synthetic inputs ((61 / s) * c, integers c 1-39 and s
+      5-399; 6.1 %), max relative difference 2.22e-16 (about 1 ulp). Inferred, consistent with these counts but not
+      checked on the 19 cells: they lie exactly on a boundary of the myeloid call, where the last bit of log1p decides
+      it. In x5k_colorectal S = 8 and all 5 myeloid q99 are log1p(8) (job 125394, B1 / B2), so a myeloid score is
+      exactly call_min_score 0.20 when its 5 y sum to 1, i.e. prod(1 + 8 c_k / s) = 9 over the 5 markers (for example
+      s = 8 with 2 and 2 counts on two markers); a computed sum of 1 - 2^-52 then scores 0.19999999999999996
+      (Unassigned), a sum of 1 scores 0.2 (myeloid). With 4, 6 or 3 markers at that q99, a score of exactly 0.20 would
+      need prod = 9^0.8, 9^1.2 or 9^0.6, which no counts give (irrational)"
+    affects: "only the secondary cervilla_mt_vs_5k (the one contrast with x5k): Colorectal myeloid 4,969 xmt2 / 2,216
+      x5k cells eligible, 1,000 / 1,000 embedded either way; about 9 of the 1,000 selected x5k cells could differ with
+      the AMD labels. The primary cervilla_cosmx_vs_mt and the secondaries _alt and _niche read CosMx, xmt1 and xmt2
+      only; the tokenization (step 6) and the cell-set builder (step 8) read the stored labels and recompute none"
+    user_decision: "keep: the registered labels are the stored labels of the job 70450 outputs (outputs_sha256), not
+      those of a prep rerun on the AMD path, and R1 documents the 19 calls: the user's answer 'Keep, then step 6' on
+      2026-12-18 at about 17:44 GMT to the options keep or rerun the prep on the AMD path"
+    v0_recheck: "expected (no V0 recheck has run on an AVX-512 node yet): a V0 recomputation reproduces the registered
+      labels only on an AVX-512 node with the farm venv (numpy 2.2.6), the CPU path inferred for job 70450 (node-10-4-1,
+      lshosts model Intel_Platinum). On AMD EPYC 7713 nodes expect exactly the 19 x5k_colorectal calls (and 7
+      niche_class values) of job 125394 to differ. The diagnostic's LSF line selects no host model: the report header
+      names the node (host), lshosts -w its model"
+    model_output_read: false   # no model output was read for B7 or the keep decision: the diagnostics read the silver
+                               # counts, the stored labels and the registry only
   match_tables_sha256:         # the section tables of this registration (the MATCH / SWAP / REF tables among them)
     xhs1022_sections.tsv: "d52e04168e91d5762a315e0fcf11f903a55acf40e493c347ed599901c5124d61"
     h2_sections.tsv: "7a3f9f92b17b48a95fe5a576ca1d35d090121f31199c93cac8513d8b9fa19da6"
@@ -160,7 +237,7 @@ r1:          # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, 
     ref_candidates.tsv: "21ab95f13e75d23d99587c887e1f4abb12cadc8d5cab64be353afbad559f6560"
     dataset_label_keys.tsv: "904ca0ca455730b8b731bf9afe70a0b37eda01c33a6ef164a967595ccbd6ae5c"
     match_candidates.tsv: "0e4baf0a9ed4e17664bd4819a838b77b0356fda2f96837b3412e50e04e25f765"
-    cervilla_sections.tsv: null   # pending C3/C4 (FARM_metatoken.md steps 4-5): recorded with R1-c / R1-d
+    cervilla_sections.tsv: "a0a32fb79cb4e864ea8f45daa8f9c84e545b2b19e4ef195845a0ff250c3cc343"   # with R1-f's MATCH
   gpu_model: NVIDIAL40S        # I-4: bmgroup inference_hosts = farm-gpu0403..0410 (L40S); = inference.gpu_model and the
                                # GPU_MODEL of metatoken_integration.env
   sesoi_anchor: harmony        # R1-g (U1 resolved)

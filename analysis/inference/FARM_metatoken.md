@@ -217,7 +217,7 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 4 -M 16G -R "select[mem>16G] rusage[mem=16G] span[hosts=1]" -W 2:00 -o ../../../logs/inference/metatoken_integration/test_C_%J.out -e ../../../logs/inference/metatoken_integration/test_C_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python ../../data_preparation/test_cervilla_platform_data.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_prepare_cervilla_data.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_corpus_eval.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml"
 ```
-**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 296;
+**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 299;
 B 159, then 70; C 51, 80, then 140 (as run locally on Python 3.11; the counts can only differ by SKIP lines). The A
 test's farm-check part needs `config/bronze_to_silver` (added to the export by its line). Report a FAIL line.
 
@@ -359,6 +359,38 @@ and its niche line
 `units with a qualifying stratum 2 of 3 [Breast 0, Colorectal 3, Lung 4]; strata 7; scored cells 8,524`
 (= job 905746's E R1 line). On any difference: stop and report. Then step 6.
 
+**Outcome (2026-12-18, on the export of 638245c2; no model output read):** b:
+`exported 638245c2735571f5a17c32b26443814d33ebd945`. c: prep job 70450 (12:20-13:14 GMT, 3,241 s, 9.2 GB) on
+node-10-4-1, lshosts model Intel_Platinum (an Intel Xeon Platinum node; AVX-512 inferred from that model). d: as
+expected (sections JSON `repro_commit` 638245c2, 0 overlap flags of 1,781 pairs, `.done` with 12 + 3 lines, R1-c
+`labelled` .305 / .624 / .834, `cell_class_<name>` = `call_<name>` in every section) except the x5k_colorectal row:
+myeloid .0070 -> .0071 and Unassigned .5214 -> .5213 (19 cells), and its Leiden QC (n_clusters 4339 -> 4334,
+call_vs_cluster_agreement .99034 -> .98896; QC only). e: diagnostic job 125394 (17:33-17:39 GMT, 340 s, 1.8 GB) on
+node-14-27, lshosts model EPYC7713 (AMD EPYC 7713, no AVX-512), exit 3: V0 SELF-CHECK FAIL only on x5k_colorectal
+(`self-check mismatches x5k_colorectal: {'cell_class_call': 19, 'cell_class': 19, 'niche_class': 7} q []`; the
+provenance, the 8 scores (at their stored float32 precision), nn10 and the label gene counts equal), otherwise as
+expected (A1 `resc` = `ovw` = .000 on all 12 sections; D's primary and niche lines above). The 19 calls follow the CPU
+path, shown at the level of counts: the same code on the same inputs with no randomness, and only the node type differs
+(the AMD recomputation differs from the stored calls in exactly these cells; its myeloid count 2,197 is that of the R0
+prep 730153, also on an AMD node). The mechanism is inferred, consistent with the counts but not checked on the 19
+cells: float64 `np.log1p` of the farm venv (numpy 2.2.6) differs in the last bit between the AVX-512 dispatch and the
+path without it (farm22-head1: 183,704 of 3,000,000 synthetic inputs), and the 19 cells lie exactly on a boundary of
+the myeloid call. In x5k_colorectal S = 8 and the 5 myeloid q99 are log1p(8), so a myeloid score is exactly
+`call_min_score` 0.20 when its 5 y sum to 1 (prod(1 + 8 c_k / s) = 9 over the markers, e.g. s = 8 with 2 and 2 counts
+on two markers): a computed sum of 1 scores 0.2 (myeloid), one of 1 - 2^-52 scores 0.19999999999999996 (Unassigned).
+The user kept the stored labels of job 70450 ("Keep, then step 6", 2026-12-18 at about 17:44 GMT): R1 registers them
+with the 19 calls (`r1.cervilla_labels`). They enter only the secondary `cervilla_mt_vs_5k`; steps 6 and 8 read the
+stored labels.
+
+A later V0 recheck (the two e lines again) is expected, not yet tested, to reproduce the registered labels only on an
+AVX-512 node with the farm venv, the CPU path inferred for the prep (node-10-4-1, lshosts model Intel_Platinum): there
+expect `exit 0` and the PASS line above. On an AMD EPYC 7713 node (no AVX-512; jobs 905746 and 125394 ran on such
+nodes) expect exit 3 with exactly the 19 x5k_colorectal mismatches of job 125394 (its mismatches line above) and the
+rest as expected; anything else: stop and report. The e line selects no host model: the report header names the node
+(`host`), and `lshosts -w <node>` gives its model. On an export of R1 or later the provenance line shows a
+REPRO_COMMIT other than the prep record's 638245c2 (`DIFFERENT`, reported, not checked); the `cervilla_labels.py` sha1
+must still equal the prep record.
+
 ## 6. Tokenize and check (C5; farm22 head node, 3-6 h, 256 GB, UNVERIFIED)
 
 After step 5 with its label revision (a-e), so that the tokenization reads the revised silver files (check (e) requires
@@ -376,9 +408,9 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ## 7. R1 (registration of the farm outcomes; before any embedding)
 
 First the builder's dry run with the draft registry (counts per section and the storage estimate, nothing written;
-UNVERIFIED: up to an hour for the corpus pass). It is submitted from the farm22 head node as a batch job of
-build_metatoken_cellsets.lsf (the TERRA export check and the env file of every builder run), not as the interactive job
-the spec names, so that no terminal has to stay open through the corpus pass:
+job 718162 ran 1,808 s with 3.7 GB, most of it the corpus pass). It is submitted from the farm22 head node as a batch
+job of build_metatoken_cellsets.lsf (the TERRA export check and the env file of every builder run), not as the
+interactive job the spec names, so that no terminal has to stay open through the corpus pass:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && CELL_SETS="xhs1022 h2 town" EXTRA_ARGS=--dry_run bsub -env all < build_metatoken_cellsets.lsf
 ```
@@ -400,8 +432,23 @@ line (head node, seconds; it prints the `repro_commit` line of the sections JSON
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /lustre/scratch126/cellgen/lotfollahi/DATASETS/silver && sha256sum cervilla_xc_3p_sections.json cervilla_xc_3p_label_qc.tsv cervilla_xc_3p_overlap_check.tsv cervilla_xc_3p.done && grep -F '"repro_commit"' cervilla_xc_3p_sections.json && ls -t /nfs/team361/sb75/review_exports/metatoken_label_diagnostic/diagnose_cervilla_labels_*.json | head -n 1 | xargs -r sha256sum && sha1sum /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline/cervilla_labels.py
 ```
 I make the registry commit (r1 filled, the rule outcomes applied to `contrasts`, `cell_sets` and the section tables,
-`GPU_MODEL` in metatoken_integration.env equal to `inference.gpu_model`, `status: registered`) and push it; then
-re-export (step 0).
+`GPU_MODEL` in metatoken_integration.env equal to `inference.gpu_model`, `status: registered`) and push it once step 6
+has passed; then re-export (step 0) and step 8.
+
+**Outcome (before any embedding job of this test, with none of its embeddings or metrics read; the P0 farm checks of
+step 1 read model-derived facts: P0-1 the trained special_value_embed rows, P0-12 the corpus-ablation NMI / ARI in
+runs.tsv):** the dry run, job 718162 (2026-12-16) on the export of e9a73020 (the R1 tables, draft registry),
+`Successfully completed.`: xhs1022 33 sections and 141,922 cells, h2 17 and 205,676, town 34 and 114,951; TOTAL
+462,549 cells in 3 cell sets, embeddings about 46.4 GB. The registry commit (`status: registered`, `r2` empty) records
+the farm check and regions report sums, I-4 (`gpu_model`), P0-9, the answers, R1-a's recheck on the 17 primaries that
+B1 leaves (job 718168: niche_type 3, cell_type 15 labels, so cell_type stays; its report sum), R1-c `xmt1` and R1-d
+`true` (steps 4-5; the Cervilla contrasts stay as registered at R0), R1-f's Cervilla MATCH (`match_token_section` of
+`cervilla_sections.tsv` = `r1.cervilla_match`; the table's sum in `r1.match_tables_sha256`) and `r1.cervilla_labels`
+(B7: prep 70450 from the export of 638245c2, the sums that the line above printed on 2026-12-18 at 17:45 GMT, the label
+code sha1, the diagnostic rerun 125394 with its 19 CPU-dependent calls, the user's decision to keep them; step 5). It
+records no step-6 result. What follows, in this order: step 6 (job 126662, submitted after the decision) has to pass
+(its expected lines above); then the R1 commit is pushed, the branch is re-exported (step 0) and step 8 builds the cell
+sets.
 
 ## 8. Cell sets (farm22 head node; after R1)
 
@@ -419,8 +466,10 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```
 **Expected:** per contrast and unit the qualifying strata (at least 100 cells per batch), m and the cells. A primary
 contrast with fewer than 2 qualifying units is UNTESTABLE (registered). Report the numbers: they may still prompt an R1
-amendment, since nothing has been embedded yet. After step 6 has passed, the same build line with
-`CELL_SETS=cervilla`.
+amendment, since nothing has been embedded yet. After step 6 has passed, first the sums line of step 7 again: the four
+step-5 output sums must equal `r1.cervilla_labels.outputs_sha256` and the `cervilla_labels.py` sha1 its
+`label_code_sha1` (the builder does not check them; a prep rerun on another CPU path changes 19 x5k_colorectal calls,
+step 5); on any difference stop and report. Then the same build line with `CELL_SETS=cervilla`.
 
 After an R1 amendment (and the re-export of step 0) the build line refuses a set that the amended registry or section
 table no longer gives (`REFUSED: <set>: the built set ... is not the one the current registry and section table give
