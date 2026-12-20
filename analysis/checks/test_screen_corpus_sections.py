@@ -11,8 +11,9 @@ every X and obs layout for exact metrics) and on 53 real rows of the overlay aud
 - decide: the 86 pinned decisions of fixture R and the 29 of fixture D (reasons included), the 19 pinned section
   pairs, near copies, the overlay audit mapping and refusals (synthetic and real rows), TERRA's panel rule,
   determinism over shard counts and names-file order, shard integrity, failed files, overrides, the composition
-  guard, the final-file conditions, --corpus_sections, robust statistics on hand-computed vectors, plots (and
-  their absence without matplotlib), Python 3.10 grammar and the LSF scripts.
+  guard, the final-file conditions, --corpus_sections, robust statistics on hand-computed vectors, the report's
+  sections against the tables, plots (outlines, legend and tick labels as drawn; their absence without
+  matplotlib), Python 3.10 grammar and the LSF scripts.
 - Opt-in: SCREEN_STRESS_DIR=<folder> measures a 1,617,614 x 5,000 file with 400 entries per cell (about 8 GB,
   removed afterwards) in a subprocess; SCREEN_REAL_AUDIT_TSV=<the per-file TSV of audit job 33170> checks the full
   real audit table (set but unreadable: the test fails, it never skips).
@@ -1247,6 +1248,21 @@ def test_top_gene_and_cell_loss_against_other_datasets_are_notes(fx_r, tmp_path,
         ('9013', ['bin'], ['9013_batch7'])]
     assert (loss[0]['sections'][0]['ratio'], loss[0]['ratio_min'], loss[0]['ratio_max']) == (2.0, 2.0, 2.0)
     assert _summary(fx_r.prefix)['information']['top_gene_vs'] == []
+    # report section 9 lists both per dataset, and the notes by kind (FIX_SPEC R5)
+    nine = _report(prefix)[1][9]
+    p, q = plain['9007_batch0'], plain['9013_batch7']
+    i = nine.index('    dataset 9007 (panel): share 0.399583 to 0.399583, 900 training cells')
+    assert nine[i + 1] == ('      9007_batch0 (train, 900 cells): panel, gene G7_0 (ENSG90700000000), share 0.399583, '
+                           f"top1_peer_share {p['top1_peer_share']}, {p['top1_share_n_peers']} peers, peer median top1 "
+                           f"share {p['top1_share_peer_median']}")
+    i = nine.index('    dataset 9013 (bin): spacing ratio 2 to 2, 900 training cells')
+    assert nine[i + 1] == (f"      9013_batch7 (train, 900 cells): bin, spacing {q['spacing']} vs peer median "
+                           f"{q['spacing_peer_median']} ({q['spacing_n_peers']} peers), ratio 2; area ratio to the "
+                           'peers unknown')
+    for kind, s in (('top_gene_vs_panel', '9007_batch0'), ('cell_loss_vs_bin', '9013_batch7')):
+        i = nine.index(f'    {kind}: 1 training sections, 900 cells; held out: 0 sections')
+        assert nine[i + 1] == f'      {s} (900)'
+    assert '    top_gene_vs_panel: none' in _report(fx_r.prefix)[1][9]
 
 
 def _rule_section(split='train', floor_share=0.2):
@@ -2591,6 +2607,15 @@ def test_chance_pairs_with_copy_sized_shares_are_listed(fx_d, tmp_path, monkeypa
         'section_a': '9107_batch0', 'section_b': '9107_batch1', 'split_a': 'train', 'split_b': 'train',
         'cells_a': int(secs['9107_batch0']['cells']), 'cells_b': int(secs['9107_batch1']['cells']), 'shared': 400,
         'share_a': 1.0, 'share_b': 1.0, 'expected_chance': 0.0}]
+    # report section 9 (FIX_SPEC R5 / T2)
+    units = f"  dataset units with peer_chance_rate > 0: 1 of {info['peer_chance_units']['of']}: {unit_9104}"
+    nine = _report(fx_d.prefix)[1][9]
+    assert '  pairs classed chance with a share of at least --dup_exclude_share (0.5): none' in nine and units in nine
+    nine = _report(prefix)[1][9]
+    i = nine.index('  pairs classed chance with a share of at least --dup_exclude_share (0.5): 1')
+    assert nine[i + 1:i + 3] == [
+        f"    9107_batch0 (train, {secs['9107_batch0']['cells']} cells) / 9107_batch1 (train, "
+        f"{secs['9107_batch1']['cells']} cells): 400 shared cells, shares 1 / 1, expected by chance 0", units]
 
 
 # ------------------------------------------------------------------------------------------------------ 17. near copies
@@ -2681,14 +2706,15 @@ def test_robust_statistics():
     assert scs.profile_gate(NAN, [0.996, 0.995, 0.997], args)[1] is False
 
 
-# ---------------------------------------------------------------------------- 18b. the report (FIX_SPEC R6, T1, P)
+# ---------------------------------------------------------------------------- 18b. the report (FIX_SPEC R5, R6, P)
 REPORT_HEADINGS = [
     '1. Inputs', '2. What was not checked', '3. Decisions by reason (training sections; the deciding class only)',
     '4. Composition guard (excluded share of training cells per group)',
     '5. Composition before and after (training cells)', '6. Excluded and review sections',
     '7. Review rows by dataset, with override lines to paste into the overrides TSV (columns section, decision, '
-    'reason; write each reason)', '8. Failed files', '9. decisions.tsv']
+    'reason; write each reason)', '8. Failed files', '9. Information only (no decision)', '10. decisions.tsv']
 COPY_LEAK = ('possible_copy', 'shares_heldout_cells', 'shares_cells', 'duplicate_few_eligible', 'duplicate_of')
+ALIGN_COLUMNS = ('provider_exceed_share', 'provider_spearman', 'n_genes_below_share', 'original_id_match_share')
 
 
 def _report(prefix):
@@ -2702,6 +2728,12 @@ def _report(prefix):
         elif parts:
             parts[next(reversed(parts))].append(line)
     return headings, parts
+
+
+def _rows_text(rows, what='training sections'):
+    """The report's '<n> training sections, <cells> cells[: names]' of sections.tsv rows (names when <= 30)."""
+    text = f"{len(rows)} {what}, {sum(int(r['cells']) for r in rows)} cells"
+    return text + (': ' + ', '.join(r['section'] for r in rows) if rows and len(rows) <= 30 else '')
 
 
 def _section7(lines):
@@ -2802,7 +2834,7 @@ def _assert_section6_values(six, head, expected):
 
 
 def test_report_sections_against_the_tables(fx_r, fx_d, tmp_path):
-    """FIX_SPEC P content tests (r2-review-surface-8) on fixtures R and D: the nine headings; section 3 against
+    """FIX_SPEC P content tests (r2-review-surface-8) on fixtures R and D: the ten headings; section 3 against
     sections.tsv; sections 4 and 5 against summary.json; every exclude and review row once in section 6 with its
     reason, map and measured values (sections.tsv, datasets.tsv); section 7's rows, marks and paste lines against
     sections.tsv, and both ways of pasting them (all section lines; the marked rows' section lines plus the dataset
@@ -2905,6 +2937,73 @@ def test_report_sections_against_the_tables(fx_r, fx_d, tmp_path):
                                                                            r['dead_area_source']), s
 
 
+def _class(r):
+    """The alignment-evidence class of a sections.tsv row, recomputed (FIX_SPEC R5)."""
+    provider = r['provider_spearman'] != '' or r['provider_exceed_share'] != ''
+    ident = r['original_id_match_share'] != '' and float(r['original_id_match_share']) > 0
+    return ('provider column and id check' if provider and ident else 'provider column only' if provider
+            else 'id check only' if ident else 'none')
+
+
+def _not_checked_expected(prefix, n_min=3, share='0.5'):
+    """The dynamic lines of report section 2, recomputed from sections.tsv and datasets.tsv (n_min: the smallest
+    n(D) at which one section of n(D) is below --align_dataset_share `share`)."""
+    secs = read_tsv(outputs(prefix, 'sections.tsv'))
+    units = by_section([dict(u, section=u['unit']) for u in read_tsv(outputs(prefix, 'datasets.tsv'))])
+    train = [r for r in secs if r['split'] == 'train']
+    lines = []
+    for label in ('provider column and id check', 'provider column only', 'id check only', 'none'):
+        rows = [r for r in train if _class(r) == label]
+        line = f'    {label}: {_rows_text(rows)}'
+        if label == 'none' and rows:
+            line += '; datasets ' + ', '.join(sorted({r['dataset_id'] for r in rows}, key=scs.natural_key))
+        lines.append(line)
+    noted = [r for r in secs if 'obs_index_not_original_cell_id' in [t.split(':')[0] for t in _tokens(r['notes'])]]
+    noted_train = [r for r in noted if r['split'] == 'train']
+    lines.append(f'    obs_index_not_original_cell_id notes: {_rows_text(noted_train)}; held out: '
+                 f'{len(noted) - len(noted_train)} sections')
+
+    def none(d, m):
+        return d[f'{m}_basis'] in ('', 'none')
+    nodepth = [r for r in train if all(none(r, m) and none(units[r['dataset_unit']], m)
+                                       for m in ('tx_median', 'genes_median'))]
+    lines.append('  - no relative depth rule could judge (basis none on tx_median and genes_median, and no unit-level '
+                 f'peers): {_rows_text(nodepth)}')
+    top = [r for r in train if r['top1_share_basis'] != 'dataset']
+    spacing = [r for r in train if r['spacing_basis'] != 'dataset']
+    either = [r for r in train if r in top or r in spacing]
+    lines.append('  - top_gene and cell_loss are judged only within the dataset unit; without the dataset basis on '
+                 f'top1_share or spacing: {_rows_text(either)} ({len(top)} on top1_share, {len(spacing)} on spacing)')
+    members = Counter(r['dataset_id'] for r in secs if any(r[c] != '' for c in ALIGN_COLUMNS))
+    small = [r for r in train if members[r['dataset_id']] < n_min]
+    lines.append('  - obs_misaligned and provider_count_mismatch are judged only within the dataset (dataset_id, all '
+                 f'splits): no section of a dataset with fewer than {n_min} evaluable sections can get either as a '
+                 f'review tag (n(D) < {n_min} at --align_dataset_share {share}): '
+                 f"{len({r['dataset_id'] for r in small})} datasets, " + _rows_text(small))
+    return lines, nodepth
+
+
+def _notes_expected(prefix):
+    """The notes-by-kind lines of report section 9, recomputed from sections.tsv."""
+    secs = read_tsv(outputs(prefix, 'sections.tsv'))
+    kinds = OrderedDict()
+    for r in sorted(secs, key=lambda r: scs.natural_key(r['section'])):
+        for k in OrderedDict.fromkeys(t.split(':')[0] for t in _tokens(r['notes'])):
+            kinds.setdefault(k, []).append(r)
+    lines = []
+    for k in list(scs.NOTE_KINDS) + sorted(k for k in kinds if k not in scs.NOTE_KINDS):
+        rows = kinds.get(k, [])
+        train = [r for r in rows if r['split'] == 'train']
+        if not rows:
+            lines.append(f'    {k}: none')
+            continue
+        lines.append(f"    {k}: {len(train)} training sections, {sum(int(r['cells']) for r in train)} cells; held "
+                     f'out: {len(rows) - len(train)} sections')
+        names = [f"{r['section']} ({r['cells']})" for r in train]
+        lines += ['      ' + ', '.join(names[i:i + 8]) for i in range(0, len(names), 8)]
+    return lines
+
+
 def _entry(lines, head):
     """A report entry: the first line starting with `head` and the more deeply indented lines that follow it."""
     i = next(k for k, ln in enumerate(lines) if ln.startswith(head))
@@ -2912,12 +3011,149 @@ def _entry(lines, head):
     return lines[i:j]
 
 
+def test_report_what_was_not_checked_and_information(fx_r, tmp_path):
+    """FIX_SPEC R5 on fixture R: the dynamic lines of section 2 recomputed from sections.tsv and datasets.tsv (the
+    alignment-evidence classes, the obs_index_not_original_cell_id count, the sections no relative depth rule could
+    judge, top_gene / cell_loss without the dataset basis, n(D) < 3) and the reworded serial-section line; with
+    --min_group_sections 1000 --min_peer_units 1000 the no-peer line names 9005_batch0. Section 9: the near-copy
+    counts equal summary near_copies, the notes by kind recomputed from sections.tsv, the gene dropouts of
+    9012_batch5, no chance pair. Section 6: 9007_batch0's top gene with its top1_peer_share and basis."""
+    headings, rep = _report(fx_r.prefix)
+    two = rep[2]
+    assert two[0] == ('  - re-processed or re-segmented copies other than the near-copy candidates (pseudobulk r >= '
+                      '0.995, cell-count and bounding-box ratios within [0.8, 1.25]); serial-section leakage: '
+                      'same-dataset near copies are found and listed in section 9 and near_copies.tsv, but not tagged')
+    expected, nodepth = _not_checked_expected(fx_r.prefix)
+    start = two.index('  - obs alignment evidence per training section (what obs_misaligned and '
+                      'provider_count_mismatch can judge; provider: provider_spearman or provider_exceed_share '
+                      'measured; id: original_id_match_share > 0):')
+    assert two[start + 1:start + 6] == expected[:5]
+    assert two[start + 6] == ("    n_genes_below_share checks only the row order after harmonize: scanpy's "
+                              'filter_cells rewrites n_genes from X')
+    assert two[start + 7:start + 10] == expected[5:] and two[start + 10] == ''
+    assert two[start + 2] == ('    provider column only: 18 training sections, 16110 cells: '
+                              + ', '.join(f'{d}_batch{k}' for d in (9004, 9010, 9020) for k in range(6)))
+    assert two[start + 4].startswith('    none: 66 training sections, 60177 cells; datasets 9001, 9002, 9003, ')
+    assert nodepth == []
+    # no peers anywhere: the sections of units below --min_unit_sections are named
+    prefix = tmp_path / 'nopeers' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_r.screen, prefix, '--no_plots', '--min_group_sections', 1000,
+                                      '--min_peer_units', 1000, audit=fx_r.fx['audit_tsv']))
+    assert code == 0, se
+    expected_np, nodepth = _not_checked_expected(prefix)
+    assert '9005_batch0' in [r['section'] for r in nodepth] and len(nodepth) <= 30
+    assert expected_np[5] in _report(prefix)[1][2]
+    assert expected_np[5].endswith(': ' + ', '.join(r['section'] for r in nodepth))
+    # section 9
+    nine = rep[9]
+    summary = _summary(fx_r.prefix)
+    cats = summary['near_copies']['categories']
+    assert (sum(cats.values()), cats['tagged']) == (summary['near_copies']['pairs'], summary['near_copies']['tagged'])
+    assert cats == {'tagged': 1, 'same_dataset_train_train': 0, 'cross_split_untagged': 0, 'heldout_only': 0}
+    assert (f"  near copies: 1 pairs in {outputs(fx_r.prefix, 'near_copies.tsv')}: tagged 1; same-dataset "
+            'training/training 0; cross-split (same dataset, one training and one held-out side, untagged) 0; '
+            'held-out only 0') in nine
+    i = nine.index('  notes by kind (training sections with their cells, keep included; held-out sections as '
+                   'counts):')
+    assert nine[i + 1:] == _notes_expected(fx_r.prefix) + ['']
+    assert '    unit_panel_merged: 6 training sections, 5400 cells; held out: 0 sections' in nine
+    secs = by_section(read_tsv(outputs(fx_r.prefix, 'sections.tsv')))
+    genes = secs['9012_batch5']['dropout_genes']
+    assert len(genes.split(',')) == 5
+    i = nine.index('  gene dropouts (notes gene_dropouts:<n>, no tag), per dataset unit:')
+    assert nine[i + 1:i + 3] == [f"    {secs['9012_batch5']['dataset_unit']}:",
+                                 f'      9012_batch5 (train, 900 cells): 6 dropout genes; dropout_genes {genes}']
+    assert '  pairs classed chance with a share of at least --dup_exclude_share (0.5): none' in nine
+    assert f"  dataset units with peer_chance_rate > 0: 0 of {len(read_tsv(outputs(fx_r.prefix, 'datasets.tsv')))}" \
+           in nine
+    for title in ('  obs alignment effects shared by the dataset or of a section without siblings (notes '
+                  '<tag>_dataset_wide / <tag>_no_siblings, no tag):',
+                  '  top_gene against other datasets (panel or bin basis; notes top_gene_vs_<basis>, no tag), per '
+                  'dataset:',
+                  '  cell_loss against other datasets (panel or bin basis; notes cell_loss_vs_<basis>, no tag), per '
+                  'dataset:'):
+        assert nine[nine.index(title) + 1] == '    none', title
+    # section 6: the top gene of 9007_batch0 against its peers
+    r = secs['9007_batch0']
+    assert (r['top1_peer_share'], r['top1_share_basis'], r['top1_share_n_peers']) == ('0.0989722', 'dataset', '4')
+    assert ('      top gene G7_0 (ENSG90700000000): share 0.399583 vs 0.0989722 among 4 dataset peers (peer median '
+            f"top1 share {r['top1_share_peer_median']})") in rep[6]
+    assert '      depth: tx_median 70 vs 200 (panel, z -5.2); genes_median 49 vs 107 (panel, z -3.9)' in rep[6]
+    assert ('      dataset unit 9005|xenium|gp-519a307df9b4: tx_median 70 vs 200 (panel, z -5.2); genes_median 49 vs '
+            '107 (panel, z -3.9)') in rep[6]
+    five = _entry(rep[6], '  review 9001_batch5 (')
+    assert '      other flags: dead_area_share 0.138889 vs 0 (dataset, z 3.5)' in five
+
+
+def test_report_notes_by_kind_with_planted_audit_notes(fx_r, tmp_path):
+    """FIX_SPEC R5 (r2-review-surface-3): fixture R decided with an audit whose rows carry the five note verdicts, a
+    multi-file section with two verdicts and a cell-count mismatch; no decision moves, and report section 9 lists
+    every note kind with its training sections and cells and its held-out sections as a count."""
+    verdicts = {'9001_batch0': 'conflict', '9001_batch1': 'key_not_corroborated', '9002_batch0': 'not_comparable',
+                '9010_batch0': 'outputs_side_by_side', '9011_batch0': 'fov_border_pairs', '9041_batch0': 'conflict'}
+    rows = []
+    for r in fx_r.fx['audit_rows']:
+        r = dict(r)
+        if r['section'] in verdicts:
+            r['verdict'] = verdicts[r['section']]
+        elif r['section'] == '9050_batch0' and r['folder'] == 'xfx9050-s2':
+            r['verdict'] = 'conflict'
+        elif r['section'] == '9012_batch0':
+            r['cells'] = str(int(r['cells']) - 1)
+        rows.append(r)
+    audit = sss.write_audit_tsv(str(tmp_path / 'audit_notes.tsv'), rows)
+    prefix = tmp_path / 'notes' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_r.screen, prefix, '--no_plots', audit=audit))
+    assert code == 0, se
+    assert outputs(prefix, 'decisions_proposed.tsv').read_bytes() == outputs(
+        fx_r.prefix, 'decisions_proposed.tsv').read_bytes()
+    secs = by_section(read_tsv(outputs(prefix, 'sections.tsv')))
+    assert 'audit_file_verdicts:clean,conflict' in _tokens(secs['9050_batch0']['notes'])
+    assert any(t.startswith('audit_cells_mismatch:') for t in _tokens(secs['9012_batch0']['notes']))
+    nine = _report(prefix)[1][9]
+    i = nine.index('  notes by kind (training sections with their cells, keep included; held-out sections as '
+                   'counts):')
+    assert nine[i + 1:] == _notes_expected(prefix) + ['']
+    for line in ('    audit_conflict: 2 training sections, 2700 cells; held out: 1 sections',
+                 '      9001_batch0 (900), 9050_batch0 (1800)',
+                 '    audit_key_not_corroborated: 1 training sections, 900 cells; held out: 0 sections',
+                 '    audit_not_comparable: 1 training sections, 900 cells; held out: 0 sections',
+                 '    audit_outputs_side_by_side: 1 training sections, 900 cells; held out: 0 sections',
+                 '    audit_fov_border_pairs: 1 training sections, 900 cells; held out: 0 sections',
+                 '    audit_cells_mismatch: 1 training sections, 900 cells; held out: 0 sections',
+                 '      9012_batch0 (900)',
+                 '    audit_file_verdicts: 1 training sections, 1800 cells; held out: 0 sections'):
+        assert line in nine, line
+
+
 def test_report_lines_of_fixture_a(fx_a):
-    """FIX_SPEC P on fixture A: section 6 gives 9210_batch0's provider values with their dataset medians and
-    9214_batch5's spacing flag."""
+    """FIX_SPEC R5 / P on fixture A: section 9 holds R2's dataset-wide (9212) and no-siblings (9213) lines with
+    their components; section 2 counts the alignment-evidence classes (provider and id: 9210-9213; id only: 9214)
+    and n(D) < 3 (9213); section 6 gives 9210_batch0's provider values with their dataset medians and 9214_batch5's
+    spacing flag."""
     headings, rep = _report(fx_a.prefix)
     assert headings == REPORT_HEADINGS
     secs = by_section(read_tsv(outputs(fx_a.prefix, 'sections.tsv')))
+    info = _summary(fx_a.prefix)['information']
+    nine = rep[9]
+    for line in info['align']:
+        comps = '; '.join(f"{c['component']} ({c['column']}) violated by {c['violating']}, {g6(c['min'])} to "
+                          f"{g6(c['max'])} over the members" for c in line['components'])
+        assert (f"    dataset {line['dataset_id']}: {line['tag']} {line['kind']}, {line['k']} of {line['n']} evaluable "
+                f"sections ({len(line['train_sections'])} training, {line['train_cells']} cells): "
+                f"{', '.join(line['sections'])}; {comps}") in nine
+    assert [ln.split(':')[0] for ln in nine if ln.startswith('    dataset 921')] == ['    dataset 9212',
+                                                                                    '    dataset 9213']
+    assert '    dataset 9213: provider_count_mismatch no_siblings, 1 of 1 evaluable sections (1 training, 150 ' \
+           'cells): 9213_batch0; ' in '\n'.join(nine)
+    expected, nodepth = _not_checked_expected(fx_a.prefix)
+    assert all(line in rep[2] for line in expected), [ln for ln in expected if ln not in rep[2]]
+    assert expected[0] == '    provider column and id check: 10 training sections, 1500 cells: ' + ', '.join(
+        s for s in ALIGN_PLAN if not s.startswith('9214'))
+    assert expected[2] == '    id check only: 6 training sections, 900 cells: ' + ', '.join(
+        f'9214_batch{k}' for k in range(6))
+    assert expected[-1].endswith('(n(D) < 3 at --align_dataset_share 0.5): 1 datasets, 1 training sections, 150 '
+                                 'cells: 9213_batch0')
     values = _section6_expected(fx_a.prefix)    # every listed row's values, the provider counts with dataset medians
     for s, (lines, align) in values.items():
         r = secs[s]
@@ -3029,6 +3265,57 @@ def test_composition_changes_beyond_30_in_the_report(fx_r, tmp_path, monkeypatch
     assert line.count(' -> ') == 30 and line.endswith(', 9925 100 -> 50, +14 more (see summary.json composition)')
 
 
+def test_not_checked_lines():
+    """FIX_SPEC R5: the dynamic lines of report section 2 on hand-made sections. The alignment-evidence classes (an
+    unreadable section has none), the obs_index_not_original_cell_id count, no relative depth rule (basis none on both
+    depth metrics and no unit-level peers), top_gene / cell_loss without the dataset basis (the union, with the counts
+    per metric), and the datasets too small for an alignment tag at three --align_dataset_share values; names only up
+    to 30 sections."""
+    def sec(name, split='train', cells=10, spearman=NAN, exceed=NAN, om=NAN, notes='', depth='dataset', unit='u1',
+            top='dataset', spacing='dataset', align_n=5, unreadable=False):
+        return {'section': name, 'dataset_id': name.split('_')[0], 'split': split, 'cells': cells,
+                'provider_spearman': spearman, 'provider_exceed_share': exceed, 'original_id_match_share': om,
+                'notes': notes, 'tx_median_basis': depth, 'genes_median_basis': depth, 'dataset_unit': unit,
+                'top1_share_basis': top, 'spacing_basis': spacing, '_align_n': align_n, '_unreadable': unreadable}
+    sections = [
+        sec('1_batch0', spearman=0.99, om=1.0), sec('1_batch1', exceed=0.0, om=0.5),
+        sec('2_batch0', spearman=0.95, om=0.0, notes='obs_index_not_original_cell_id', align_n=2),
+        sec('3_batch0', om=1.0, cells=20, align_n=1, top='panel'),
+        sec('4_batch0', depth='none', unit='u4', top='none', spacing='none', align_n=0),
+        sec('5_batch0', depth='none', unit='u5', spacing='bin', align_n=3),
+        sec('6_batch0', unreadable=True, align_n=None, depth='', top='', spacing='', unit=''),
+        sec('7_batch0', split='validation', om=0.0, notes='obs_index_not_original_cell_id', align_n=1, top='panel')]
+    units = {'u1': {'tx_median_basis': 'dataset', 'genes_median_basis': 'dataset'},
+             'u4': {'tx_median_basis': 'none', 'genes_median_basis': ''},
+             'u5': {'tx_median_basis': 'panel', 'genes_median_basis': 'none'}}
+    items = scs.not_checked_lines(scs.decide_defaults(), sections, units)
+    assert items[0][1:6] == [
+        '    provider column and id check: 2 training sections, 20 cells: 1_batch0, 1_batch1',
+        '    provider column only: 1 training sections, 10 cells: 2_batch0',
+        '    id check only: 1 training sections, 20 cells: 3_batch0',
+        '    none: 3 training sections, 30 cells: 4_batch0, 5_batch0, 6_batch0; datasets 4, 5, 6',
+        '    obs_index_not_original_cell_id notes: 1 training sections, 10 cells: 2_batch0; held out: 1 sections']
+    assert items[1] == ['no relative depth rule could judge (basis none on tx_median and genes_median, and no '
+                        'unit-level peers): 1 training sections, 10 cells: 4_batch0']
+    assert items[2] == ['top_gene and cell_loss are judged only within the dataset unit; without the dataset basis on '
+                        'top1_share or spacing: 3 training sections, 40 cells: 3_batch0, 4_batch0, 5_batch0 (2 on '
+                        'top1_share, 2 on spacing)']
+    for share, n_min, small in (('0.5', 3, '3 datasets, 3 training sections, 40 cells: 2_batch0, 3_batch0, 4_batch0'),
+                                ('0.75', 2, '2 datasets, 2 training sections, 30 cells: 3_batch0, 4_batch0'),
+                                ('0.3', 4, '4 datasets, 4 training sections, 50 cells: 2_batch0, 3_batch0, 4_batch0, '
+                                           '5_batch0')):
+        items = scs.not_checked_lines(scs.decide_defaults(align_dataset_share=float(share)), sections, units)
+        assert items[3] == ['obs_misaligned and provider_count_mismatch are judged only within the dataset '
+                            f'(dataset_id, all splits): no section of a dataset with fewer than {n_min} evaluable '
+                            f'sections can get either as a review tag (n(D) < {n_min} at --align_dataset_share '
+                            f'{share}): {small}'], share
+    assert [scs.align_min_members(x) for x in (0.5, 0.75, 1.5, 1 / 3, 0.3, 0.25, 0.01)] == [3, 2, 2, 4, 4, 5, 101]
+    assert scs.align_min_members(0) is None
+    many = [sec(f'8_batch{k}', depth='none', unit='u4') for k in range(31)]
+    items = scs.not_checked_lines(scs.decide_defaults(), many, units)
+    assert items[1][0].endswith('peers): 31 training sections, 310 cells')
+
+
 def test_value_texts_of_section_6():
     """FIX_SPEC P (r2-review-surface-6, -7): the value texts of report section 6, NaN branches included; the provider
     line of a row with an alignment note; the dataset medians (readable sections, all splits)."""
@@ -3063,6 +3350,62 @@ def test_value_texts_of_section_6():
             {'dataset_id': '43', 'split': 'validation', 'provider_spearman': 0.375}]
     assert scs.dataset_medians(secs, ['provider_spearman', 'provider_exceed_share']) == {
         ('42', 'provider_spearman'): 0.5, ('43', 'provider_spearman'): 0.375}
+
+
+def test_near_copy_categories_and_section_9_lines():
+    """FIX_SPEC R5 (r2-review-surface-2): the four near-copy categories are disjoint and cover every pair; section 9
+    counts them, names near_copies.tsv and lists every untagged cross-split pair; the chance pairs and the units with
+    peer_chance_rate > 0 (T2)."""
+    def pair(a, sa, b, sb, tagged, r=0.999):
+        return {'section_a': a, 'split_a': sa, 'section_b': b, 'split_b': sb, 'same_dataset': a[:2] == b[:2],
+                'tagged': tagged, 'profile_r': r, 'cells_ratio': 1.0}
+    near = [pair('11_batch0', 'train', '12_batch0', 'test', True),
+            pair('11_batch1', 'train', '11_batch2', 'train', False),
+            pair('13_batch0', 'train', '13_batch1', 'validation', False, 0.996273),
+            pair('14_batch0', 'test', '15_batch0', 'test', False),
+            pair('14_batch1', 'test', '14_batch2', 'validation', False),
+            pair('16_batch0', 'train', '17_batch0', 'train', True)]
+    cats = scs.near_copy_categories(near)
+    assert {k: [p['section_a'] for p in v] for k, v in cats.items()} == {
+        'tagged': ['11_batch0', '16_batch0'], 'same_dataset_train_train': ['11_batch1'],
+        'cross_split_untagged': ['13_batch0'], 'heldout_only': ['14_batch0', '14_batch1']}
+    information = {'chance_pairs': [{'section_a': '18_batch0', 'section_b': '18_batch1', 'split_a': 'train',
+                                     'split_b': 'train', 'cells_a': 400, 'cells_b': 400, 'shared': 400, 'share_a': 1.0,
+                                     'share_b': 1.0, 'expected_chance': 0.0}],
+                   'peer_chance_units': {'units': 1, 'of': 9, 'list': ['18|xenium|gp-x']}}
+    lines = scs.information_section_lines(scs.decide_defaults(), [], near, {'near_copies.tsv': 'NC.tsv'}, information)
+    i = lines.index('  near copies: 6 pairs in NC.tsv: tagged 2; same-dataset training/training 1; cross-split (same '
+                    'dataset, one training and one held-out side, untagged) 1; held-out only 2')
+    assert lines[i + 1] == ('    untagged cross-split pair: 13_batch0 (train) / 13_batch1 (validation): profile r '
+                            '0.996273, cells ratio 1')
+    assert lines[i + 2].startswith('  notes by kind ')
+    j = lines.index('  pairs classed chance with a share of at least --dup_exclude_share (0.5): 1')
+    assert lines[j + 1:j + 3] == ['    18_batch0 (train, 400 cells) / 18_batch1 (train, 400 cells): 400 shared cells, '
+                                  'shares 1 / 1, expected by chance 0',
+                                  '  dataset units with peer_chance_rate > 0: 1 of 9: 18|xenium|gp-x']
+    assert lines[0] == '  Nothing listed here changes a decision.'
+
+
+REQUIRED_NOTE_KINDS = (                   # FIX_SPEC R5's list, written out here (not taken from the module)
+    'obs_index_not_original_cell_id', 'audit_conflict', 'audit_key_not_corroborated', 'audit_not_comparable',
+    'audit_outputs_side_by_side', 'audit_fov_border_pairs', 'audit_cells_mismatch', 'audit_file_verdicts', 'no_peers',
+    'files_disagree', 'files_differ_in_genes', 'pooled_approx', 'x_noninteger', 'section_id_mismatch',
+    'unit_panel_merged', 'few_tiles', 'gene_dropouts', 'obs_misaligned_dataset_wide', 'obs_misaligned_no_siblings',
+    'provider_count_mismatch_dataset_wide', 'provider_count_mismatch_no_siblings', 'top_gene_vs_panel',
+    'top_gene_vs_bin', 'cell_loss_vs_panel', 'cell_loss_vs_bin', 'floor_share_absolute')
+
+
+def test_notes_by_kind_cover_the_required_kinds(fx_r, fx_d):
+    """FIX_SPEC R5 (r2-review-surface-3): report section 9 has one line for every required note kind, present or not
+    ('<kind>: none'), on fixtures R and D."""
+    for prefix in (fx_r.prefix, fx_d.prefix):
+        nine = _report(prefix)[1][9]
+        start = nine.index('  notes by kind (training sections with their cells, keep included; held-out sections as '
+                           'counts):')
+        kinds = [ln.split(':')[0].strip() for ln in nine[start + 1:] if re.match(r'    \S', ln)]
+        assert len(kinds) == len(set(kinds))
+        assert [k for k in REQUIRED_NOTE_KINDS if k not in kinds] == []
+        assert kinds[:len(REQUIRED_NOTE_KINDS)] == list(REQUIRED_NOTE_KINDS)
 
 
 # ------------------------------------------------------------------------------------------------------ 19. plots

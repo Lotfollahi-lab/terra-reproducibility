@@ -72,7 +72,8 @@ The rules (decide; thresholds are options, all recorded in the summary):
   overlay_unconfirmed, close_pairs, duplicated_rows, no_coordinates,
   unreadable and error; possible re-processed copies of another dataset;
   partial sharing of cells; unreadable files.
-- Information only (notes, listed in the report): gene dropouts; top-gene
+- Information only (notes, listed in report section 9 with the near copies,
+  the chance-classed pairs and the notes by kind): gene dropouts; top-gene
   domination and cell loss against panel or bin peers (other datasets);
   alignment effects shared by the dataset (or of a section without siblings).
 - Only training sections get keep, exclude or review; held-out sections are
@@ -88,14 +89,20 @@ signed off (--guard_sign_off), with the overlay audit used and without
 --allow_partial or unresolved failed files. Otherwise decide prints
 "DECISIONS NOT WRITTEN:" and the reasons as its last lines (exit code 0).
 
-What is not checked (the report repeats it): re-processed or re-segmented
-copies other than the near-copy candidates, and serial-section leakage;
-transcript-level metrics (Q20 share, share of transcripts assigned to cells,
-decoded transcripts per area: silver holds no transcripts); MERSCOPE blank
-rates (blanks were dropped at extraction); z-stacks; cell-type composition,
-IF intensities, doublet scores, illumination gradients, edge effects; the
-audit's FOV-local thresholds (synthetic only, so fov_local is review); and
-the thresholds are uncalibrated on the real distributions.
+What is not checked (report section 2 repeats it): re-processed or
+re-segmented copies other than the near-copy candidates; serial-section
+leakage (same-dataset near copies are found and listed in report section 9
+and P_near_copies.tsv, but not tagged); transcript-level metrics (Q20 share,
+share of transcripts assigned to cells, decoded transcripts per area: silver
+holds no transcripts); MERSCOPE blank rates (blanks were dropped at
+extraction); z-stacks; cell-type composition, IF intensities, doublet scores,
+illumination gradients, edge effects; the audit's FOV-local thresholds
+(synthetic only, so fov_local is review); and the thresholds are
+uncalibrated on the real distributions. Section 2 also counts the training
+sections that the rules could not judge: their obs-alignment evidence by
+class, no relative depth rule (no peers), top_gene / cell_loss without the
+dataset basis, and obs alignment in datasets too small for an alignment
+review tag (fewer than 3 evaluable sections at --align_dataset_share 0.5).
 
 Usage (farm22; run from analysis/data_preparation of a `git archive` export
 of the branch, with REPRO_COMMIT at its top):
@@ -4146,7 +4153,9 @@ def run_decide(args, command):
     summary['pairs'] = OrderedDict([('rows', len(pairs)), ('by_relation', OrderedDict(sorted(relation_counts.items()))),
                                     ('common_hash_cells', int(sum(s.get('hash_common_cells', 0) for s in stat_secs)))])
     summary['near_copies'] = OrderedDict([('pairs', len(near)), ('tagged', sum(1 for p in near if p['tagged'])),
-                                          ('same_dataset', sum(1 for p in near if p['same_dataset']))])
+                                          ('same_dataset', sum(1 for p in near if p['same_dataset'])),
+                                          ('categories', OrderedDict((k, len(v)) for k, v in
+                                                                     near_copy_categories(near).items()))])
     summary['partial'] = OrderedDict([('partial', shards['partial']), ('missing_folders', shards['missing_folders'])])
     summary['failed'] = OrderedDict([
         ('unreadable_sections', [s['section'] for s in unreadable]),
@@ -4226,6 +4235,92 @@ def _tokens(text):
 
 def _note_kinds(s):
     return [n.split(':')[0] for n in _tokens(s.get('notes'))]
+
+
+def _rows_text(rows, what='training sections'):
+    """'<n> training sections, <cells> cells' plus ': name, ...' when there are at most REPORT_LIST_MAX rows."""
+    names = [s['section'] for s in rows]
+    text = f"{len(rows)} {what}, {int(sum(int(s['cells']) for s in rows))} cells"
+    return text + (': ' + ', '.join(names) if names and len(names) <= REPORT_LIST_MAX else '')
+
+
+ALIGN_EVIDENCE = OrderedDict([('provider_and_id', 'provider column and id check'),
+                              ('provider', 'provider column only'), ('id', 'id check only'), ('none', 'none')])
+
+
+def alignment_evidence(s):
+    """FIX_SPEC R5 (r2-real-measure-semantics-2): the obs-alignment evidence of a section, a key of ALIGN_EVIDENCE.
+    provider: a provider transcript column was compared with X (provider_spearman or provider_exceed_share finite);
+    id: the obs index holds the provider's cell ids (original_id_match_share finite and > 0)."""
+    provider = not (is_nan(s.get('provider_spearman')) and is_nan(s.get('provider_exceed_share')))
+    om = s.get('original_id_match_share')
+    ident = not is_nan(om) and float(om) > 0
+    return 'provider_and_id' if provider and ident else 'provider' if provider else 'id' if ident else 'none'
+
+
+def align_min_members(share):
+    """The smallest n(D) at which one section carrying an alignment tag is section-specific in align_dataset_step
+    (n(D) >= 2 and 1 / n(D) < --align_dataset_share; 3 at the default 0.5): in a dataset with fewer evaluable
+    sections, neither alignment tag can be a review tag. None for a share <= 0 (refused as a usage error)."""
+    share = float(share)
+    if not share > 0:
+        return None
+    n = 2
+    while not 1 / n < share:
+        n += 1
+    return n
+
+
+def not_checked_lines(args, sections, units):
+    """The dynamic items of report section 2 (FIX_SPEC R5): per item a list of lines, the first one the bullet.
+    Training sections the rules could not judge: their obs-alignment evidence by class; no relative depth rule
+    (basis none on tx_median and genes_median, and no unit-level peers); top_gene / cell_loss without the dataset
+    basis; obs_misaligned / provider_count_mismatch in datasets with fewer evaluable sections than
+    align_min_members (n(D) < 3 at the default --align_dataset_share)."""
+    units = units or {}
+    train = [s for s in sections if s['split'] == 'train']
+    readable = [s for s in train if not s.get('_unreadable')]
+    items = []
+    by_class = OrderedDict((k, []) for k in ALIGN_EVIDENCE)
+    for s in train:
+        by_class[alignment_evidence(s)].append(s)
+    lines = ['obs alignment evidence per training section (what obs_misaligned and provider_count_mismatch can '
+             'judge; provider: provider_spearman or provider_exceed_share measured; id: original_id_match_share > 0):']
+    for key, label in ALIGN_EVIDENCE.items():
+        rows = by_class[key]
+        line = f'    {label}: {_rows_text(rows)}'
+        if key == 'none' and rows:
+            line += '; datasets ' + ', '.join(sorted({s['dataset_id'] for s in rows}, key=natural_key))
+        lines.append(line)
+    noted = [s for s in sections if 'obs_index_not_original_cell_id' in _note_kinds(s)]
+    noted_train = [s for s in noted if s['split'] == 'train']
+    lines.append(f'    obs_index_not_original_cell_id notes: {_rows_text(noted_train)}; held out: '
+                 f'{len(noted) - len(noted_train)} sections')
+    lines.append("    n_genes_below_share checks only the row order after harmonize: scanpy's filter_cells rewrites "
+                 'n_genes from X')
+    items.append(lines)
+
+    def no_basis(d, metric):
+        return (d.get(f'{metric}_basis') or 'none') == 'none'
+    depth = ('tx_median', 'genes_median')
+    nodepth = [s for s in readable if all(no_basis(s, m) for m in depth)
+               and all(no_basis(units.get(s.get('dataset_unit')) or {}, m) for m in depth)]
+    items.append(['no relative depth rule could judge (basis none on tx_median and genes_median, and no unit-level '
+                  f'peers): {_rows_text(nodepth)}'])
+    top = {s['section'] for s in readable if s.get('top1_share_basis') != 'dataset'}
+    spacing = {s['section'] for s in readable if s.get('spacing_basis') != 'dataset'}
+    either = [s for s in readable if s['section'] in top or s['section'] in spacing]
+    items.append(['top_gene and cell_loss are judged only within the dataset unit; without the dataset basis on '
+                  f'top1_share or spacing: {_rows_text(either)} ({len(top)} on top1_share, {len(spacing)} on '
+                  'spacing)'])
+    n_min = align_min_members(args.align_dataset_share)
+    small = [s for s in readable if (s.get('_align_n') or 0) < n_min]
+    datasets = {s['dataset_id'] for s in small}
+    items.append(['obs_misaligned and provider_count_mismatch are judged only within the dataset (dataset_id, all '
+                  f'splits): no section of a dataset with fewer than {n_min} evaluable sections can get either as a '
+                  f'review tag (n(D) < {n_min} at --align_dataset_share {g6(args.align_dataset_share)}): '
+                  f'{len(datasets)} datasets, ' + _rows_text(small)])
+    return items
 
 
 def composition_change_text(before, after, limit=REPORT_LIST_MAX):
@@ -4356,11 +4451,137 @@ def override_paste_lines(train):
     return out
 
 
+def near_copy_categories(near):
+    """The near-copy pairs by category (FIX_SPEC R5, r2-review-surface-2): tagged (another dataset, a training side),
+    same-dataset training/training, cross-split (same dataset, one training and one held-out side; untagged) and
+    held-out only. The four are disjoint and cover every pair."""
+    out = OrderedDict([('tagged', []), ('same_dataset_train_train', []), ('cross_split_untagged', []),
+                       ('heldout_only', [])])
+    for p in near:
+        n_train = (p['split_a'] == 'train') + (p['split_b'] == 'train')
+        if p['tagged']:
+            out['tagged'].append(p)
+        elif n_train == 2:
+            out['same_dataset_train_train'].append(p)
+        elif n_train == 1:
+            out['cross_split_untagged'].append(p)
+        else:
+            out['heldout_only'].append(p)
+    return out
+
+
+NOTE_KINDS = ('obs_index_not_original_cell_id', 'audit_conflict', 'audit_key_not_corroborated', 'audit_not_comparable',
+              'audit_outputs_side_by_side', 'audit_fov_border_pairs', 'audit_cells_mismatch', 'audit_file_verdicts',
+              'no_peers', 'files_disagree', 'files_differ_in_genes', 'pooled_approx', 'x_noninteger',
+              'section_id_mismatch', 'unit_panel_merged', 'few_tiles', 'gene_dropouts', 'obs_misaligned_dataset_wide',
+              'obs_misaligned_no_siblings', 'provider_count_mismatch_dataset_wide',
+              'provider_count_mismatch_no_siblings', 'top_gene_vs_panel', 'top_gene_vs_bin', 'cell_loss_vs_panel',
+              'cell_loss_vs_bin', 'floor_share_absolute', 'decision_changed_by_manual_pass')
+
+
+def notes_by_kind(sections):
+    """kind -> (training sections carrying a note of that kind, keep included; number of held-out sections), for
+    every kind of NOTE_KINDS (in that order) and then every other kind present (FIX_SPEC R5, r2-review-surface-3)."""
+    found = OrderedDict()
+    for s in sorted(sections, key=lambda x: natural_key(x['section'])):
+        for kind in OrderedDict.fromkeys(_note_kinds(s)):
+            found.setdefault(kind, []).append(s)
+    out = OrderedDict()
+    for kind in list(NOTE_KINDS) + sorted(k for k in found if k not in NOTE_KINDS):
+        rows = found.get(kind, [])
+        train = [s for s in rows if s['split'] == 'train']
+        out[kind] = (train, len(rows) - len(train))
+    return out
+
+
+def _wrapped(items, indent, per_line=8):
+    return [indent + ', '.join(items[i:i + per_line]) for i in range(0, len(items), per_line)]
+
+
+def information_section_lines(args, sections, near, outputs, information):
+    """Report section 9, information only (no decision; FIX_SPEC R5): R2's dataset-wide and no-siblings lines, R3 /
+    R4's cross-dataset lines, R1's gene dropouts, T2's chance pairs, the near copies by category and the notes by
+    kind."""
+    out = []
+    w = out.append
+    w('  Nothing listed here changes a decision.')
+    w('  obs alignment effects shared by the dataset or of a section without siblings (notes '
+      '<tag>_dataset_wide / <tag>_no_siblings, no tag):')
+    for e in information.get('align') or []:
+        comps = '; '.join(f"{c['component']} ({c['column']}) violated by {c['violating']}, {g6(c['min'])} to "
+                          f"{g6(c['max'])} over the members" for c in e['components'])
+        names = e['sections'] if len(e['sections']) <= REPORT_LIST_MAX else []
+        w(f"    dataset {e['dataset_id']}: {e['tag']} {e['kind']}, {e['k']} of {e['n']} evaluable sections "
+          f"({len(e['train_sections'])} training, {e['train_cells']} cells){': ' + ', '.join(names) if names else ''}"
+          f'; {comps}')
+    if not information.get('align'):
+        w('    none')
+    w('  top_gene against other datasets (panel or bin basis; notes top_gene_vs_<basis>, no tag), per dataset:')
+    for e in information.get('top_gene_vs') or []:
+        w(f"    dataset {e['dataset_id']} ({', '.join(e['bases'])}): share {g6(e['share_min'])} to "
+          f"{g6(e['share_max'])}, {e['train_cells']} training cells")
+        for r in e['sections']:
+            gene = f"{r['symbol']} ({r['gene']})" if r['symbol'] and r['symbol'] != r['gene'] else r['gene']
+            peer = ('not measured by any peer' if is_nan(r['top1_peer_share'])
+                    else f"top1_peer_share {g6(r['top1_peer_share'])}")
+            w(f"      {r['section']} ({r['split']}, {r['cells']} cells): {r['basis']}, gene {gene}, share "
+              f"{g6(r['share'])}, {peer}, {r['n_peers']} peers, peer median top1 share {g6(r['peer_median'])}")
+    if not information.get('top_gene_vs'):
+        w('    none')
+    w('  cell_loss against other datasets (panel or bin basis; notes cell_loss_vs_<basis>, no tag), per dataset:')
+    for e in information.get('cell_loss_vs') or []:
+        w(f"    dataset {e['dataset_id']} ({', '.join(e['bases'])}): spacing ratio {g6(e['ratio_min'])} to "
+          f"{g6(e['ratio_max'])}, {e['train_cells']} training cells")
+        for r in e['sections']:
+            area = ('area ratio to the peers unknown' if is_nan(r['area_ratio_to_peers']) else
+                    f"area ratio to the spacing peers {g6(r['area_ratio_to_peers'])} ({r['area_peers']} peers, "
+                    f"{r['area_column']})")
+            w(f"      {r['section']} ({r['split']}, {r['cells']} cells): {r['basis']}, spacing {g6(r['spacing'])} vs "
+              f"peer median {g6(r['peer_median'])} ({r['n_peers']} peers), ratio {g6(r['ratio'])}; {area}")
+    if not information.get('cell_loss_vs'):
+        w('    none')
+    w('  gene dropouts (notes gene_dropouts:<n>, no tag), per dataset unit:')
+    for e in information.get('gene_dropouts') or []:
+        w(f"    {e['unit']}:")
+        for r in e['sections']:
+            w(f"      {r['section']} ({r['split']}, {r['cells']} cells): {r['gene_dropouts']} dropout genes; "
+              f"dropout_genes {','.join(r['dropout_genes']) or '(none)'}")
+    if not information.get('gene_dropouts'):
+        w('    none')
+    chance = information.get('chance_pairs') or []
+    w(f'  pairs classed chance with a share of at least --dup_exclude_share ({g6(args.dup_exclude_share)}): '
+      f'{len(chance) or "none"}')
+    for p in chance:
+        w(f"    {p['section_a']} ({p['split_a']}, {p['cells_a']} cells) / {p['section_b']} ({p['split_b']}, "
+          f"{p['cells_b']} cells): {p['shared']} shared cells, shares {g6(p['share_a'])} / {g6(p['share_b'])}, "
+          f"expected by chance {g6(p['expected_chance'])}")
+    units = information.get('peer_chance_units') or {}
+    listed = units.get('list') or []
+    w(f"  dataset units with peer_chance_rate > 0: {units.get('units', 0)} of {units.get('of', 0)}"
+      + (': ' + ', '.join(listed) if listed and len(listed) <= REPORT_LIST_MAX else ''))
+    cats = near_copy_categories(near)
+    w(f"  near copies: {len(near)} pairs in {outputs['near_copies.tsv']}: tagged {len(cats['tagged'])}; same-dataset "
+      f"training/training {len(cats['same_dataset_train_train'])}; cross-split (same dataset, one training and one "
+      f"held-out side, untagged) {len(cats['cross_split_untagged'])}; held-out only {len(cats['heldout_only'])}")
+    for p in cats['cross_split_untagged']:
+        w(f"    untagged cross-split pair: {p['section_a']} ({p['split_a']}) / {p['section_b']} ({p['split_b']}): "
+          f"profile r {g6(p['profile_r'])}, cells ratio {g6(p['cells_ratio'])}")
+    w('  notes by kind (training sections with their cells, keep included; held-out sections as counts):')
+    for kind, (train, n_held) in notes_by_kind(sections).items():
+        if not train and not n_held:
+            w(f'    {kind}: none')
+            continue
+        w(f"    {kind}: {len(train)} training sections, {int(sum(int(s['cells']) for s in train))} cells; held out: "
+          f'{n_held} sections')
+        out.extend(_wrapped([f"{s['section']} ({int(s['cells'])})" for s in train], '      '))
+    return out
+
+
 def build_report(args, shards, sections, zero_cells, multi, counts, reason_counts, guard, unsigned, composition,
                  pairs, near, audit_join, failed, unresolved, failed_heldout, plots, plots_dir, outputs, written,
                  reasons, heldout_source, corpus_sections, information=None, units=None, partners=None):
     """The report text (A.4.10). `information`: summary['information'] (the information-only lines of FIX_SPEC R1-R4,
-    T1, T2 and R6), for sections 6 and 7. `units`: the dataset units (unit-level peers). `partners`: training
+    T1, T2 and R6), for sections 6, 7 and 9. `units`: the dataset units (unit-level peers). `partners`: training
     section -> the sections whose maps are drawn as its possible_copy / shares_heldout_cells partners."""
     information = information or {}
     units = units or {}
@@ -4411,7 +4632,9 @@ def build_report(args, shards, sections, zero_cells, multi, counts, reason_count
     w('2. What was not checked')
     for line in (
             're-processed or re-segmented copies other than the near-copy candidates (pseudobulk r >= '
-            f'{args.near_min_r}), and serial-section leakage',
+            f'{args.near_min_r}, cell-count and bounding-box ratios within [{args.near_ratio_low}, '
+            f'{args.near_ratio_high}]); serial-section leakage: same-dataset near copies are found and listed in '
+            'section 9 and near_copies.tsv, but not tagged',
             'transcript-level metrics (Q20 share, share of transcripts assigned to cells, decoded transcripts per '
             'area): silver holds no transcripts',
             'MERSCOPE blank rates (blanks were dropped at extraction)',
@@ -4421,6 +4644,9 @@ def build_report(args, shards, sections, zero_cells, multi, counts, reason_count
             "the audit's FOV-local thresholds (synthetic only; fov_local is review)",
             'the thresholds are uncalibrated on the real distributions'):
         w(f'  - {line}')
+    for item in not_checked_lines(args, sections, units):     # FIX_SPEC R5: what the rules could not judge
+        w(f'  - {item[0]}')
+        out.extend(item[1:])
     w('')
     w('3. Decisions by reason (training sections; the deciding class only)')
     n_train_cells = sum(int(s['cells']) for s in train)
@@ -4537,7 +4763,10 @@ def build_report(args, shards, sections, zero_cells, multi, counts, reason_count
     if failed_heldout:
         w('  held-out sections with failed files (listed only): ' + '; '.join(_describe_row(r) for r in failed_heldout))
     w('')
-    w('9. decisions.tsv')
+    w('9. Information only (no decision)')
+    out.extend(information_section_lines(args, sections, near, outputs, information))
+    w('')
+    w('10. decisions.tsv')
     if written:
         w(f'  WRITTEN: {outputs["decisions.tsv"]}')
     else:
