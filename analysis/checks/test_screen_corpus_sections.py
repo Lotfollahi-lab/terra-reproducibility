@@ -1071,6 +1071,7 @@ def test_alignment_parts_and_the_dataset_step():
             _align_sec('6_batch2', exceed=NAN, spearman=NAN)]
     review, got, _ = _align_run(secs)
     assert review['6_batch0'] == ['before', 'after'] and got == [('6', 'obs_misaligned', 'dataset_wide', 1, 2)]
+    assert [(s['_align_member'], s['_align_n']) for s in secs] == [(True, 2), (True, 2), (False, 2)]   # for the report
     secs = [_align_sec('6_batch0', exceed=0.4), _align_sec('6_batch1'), _align_sec('6_batch2', exceed=NAN, om=1.0)]
     review, got, _ = _align_run(secs)
     assert review['6_batch0'] == ['before', 'obs_misaligned:provider_exceed=0.4', 'after'] and got == []

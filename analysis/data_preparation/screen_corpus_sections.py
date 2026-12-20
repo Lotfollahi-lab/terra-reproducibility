@@ -2854,13 +2854,17 @@ def align_dataset_step(secs, review, args):
     (`secs`) with at least one of the four alignment metrics finite; n(D) members, k_T(D) of them carry parts of tag
     T. Section-specific iff n(D) >= 2 and k_T(D) / n(D) < --align_dataset_share: the review tag T:<parts>, put
     where rule_pass held its place (s['_align_at'] in review[section]). n(D) < 2: the note T_no_siblings:<parts>.
-    Otherwise (dataset-wide; a tie counts as dataset-wide): the note T_dataset_wide:<parts>. Returns the information
-    lines of the dataset-wide and no-siblings groups (one per dataset and tag)."""
+    Otherwise (dataset-wide; a tie counts as dataset-wide): the note T_dataset_wide:<parts>. Every section of `secs`
+    gets s['_align_member'] (evaluable) and s['_align_n'] (n(D) of its dataset), for the report. Returns the
+    information lines of the dataset-wide and no-siblings groups (one per dataset and tag)."""
     share = float(args.align_dataset_share)
     members = OrderedDict()
     for s in sorted(secs, key=lambda x: natural_key(x['section'])):
-        if any(not is_nan(s.get(col)) for col in ALIGN_METRICS.values()):
+        s['_align_member'] = any(not is_nan(s.get(col)) for col in ALIGN_METRICS.values())
+        if s['_align_member']:
             members.setdefault(s['dataset_id'], []).append(s)
+    for s in secs:
+        s['_align_n'] = len(members.get(s['dataset_id'], ()))
     kind_of, lines = {}, []
     for dataset_id in sorted(members, key=natural_key):
         mem = members[dataset_id]
