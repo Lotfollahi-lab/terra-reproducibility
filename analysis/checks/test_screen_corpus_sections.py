@@ -1925,8 +1925,9 @@ def test_dataset_rows_never_cover_copy_or_leak_rows(tmp_path):
     assert dict(out['applied']) == {'1_batch1': ('keep', 'the copy is wanted', '1_batch1'),
                                     '1_batch0': ('keep', 'maps checked', 'dataset:1')}
     assert dict(out['dataset_skipped']) == {'1': ['1_batch2']}
-    # each copy or leak tag holds its row back: a dataset row matching only that row is refused
-    for tag in scs.COPY_LEAK_TAGS:
+    # each copy or leak tag of FIX_SPEC R6 (listed here, not taken from the module) holds its row back: a dataset row
+    # matching only that row is refused
+    for tag in ('possible_copy', 'shares_heldout_cells', 'shares_cells', 'duplicate_few_eligible', 'duplicate_of'):
         info = OrderedDict([('3_batch0', _r6_row('3', 'review', ['control_high:0.2', f'{tag}:3_batch1:5'])),
                             ('3_batch1', _r6_row('3', 'keep', []))])
         path = _write_overrides(tmp_path / f'r6_{tag}.tsv', [('dataset:3', 'keep', 'x')])
