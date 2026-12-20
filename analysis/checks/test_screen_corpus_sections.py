@@ -1750,6 +1750,106 @@ def test_overrides(fx_r, fx_d, tmp_path):
     assert pairs[('9101_batch1', '9101_batch2')] == 'duplicate_excluded_b'
 
 
+def _r6_row(dataset_id, decision, reasons, split='train'):
+    return {'split': split, 'dataset_id': dataset_id, 'rule_decision': decision, 'rule_reasons': list(reasons)}
+
+
+def test_dataset_rows_never_cover_copy_or_leak_rows(tmp_path):
+    """FIX_SPEC R6 (r2-review-surface-5), read_overrides: a dataset row does not apply to training review rows whose
+    first-pass reasons hold possible_copy, shares_heldout_cells, shares_cells, duplicate_few_eligible or duplicate_of;
+    they stay review until a section row resolves them, and a dataset row matching only such rows is refused. Also the
+    read_overrides half of the 4-section L9 case (r2-pass2-5)."""
+    sections = OrderedDict([
+        ('1_batch0', _r6_row('1', 'review', ['low_vs_panel:tx_median'])),
+        ('1_batch1', _r6_row('1', 'review', ['shares_cells:1_batch2:150'])),
+        ('1_batch2', _r6_row('1', 'review', ['within_section_copies:0.1', 'possible_copy:2_batch0'])),
+        ('1_batch3', _r6_row('1', 'keep', [])),
+        ('2_batch0', _r6_row('2', 'held_out', [], split='validation'))])
+    path = _write_overrides(tmp_path / 'r6_mixed.tsv', [('dataset:1', 'keep', 'maps checked')])
+    out = scs.read_overrides(path, sections)
+    assert dict(out['applied']) == {'1_batch0': ('keep', 'maps checked', 'dataset:1')}
+    assert dict(out['dataset_skipped']) == {'1': ['1_batch1', '1_batch2']}
+    # a section row resolves a copy row; the dataset row still leaves the other one
+    path = _write_overrides(tmp_path / 'r6_section.tsv', [('1_batch1', 'keep', 'the copy is wanted'),
+                                                           ('dataset:1', 'keep', 'maps checked')])
+    out = scs.read_overrides(path, sections)
+    assert dict(out['applied']) == {'1_batch1': ('keep', 'the copy is wanted', '1_batch1'),
+                                    '1_batch0': ('keep', 'maps checked', 'dataset:1')}
+    assert dict(out['dataset_skipped']) == {'1': ['1_batch2']}
+    # each copy or leak tag holds its row back: a dataset row matching only that row is refused
+    for tag in scs.COPY_LEAK_TAGS:
+        info = OrderedDict([('3_batch0', _r6_row('3', 'review', ['control_high:0.2', f'{tag}:3_batch1:5'])),
+                            ('3_batch1', _r6_row('3', 'keep', []))])
+        path = _write_overrides(tmp_path / f'r6_{tag}.tsv', [('dataset:3', 'keep', 'x')])
+        with pytest.raises(scs.Failure, match=re.escape(
+                'line 2: dataset:3 matches no training review row without a section row (rows with a copy or leak '
+                'tag need a section row: 3_batch0)')):
+            scs.read_overrides(path, info)
+    # without first-pass reasons (an older caller) every review row is matched, as before
+    plain = OrderedDict((s, {k: v for k, v in i.items() if k != 'rule_reasons'}) for s, i in sections.items())
+    out = scs.read_overrides(_write_overrides(tmp_path / 'r6_plain.tsv', [('dataset:1', 'keep', 'x')]), plain)
+    assert list(out['applied']) == ['1_batch0', '1_batch1', '1_batch2'] and dict(out['dataset_skipped']) == {}
+    # L9: X (keep), C (exclude: a copy of X), B (keep), R (review). With C and R as section rows the dataset line
+    # matches nothing; with only C as a section row it resolves R
+    l9 = OrderedDict([('7_batch0', _r6_row('7', 'keep', [])), ('7_batch1', _r6_row('7', 'exclude', ['duplicate_of:7_batch0'])),
+                      ('7_batch2', _r6_row('7', 'keep', [])), ('7_batch3', _r6_row('7', 'review', ['low_vs_panel:tx_median']))])
+    path = _write_overrides(tmp_path / 'l9_both.tsv', [('7_batch1', 'keep', 'copy kept'), ('7_batch3', 'keep', 'map checked'),
+                                                       ('dataset:7', 'keep', 'pasted from the report')])
+    with pytest.raises(scs.Failure, match=re.escape('dataset:7 matches no training review row without a section row')):
+        scs.read_overrides(path, l9)
+    path = _write_overrides(tmp_path / 'l9_c.tsv', [('7_batch1', 'keep', 'copy kept'),
+                                                    ('dataset:7', 'keep', 'pasted from the report')])
+    out = scs.read_overrides(path, l9)
+    assert dict(out['applied']) == {'7_batch1': ('keep', 'copy kept', '7_batch1'),
+                                    '7_batch3': ('keep', 'pasted from the report', 'dataset:7')}
+
+
+def test_dataset_rows_and_copy_rows_in_decide(fx_d, tmp_path):
+    """FIX_SPEC R6 on fixture D: pass 2 with the report's own dataset:9109 line (9109_batch1, shares_heldout_cells,
+    is its only review row) is refused; a section line resolves 9109_batch1. With 9105_batch2 under review for another
+    reason (audit close_pairs), dataset:9105 resolves 9105_batch2 only: 9105_batch0/1 (shares_cells) stay review,
+    are listed in summary information dataset_rows_skipped, and the final file is not written."""
+    report = outputs(fx_d.prefix, 'report.txt').read_text().split('\n')
+    line = next(ln for ln in report if ln.startswith('dataset:9109\t'))
+    assert line == 'dataset:9109\tkeep\t'
+    path = tmp_path / 'r6_9109.tsv'
+    path.write_text('section\tdecision\treason\n' + line + 'pasted from the report\n')
+    prefix = tmp_path / 'r6_9109' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', '--max_sections_per_hash', 4, '--overrides',
+                                      path, audit=fx_d.fx['audit_tsv']))
+    assert code == 1 and 'dataset:9109 matches no training review row without a section row (rows with a copy or ' \
+                         'leak tag need a section row: 9109_batch1)' in se, se
+    assert not outputs(prefix, 'decisions_proposed.tsv').exists()
+    rows = [dict(r, verdict='close_pairs') if r['section'] == '9105_batch2' else dict(r) for r in fx_d.fx['audit_rows']]
+    audit = sss.write_audit_tsv(str(tmp_path / 'audit_r6.tsv'), rows)
+    first = tmp_path / 'r6_first' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_d.screen, first, '--no_plots', '--max_sections_per_hash', 4, audit=audit))
+    assert code == 0, se
+    dec1 = by_section(read_tsv(outputs(first, 'decisions_proposed.tsv')))
+    assert [(s, dec1[s]['decision'], dec1[s]['reason']) for s in ('9105_batch0', '9105_batch1', '9105_batch2')] == [
+        ('9105_batch0', 'review', 'within_section_copies:0.1;shares_cells:9105_batch1:150'),
+        ('9105_batch1', 'review', 'shares_cells:9105_batch0:150'), ('9105_batch2', 'review', 'audit_close_pairs')]
+    assert _summary(first)['information']['dataset_rows_skipped'] == []
+    path = _write_overrides(tmp_path / 'r6_pass2.tsv', [('dataset:9105', 'keep', 'close pairs checked on the map'),
+                                                         ('9109_batch1', 'keep', 'five shared cells are acceptable')])
+    prefix = tmp_path / 'r6_pass2' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', '--max_sections_per_hash', 4, '--overrides',
+                                      path, audit=audit))
+    assert code == 0, se
+    dec = by_section(read_tsv(outputs(prefix, 'decisions_proposed.tsv')))
+    assert (dec['9105_batch2']['decision'], dec['9105_batch2']['source']) == ('keep', 'manual')
+    assert (dec['9109_batch1']['decision'], dec['9109_batch1']['source']) == ('keep', 'manual')
+    for s in ('9105_batch0', '9105_batch1'):
+        assert (dec[s]['decision'], dec[s]['reason'], dec[s]['source']) == (
+            dec1[s]['decision'], dec1[s]['reason'], 'rule'), s
+    summary = _summary(prefix)
+    assert summary['information']['dataset_rows_skipped'] == [{'dataset_id': '9105', 'line': 2, 'sections': [
+        {'section': '9105_batch0', 'decision': 'review', 'copy_or_leak': ['shares_cells:9105_batch1:150']},
+        {'section': '9105_batch1', 'decision': 'review', 'copy_or_leak': ['shares_cells:9105_batch0:150']}]}]
+    assert summary['decisions_written'] is False
+    assert any(re.match(r'\d+ review rows remain \(e\.g\. .*9105_batch0', r) for r in summary['not_written_because'])
+
+
 # ------------------------------------------------------------------------------------------------------ 13. guard
 def _guard_expected(fx, excluded):
     """Excluded share of the training cells per guard token, from the fixture description."""

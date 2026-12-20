@@ -3300,10 +3300,22 @@ def near_copies(secs, args):
 
 
 # ------------------------------------------------------------------------------- decide: overrides and the guard
+COPY_LEAK_TAGS = ('possible_copy', 'shares_heldout_cells', 'shares_cells', 'duplicate_few_eligible', 'duplicate_of')
+
+
+def copy_or_leak_tags(reasons):
+    """The copy or leak tags among `reasons` (FIX_SPEC R6): rows holding one need a section row of their own."""
+    return [t for t in reasons if t.split(':')[0] in COPY_LEAK_TAGS]
+
+
 def read_overrides(path, sections):
-    """The reviewed overrides TSV (A.4.9). `sections`: section -> {'split', 'dataset_id', 'rule_decision'} of every
-    decision row. Returns {'path', 'sha256', 'rows', 'section_rows', 'dataset_rows', 'applied'} where applied maps
-    each overridden training section to (decision, reason, row key). Any problem raises Failure."""
+    """The reviewed overrides TSV (A.4.9). `sections`: section -> {'split', 'dataset_id', 'rule_decision',
+    'rule_reasons' (optional: the first-pass reasons)} of every decision row. Returns {'path', 'sha256', 'rows',
+    'section_rows', 'dataset_rows', 'applied', 'dataset_skipped'} where applied maps each overridden training section
+    to (decision, reason, row key). A dataset row never covers a review row whose first-pass reasons hold a copy or
+    leak tag (FIX_SPEC R6): such rows stay review until a section row resolves them; dataset_skipped maps each dataset
+    row's id to the rows it left to section rows, and a dataset row that would match only such rows is refused like
+    one that matches nothing. Any problem raises Failure."""
     try:
         raw = Path(path).read_bytes()
         text = raw.decode('utf-8')
@@ -3348,17 +3360,25 @@ def read_overrides(path, sections):
     for key, (decision, reason, n) in section_rows.items():
         if key in sections and sections[key]['split'] == 'train':
             applied[key] = (decision, reason, key)
+    skipped = OrderedDict()
     for dataset_id, (decision, reason, n) in dataset_rows.items():
         matches = [s for s, info in sections.items() if info['dataset_id'] == dataset_id and info['split'] == 'train'
                    and info['rule_decision'] == 'review' and s not in section_rows]
+        held = [s for s in matches if copy_or_leak_tags(sections[s].get('rule_reasons') or ())]
+        matches = [s for s in matches if s not in held]
+        if held:
+            skipped[dataset_id] = held
         if not matches:
-            problems.append(f'line {n}: dataset:{dataset_id} matches no training review row without a section row')
+            problems.append(f'line {n}: dataset:{dataset_id} matches no training review row without a section row'
+                            + (f' (rows with a copy or leak tag need a section row: {_partners(held, 10)})' if held
+                               else ''))
         for s in matches:
             applied[s] = (decision, reason, f'dataset:{dataset_id}')
     if problems:
         raise Failure(f'{path}: the overrides are refused: ' + '; '.join(problems))
     return {'path': os.path.abspath(path), 'sha256': hashlib.sha256(raw).hexdigest(), 'rows': len(lines) - 1,
-            'section_rows': section_rows, 'dataset_rows': dataset_rows, 'applied': applied}
+            'section_rows': section_rows, 'dataset_rows': dataset_rows, 'applied': applied,
+            'dataset_skipped': skipped}
 
 
 def composition_guard(sections, decisions, args):
@@ -3807,7 +3827,9 @@ def run_decide(args, command):
     overrides, manual, final_dup = None, OrderedDict(), first
     if args.overrides:
         info = OrderedDict((s['section'], {'split': s['split'], 'dataset_id': s['dataset_id'],
-                                           'rule_decision': s['rule_decision']}) for s in sections)
+                                           'rule_decision': s['rule_decision'],
+                                           'rule_reasons': rule[s['section']][1] + rule[s['section']][2]})
+                           for s in sections)
         overrides = read_overrides(args.overrides, info)
         manual = OrderedDict((k, v) for k, v in overrides['applied'].items())
         final_dup = duplicate_pass(pairs, dup_info, OrderedDict((k, v[0]) for k, v in manual.items()), args)
@@ -3833,6 +3855,12 @@ def run_decide(args, command):
         s['audit_verdict'] = entry['verdict'] if entry and entry['verdict'] else ''
         s['audit_flagged'] = s['audit_verdict'] in FLAGGED
         s['notes'] = ';'.join(OrderedDict.fromkeys(s['_notes']))
+    # FIX_SPEC R6: the copy or leak rows that dataset rows left to section rows (with their final decision)
+    information['dataset_rows_skipped'] = [OrderedDict([
+        ('dataset_id', d), ('line', overrides['dataset_rows'][d][2]),
+        ('sections', [OrderedDict([('section', s), ('decision', by_name[s]['decision']),
+                                   ('copy_or_leak', copy_or_leak_tags(rule[s][1] + rule[s][2]))]) for s in rows])])
+        for d, rows in (overrides['dataset_skipped'] if overrides else {}).items()]
     train = [s for s in sections if s['split'] == 'train']
     guard = composition_guard(train, decisions, args)
     signed = set(args.guard_sign_off or [])
