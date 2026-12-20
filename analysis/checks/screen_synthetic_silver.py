@@ -425,7 +425,7 @@ for _k in range(6):
 _expect('9011_batch6', 'review', 'low_dataset:tx_median,genes_median;condition_minority:fibrosis:2/7')
 for _k in range(5):
     _expect(f'9012_batch{_k}', 'keep')
-_expect('9012_batch5', 'review', 'gene_dropouts:6')
+_expect('9012_batch5', 'keep')                    # gene_dropouts:6 is a note (FIX_SPEC R1)
 for _k in range(3):
     _expect(f'9013_batch{_k}', 'keep')
 _expect('9013_batch3', 'exclude', 'audit_overlay')

@@ -61,12 +61,18 @@ The rules (decide; thresholds are options, all recorded in the summary):
 - Review (never excluded by a rule): every gated depth outlier; depth lows
   against the panel or bin peers (units of fewer than 5 sections, and whole
   datasets); a high floor share; dead tiles or FOVs; a high negative-control
-  share; top-gene domination; cell loss (larger spacing); gene dropouts;
-  within-section copies; some duplicate rows; non-integer or negative X;
-  obs columns misaligned with X; partial or missing coordinates; the audit
-  verdicts fov_local, overlay_unconfirmed, close_pairs, duplicated_rows,
-  no_coordinates, unreadable and error; possible re-processed copies of
-  another dataset; partial sharing of cells; unreadable files.
+  share; top-gene domination and cell loss (larger spacing) within the
+  dataset unit; within-section copies; some duplicate rows; non-integer or
+  negative X; obs columns misaligned with X (obs_misaligned), or provider
+  counts that disagree with provably aligned rows (provider_count_mismatch),
+  when fewer than --align_dataset_share of the dataset's evaluable sections
+  show it; partial or missing coordinates; the audit verdicts fov_local,
+  overlay_unconfirmed, close_pairs, duplicated_rows, no_coordinates,
+  unreadable and error; possible re-processed copies of another dataset;
+  partial sharing of cells; unreadable files.
+- Information only (notes, listed in the report): gene dropouts; top-gene
+  domination and cell loss against panel or bin peers (other datasets);
+  alignment effects shared by the dataset (or of a section without siblings).
 - Only training sections get keep, exclude or review; held-out sections are
   measured, compared and reported, and always get held_out.
 
@@ -2769,6 +2775,163 @@ def recompute_dead_area(s, args):
 
 
 # ---------------------------------------------------------------------------------------------- decide: rules
+ALIGN_TAGS = ('obs_misaligned', 'provider_count_mismatch')       # FIX_SPEC R2, in reason order
+ALIGN_METRICS = OrderedDict([('provider_exceed', 'provider_exceed_share'), ('provider_spearman', 'provider_spearman'),
+                             ('n_genes_below', 'n_genes_below_share'), ('original_id', 'original_id_match_share')])
+ALIGN_COMPONENTS = {'obs_misaligned': tuple(ALIGN_METRICS),
+                    'provider_count_mismatch': ('provider_exceed', 'provider_spearman')}
+
+
+def align_parts(s, args):
+    """The obs-alignment parts of a section by tag (A.4.6; FIX_SPEC R2): OrderedDict tag -> [(component, text)].
+    The parts and thresholds are those of obs_misaligned. When original_id_match_share == 1 the X rows provably line
+    up with the provider's cell table (Xenium silver is built positionally, extract_utils.py:84), so the provider
+    parts (provider_exceed, provider_spearman) form provider_count_mismatch; otherwise every part is obs_misaligned.
+    n_genes_below and original_id always stay obs_misaligned; a section can carry both tags."""
+    a = float(args.align_review_share)
+    provider, other = [], []
+    v = s['provider_exceed_share']
+    if not is_nan(v) and v > a:
+        provider.append(('provider_exceed', f'provider_exceed={g6(v)}'))
+    v = s['provider_spearman']
+    if not is_nan(v) and v < float(args.align_min_spearman):
+        provider.append(('provider_spearman', f'provider_spearman={g6(v)}'))
+    v = s['n_genes_below_share']
+    if not is_nan(v) and v > a:
+        other.append(('n_genes_below', f'n_genes_below={g6(v)}'))
+    om = s['original_id_match_share']
+    if not is_nan(om) and 0 < om < 1 - a:
+        other.append(('original_id', f'original_id={g6(om)}'))
+    out = OrderedDict()
+    if not is_nan(om) and float(om) == 1.0:
+        if other:
+            out['obs_misaligned'] = other
+        if provider:
+            out['provider_count_mismatch'] = provider
+    elif provider or other:
+        out['obs_misaligned'] = provider + other
+    return out
+
+
+def align_dataset_step(secs, review, args):
+    """FIX_SPEC R2, after rule_pass of every section and before the provisional decisions: obs_misaligned and
+    provider_count_mismatch judged within the dataset (dataset_id, all splits). Members of D: the readable sections
+    (`secs`) with at least one of the four alignment metrics finite; n(D) members, k_T(D) of them carry parts of tag
+    T. Section-specific iff n(D) >= 2 and k_T(D) / n(D) < --align_dataset_share: the review tag T:<parts>, put
+    where rule_pass held its place (s['_align_at'] in review[section]). n(D) < 2: the note T_no_siblings:<parts>.
+    Otherwise (dataset-wide; a tie counts as dataset-wide): the note T_dataset_wide:<parts>. Returns the information
+    lines of the dataset-wide and no-siblings groups (one per dataset and tag)."""
+    share = float(args.align_dataset_share)
+    members = OrderedDict()
+    for s in sorted(secs, key=lambda x: natural_key(x['section'])):
+        if any(not is_nan(s.get(col)) for col in ALIGN_METRICS.values()):
+            members.setdefault(s['dataset_id'], []).append(s)
+    kind_of, lines = {}, []
+    for dataset_id in sorted(members, key=natural_key):
+        mem = members[dataset_id]
+        n = len(mem)
+        for tag in ALIGN_TAGS:
+            carriers = [s for s in mem if tag in (s.get('_align') or {})]
+            k = len(carriers)
+            if not k:
+                continue
+            kind = 'section' if n >= 2 and k / n < share else 'no_siblings' if n < 2 else 'dataset_wide'
+            for s in carriers:
+                kind_of[(s['section'], tag)] = kind
+            if kind == 'section':
+                continue
+            components = []
+            for comp in ALIGN_COMPONENTS[tag]:
+                col = ALIGN_METRICS[comp]
+                vals = _finite(s.get(col) for s in mem)
+                components.append(OrderedDict([
+                    ('component', comp), ('column', col),
+                    ('violating', sum(1 for s in carriers if any(c == comp for c, _ in s['_align'][tag]))),
+                    ('min', min(vals) if vals else float('nan')), ('max', max(vals) if vals else float('nan'))]))
+            lines.append(OrderedDict([
+                ('dataset_id', dataset_id), ('tag', tag), ('kind', kind), ('k', k), ('n', n),
+                ('sections', [s['section'] for s in carriers]),
+                ('train_sections', [s['section'] for s in carriers if s['split'] == 'train']),
+                ('train_cells', int(sum(float(s['cells']) for s in carriers if s['split'] == 'train'))),
+                ('components', components)]))
+    for s in secs:
+        tags = []
+        for tag, parts in (s.get('_align') or {}).items():
+            text = ','.join(t for _, t in parts)
+            kind = kind_of[(s['section'], tag)]
+            if kind == 'section':
+                tags.append(f'{tag}:{text}')
+            else:
+                s['_notes'].append(f'{tag}_{kind}:{text}')
+        at = s.get('_align_at', len(review[s['section']]))
+        review[s['section']][at:at] = tags
+    return lines
+
+
+def _spacing_peer_area_ratio(s):
+    """(area_median / median area_median of the section's spacing peers with the same area column, n of those
+    peers); (NaN, 0) when unknown (FIX_SPEC R4: the area ratio to the peers where known)."""
+    col = s.get('area_column')
+    if not col or is_nan(s.get('area_median')):
+        return float('nan'), 0
+    vals = _finite(p.get('area_median') for p in (s.get('_peers') or {}).get('spacing', [])
+                   if p.get('area_column') == col)
+    if not vals:
+        return float('nan'), 0
+    return _ratio(s['area_median'], float(np.median(vals))), len(vals)
+
+
+def information_lines(secs, units):
+    """The per-dataset lines of FIX_SPEC R1, R3 and R4 for the report's information section (no decision):
+    gene_dropouts (the sections with the note gene_dropouts:<n>, per dataset unit), top_gene_vs (the top1_share flags
+    on the panel or bin basis, per dataset_id) and cell_loss_vs (the spacing flags on the panel or bin basis, per
+    dataset_id, with the area ratio to the spacing peers where known)."""
+    ordered = sorted(secs, key=lambda x: natural_key(x['section']))
+    drop = OrderedDict()
+    for s in ordered:
+        if s.get('_dropout_note'):
+            drop.setdefault(s['dataset_unit'], []).append(OrderedDict([
+                ('section', s['section']), ('split', s['split']), ('cells', int(s['cells'])),
+                ('gene_dropouts', int(s['gene_dropouts'])),
+                ('dropout_genes', [g for g in str(s.get('dropout_genes') or '').split(',') if g])]))
+    gene_dropouts = [OrderedDict([('unit', u), ('dataset_id', units[u]['dataset_id']), ('sections', rows)])
+                     for u, rows in sorted(drop.items(), key=lambda kv: natural_key(kv[0]))]
+
+    def per_dataset(metric, entry):
+        by = OrderedDict()
+        for s in ordered:
+            if s.get(f'{metric}_flag') and s.get(f'{metric}_basis') in ('panel', 'bin'):
+                by.setdefault(s['dataset_id'], []).append(entry(s))
+        return by
+    top = per_dataset('top1_share', lambda s: OrderedDict([
+        ('section', s['section']), ('split', s['split']), ('cells', int(s['cells'])), ('basis', s['top1_share_basis']),
+        ('gene', s['_top_gene']), ('symbol', (s.get('_symbols') or {}).get(s['_top_gene'], '')),
+        ('share', s['top1_share']), ('top1_peer_share', s['top1_peer_share']),
+        ('n_peers', s['top1_share_n_peers']), ('peer_median', s['top1_share_peer_median'])]))
+
+    def loss_entry(s):
+        ratio, n_area = _spacing_peer_area_ratio(s)
+        return OrderedDict([
+            ('section', s['section']), ('split', s['split']), ('cells', int(s['cells'])), ('basis', s['spacing_basis']),
+            ('ratio', _ratio(s['spacing'], s['spacing_peer_median'])), ('spacing', s['spacing']),
+            ('n_peers', s['spacing_n_peers']), ('peer_median', s['spacing_peer_median']),
+            ('area_column', s.get('area_column') or ''), ('area_ratio_to_peers', ratio), ('area_peers', n_area)])
+    loss = per_dataset('spacing', loss_entry)
+
+    def lines(by, value):
+        out = []
+        for dataset_id, rows in by.items():
+            vals = _finite(r[value] for r in rows)
+            out.append(OrderedDict([
+                ('dataset_id', dataset_id), ('bases', sorted({r['basis'] for r in rows})),
+                ('sections', rows), ('train_cells', sum(r['cells'] for r in rows if r['split'] == 'train')),
+                (f'{value}_min', min(vals) if vals else float('nan')),
+                (f'{value}_max', max(vals) if vals else float('nan'))]))
+        return out
+    return OrderedDict([('gene_dropouts', gene_dropouts), ('top_gene_vs', lines(top, 'share')),
+                        ('cell_loss_vs', lines(loss, 'ratio'))])
+
+
 def _partners(items, limit=3):
     items = list(items)
     text = ','.join(items[:limit])
@@ -2822,8 +2985,9 @@ def depth_rule(s, units, args):
 
 
 def rule_pass(s, units, audit_entry, args):
-    """Every tag of a readable section except the duplicate and sharing tags: (exclude tags, review tags), and
-    notes added to s['_notes'] (A.4.6)."""
+    """Every tag of a readable section except the duplicate and sharing tags and the obs-alignment tags: (exclude
+    tags, review tags), and notes added to s['_notes'] (A.4.6). The alignment parts go to s['_align'] (and their
+    place in the review list to s['_align_at']) for align_dataset_step (FIX_SPEC R2)."""
     excl, review = [], []
     notes = s['_notes']
     audit_tags = list(audit_entry['tags']) if audit_entry else []
@@ -2848,15 +3012,25 @@ def rule_pass(s, units, audit_entry, args):
         review.append(f"dead_area:{s['dead_area_source']}:{g6(s['dead_area_share'])}")
     if s.get('neg_control_share_flag'):
         review.append(f"control_high:{g6(s['neg_control_share'])}")
-    if s.get('top1_share_flag'):
-        review.append(f"top_gene:{s['_top_gene']}:{g6(s['top1_share'])}")
-    if s.get('spacing_flag'):
-        review.append(f"cell_loss:{g6(_ratio(s['spacing'], s['spacing_peer_median']))}")
+    if s.get('top1_share_flag'):              # FIX_SPEC R3: a review tag only within the dataset unit
+        text = f"{s['_top_gene']}:{g6(s['top1_share'])}"
+        if s.get('top1_share_basis') == 'dataset':
+            review.append(f'top_gene:{text}')
+        else:
+            notes.append(f"top_gene_vs_{s.get('top1_share_basis')}:{text}")
+    if s.get('spacing_flag'):                 # FIX_SPEC R4: likewise
+        text = g6(_ratio(s['spacing'], s['spacing_peer_median']))
+        if s.get('spacing_basis') == 'dataset':
+            review.append(f'cell_loss:{text}')
+        else:
+            notes.append(f"cell_loss_vs_{s.get('spacing_basis')}:{text}")
     n_drop = s.get('gene_dropouts')
+    s['_dropout_note'] = False
     if not is_nan(n_drop):
         need = max(1, min(int(args.dropout_min_genes), math.ceil(float(args.dropout_min_share) * s['_n_G'])))
-        if n_drop >= need:
-            review.append(f'gene_dropouts:{int(n_drop)}')
+        if n_drop >= need:                    # FIX_SPEC R1: information only
+            notes.append(f'gene_dropouts:{int(n_drop)}')
+            s['_dropout_note'] = True
     rate, peer = s['chance_rate'], s['peer_chance_rate']
     if not is_nan(rate) and not is_nan(peer) and rate >= float(args.within_copies_min) and rate >= float(
             args.within_copies_factor) * peer:
@@ -2872,21 +3046,11 @@ def rule_pass(s, units, audit_entry, args):
              if not is_nan(s[col]) and s[col] > 0]
     if parts:
         review.append('x_values:' + ','.join(parts))
-    parts = []
-    a = float(args.align_review_share)
-    if not is_nan(s['provider_exceed_share']) and s['provider_exceed_share'] > a:
-        parts.append(f"provider_exceed={g6(s['provider_exceed_share'])}")
-    if not is_nan(s['provider_spearman']) and s['provider_spearman'] < float(args.align_min_spearman):
-        parts.append(f"provider_spearman={g6(s['provider_spearman'])}")
-    if not is_nan(s['n_genes_below_share']) and s['n_genes_below_share'] > a:
-        parts.append(f"n_genes_below={g6(s['n_genes_below_share'])}")
+    s['_align'] = align_parts(s, args)        # FIX_SPEC R2: tagged or noted by align_dataset_step
+    s['_align_at'] = len(review)
     om = s['original_id_match_share']
-    if not is_nan(om) and 0 < om < 1 - a:
-        parts.append(f'original_id={g6(om)}')
     if not is_nan(om) and om == 0:
         notes.append('obs_index_not_original_cell_id')
-    if parts:
-        review.append('obs_misaligned:' + ','.join(parts))
     parts = []
     for name in ('nonfinite', 'zero'):
         v = sh[name]
@@ -3376,11 +3540,15 @@ THRESHOLD_OPTIONS = (
     ('dropout_min_share', float, 0.01), ('coord_defect_share', float, 0.01), ('coord_dup_review', float, 0.05),
     ('dup_rows_review', float, 0.005), ('dup_rows_exclude', float, 0.05), ('within_copies_min', float, 0.01),
     ('within_copies_factor', float, 10.0), ('noninteger_review', float, 0.01), ('align_review_share', float, 0.01),
-    ('align_min_spearman', float, 0.9), ('near_min_shared_genes', float, 0.9), ('near_min_r', float, 0.995),
+    ('align_min_spearman', float, 0.9), ('align_dataset_share', float, 0.5),
+    ('near_min_shared_genes', float, 0.9), ('near_min_r', float, 0.995),
     ('near_ratio_low', float, 0.8), ('near_ratio_high', float, 1.25), ('pair_min_cells', int, 3),
     ('dup_chance_factor', float, 10.0), ('dup_exclude_share', float, 0.5), ('dup_min_cells', int, 100),
     ('dup_min_eligible_share', float, 0.5), ('dup_review_share', float, 0.01), ('max_sections_per_hash', int, 16),
     ('guard_share', float, 0.25), ('guard_dataset_share', float, 0.5), ('guard_gene_share', float, 0.25))
+THRESHOLD_HELP = {
+    'align_dataset_share': 'obs_misaligned / provider_count_mismatch is a review tag only when fewer than this share '
+                           'of the evaluable sections of its dataset carry it (else a dataset-wide note)'}
 
 
 def decide_defaults(**overrides):
@@ -3402,6 +3570,9 @@ def _finish_thresholds(args):
     args.size_bin_edges = edges
     parse_jaccard(args.jaccard)
     parse_jaccard(args.unit_jaccard)
+    share = float(args.align_dataset_share)
+    if not (math.isfinite(share) and share > 0):
+        raise UsageError(f'--align_dataset_share must be a share > 0, got {args.align_dataset_share!r}')
 
 
 def _decide_outputs(prefix):
@@ -3583,6 +3754,8 @@ def run_decide(args, command):
     ex_tags, rv_tags = OrderedDict(), OrderedDict()
     for s in stat_secs:
         ex_tags[s['section']], rv_tags[s['section']] = rule_pass(s, units, audit_join.get(s['section']), args)
+    information = OrderedDict([('align', align_dataset_step(stat_secs, rv_tags, args))])
+    information.update(information_lines(stat_secs, units))
     near = near_copies(stat_secs, args)
     copy_partners = collections.defaultdict(list)
     for p in near:
@@ -3787,11 +3960,13 @@ def run_decide(args, command):
         ('unreadable_sections', [s['section'] for s in unreadable]),
         ('failed_heldout_files', [_describe_row(r) for r in failed_heldout]),
         ('unresolved_failed_files', unresolved_failed)])
+    summary['information'] = information
     summary['decisions_written'] = write_final
     summary['not_written_because'] = reasons
     report = build_report(args, shards, sections, zero_cells, multi, counts, reason_counts, guard, unsigned,
                           summary['composition'], pairs, near, audit_join, failed, failed_unknown + failed_nosection,
-                          failed_heldout, plots, plots_dir, outputs, write_final, reasons, heldout_source, composition)
+                          failed_heldout, plots, plots_dir, outputs, write_final, reasons, heldout_source, composition,
+                          information=information)
     write_text_atomic(outputs['report.txt'], report)
     summary['outputs'] = OrderedDict((name, sha256_file(p)) for name, p in outputs.items()
                                      if os.path.exists(p) and name != 'summary.json')
@@ -3832,7 +4007,10 @@ def _write_decisions(path, rows, final):
 
 def build_report(args, shards, sections, zero_cells, multi, counts, reason_counts, guard, unsigned, composition,
                  pairs, near, audit_join, failed, unresolved, failed_heldout, plots, plots_dir, outputs, written,
-                 reasons, heldout_source, corpus_sections):
+                 reasons, heldout_source, corpus_sections, information=None):
+    """The report text (A.4.10). `information`: summary['information'] (the information-only lines of FIX_SPEC R1-R4,
+    T1, T2 and R6), for the information section."""
+    information = information or {}
     out = []
     w = out.append
     train = [s for s in sections if s['split'] == 'train']
@@ -4135,7 +4313,8 @@ def build_parser():
     d.add_argument('--max_plots', type=int, default=400, help='section maps at most')
     d.add_argument('--overwrite', action='store_true', help='replace existing outputs')
     for name, kind, default in THRESHOLD_OPTIONS:
-        d.add_argument(f'--{name}', type=kind, default=default, help=f'threshold (default {default})')
+        d.add_argument(f'--{name}', type=kind, default=default,
+                       help=THRESHOLD_HELP.get(name, 'threshold') + f' (default {default})')
     return parser
 
 

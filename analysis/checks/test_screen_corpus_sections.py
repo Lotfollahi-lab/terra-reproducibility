@@ -940,7 +940,7 @@ def test_rule_outcomes_of_fixture_r(fx_r):
     summary = json.loads(outputs(fx_r.prefix, 'summary.json').read_text())
     assert summary['decisions_written'] is False
     reasons = summary['not_written_because']
-    assert reasons[0].startswith('no --overrides') and reasons[1].startswith('27 review rows remain')
+    assert reasons[0].startswith('no --overrides') and reasons[1].startswith('26 review rows remain')
     assert len(reasons) == 2
     out_lines = fx_r.stdout.rstrip('\n').split('\n')
     assert out_lines[-3:] == ['DECISIONS NOT WRITTEN:'] + reasons
@@ -964,6 +964,271 @@ def test_rule_outcomes_of_fixture_r(fx_r):
     assert summary['reasons']['audit_overlay'] == {'sections': 1, 'cells': 900}
     by = summary['counts']['by_split_decision']['train']
     assert by['exclude']['cells'] == 5448 and sum(v['cells'] for v in by.values()) == 76287
+
+
+# ---------------------------------------------------------------------------- 6b. recalibrated rules (FIX_SPEC R1-R4)
+def _tokens(text):
+    return [t for t in (text or '').split(';') if t]
+
+
+def test_gene_dropouts_are_information_only(fx_r):
+    """FIX_SPEC R1: a section with gene_dropouts >= need has no review tag but the note gene_dropouts:<n>, and is
+    listed per dataset unit with at most 5 of its genes (fixture R 9012_batch5: 6 dropouts)."""
+    secs = by_section(read_tsv(outputs(fx_r.prefix, 'sections.tsv')))
+    r = secs['9012_batch5']
+    assert (r['decision'], r['all_reasons'], r['gene_dropouts']) == ('keep', '', '6')
+    assert 'gene_dropouts:6' in _tokens(r['notes'])
+    genes = r['dropout_genes'].split(',')
+    assert len(genes) == 5 and len(set(genes)) == 5
+    noted = [s for s, row in secs.items() if any(t.startswith('gene_dropouts:') for t in _tokens(row['notes']))]
+    assert noted == ['9012_batch5']
+    assert not any(t.startswith('gene_dropouts') for row in secs.values() for t in _tokens(row['all_reasons']))
+    info = _summary(fx_r.prefix)['information']['gene_dropouts']
+    assert [(line['dataset_id'], line['unit'] == secs['9012_batch5']['dataset_unit']) for line in info] == [
+        ('9012', True)]
+    assert info[0]['sections'] == [{'section': '9012_batch5', 'split': 'train', 'cells': 900, 'gene_dropouts': 6,
+                                    'dropout_genes': genes}]
+
+
+def _align_sec(section, split='train', cells=100, exceed=0.0, spearman=1.0, below=NAN, om=NAN):
+    """A section as rule_pass leaves it for align_dataset_step (FIX_SPEC R2): the four alignment metrics, its parts
+    (align_parts at the default thresholds) and its place in the review list (1: between 'before' and 'after')."""
+    s = {'section': section, 'dataset_id': section.split('_')[0], 'split': split, 'cells': cells,
+         'provider_exceed_share': exceed, 'provider_spearman': spearman, 'n_genes_below_share': below,
+         'original_id_match_share': om, '_notes': []}
+    s['_align'] = scs.align_parts(s, scs.decide_defaults())
+    s['_align_at'] = 1
+    return s
+
+
+def _align_run(secs, **overrides):
+    review = OrderedDict((s['section'], ['before', 'after']) for s in secs)
+    lines = scs.align_dataset_step(secs, review, scs.decide_defaults(**overrides))
+    return review, [(ln['dataset_id'], ln['tag'], ln['kind'], ln['k'], ln['n']) for ln in lines], lines
+
+
+def test_alignment_parts_and_the_dataset_step():
+    """FIX_SPEC R2. The parts keep their thresholds; id share 1 relabels the provider parts provider_count_mismatch.
+    Per dataset_id and tag: one of three is a review tag; two of three are dataset-wide notes plus one information
+    line; a single section gets the no_siblings note; one of two is dataset-wide (a tie); a non-evaluable sibling does
+    not count in n; --align_dataset_share moves the cut."""
+    def parts(s):
+        return OrderedDict((tag, [text for _, text in p]) for tag, p in s['_align'].items())
+    assert parts(_align_sec('1_batch0', exceed=0.4, om=1.0)) == {'provider_count_mismatch': ['provider_exceed=0.4']}
+    assert parts(_align_sec('1_batch0', exceed=0.4, spearman=0.5, below=0.2, om=1.0)) == OrderedDict([
+        ('obs_misaligned', ['n_genes_below=0.2']),
+        ('provider_count_mismatch', ['provider_exceed=0.4', 'provider_spearman=0.5'])])
+    for om in (0.5, 0.0, NAN):            # id share in (0, 1), 0 or NaN: every part is obs_misaligned
+        want = ['provider_exceed=0.4', 'provider_spearman=0.5'] + (['original_id=0.5'] if om == 0.5 else [])
+        assert parts(_align_sec('1_batch0', exceed=0.4, spearman=0.5, om=om)) == {'obs_misaligned': want}
+    assert parts(_align_sec('1_batch0', exceed=0.01, spearman=0.9, below=0.01, om=0.99)) == {}
+    assert parts(_align_sec('1_batch0', om=1.0)) == {}
+    # one of three: the review tag, at the place rule_pass held for it
+    secs = [_align_sec('2_batch0', exceed=0.4), _align_sec('2_batch1'), _align_sec('2_batch2')]
+    review, got, _ = _align_run(secs)
+    assert review == {'2_batch0': ['before', 'obs_misaligned:provider_exceed=0.4', 'after'],
+                      '2_batch1': ['before', 'after'], '2_batch2': ['before', 'after']}
+    assert got == [] and [s['_notes'] for s in secs] == [[], [], []]
+    # two of three (one of them held out): dataset-wide notes, no tag, one line with the components
+    secs = [_align_sec('3_batch0', exceed=0.4, cells=10),
+            _align_sec('3_batch1', exceed=0.2, spearman=0.8, cells=20, split='validation'),
+            _align_sec('3_batch2', spearman=0.95, cells=30)]
+    review, got, lines = _align_run(secs)
+    assert all(r == ['before', 'after'] for r in review.values())
+    assert [s['_notes'] for s in secs] == [['obs_misaligned_dataset_wide:provider_exceed=0.4'],
+                                          ['obs_misaligned_dataset_wide:provider_exceed=0.2,provider_spearman=0.8'], []]
+    assert got == [('3', 'obs_misaligned', 'dataset_wide', 2, 3)]
+    line = lines[0]
+    assert (line['sections'], line['train_sections'], line['train_cells']) == (['3_batch0', '3_batch1'], ['3_batch0'], 10)
+    comps = OrderedDict((c['component'], (c['column'], c['violating'], c['min'], c['max'])) for c in line['components'])
+    assert list(comps) == ['provider_exceed', 'provider_spearman', 'n_genes_below', 'original_id']
+    assert comps['provider_exceed'] == ('provider_exceed_share', 2, 0.0, 0.4)
+    assert comps['provider_spearman'] == ('provider_spearman', 1, 0.8, 1.0)
+    assert comps['n_genes_below'][1] == 0 and is_nan(comps['n_genes_below'][2]) and is_nan(comps['n_genes_below'][3])
+    # a single-section dataset: the no_siblings note (never dataset-wide), with its line
+    secs = [_align_sec('4_batch0', exceed=0.4, om=1.0)]
+    review, got, lines = _align_run(secs)
+    assert review == {'4_batch0': ['before', 'after']}
+    assert secs[0]['_notes'] == ['provider_count_mismatch_no_siblings:provider_exceed=0.4']
+    assert got == [('4', 'provider_count_mismatch', 'no_siblings', 1, 1)]
+    assert [c['component'] for c in lines[0]['components']] == ['provider_exceed', 'provider_spearman']
+    # one of two: a tie counts as dataset-wide
+    secs = [_align_sec('5_batch0', exceed=0.4), _align_sec('5_batch1')]
+    review, got, _ = _align_run(secs)
+    assert review['5_batch0'] == ['before', 'after'] and got == [('5', 'obs_misaligned', 'dataset_wide', 1, 2)]
+    assert secs[0]['_notes'] == ['obs_misaligned_dataset_wide:provider_exceed=0.4']
+    # a non-evaluable sibling (all four metrics NaN) is no member: 1 of 2 (dataset-wide), not 1 of 3
+    secs = [_align_sec('6_batch0', exceed=0.4), _align_sec('6_batch1'), _align_sec('6_batch2', exceed=NAN, spearman=NAN)]
+    review, got, _ = _align_run(secs)
+    assert review['6_batch0'] == ['before', 'after'] and got == [('6', 'obs_misaligned', 'dataset_wide', 1, 2)]
+    secs = [_align_sec('6_batch0', exceed=0.4), _align_sec('6_batch1'), _align_sec('6_batch2', exceed=NAN, om=1.0)]
+    review, got, _ = _align_run(secs)
+    assert review['6_batch0'] == ['before', 'obs_misaligned:provider_exceed=0.4', 'after'] and got == []
+    # per dataset_id (7 is section-specific, 8 dataset-wide) and per tag; the share moves the cut
+    secs = [_align_sec('7_batch0', exceed=0.4, om=1.0), _align_sec('7_batch1', below=0.3, om=1.0),
+            _align_sec('7_batch2', om=1.0), _align_sec('7_batch3', om=1.0),
+            _align_sec('8_batch0', exceed=0.4), _align_sec('8_batch1', exceed=0.4)]
+    review, got, _ = _align_run(secs)
+    assert review['7_batch0'][1] == 'provider_count_mismatch:provider_exceed=0.4'
+    assert review['7_batch1'][1] == 'obs_misaligned:n_genes_below=0.3'
+    assert got == [('8', 'obs_misaligned', 'dataset_wide', 2, 2)]
+    review, got, _ = _align_run([_align_sec('7_batch0', exceed=0.4), _align_sec('7_batch1'), _align_sec('7_batch2'),
+                                 _align_sec('7_batch3')], align_dataset_share=0.25)
+    assert got == [('7', 'obs_misaligned', 'dataset_wide', 1, 4)]
+    for bad in (0, -1, NAN):
+        with pytest.raises(scs.UsageError, match='align_dataset_share'):
+            scs.decide_defaults(align_dataset_share=bad)
+
+
+def _align_file(path, section, n=150, step=1.0, provider=None, id_change=0.0):
+    """A small silver file of `section` for the alignment and spacing rules (FIX_SPEC R2 / R4): P90 panel (40 genes),
+    lognormal depth per cell, positions on a grid of the given step, obs cell_id, original_cell_id (equal to the obs
+    index; the first id_change share of the cells renamed) and, with `provider`, transcript_counts = the X total plus
+    'pm2' (uniform -2..2: exceed > 0.01, r about 1) or 'up' (Poisson(3) >= 0: aligned)."""
+    ids = sss.panel_ids(90, 40)
+    w = sss.gene_weights(section.split('_')[0], section, np.arange(40))
+    rng = np.random.default_rng(sss.crc('align:' + section))
+    tcell = np.maximum(np.round(200 * np.exp(0.3 * rng.standard_normal(n))).astype(int), 30)
+    X = sss.draw_cells(f'align:{section}', n, None, w, t_of_cell=tcell)
+    index = [f'cell{i}' for i in range(n)]
+    obs = OrderedDict()
+    obs['cell_id'] = np.array([f'{section}_{i}' for i in range(n)], dtype=object)
+    obs['original_cell_id'] = np.array([f'renamed{i}' if i < round(id_change * n) else c for i, c in enumerate(index)],
+                                       dtype=object)
+    if provider:
+        noise = rng.integers(-2, 3, n) if provider == 'pm2' else rng.poisson(3, n)
+        obs['transcript_counts'] = (X.sum(axis=1) + noise).astype(np.int64)
+    xy = sss.grid(int(math.ceil(math.sqrt(n))), step)[:n]
+    dataset_id, batch = section.split('_')
+    uns = {'dataset_id': dataset_id, 'batch': batch, 'assay': 'xenium', 'tissue': 'skin', 'species': 'human',
+           'condition': 'healthy'}
+    sss.write_h5ad(path, X, ids, obs=obs, obs_index=index, spatial=xy, uns=uns)
+
+
+ALIGN_PLAN = OrderedDict(
+    [(f'9210_batch{k}', dict(provider='pm2' if k == 0 else 'up')) for k in range(3)]
+    + [(f'9211_batch{k}', dict(provider='pm2', id_change=0.5) if k == 0 else dict(provider='up')) for k in range(3)]
+    + [(f'9212_batch{k}', dict(provider='pm2' if k < 2 else 'up')) for k in range(3)]
+    + [('9213_batch0', dict(provider='pm2'))]
+    + [(f'9214_batch{k}', dict(step=2.0 if k == 5 else 1.0)) for k in range(6)])
+
+
+@pytest.fixture(scope='module')
+def fx_a(fx_r, tmp_path_factory):
+    """Fixture A (alignment and spacing, ALIGN_PLAN): 16 small sections in 5 datasets, measured with fixture R's token
+    dictionary and held-out module and decided without an audit."""
+    base = tmp_path_factory.mktemp('fixture_align')
+    root = base / 'silver'
+    folders = []
+    for section, kw in ALIGN_PLAN.items():
+        dataset_id, batch = section.split('_')
+        folder = f'xfa{dataset_id}'
+        if folder not in folders:
+            folders.append(folder)
+        _align_file(root / folder / f'{folder}_{batch}.h5ad', section, **kw)
+    names = write_names(base / 'names_align.txt', folders)
+    fx = dict(token_dict=fx_r.fx['token_dict'], heldout=fx_r.fx['heldout'])
+    screen = base / 'screen'
+    code, so, se = run_cli(measure_cmd(fx, screen, names=[names], roots=[root]))
+    assert code == 0, se
+    prefix = base / 'decide' / 'p'
+    code, so, se = run_cli(decide_cmd(screen, prefix, '--no_plots'))
+    assert code == 0, se
+    return SimpleNamespace(base=base, root=root, names=names, screen=screen, prefix=prefix)
+
+
+def test_alignment_relabel_and_dataset_step_in_decide(fx_a):
+    """FIX_SPEC R2 end to end: original_cell_id equal to the obs index (id share 1) and transcript_counts = X total
+    +-2 give provider_count_mismatch and no obs_misaligned (9210_batch0, 1 of 3: a tag); with half its ids renamed,
+    obs_misaligned with original_id=0.5 (9211_batch0); 2 of 3 are dataset-wide notes (9212) and a single section gets
+    the no_siblings note (9213), each with one information line. R4: a 6-section unit with one section at twice the
+    spacing of its siblings gets cell_loss review (9214_batch5)."""
+    secs = by_section(read_tsv(outputs(fx_a.prefix, 'sections.tsv')))
+    dec = by_section(read_tsv(outputs(fx_a.prefix, 'decisions_proposed.tsv')))
+    assert list(dec) == list(ALIGN_PLAN)
+
+    def exceed(s):
+        return secs[s]['provider_exceed_share']
+
+    def align_notes(s):                   # small sections also get few_tiles
+        return [t for t in _tokens(secs[s]['notes']) if t.startswith(scs.ALIGN_TAGS)]
+    for s in ('9210_batch0', '9211_batch0', '9212_batch0', '9212_batch1', '9213_batch0'):
+        assert float(exceed(s)) > 0.01 and float(secs[s]['provider_spearman']) > 0.99, s
+    for s, kw in ALIGN_PLAN.items():
+        want = 0.5 if kw.get('id_change') else 1.0
+        assert float(secs[s]['original_id_match_share']) == want, s
+        if kw.get('provider') == 'up':
+            assert (float(exceed(s)), align_notes(s)) == (0.0, []), s
+    want = OrderedDict((s, ('keep', '')) for s in ALIGN_PLAN)
+    want['9210_batch0'] = ('review', f"provider_count_mismatch:provider_exceed={exceed('9210_batch0')}")
+    want['9211_batch0'] = ('review', f"obs_misaligned:provider_exceed={exceed('9211_batch0')},original_id=0.5")
+    want['9214_batch5'] = ('review', 'cell_loss:2')
+    assert OrderedDict((s, (r['decision'], r['reason'])) for s, r in dec.items()) == want
+    for s in ('9212_batch0', '9212_batch1'):
+        assert align_notes(s) == [f'provider_count_mismatch_dataset_wide:provider_exceed={exceed(s)}']
+    assert align_notes('9213_batch0') == [
+        f"provider_count_mismatch_no_siblings:provider_exceed={exceed('9213_batch0')}"]
+    assert (secs['9214_batch5']['spacing_basis'], secs['9214_batch5']['spacing_n_peers']) == ('dataset', '5')
+    info = _summary(fx_a.prefix)['information']
+    assert [(ln['dataset_id'], ln['tag'], ln['kind'], ln['k'], ln['n'], ln['sections'], ln['train_cells'])
+            for ln in info['align']] == [
+        ('9212', 'provider_count_mismatch', 'dataset_wide', 2, 3, ['9212_batch0', '9212_batch1'], 300),
+        ('9213', 'provider_count_mismatch', 'no_siblings', 1, 1, ['9213_batch0'], 150)]
+    comps = {c['component']: c for c in info['align'][0]['components']}
+    values = [float(exceed(f'9212_batch{k}')) for k in range(3)]
+    assert (comps['provider_exceed']['violating'], comps['provider_spearman']['violating']) == (2, 0)
+    assert comps['provider_exceed']['min'] == pytest.approx(min(values), abs=1e-6)
+    assert comps['provider_exceed']['max'] == pytest.approx(max(values), abs=1e-6)
+    assert _summary(fx_a.prefix)['settings']['thresholds']['align_dataset_share'] == 0.5
+    assert info['top_gene_vs'] == [] and info['cell_loss_vs'] == [] and info['gene_dropouts'] == []
+
+
+def test_top_gene_and_cell_loss_against_other_datasets_are_notes(fx_r, tmp_path, monkeypatch):
+    """FIX_SPEC R3 / R4 probe (r2-pass2-2): with rule_pass wrapped so that fixture R's 9007_batch0 reads
+    top1_share_basis 'panel' and 9013_batch7 reads spacing_basis 'bin', both are keep with the notes
+    top_gene_vs_panel:<gene>:<share> and cell_loss_vs_bin:<ratio> and no tag, their metric columns equal the plain
+    decide, and the information section lists them per dataset. Kills a missing and a note-dropping R3/R4."""
+    force = {'9007_batch0': ('top1_share', 'panel'), '9013_batch7': ('spacing', 'bin')}
+    original = scs.rule_pass
+
+    def wrapped(s, *a, **kw):
+        if s.get('section') in force:
+            metric, basis = force[s['section']]
+            s[f'{metric}_basis'] = basis
+        return original(s, *a, **kw)
+    monkeypatch.setattr(scs, 'rule_pass', wrapped)
+    prefix = tmp_path / 'probe' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_r.screen, prefix, '--no_plots', audit=fx_r.fx['audit_tsv']))
+    assert code == 0, se
+    plain = by_section(read_tsv(outputs(fx_r.prefix, 'sections.tsv')))
+    probe = by_section(read_tsv(outputs(prefix, 'sections.tsv')))
+    notes = {'9007_batch0': 'top_gene_vs_panel:ENSG90700000000:0.399583', '9013_batch7': 'cell_loss_vs_bin:2'}
+    for s, (metric, basis) in force.items():
+        assert (plain[s][f'{metric}_basis'], probe[s][f'{metric}_basis']) == ('dataset', basis)
+        assert plain[s]['decision'] == 'review' and probe[s]['decision'] == 'keep', probe[s]
+        assert not [t for t in _tokens(probe[s]['all_reasons']) if t.startswith(('top_gene:', 'cell_loss:'))]
+        assert notes[s] in _tokens(probe[s]['notes']) and notes[s] not in _tokens(plain[s]['notes'])
+        for k in ('n_peers', 'peer_median', 'z', 'flag'):
+            assert probe[s][f'{metric}_{k}'] == plain[s][f'{metric}_{k}'], (s, k)
+        assert plain[s][f'{metric}_flag'] != ''
+    for s in plain:
+        if s not in force:
+            assert (probe[s]['decision'], probe[s]['all_reasons'], probe[s]['notes']) == (
+                plain[s]['decision'], plain[s]['all_reasons'], plain[s]['notes']), s
+    info = _summary(prefix)['information']
+    top = info['top_gene_vs']
+    assert [(ln['dataset_id'], ln['bases'], [r['section'] for r in ln['sections']]) for ln in top] == [
+        ('9007', ['panel'], ['9007_batch0'])]
+    row = top[0]['sections'][0]
+    assert (row['gene'], g6(row['share']), row['n_peers']) == (
+        'ENSG90700000000', '0.399583', int(plain['9007_batch0']['top1_share_n_peers']))
+    assert row['top1_peer_share'] == pytest.approx(float(plain['9007_batch0']['top1_peer_share']), abs=1e-6)
+    assert row['peer_median'] == pytest.approx(float(plain['9007_batch0']['top1_share_peer_median']), abs=1e-6)
+    loss = info['cell_loss_vs']
+    assert [(ln['dataset_id'], ln['bases'], [r['section'] for r in ln['sections']]) for ln in loss] == [
+        ('9013', ['bin'], ['9013_batch7'])]
+    assert (loss[0]['sections'][0]['ratio'], loss[0]['ratio_min'], loss[0]['ratio_max']) == (2.0, 2.0, 2.0)
+    assert _summary(fx_r.prefix)['information']['top_gene_vs'] == []
 
 
 # ------------------------------------------------------------------------------------------------------ 7. overlay
@@ -1430,7 +1695,7 @@ def test_overrides(fx_r, fx_d, tmp_path):
     assert summary['inputs']['overrides']['rows'] == 2
     manual_cells = sum(int(rule[s]['cells']) for s in ('9001_batch6', '9002_batch3', '9002_batch4', '9002_batch5'))
     assert summary['reasons']['manual_keep'] == {'sections': 4, 'cells': manual_cells}
-    assert summary['not_written_because'] == ['24 review rows remain (e.g. 9001_batch5, 9001_batch7, 9001_batch8, '
+    assert summary['not_written_because'] == ['23 review rows remain (e.g. 9001_batch5, 9001_batch7, 9001_batch8, '
                                               '9003_batch2, 9003_batch7)']
     # a header-only file is accepted and resolves nothing
     path = _write_overrides(tmp_path / 'ov_empty.tsv', [])
@@ -1892,7 +2157,7 @@ def test_plots_with_matplotlib(fx_r, tmp_path):
     secs = read_tsv(outputs(prefix, 'sections.tsv'))
     want = {s['section'] for s in secs if s['decision'] in ('exclude', 'review')
             or s['audit_verdict'] in ('overlay', 'fov_local')}
-    assert len(want) == 33
+    assert len(want) == 32
     assert {r['section'] for r in index if r['kind'] == 'section'} == want
     assert {r['assay'] for r in index if r['kind'] == 'metric'} == {'xenium', 'cosmx'}
     assert {p.name for p in plots.glob('*.png')} == {r['file'] for r in index}
