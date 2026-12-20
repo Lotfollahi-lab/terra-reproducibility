@@ -2988,11 +2988,13 @@ def pair_rows(secs, shared, args):
 def duplicate_pass(pairs, sections, fixed, args):
     """The duplicate pass and the sharing review (A.4.7(4)-(6)). `pairs`: pair_rows(); `sections`: section ->
     {'split', 'cells', 'hash_eligible', 'excluded'} (excluded: by a rule exclude tag); `fixed`: section -> 'keep' /
-    'exclude' (manual decisions: excludes count as excluded, keeps are never excluded). Returns {'excluded':
-    {section: partner}, 'blocked': {section: partner}, 'tags': {section: [review tags]}, 'notes': {section:
-    [notes]}, 'relations': [relation per pair]}."""
+    'exclude' (manual decisions: excludes count as excluded, keeps are never excluded). Only a training section is
+    ever gone: a held-out section with an exclude tag still protects nothing, so its training copy is excluded
+    (decide-rules-1). Returns {'excluded': {section: partner}, 'blocked': {section: partner}, 'tags': {section:
+    [review tags]}, 'notes': {section: [notes]}, 'relations': [relation per pair]}."""
     fixed = fixed or {}
-    gone = {s for s, info in sections.items() if (info.get('excluded') and fixed.get(s) != 'keep')}
+    gone = {s for s, info in sections.items()
+            if info['split'] == 'train' and info.get('excluded') and fixed.get(s) != 'keep'}
     gone |= {s for s, d in fixed.items() if d == 'exclude'}
     excluded, blocked = OrderedDict(), OrderedDict()
     tags = {s: [] for s in sections}

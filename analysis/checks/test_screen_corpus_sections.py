@@ -1706,6 +1706,92 @@ def test_duplicates_of_fixture_d(fx_d):
     assert _summary(fx_d.prefix)['pairs']['rows'] == 19
 
 
+def _dup_pair(a, b, cells, shared, eligible=None, split=None):
+    """A pair_rows() row of sections a and b (cells / eligible / split: section -> value) sharing `shared` cells,
+    beyond chance."""
+    eligible = eligible or cells
+    split = split or {}
+    ea, eb = eligible[a], eligible[b]
+    return OrderedDict([('section_a', a), ('section_b', b), ('split_a', split.get(a, 'train')),
+                        ('split_b', split.get(b, 'train')), ('cells_a', cells[a]), ('cells_b', cells[b]),
+                        ('eligible_a', ea), ('eligible_b', eb), ('shared', shared), ('share_a', shared / ea),
+                        ('share_b', shared / eb), ('share_cells_a', shared / cells[a]),
+                        ('share_cells_b', shared / cells[b]), ('expected_chance', 0.0), ('beyond_chance', True),
+                        ('relation', '')])
+
+
+def _dup_info(cells, eligible=None, split=None, excluded=()):
+    eligible = eligible or cells
+    split = split or {}
+    return OrderedDict((s, {'split': split.get(s, 'train'), 'cells': c, 'hash_eligible': eligible[s],
+                            'excluded': s in excluded}) for s, c in cells.items())
+
+
+def test_duplicate_pass_heldout_exclude_tag_and_rule_excluded_partner():
+    """FIX_SPEC F1 (decide-rules-1): only a training section is gone. (a) a training copy of a held-out section with
+    an exclude tag is excluded as its copy; (b) with a share below --dup_exclude_share it gets shares_heldout_cells;
+    (d) a training copy of a rule-excluded training section is not excluded (the partner is already gone)."""
+    args = scs.decide_defaults()
+    cells = OrderedDict([('1_batch0', 400), ('1_batch1', 400)])
+    held = {'1_batch0': 'validation'}
+    # (a) H = 1_batch0 held out with an exclude tag, T = 1_batch1 holds 300 of its 400 cells (share 0.75)
+    out = scs.duplicate_pass([_dup_pair('1_batch0', '1_batch1', cells, 300, split=held)],
+                             _dup_info(cells, split=held, excluded={'1_batch0'}), {}, args)
+    assert dict(out['excluded']) == {'1_batch1': '1_batch0'}
+    assert out['relations'] == ['duplicate_excluded_b'] and out['tags']['1_batch1'] == []
+    # (b) T shares 120 cells (share 0.3 < 0.5, >= --pair_min_cells): the sharing review names H
+    out = scs.duplicate_pass([_dup_pair('1_batch0', '1_batch1', cells, 120, split=held)],
+                             _dup_info(cells, split=held, excluded={'1_batch0'}), {}, args)
+    assert dict(out['excluded']) == {} and out['relations'] == ['heldout_sharing']
+    assert out['tags']['1_batch1'] == ['shares_heldout_cells:1_batch0:120']
+    # (d) E = 1_batch0 rule-excluded (training), C = 1_batch1 its full copy: C stays, and E's pair is partial
+    out = scs.duplicate_pass([_dup_pair('1_batch0', '1_batch1', cells, 400)], _dup_info(cells, excluded={'1_batch0'}),
+                             {}, args)
+    assert dict(out['excluded']) == {} and out['relations'] == ['partial']
+    assert out['tags'] == {'1_batch0': [], '1_batch1': []}
+
+
+def _decide_d_with_overlays(fx_d, tmp_path, name, overlays):
+    """Decide fixture D (as fx_d does) with an audit that gives `overlays` the verdict overlay (rule tag
+    audit_overlay): (decisions by section, relation by pair)."""
+    rows = [dict(r, verdict='overlay') if r['section'] in overlays else dict(r) for r in fx_d.fx['audit_rows']]
+    audit = sss.write_audit_tsv(str(tmp_path / f'audit_{name}.tsv'), rows)
+    prefix = tmp_path / name / 'p'
+    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', '--max_sections_per_hash', 4, audit=audit))
+    assert code == 0, se
+    dec = by_section(read_tsv(outputs(prefix, 'decisions_proposed.tsv')))
+    pairs = {(r['section_a'], r['section_b']): r['relation'] for r in read_tsv(outputs(prefix, 'section_pairs.tsv'))}
+    return dec, pairs
+
+
+def test_rule_excluded_section_is_gone_for_the_duplicate_pass(fx_d, tmp_path):
+    """FIX_SPEC F1 (c), mutant S51 / keyless (review tm-1): a training section excluded by a rule is already gone, so
+    its copies are not excluded as copies of it and one copy stays. 9107_batch0 is the first of four identical
+    sections; 9102_batch0 the first of three sections that share 240 cells. Only a decide-level test kills S51."""
+    dec, pairs = _decide_d_with_overlays(fx_d, tmp_path, 'rule_gone', ('9107_batch0', '9102_batch0'))
+    got = OrderedDict((s, (dec[s]['decision'], dec[s]['reason'])) for s in dec if s[:4] in ('9102', '9107'))
+    assert got == OrderedDict([
+        ('9102_batch0', ('exclude', 'audit_overlay')), ('9102_batch1', ('keep', '')),
+        ('9102_batch2', ('exclude', 'duplicate_of:9102_batch1')),
+        ('9107_batch0', ('exclude', 'audit_overlay')), ('9107_batch1', ('keep', '')),
+        ('9107_batch2', ('exclude', 'duplicate_of:9107_batch1')),
+        ('9107_batch3', ('exclude', 'duplicate_of:9107_batch1'))])
+    assert pairs[('9107_batch0', '9107_batch1')] == 'partial'
+    assert pairs[('9107_batch1', '9107_batch2')] == 'duplicate_excluded_b'
+    assert pairs[('9102_batch1', '9102_batch2')] == 'duplicate_excluded_b'
+
+
+def test_heldout_exclude_tag_does_not_protect_training_copies(fx_d, tmp_path):
+    """FIX_SPEC F1 (c), decide level (decide-joins-1 / decide-rules-1): a held-out section is never gone, even with a
+    rule exclude tag, so its training copy is excluded and the partial sharer is still reviewed."""
+    dec, pairs = _decide_d_with_overlays(fx_d, tmp_path, 'heldout_tag', ('9108_batch0',))
+    assert (dec['9108_batch0']['decision'], dec['9108_batch0']['reason']) == ('held_out', '')
+    assert (dec['9109_batch0']['decision'], dec['9109_batch0']['reason']) == ('exclude', 'duplicate_of:9108_batch0')
+    assert (dec['9109_batch1']['decision'], dec['9109_batch1']['reason']) == (
+        'review', 'shares_heldout_cells:9108_batch0:5')
+    assert pairs[('9108_batch0', '9109_batch0')] == 'duplicate_excluded_b'
+
+
 # ------------------------------------------------------------------------------------------------------ 17. near copies
 def test_near_copies(fx_r, fx_d, tmp_path):
     near = read_tsv(outputs(fx_r.prefix, 'near_copies.tsv'))
