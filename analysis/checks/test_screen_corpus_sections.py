@@ -1958,13 +1958,18 @@ def test_dataset_rows_never_cover_copy_or_leak_rows(tmp_path):
 
 
 def test_dataset_rows_and_copy_rows_in_decide(fx_d, tmp_path):
-    """FIX_SPEC R6 on fixture D: pass 2 with the report's own dataset:9109 line (9109_batch1, shares_heldout_cells,
-    is its only review row) is refused; a section line resolves 9109_batch1. With 9105_batch2 under review for another
-    reason (audit close_pairs), dataset:9105 resolves 9105_batch2 only: 9105_batch0/1 (shares_cells) stay review,
-    are listed in summary information dataset_rows_skipped, and the final file is not written."""
+    """FIX_SPEC R6 on fixture D: 9109_batch1 (shares_heldout_cells) is 9109's only review row, so report section 7
+    marks it 'section line required' and prints no dataset:9109 line (L9); pass 2 with that line written by hand is
+    refused, and a section line resolves 9109_batch1. With 9105_batch2 under review for another reason (audit
+    close_pairs), the report's dataset:9105 line resolves 9105_batch2 only: 9105_batch0/1 (shares_cells) stay review,
+    are listed in summary information dataset_rows_skipped and in the pass-2 report, and the final file is not
+    written. The pass-2 report names the manual keep of 9109_batch1 with its tag (T1)."""
     report = outputs(fx_d.prefix, 'report.txt').read_text().split('\n')
-    line = next(ln for ln in report if ln.startswith('dataset:9109\t'))
-    assert line == 'dataset:9109\tkeep\t'
+    assert not [ln for ln in report if ln.startswith('dataset:9109\t')]
+    assert ('    9109_batch1: shares_heldout_cells:9108_batch0:5  [section line required: first-pass reasons hold '
+            'shares_heldout_cells]') in report
+    assert '  dataset 9109: section lines only (a dataset line would resolve none of these rows)' in report
+    line = 'dataset:9109\tkeep\t'
     path = tmp_path / 'r6_9109.tsv'
     path.write_text('section\tdecision\treason\n' + line + 'pasted from the report\n')
     prefix = tmp_path / 'r6_9109' / 'p'
@@ -1983,6 +1988,13 @@ def test_dataset_rows_and_copy_rows_in_decide(fx_d, tmp_path):
         ('9105_batch0', 'review', 'within_section_copies:0.1;shares_cells:9105_batch1:150'),
         ('9105_batch1', 'review', 'shares_cells:9105_batch0:150'), ('9105_batch2', 'review', 'audit_close_pairs')]
     assert _summary(first)['information']['dataset_rows_skipped'] == []
+    seven = _report(first)[1][7]
+    assert seven[seven.index('  dataset 9105:') + 1:seven.index('  dataset 9106:')] == [
+        '    9105_batch0: within_section_copies:0.1;shares_cells:9105_batch1:150  [section line required: first-pass '
+        'reasons hold shares_cells]',
+        '    9105_batch1: shares_cells:9105_batch0:150  [section line required: first-pass reasons hold shares_cells]',
+        '    9105_batch2: audit_close_pairs', '9105_batch0\tkeep\t', '9105_batch1\tkeep\t', '9105_batch2\tkeep\t',
+        'dataset:9105\tkeep\t']
     path = _write_overrides(tmp_path / 'r6_pass2.tsv', [('dataset:9105', 'keep', 'close pairs checked on the map'),
                                                          ('9109_batch1', 'keep', 'five shared cells are acceptable')])
     prefix = tmp_path / 'r6_pass2' / 'p'
@@ -2006,6 +2018,21 @@ def test_dataset_rows_and_copy_rows_in_decide(fx_d, tmp_path):
         'section': '9109_batch1', 'dataset_id': '9109', 'cells': int(dec['9109_batch1']['cells']),
         'rule_decision': 'review', 'copy_or_leak': ['shares_heldout_cells:9108_batch0:5'],
         'reason': 'five shared cells are acceptable', 'override': '9109_batch1'}]
+    # the pass-2 report: section 6 names 9109_batch1 and its tag; section 7 marks the copy rows the dataset row left
+    headings, rep = _report(prefix)
+    six = rep[6]
+    keeps = six[six.index('  manual keeps of rows with a copy or leak tag:') + 1:]
+    assert keeps[0] == (f"    9109_batch1 ({dec['9109_batch1']['cells']} cells): review -> keep (override "
+                        '9109_batch1): shares_heldout_cells:9108_batch0:5; reason: five shared cells are acceptable')
+    seven = rep[7]
+    assert seven[seven.index('  dataset 9105:') + 1:seven.index('  dataset 9106:')] == [
+        '    9105_batch0: within_section_copies:0.1;shares_cells:9105_batch1:150  [section line required: first-pass '
+        'reasons hold shares_cells]',
+        '    9105_batch1: shares_cells:9105_batch0:150  [section line required: first-pass reasons hold shares_cells]',
+        '9105_batch0\tkeep\t', '9105_batch1\tkeep\t',
+        '  dataset 9105: section lines only (a dataset line would resolve none of these rows)']
+    assert ('    dataset:9105 (line 2): 9105_batch0 review (shares_cells:9105_batch1:150); 9105_batch1 review '
+            '(shares_cells:9105_batch0:150)') in seven
 
 
 def _causes(pairs, info, manual):
@@ -2106,6 +2133,34 @@ def test_manual_pass_changes_are_named(fx_d, tmp_path):
     assert [(k['section'], k['copy_or_leak'], k['override']) for k in info['manual_keeps_copy_or_leak']] == [
         ('9109_batch0', ['duplicate_of:9108_batch0', 'shares_heldout_cells:9108_batch0:260'], '9109_batch0'),
         ('9109_batch1', ['shares_heldout_cells:9108_batch0:5'], '9109_batch1')]
+    # report section 6 lists them: every changed row with both reason lists, then the manual keeps of copy or leak
+    # rows (FIX_SPEC T1); the plain pass lists none
+    six = _report(fx_d.prefix)[1][6]
+    assert '  decisions that differ from the first pass (rule_decision; training rows, keep included): none' in six
+    assert '  manual keeps of rows with a copy or leak tag: none' in six
+    six = _report(prefix)[1][6]
+    start = six.index('  decisions that differ from the first pass (rule_decision; training rows, keep included):')
+    end = six.index('  manual keeps of rows with a copy or leak tag:')
+    block = six[start + 1:end]
+    assert [ln.split(' ')[4] for ln in block if not ln.startswith('      ')] == list(changes)
+    cells = {s: secs[s]['cells'] for s in secs}
+    assert block[:9] == [
+        f"    9101_batch0 ({cells['9101_batch0']} cells): review -> exclude (manual, override 9101_batch0)",
+        '      first-pass reasons: shares_cells:9101_batch2:150,9110_batch0:100',
+        '      final reasons: (none); manual reason: the origin of the chain is dropped',
+        f"    9101_batch1 ({cells['9101_batch1']} cells): exclude -> keep (rule, changed by the manual pass through "
+        '9101_batch0)',
+        '      first-pass reasons: duplicate_of:9101_batch0', '      final reasons: (none)',
+        f"    9101_batch2 ({cells['9101_batch2']} cells): review -> exclude (rule, changed by the manual pass through "
+        '9101_batch0)',
+        '      first-pass reasons: shares_cells:9101_batch0:150', '      final reasons: duplicate_of:9101_batch1']
+    assert six[end + 1:end + 3] == [
+        f"    9109_batch0 ({cells['9109_batch0']} cells): exclude -> keep (override 9109_batch0): "
+        'duplicate_of:9108_batch0;shares_heldout_cells:9108_batch0:260; reason: the validation section is the copy',
+        f"    9109_batch1 ({cells['9109_batch1']} cells): review -> keep (override 9109_batch1): "
+        'shares_heldout_cells:9108_batch0:5; reason: five shared cells are acceptable']
+    assert f"  exclude 9101_batch2 ({cells['9101_batch2']} cells, rule) [changed by the manual pass]: " \
+           'duplicate_of:9101_batch1' in six
 
 
 # ------------------------------------------------------------------------------------------------------ 13. guard
@@ -2626,6 +2681,390 @@ def test_robust_statistics():
     assert scs.profile_gate(NAN, [0.996, 0.995, 0.997], args)[1] is False
 
 
+# ---------------------------------------------------------------------------- 18b. the report (FIX_SPEC R6, T1, P)
+REPORT_HEADINGS = [
+    '1. Inputs', '2. What was not checked', '3. Decisions by reason (training sections; the deciding class only)',
+    '4. Composition guard (excluded share of training cells per group)',
+    '5. Composition before and after (training cells)', '6. Excluded and review sections',
+    '7. Review rows by dataset, with override lines to paste into the overrides TSV (columns section, decision, '
+    'reason; write each reason)', '8. Failed files', '9. decisions.tsv']
+COPY_LEAK = ('possible_copy', 'shares_heldout_cells', 'shares_cells', 'duplicate_few_eligible', 'duplicate_of')
+
+
+def _report(prefix):
+    """report.txt as (headings, OrderedDict section number -> its lines)."""
+    headings, parts = [], OrderedDict()
+    for line in outputs(prefix, 'report.txt').read_text().split('\n'):
+        m = re.match(r'(\d+)\. ', line)
+        if m:
+            headings.append(line)
+            parts[int(m.group(1))] = []
+        elif parts:
+            parts[next(reversed(parts))].append(line)
+    return headings, parts
+
+
+def _section7(lines):
+    """Report section 7: (listed rows: section -> (reason, mark or None), paste lines, datasets 'section lines
+    only')."""
+    listed, paste, only = OrderedDict(), [], []
+    for ln in lines:
+        if '\t' in ln:
+            paste.append(ln)
+            continue
+        m = re.match(r'    (\S+): (.*?)(?:  \[section line required: (.*)\])?$', ln)
+        if m:
+            listed[m.group(1)] = (m.group(2), m.group(3))
+        m = re.match(r'  dataset (\S+): section lines only', ln)
+        if m:
+            only.append(m.group(1))
+    return listed, paste, only
+
+
+def _expected_marks(secs):
+    """section -> its expected section-7 mark (None: a dataset line resolves it) for every training review row of
+    sections.tsv (FIX_SPEC R6 / L9; the five tags listed here, not taken from the module)."""
+    out = OrderedDict()
+    for s, r in secs.items():
+        if r['split'] != 'train' or r['decision'] != 'review':
+            continue
+        tags = list(OrderedDict.fromkeys(t.split(':')[0] for t in _tokens(r['rule_reasons'])
+                                         if t.split(':')[0] in COPY_LEAK))
+        out[s] = (f"first-pass decision {r['rule_decision']}" if r['rule_decision'] != 'review'
+                  else 'first-pass reasons hold ' + ', '.join(tags) if tags else None)
+    return out
+
+
+ALIGN_VALUE_COLUMNS = (('ratio', 'provider_tx_ratio'), ('exceed', 'provider_exceed_share'), ('r', 'provider_spearman'),
+                       ('n_genes_below', 'n_genes_below_share'), ('id share', 'original_id_match_share'))
+
+
+def _z1(text):
+    return 'nan' if text == '' else f'{float(text):.1f}'
+
+
+def _section6_expected(prefix):
+    """section -> (the value lines report section 6 gives under an exclude / review row, recomputed from sections.tsv
+    and datasets.tsv, except the provider-count line; that line's (label, value, dataset median) triples, or None)
+    (FIX_SPEC P: r2-review-surface-6 and -7)."""
+    secs = by_section(read_tsv(outputs(prefix, 'sections.tsv')))
+    units = by_section([dict(u, section=u['unit']) for u in read_tsv(outputs(prefix, 'datasets.tsv'))])
+
+    def metric(d, m):
+        return f"{m} {d[m]} vs {d[f'{m}_peer_median']} ({d[f'{m}_basis'] or 'none'}, z {_z1(d[f'{m}_z'])})"
+    out = OrderedDict()
+    for s, r in secs.items():
+        if r['split'] != 'train' or r['decision'] not in ('exclude', 'review'):
+            continue
+        lines = []
+        flagged = [m for m in ('tx_median', 'genes_median', 'floor_share') if r[f'{m}_flag']]
+        if flagged:
+            lines.append('      depth: ' + '; '.join(metric(r, m) for m in flagged))
+        unit = units.get(r['dataset_unit'], {})
+        flagged = [m for m in ('tx_median', 'genes_median', 'floor_share') if unit.get(f'{m}_flag')]
+        if flagged:
+            lines.append(f"      dataset unit {r['dataset_unit']}: " + '; '.join(metric(unit, m) for m in flagged))
+        flagged = [m for m in ('dead_area_share', 'neg_control_share', 'spacing') if r[f'{m}_flag']]
+        if flagged:
+            lines.append('      other flags: ' + '; '.join(metric(r, m) for m in flagged))
+        if r['top1_share_flag']:
+            gene, symbol = r['top_genes'].split(',')[0].split('/')[:2]
+            name = f'{symbol} ({gene})' if symbol and symbol != gene else gene
+            peers = f"{r['top1_share_n_peers'] or 0} {r['top1_share_basis'] or 'none'} peers"
+            median = r['top1_share_peer_median'] or 'nan'
+            lines.append(f"      top gene {name}: share {r['top1_share']}, not measured by any peer ({peers}; peer "
+                         f'median top1 share {median})' if r['top1_peer_share'] == '' else
+                         f"      top gene {name}: share {r['top1_share']} vs {r['top1_peer_share']} among {peers} "
+                         f'(peer median top1 share {median})')
+        kinds = [t.split(':')[0] for t in _tokens(r['all_reasons']) + _tokens(r['notes'])]
+        align = None
+        if any(k.startswith(('obs_misaligned', 'provider_count_mismatch')) for k in kinds):
+            align = [(label, float(r[col]), float(np.median([float(x[col]) for x in secs.values()
+                                                              if x['dataset_id'] == r['dataset_id'] and x[col] != ''])))
+                     for label, col in ALIGN_VALUE_COLUMNS if r[col] != ''] or None
+        out[s] = (lines, align)
+    return out
+
+
+def _assert_section6_values(six, head, expected):
+    """The value lines of one section-6 entry (the lines after 'top genes', partner maps aside) equal `expected`."""
+    lines, align = expected
+    entry = _entry(six, head)
+    assert [ln for ln in entry[2:] if not ln.startswith(('      partner maps: ', '      provider counts and '
+                                                                                  'alignment: '))] == lines, entry
+    got = [ln for ln in entry[2:] if ln.startswith('      provider counts and alignment: ')]
+    assert len(got) == (1 if align else 0), entry
+    if align:
+        parts = re.findall(r'(ratio|exceed|r|n_genes_below|id share) (\S+) \(dataset median (\S+)\)', got[0])
+        assert [p[0] for p in parts] == [a[0] for a in align], got
+        for (label, v, m), (_, gv, gm) in zip(align, parts):
+            assert (float(gv), float(gm)) == (pytest.approx(v, rel=1e-5), pytest.approx(m, rel=1e-5)), label
+
+
+def test_report_sections_against_the_tables(fx_r, fx_d, tmp_path):
+    """FIX_SPEC P content tests (r2-review-surface-8) on fixtures R and D: the nine headings; section 3 against
+    sections.tsv; sections 4 and 5 against summary.json; every exclude and review row once in section 6 with its
+    reason, map and measured values (sections.tsv, datasets.tsv); section 7's rows, marks and paste lines against
+    sections.tsv, and both ways of pasting them (all section lines; the marked rows' section lines plus the dataset
+    lines) accepted by read_overrides; datasets.tsv against sections.tsv; files.tsv's dead-area columns against the
+    sections'."""
+    for tag, prefix in (('r', fx_r.prefix), ('d', fx_d.prefix)):
+        headings, rep = _report(prefix)
+        assert headings == REPORT_HEADINGS
+        secs = by_section(read_tsv(outputs(prefix, 'sections.tsv')))
+        train = [r for r in secs.values() if r['split'] == 'train']
+        summary = _summary(prefix)
+        # section 3
+        total = sum(int(r['cells']) for r in train)
+        for d in ('keep', 'review', 'exclude'):
+            rows = [r for r in train if r['decision'] == d]
+            c = sum(int(r['cells']) for r in rows)
+            assert f'  {d}: {len(rows)} sections, {c} cells ({100.0 * c / total:.2f} % of training cells)' in rep[3]
+        held = [r for r in secs.values() if r['split'] != 'train']
+        assert f"  held_out: {len(held)} sections, {sum(int(r['cells']) for r in held)} cells" in rep[3]
+        n, cells = Counter(), Counter()
+        for r in train:
+            for k in ([f"manual_{r['decision']}"] if r['decision_source'] == 'manual'
+                      else [t.split(':')[0] for t in _tokens(r['reason'])]):
+                n[k] += 1
+                cells[k] += int(r['cells'])
+        assert [ln for ln in rep[3] if ln.startswith('    ')] == [
+            f'    {k}: {n[k]} sections, {cells[k]} cells' for k in sorted(n, key=lambda k: (-cells[k], k))]
+        # sections 4 and 5 against summary.json
+        for g in summary['guard']['groups']:
+            lines = [ln for ln in rep[4] if ln.startswith(f"  {g['kind']}={g['value']}: ")]
+            assert len(lines) == (1 if g['excluded_cells'] or g['triggered'] else 0), g
+            if lines:
+                assert lines[0].startswith(f"  {g['kind']}={g['value']}: {100 * g['excluded_share']:.1f} % of "
+                                           f"{g['cells']} cells")
+                assert lines[0].endswith('  TRIGGERED') == g['triggered']
+        gene = summary['guard']['gene']
+        assert [ln for ln in rep[4] if ln.startswith('  gene coverage: ')] == [
+            f"  gene coverage: {gene['genes_over']} of {gene['genes']} vocabulary genes lose more than 25 % of their "
+            f"coverage{'  TRIGGERED' if gene['triggered'] else ''}"]
+        for kind in ('assay', 'tissue', 'condition', 'dataset'):
+            before, after = summary['composition']['before'][kind], summary['composition']['after'][kind]
+            changed = [f'{k} {v} -> {after.get(k, 0)}' for k, v in before.items() if after.get(k, 0) != v]
+            assert f"  {kind}: {len(before)} groups; changed: {', '.join(changed) or 'none'}" in rep[5]
+        # section 6: every exclude and review row once, with its reason, map and values
+        flagged = [r for r in train if r['decision'] in ('exclude', 'review')]
+        heads = [ln for ln in rep[6] if re.match(r'  (exclude|review) ', ln)]
+        assert flagged and len(heads) == len(flagged)
+        values = _section6_expected(prefix)
+        for r in flagged:
+            changed = ' [changed by the manual pass]' if (r['decision_source'] == 'rule'
+                                                          and r['decision'] != r['rule_decision']) else ''
+            head = (f"  {r['decision']} {r['section']} ({r['cells']} cells, {r['decision_source']}){changed}: "
+                    f"{r['reason']}")
+            assert heads.count(head) == 1, head
+            following = rep[6][rep[6].index(head) + 1]
+            assert following == f"      top genes: {r['top_genes']}; map: (no map)", following
+            _assert_section6_values(rep[6], head, values[r['section']])
+        assert sum(bool(v[0]) for v in values.values()) >= (10 if tag == 'r' else 1)
+        # section 7 against sections.tsv; the paste lines are accepted by read_overrides
+        listed, paste, only = _section7(rep[7])
+        marks = _expected_marks(secs)
+        assert OrderedDict((s, m) for s, (_, m) in listed.items()) == marks and marks
+        assert all(reason == secs[s]['reason'] for s, (reason, _) in listed.items())
+        open_datasets = sorted({secs[s]['dataset_id'] for s, m in marks.items() if m is None}, key=scs.natural_key)
+        assert [ln for ln in paste if not ln.startswith('dataset:')] == [f'{s}\tkeep\t' for s in marks]
+        assert [ln for ln in paste if ln.startswith('dataset:')] == [f'dataset:{d}\tkeep\t' for d in open_datasets]
+        assert only == sorted({secs[s]['dataset_id'] for s in marks} - set(open_datasets), key=scs.natural_key)
+        info = OrderedDict((s, {'split': r['split'], 'dataset_id': r['dataset_id'], 'rule_decision': r['rule_decision'],
+                                'rule_reasons': _tokens(r['rule_reasons'])}) for s, r in secs.items())
+        sections_only = [ln.split('\t')[:2] + ['checked'] for ln in paste if not ln.startswith('dataset:')]
+        out = scs.read_overrides(_write_overrides(tmp_path / f'{tag}_sections.tsv', sections_only), info)
+        assert list(out['applied']) == list(marks)
+        mixed = [ln.split('\t')[:2] + ['checked'] for ln in paste
+                 if ln.startswith('dataset:') or marks[ln.split('\t')[0]]]
+        out = scs.read_overrides(_write_overrides(tmp_path / f'{tag}_mixed.tsv', mixed), info)
+        assert sorted(out['applied']) == sorted(marks)
+        assert {k for k in out['applied'].values() if k[2].startswith('dataset:')} == {
+            ('keep', 'checked', f"dataset:{secs[s]['dataset_id']}") for s, m in marks.items() if m is None}
+        # datasets.tsv against sections.tsv
+        units = read_tsv(outputs(prefix, 'datasets.tsv'))
+        assert sum(int(u['n_sections']) for u in units) == len(secs)
+        for u in units:
+            members = [r for r in secs.values() if r['dataset_unit'] == u['unit']]
+            tr = [r for r in members if r['split'] == 'train']
+            assert [int(u[c]) for c in ('n_sections', 'n_train', 'n_heldout', 'cells', 'train_cells')] == [
+                len(members), len(tr), len(members) - len(tr), sum(int(r['cells']) for r in members),
+                sum(int(r['cells']) for r in tr)], u['unit']
+            assert [int(u[f'n_{d}']) for d in ('keep', 'review', 'exclude')] == [
+                sum(r['decision'] == d for r in tr) for d in ('keep', 'review', 'exclude')], u['unit']
+            assert int(u['excluded_cells']) == sum(int(r['cells']) for r in tr if r['decision'] == 'exclude')
+        # files.tsv dead-area columns against the section's dead_area_share and source
+        files = read_tsv(outputs(prefix, 'files.tsv'))
+        for s, r in secs.items():
+            mine = [f for f in files if f['section'] == s and f['dead_area_share'] != '']
+            if r['dead_area_share'] == '':
+                assert mine == [], s
+                continue
+            best = max(mine, key=lambda f: float(f['dead_area_share']))
+            assert (best['dead_area_share'], best['dead_area_source']) == (r['dead_area_share'],
+                                                                           r['dead_area_source']), s
+
+
+def _entry(lines, head):
+    """A report entry: the first line starting with `head` and the more deeply indented lines that follow it."""
+    i = next(k for k, ln in enumerate(lines) if ln.startswith(head))
+    j = next((k for k in range(i + 1, len(lines)) if lines[k] == '' or re.match(r'  \S', lines[k])), len(lines))
+    return lines[i:j]
+
+
+def test_report_lines_of_fixture_a(fx_a):
+    """FIX_SPEC P on fixture A: section 6 gives 9210_batch0's provider values with their dataset medians and
+    9214_batch5's spacing flag."""
+    headings, rep = _report(fx_a.prefix)
+    assert headings == REPORT_HEADINGS
+    secs = by_section(read_tsv(outputs(fx_a.prefix, 'sections.tsv')))
+    values = _section6_expected(fx_a.prefix)    # every listed row's values, the provider counts with dataset medians
+    for s, (lines, align) in values.items():
+        r = secs[s]
+        _assert_section6_values(rep[6], f"  {r['decision']} {s} (", (lines, align))
+    assert [a[0] for a in values['9210_batch0'][1]] == ['ratio', 'exceed', 'r', 'id share']
+    r = secs['9214_batch5']
+    assert (f"      other flags: spacing {r['spacing']} vs {r['spacing_peer_median']} (dataset, z "
+            f"{float(r['spacing_z']):.1f})") in _entry(rep[6], '  review 9214_batch5 (')
+
+
+def test_section_7_marks_and_dataset_lines(tmp_path):
+    """FIX_SPEC R6 / L9, the 4-section case of r2-pass2-5: X (600 cells), C (500, holding 400 of X: C is X's copy),
+    B (400, sharing 40 with C) and R (300, a first-pass review row). With C and R overridden, section 7 lists only B
+    (first-pass decision keep) and prints no dataset line; with only C overridden it lists B and R, and its dataset
+    line is accepted by read_overrides and resolves R. The marks follow the first-pass reasons (rule_reasons), not the
+    final ones."""
+    args = scs.decide_defaults()
+    cells = OrderedDict([('7_batch0', 600), ('7_batch1', 500), ('7_batch2', 400), ('7_batch3', 300)])
+    pairs = [_dup_pair('7_batch0', '7_batch1', cells, 400), _dup_pair('7_batch1', '7_batch2', cells, 40)]
+    review = {'7_batch3': ['low_vs_panel:tx_median']}
+
+    def decisions(dup):
+        out = OrderedDict()
+        for s in cells:
+            ex = [f"duplicate_of:{dup['excluded'][s]}"] if s in dup['excluded'] else []
+            rv = review.get(s, []) + dup['tags'][s]
+            out[s] = ('exclude' if ex else 'review' if rv else 'keep', ex + rv, ';'.join(ex or rv))
+        return out
+    first = decisions(scs.duplicate_pass(pairs, _dup_info(cells), {}, args))
+    assert [d for d, _, _ in first.values()] == ['keep', 'exclude', 'keep', 'review']
+    info = OrderedDict((s, {'split': 'train', 'dataset_id': '7', 'rule_decision': d, 'rule_reasons': reasons})
+                       for s, (d, reasons, _) in first.items())
+    for manual, want in (
+            (('7_batch1', '7_batch3'), [
+                '  dataset 7:', '    7_batch2: shares_cells:7_batch1:40  [section line required: first-pass decision '
+                'keep]', '7_batch2\tkeep\t',
+                '  dataset 7: section lines only (a dataset line would resolve none of these rows)']),
+            (('7_batch1',), [
+                '  dataset 7:', '    7_batch2: shares_cells:7_batch1:40  [section line required: first-pass decision '
+                'keep]', '    7_batch3: low_vs_panel:tx_median', '7_batch2\tkeep\t', '7_batch3\tkeep\t',
+                'dataset:7\tkeep\t'])):
+        final = decisions(scs.duplicate_pass(pairs, _dup_info(cells), OrderedDict((s, 'keep') for s in manual), args))
+        rows = [{'section': s, 'dataset_id': '7', 'decision': 'keep' if s in manual else d, 'reason': reason,
+                 'rule_decision': first[s][0], 'rule_reasons': ';'.join(first[s][1])}
+                for s, (d, _, reason) in final.items()]
+        lines = scs.override_paste_lines(rows)
+        assert lines == want, lines
+        pasted = [(s, 'keep', 'kept by hand') for s in manual] + [
+            (ln.split('\t')[0], 'keep', 'pasted from the report') for ln in lines if ln.startswith('dataset:')]
+        out = scs.read_overrides(_write_overrides(tmp_path / f"l9_{len(manual)}.tsv", pasted), info)
+        assert dict(out['applied']) == dict([(s, ('keep', 'kept by hand', s)) for s in manual] + (
+            [('7_batch3', ('keep', 'pasted from the report', 'dataset:7'))] if len(manual) == 1 else []))
+    assert scs.override_paste_lines([]) == ['  none']
+    # the marks read the first-pass reasons, as read_overrides does: a copy tag that the manual pass dropped still
+    # needs a section line, one that it added does not
+    rows = [{'section': '8_batch0', 'dataset_id': '8', 'decision': 'review', 'reason': 'audit_close_pairs',
+             'rule_decision': 'review', 'rule_reasons': 'audit_close_pairs;shares_cells:8_batch2:150',
+             'all_reasons': 'audit_close_pairs'},
+            {'section': '8_batch1', 'dataset_id': '8', 'decision': 'review',
+             'reason': 'audit_close_pairs;duplicate_few_eligible:8_batch2', 'rule_decision': 'review',
+             'rule_reasons': 'audit_close_pairs', 'all_reasons': 'audit_close_pairs;duplicate_few_eligible:8_batch2'}]
+    assert scs.override_paste_lines(rows) == [
+        '  dataset 8:',
+        '    8_batch0: audit_close_pairs  [section line required: first-pass reasons hold shares_cells]',
+        '    8_batch1: audit_close_pairs;duplicate_few_eligible:8_batch2', '8_batch0\tkeep\t', '8_batch1\tkeep\t',
+        'dataset:8\tkeep\t']
+    info = OrderedDict((r['section'], {'split': 'train', 'dataset_id': '8', 'rule_decision': 'review',
+                                       'rule_reasons': r['rule_reasons'].split(';')}) for r in rows)
+    path = _write_overrides(tmp_path / 'l9_first_pass.tsv', [('dataset:8', 'keep', 'checked on the map')])
+    assert list(scs.read_overrides(path, info)['applied']) == ['8_batch1']
+
+
+def test_composition_changes_are_cut_at_30():
+    """FIX_SPEC P (r2-review-surface-10): report section 5 names at most 30 changed groups per kind, then
+    ', +<n> more (see summary.json composition)'."""
+    before = OrderedDict((f'd{i}', 100) for i in range(50))
+    after = OrderedDict((f'd{i}', 50 if i < 44 else 100) for i in range(50))
+    text = scs.composition_change_text(before, after)
+    assert text.count(' -> ') == 30 and text.startswith('d0 100 -> 50, d1 100 -> 50, ')
+    assert text.endswith(', d29 100 -> 50, +14 more (see summary.json composition)')
+    after30 = OrderedDict((f'd{i}', 50 if i < 30 else 100) for i in range(50))
+    assert scs.composition_change_text(before, after30).endswith('d29 100 -> 50')
+    assert scs.composition_change_text(before, before) == 'none'
+    assert scs.composition_change_text({'a': 5}, {}) == 'a 5 -> 0'
+
+
+def test_composition_changes_beyond_30_in_the_report(fx_r, tmp_path, monkeypatch):
+    """FIX_SPEC P (r2-review-surface-10), the reviewer's setup: fixture R decided with 40 more dataset groups whose
+    training cells change (100 -> 50) in the composition; report section 5 names 30 of the 44 changed datasets and
+    ends with '+14 more (see summary.json composition)', which holds all 44."""
+    original = scs._composition
+    calls = []
+
+    def padded(train, keep):
+        out = original(train, keep)
+        out['dataset'].update((f'99{k:02d}', 50 if calls else 100) for k in range(40))
+        calls.append(1)
+        return out
+    monkeypatch.setattr(scs, '_composition', padded)
+    prefix = tmp_path / 'composition' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_r.screen, prefix, '--no_plots', audit=fx_r.fx['audit_tsv']))
+    assert code == 0, se
+    assert len(calls) == 2
+    composition = _summary(prefix)['composition']
+    changed = [k for k, v in composition['before']['dataset'].items() if composition['after']['dataset'][k] != v]
+    assert len(changed) == 44 and changed[:4] == ['9001', '9003', '9013', '9030']
+    line = next(ln for ln in _report(prefix)[1][5] if ln.startswith('  dataset: '))
+    assert line.startswith('  dataset: 55 groups; changed: 9001 8100 -> 7200, 9003 7920 -> 6120, ')
+    assert line.count(' -> ') == 30 and line.endswith(', 9925 100 -> 50, +14 more (see summary.json composition)')
+
+
+def test_value_texts_of_section_6():
+    """FIX_SPEC P (r2-review-surface-6, -7): the value texts of report section 6, NaN branches included; the provider
+    line of a row with an alignment note; the dataset medians (readable sections, all splits)."""
+    d = {'tx_median': 133.0, 'tx_median_peer_median': 300.894, 'tx_median_basis': 'panel', 'tx_median_z': -4.08204}
+    assert scs.depth_value_text(d, 'tx_median') == 'tx_median 133 vs 300.894 (panel, z -4.1)'
+    assert scs.depth_value_text({'spacing': 2.0}, 'spacing') == 'spacing 2 vs nan (none, z nan)'
+    s = {'_top_gene': 'ENSG1', '_symbols': {'ENSG1': 'SERPINA1'}, 'top1_share': 0.297237, 'top1_peer_share': 0.0050638,
+         'top1_share_n_peers': 16, 'top1_share_basis': 'panel', 'top1_share_peer_median': 0.0712602}
+    assert scs.top_gene_text(s) == ('top gene SERPINA1 (ENSG1): share 0.297237 vs 0.0050638 among 16 panel peers (peer '
+                                    'median top1 share 0.0712602)')
+    s.update(top1_peer_share=NAN, _symbols={}, top1_share_basis='bin', top1_share_n_peers=18)
+    assert scs.top_gene_text(s) == ('top gene ENSG1: share 0.297237, not measured by any peer (18 bin peers; peer '
+                                    'median top1 share 0.0712602)')
+    medians = {('42', 'provider_spearman'): 0.99, ('42', 'provider_exceed_share'): 0.002}
+    s = {'dataset_id': '42', 'provider_tx_ratio': NAN, 'provider_exceed_share': 0.001, 'provider_spearman': 0.779347,
+         'n_genes_below_share': NAN, 'original_id_match_share': 1.0}
+    assert scs.alignment_value_text(s, medians) == ('provider counts and alignment: exceed 0.001 (dataset median '
+                                                    '0.002), r 0.779347 (dataset median 0.99), id share 1 (dataset '
+                                                    'median nan)')
+    assert scs.alignment_value_text({'dataset_id': '42'}, medians) == ''
+    # a row listed for another reason with an alignment note (no tag) gets the provider line; without the note not
+    row = {'dataset_id': '42', 'section': '42_batch0', 'dataset_unit': 'u', 'all_reasons': 'dead_area:tile:0.2',
+           'notes': 'obs_misaligned_dataset_wide:provider_spearman', 'provider_spearman': 0.779347}
+    assert scs.section_value_lines(row, {}, medians) == [
+        'provider counts and alignment: r 0.779347 (dataset median 0.99)']
+    assert scs.section_value_lines(dict(row, notes='gene_dropouts:6'), {}, medians) == []
+    # the dataset medians: over the readable sections of the dataset_id, all splits, NaN skipped
+    secs = [{'dataset_id': '42', 'split': 'train', 'provider_spearman': 0.75},
+            {'dataset_id': '42', 'split': 'test', 'provider_spearman': 0.25},
+            {'dataset_id': '42', 'split': 'train', 'provider_spearman': NAN},
+            {'dataset_id': '42', 'split': 'train', 'provider_spearman': 0.125, '_unreadable': True},
+            {'dataset_id': '43', 'split': 'validation', 'provider_spearman': 0.375}]
+    assert scs.dataset_medians(secs, ['provider_spearman', 'provider_exceed_share']) == {
+        ('42', 'provider_spearman'): 0.5, ('43', 'provider_spearman'): 0.375}
+
+
 # ------------------------------------------------------------------------------------------------------ 19. plots
 def _capture_plots(monkeypatch):
     """Wrap scs.make_plots: the returned index entries (with the counts that index.tsv does not hold) go to a list."""
@@ -2759,11 +3198,17 @@ def test_plots_with_matplotlib(fx_r, tmp_path, monkeypatch):
     for e in captured:
         if e['kind'] == 'metric':
             assert [ax.ticks for ax in drawn[e['file']].axes] == [e['ticks']], e['file']
-    # the partner of a possible_copy row is mapped, held out included
+    # the partner of a possible_copy row is mapped, held out included, and named in report section 6
     partner = [e for e in captured if e['kind'] == 'partner']
     assert [(e['section'], e['partner_of'], e['file']) for e in partner] == [
         ('9041_batch0', ['9040_batch0'], 'section_9041_batch0.png')]
     assert {r['section'] for r in index if r['kind'] == 'partner'} == {'9041_batch0'}
+    six = _report(prefix)[1][6]
+    assert f'      partner maps: 9041_batch0 (validation): {plots / "section_9041_batch0.png"}' in six
+    for r in secs:
+        if r['split'] == 'train' and r['decision'] in ('exclude', 'review'):
+            entry = _entry(six, f"  {r['decision']} {r['section']} (")
+            assert entry[1].endswith(f"; map: {plots / ('section_' + r['section'] + '.png')}"), entry
     # one tick label per dataset unit (every dataset of fixture R has one unit)
     ticks = [e['ticks'] for e in captured if e['kind'] == 'metric' and e['assay'] == 'xenium']
     assert ticks and all(t == ticks[0] for t in ticks)
@@ -2772,7 +3217,8 @@ def test_plots_with_matplotlib(fx_r, tmp_path, monkeypatch):
 
 def test_partner_maps_of_fixture_d(fx_d, tmp_path, monkeypatch):
     """FIX_SPEC P (r2-review-surface-2): fixture D decided with plots maps the held-out partner 9108_batch0 of the
-    shares_heldout_cells row 9109_batch1; the tables are those of the run without plots."""
+    shares_heldout_cells row 9109_batch1; report section 6 names the map; the tables are those of the run without
+    plots."""
     pytest.importorskip('matplotlib')
     prefix = tmp_path / 'plots_d' / 'p'
     captured = _capture_plots(monkeypatch)
@@ -2782,6 +3228,8 @@ def test_partner_maps_of_fixture_d(fx_d, tmp_path, monkeypatch):
     assert [(e['section'], e['partner_of']) for e in captured if e['kind'] == 'partner'] == [
         ('9108_batch0', ['9109_batch1'])]
     assert (plots / 'section_9108_batch0.png').read_bytes()[:8] == b'\x89PNG\r\n\x1a\n'
+    entry = _entry(_report(prefix)[1][6], '  review 9109_batch1 (')
+    assert entry[-1] == f'      partner maps: 9108_batch0 (validation): {plots / "section_9108_batch0.png"}'
     for name in DECIDE_TSVS:
         assert outputs(prefix, name).read_bytes() == outputs(fx_d.prefix, name).read_bytes(), name
 

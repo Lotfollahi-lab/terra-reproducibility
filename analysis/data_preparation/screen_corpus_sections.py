@@ -81,8 +81,10 @@ The rules (decide; thresholds are options, all recorded in the summary):
 The human step: P_decisions_proposed.tsv is a proposal. P_decisions.tsv, the
 only file the sampler reads, is written only by a decide pass with
 --overrides (a reviewed TSV with a section or dataset:<id> row, and a reason,
-for every review row), with every triggered composition-guard group signed
-off (--guard_sign_off), with the overlay audit used and without
+for every review row; report section 7 prints the lines to paste and marks
+the rows that a dataset row never resolves, those with a copy or leak tag,
+'section line required'), with every triggered composition-guard group
+signed off (--guard_sign_off), with the overlay audit used and without
 --allow_partial or unresolved failed files. Otherwise decide prints
 "DECISIONS NOT WRITTEN:" and the reasons as its last lines (exit code 0).
 
@@ -4156,7 +4158,7 @@ def run_decide(args, command):
     report = build_report(args, shards, sections, zero_cells, multi, counts, reason_counts, guard, unsigned,
                           summary['composition'], pairs, near, audit_join, failed, failed_unknown + failed_nosection,
                           failed_heldout, plots, plots_dir, outputs, write_final, reasons, heldout_source, composition,
-                          information=information)
+                          information=information, units=units, partners=partners)
     # FIX_SPEC L6 (farm-compat-ops-2, r2-pass2-4): the final file is validated into a temporary file, its sha256 goes
     # into the summary, and it replaces <prefix>_decisions.tsv as the very last step: a run that fails or is killed
     # before then leaves no final file beside the outputs of an earlier pass
@@ -4214,12 +4216,155 @@ def _write_decisions(path, rows, final, stage=False):
             os.remove(tmp)
 
 
+# ------------------------------------------------------------------------------------- decide: report helpers
+REPORT_LIST_MAX = 30          # sections or groups named in one report line at most
+
+
+def _tokens(text):
+    return [t for t in str(text or '').split(';') if t]
+
+
+def _note_kinds(s):
+    return [n.split(':')[0] for n in _tokens(s.get('notes'))]
+
+
+def composition_change_text(before, after, limit=REPORT_LIST_MAX):
+    """The changed groups of one kind for report section 5: at most `limit`, then ', +<n> more (see summary.json
+    composition)' (FIX_SPEC P, r2-review-surface-10)."""
+    changed = [(k, v, after.get(k, 0)) for k, v in before.items() if after.get(k, 0) != v]
+    if not changed:
+        return 'none'
+    text = ', '.join(f'{k} {v} -> {a}' for k, v, a in changed[:limit])
+    if len(changed) > limit:
+        text += f', +{len(changed) - limit} more (see summary.json composition)'
+    return text
+
+
+def _z_text(z):
+    return 'nan' if is_nan(z) else f'{float(z):.1f}'
+
+
+def depth_value_text(d, metric):
+    """A flagged metric for report section 6: 'tx_median 133 vs 301 (panel, z -4.1)', i.e. the value, the peer
+    median, the basis and the robust z (FIX_SPEC P, r2-review-surface-7). `d`: a section or a dataset unit."""
+    return (f"{metric} {g6(d.get(metric))} vs {g6(d.get(f'{metric}_peer_median'))} "
+            f"({d.get(f'{metric}_basis') or 'none'}, z {_z_text(d.get(f'{metric}_z'))})")
+
+
+def top_gene_text(s):
+    """The top gene of a section with a top1_share flag, for report section 6 (FIX_SPEC P, r2-review-surface-6): its
+    share, its median share among the peers (top1_peer_share; 'not measured by any peer' when NaN), the peers and their
+    median top1 share."""
+    gene = s.get('_top_gene') or ''
+    symbol = (s.get('_symbols') or {}).get(gene) or ''
+    name = f'{symbol} ({gene})' if symbol and symbol != gene else gene
+    peers = f"{s.get('top1_share_n_peers') or 0} {s.get('top1_share_basis') or 'none'} peers"
+    median = g6(s.get('top1_share_peer_median'))
+    share = g6(s.get('top1_share'))
+    if is_nan(s.get('top1_peer_share')):
+        return f'top gene {name}: share {share}, not measured by any peer ({peers}; peer median top1 share {median})'
+    return (f"top gene {name}: share {share} vs {g6(s['top1_peer_share'])} among {peers} (peer median top1 share "
+            f'{median})')
+
+
+ALIGN_VALUES = (('ratio', 'provider_tx_ratio'), ('exceed', 'provider_exceed_share'), ('r', 'provider_spearman'),
+                ('n_genes_below', 'n_genes_below_share'), ('id share', 'original_id_match_share'))
+
+
+def dataset_medians(sections, columns):
+    """(dataset_id, column) -> the median of the column over the dataset's readable sections (all splits)."""
+    vals = collections.defaultdict(list)
+    for s in sections:
+        if s.get('_unreadable'):
+            continue
+        for col in columns:
+            if not is_nan(s.get(col)):
+                vals[(s['dataset_id'], col)].append(float(s[col]))
+    return {k: float(np.median(v)) for k, v in vals.items()}
+
+
+def alignment_value_text(s, medians):
+    """The provider-count and alignment values of an obs_misaligned / provider_count_mismatch section for report
+    section 6, each with its dataset median (FIX_SPEC P): provider ratio, exceed share, Spearman r, and the
+    n_genes_below and id shares where measured. '' when none is measured."""
+    parts = [f"{label} {g6(s.get(col))} (dataset median {g6(medians.get((s['dataset_id'], col)))})"
+             for label, col in ALIGN_VALUES if not is_nan(s.get(col))]
+    return ('provider counts and alignment: ' + ', '.join(parts)) if parts else ''
+
+
+def section_value_lines(s, units, medians):
+    """The measured values behind an exclude / review row, for report section 6 (FIX_SPEC P): every flagged depth
+    metric of the section and of its dataset unit, and the other flagged metrics of dead area, negative controls and
+    spacing (value vs peer median, basis, z), the top gene of a top1_share flag, and the provider-count and alignment
+    values of a row with an obs_misaligned / provider_count_mismatch tag or note."""
+    out = []
+    flagged = [m for m in DEPTH_FAMILY if s.get(f'{m}_flag')]
+    if flagged:
+        out.append('depth: ' + '; '.join(depth_value_text(s, m) for m in flagged))
+    unit = (units or {}).get(s.get('dataset_unit')) or {}
+    flagged = [m for m in DEPTH_FAMILY if unit.get(f'{m}_flag')]
+    if flagged:
+        out.append(f"dataset unit {s['dataset_unit']}: " + '; '.join(depth_value_text(unit, m) for m in flagged))
+    flagged = [m for m in ('dead_area_share', 'neg_control_share', 'spacing') if s.get(f'{m}_flag')]
+    if flagged:
+        out.append('other flags: ' + '; '.join(depth_value_text(s, m) for m in flagged))
+    if s.get('top1_share_flag'):
+        out.append(top_gene_text(s))
+    kinds = [t.split(':')[0] for t in _tokens(s.get('all_reasons'))] + _note_kinds(s)
+    if any(k.startswith(ALIGN_TAGS) for k in kinds):
+        text = alignment_value_text(s, medians)
+        if text:
+            out.append(text)
+    return out
+
+
+def section_line_required(s):
+    """FIX_SPEC R6 / L9: a review row that a dataset:<id> override row does not resolve (read_overrides): its
+    first-pass decision is not review, or its first-pass reasons hold a copy or leak tag. '' when a dataset row
+    resolves it, else the reason."""
+    if s.get('rule_decision') != 'review':
+        return f"first-pass decision {s.get('rule_decision')}"
+    tags = copy_or_leak_tags(_tokens(s.get('rule_reasons')))
+    if tags:
+        return 'first-pass reasons hold ' + ', '.join(OrderedDict.fromkeys(t.split(':')[0] for t in tags))
+    return ''
+
+
+def override_paste_lines(train):
+    """Report section 7 (A.4.10; FIX_SPEC R6 / L9): per dataset its training review rows, rows that need their own
+    section line marked '[section line required: ...]', a section line to paste per row, and the dataset:<id> line
+    only when at least one listed row is resolved by it; otherwise the mark 'section lines only'."""
+    by_dataset = OrderedDict()
+    for s in train:
+        if s['decision'] == 'review':
+            by_dataset.setdefault(s['dataset_id'], []).append(s)
+    if not by_dataset:
+        return ['  none']
+    out = []
+    for dataset_id in sorted(by_dataset, key=natural_key):
+        rows = by_dataset[dataset_id]
+        out.append(f'  dataset {dataset_id}:')
+        required = [section_line_required(s) for s in rows]
+        for s, why in zip(rows, required):
+            out.append(f"    {s['section']}: {s['reason']}" + (f'  [section line required: {why}]' if why else ''))
+        for s in rows:
+            out.append(f"{s['section']}\tkeep\t")
+        if all(required):
+            out.append(f'  dataset {dataset_id}: section lines only (a dataset line would resolve none of these rows)')
+        else:
+            out.append(f'dataset:{dataset_id}\tkeep\t')
+    return out
+
+
 def build_report(args, shards, sections, zero_cells, multi, counts, reason_counts, guard, unsigned, composition,
                  pairs, near, audit_join, failed, unresolved, failed_heldout, plots, plots_dir, outputs, written,
-                 reasons, heldout_source, corpus_sections, information=None):
+                 reasons, heldout_source, corpus_sections, information=None, units=None, partners=None):
     """The report text (A.4.10). `information`: summary['information'] (the information-only lines of FIX_SPEC R1-R4,
-    T1, T2 and R6), for the information section."""
+    T1, T2 and R6), for sections 6 and 7. `units`: the dataset units (unit-level peers). `partners`: training
+    section -> the sections whose maps are drawn as its possible_copy / shares_heldout_cells partners."""
     information = information or {}
+    units = units or {}
+    partners = partners or {}
     out = []
     w = out.append
     train = [s for s in sections if s['split'] == 'train']
@@ -4314,9 +4459,7 @@ def build_report(args, shards, sections, zero_cells, multi, counts, reason_count
     w('5. Composition before and after (training cells)')
     for kind in ('assay', 'tissue', 'condition', 'dataset'):
         before, after = composition['before'][kind], composition['after'][kind]
-        changed = [(k, v, after.get(k, 0)) for k, v in before.items() if after.get(k, 0) != v]
-        w(f'  {kind}: {len(before)} groups; changed: '
-          + (', '.join(f'{k} {v} -> {a}' for k, v, a in changed[:30]) if changed else 'none'))
+        w(f'  {kind}: {len(before)} groups; changed: {composition_change_text(before, after)}')
     for metric in ('tx_median', 'genes_median'):
         b, a = composition['before'][f'{metric}_p10_p50_p90'], composition['after'][f'{metric}_p10_p50_p90']
         w(f'  cell-weighted p10 / p50 / p90 of {metric}: {" / ".join(g6(x) for x in b)} -> '
@@ -4325,38 +4468,63 @@ def build_report(args, shards, sections, zero_cells, multi, counts, reason_count
     w('  size-bin shares: ' + ', '.join(f'{k} {100 * v:.1f} % -> {100 * ba.get(k, 0):.1f} %' for k, v in bb.items()))
     w('')
     w('6. Excluded and review sections')
-    plot_of = {p['section']: p['file'] for p in plots if p['kind'] == 'section'}
+    plot_of = {p['section']: p['file'] for p in plots if p['kind'] in ('section', 'partner')}
+    by_name = {s['section']: s for s in sections}
+
+    def map_of(name):
+        return os.path.join(plots_dir, plot_of[name]) if name in plot_of else '(no map)'
+    medians = dataset_medians(sections, [col for _, col in ALIGN_VALUES])
     for d in ('exclude', 'review'):
         for s in (x for x in train if x['decision'] == d):
-            map_path = os.path.join(plots_dir, plot_of[s['section']]) if s['section'] in plot_of else '(no map)'
             changed = ' [changed by the manual pass]' if (s['decision_source'] == 'rule' and s['decision']
                                                         != s['rule_decision']) else ''
             w(f"  {d} {s['section']} ({int(s['cells'])} cells, {s['decision_source']}){changed}: {s['reason']}")
-            w(f"      top genes: {s.get('top_genes') or ''}; map: {map_path}")
+            w(f"      top genes: {s.get('top_genes') or ''}; map: {map_of(s['section'])}")
+            for line in section_value_lines(s, units, medians):
+                w(f'      {line}')
+            if partners.get(s['section']):           # FIX_SPEC P: the copy and leak partners, held out included
+                w('      partner maps: ' + '; '.join(
+                    f"{p} ({by_name[p]['split'] if p in by_name else 'not measured'}): {map_of(p)}"
+                    for p in partners[s['section']]))
     flagged = [s for s in sections if s.get('audit_verdict') in ('overlay', 'fov_local')]
     if flagged:
         w('  audit overlay / fov_local sections:')
         for s in flagged:
-            map_path = os.path.join(plots_dir, plot_of[s['section']]) if s['section'] in plot_of else '(no map)'
-            w(f"    {s['section']} ({s['split']}, {s['audit_verdict']}, {s['decision']}): {map_path}")
+            w(f"    {s['section']} ({s['split']}, {s['audit_verdict']}, {s['decision']}): {map_of(s['section'])}")
+    # FIX_SPEC T1: every training row whose decision differs from the first pass, and the manual keeps of copy or
+    # leak rows
+    changes = information.get('decision_changes') or []
+    w('  decisions that differ from the first pass (rule_decision; training rows, keep included):'
+      + ('' if changes else ' none'))
+    for e in changes:
+        how = e['decision_source']
+        if e['override']:
+            how += f", override {e['override']}"
+        elif e['decision_source'] == 'rule':
+            how += ', changed by the manual pass through ' + (','.join(e['manual_rows']) or 'unattributed')
+        w(f"    {e['section']} ({e['cells']} cells): {e['rule_decision']} -> {e['decision']} ({how})")
+        w(f"      first-pass reasons: {';'.join(e['rule_reasons']) or '(none)'}")
+        w(f"      final reasons: {';'.join(e['all_reasons']) or '(none)'}"
+          + (f"; manual reason: {e['reason']}" if e['decision_source'] == 'manual' else ''))
+    keeps = information.get('manual_keeps_copy_or_leak') or []
+    w('  manual keeps of rows with a copy or leak tag:' + ('' if keeps else ' none'))
+    for e in keeps:
+        w(f"    {e['section']} ({e['cells']} cells): {e['rule_decision']} -> keep (override {e['override']}): "
+          f"{';'.join(e['copy_or_leak'])}; reason: {e['reason']}")
     w('')
     w('7. Review rows by dataset, with override lines to paste into the overrides TSV (columns section, decision, '
       'reason; write each reason)')
-    w('  Per dataset, paste its section lines or its dataset line, not both: a dataset line resolves the review rows '
-      'that have no section line, and it is refused when it resolves none.')
-    by_dataset = OrderedDict()
-    for s in train:
-        if s['decision'] == 'review':
-            by_dataset.setdefault(s['dataset_id'], []).append(s)
-    if not by_dataset:
-        w('  none')
-    for dataset_id in sorted(by_dataset, key=natural_key):
-        w(f'  dataset {dataset_id}:')
-        for s in by_dataset[dataset_id]:
-            w(f"    {s['section']}: {s['reason']}")
-        for s in by_dataset[dataset_id]:
-            w(f"{s['section']}\tkeep\t")
-        w(f'dataset:{dataset_id}\tkeep\t')
+    w('  A dataset line resolves the review rows of its dataset that have no section line, and it is refused when it '
+      'resolves none. It never resolves a row marked [section line required] (a first-pass decision other than '
+      'review, or a copy or leak tag in the first-pass reasons): paste a section line for each of those. A dataset '
+      "marked 'section lines only' has no row that a dataset line would resolve.")
+    out.extend(override_paste_lines(train))
+    skipped = information.get('dataset_rows_skipped') or []
+    if skipped:
+        w('  dataset rows of the overrides that left copy or leak rows to section rows (final decision, tags):')
+        for e in skipped:
+            w(f"    dataset:{e['dataset_id']} (line {e['line']}): " + '; '.join(
+                f"{r['section']} {r['decision']} ({', '.join(r['copy_or_leak'])})" for r in e['sections']))
     w('')
     w('8. Failed files')
     if not failed:
