@@ -996,11 +996,13 @@ def test_gene_dropouts_are_information_only(fx_r):
                                     'dropout_genes': genes}]
 
 
-def _align_sec(section, split='train', cells=100, exceed=0.0, spearman=1.0, below=NAN, om=NAN):
+def _align_sec(section, split='train', cells=100, exceed=0.0, spearman=1.0, below=NAN, om=NAN, unit='p0'):
     """A section as rule_pass leaves it for align_dataset_step (FIX_SPEC R2): the four alignment metrics, its parts
-    (align_parts at the default thresholds) and its place in the review list (1: between 'before' and 'after')."""
-    s = {'section': section, 'dataset_id': section.split('_')[0], 'split': split, 'cells': cells,
-         'provider_exceed_share': exceed, 'provider_spearman': spearman, 'n_genes_below_share': below,
+    (align_parts at the default thresholds) and its place in the review list (1: between 'before' and 'after'); its
+    dataset unit is '<dataset_id>|<unit>'."""
+    dataset_id = section.split('_')[0]
+    s = {'section': section, 'dataset_id': dataset_id, 'dataset_unit': f'{dataset_id}|{unit}', 'split': split,
+         'cells': cells, 'provider_exceed_share': exceed, 'provider_spearman': spearman, 'n_genes_below_share': below,
          'original_id_match_share': om, '_notes': []}
     s['_align'] = scs.align_parts(s, scs.decide_defaults())
     s['_align_at'] = 1
@@ -1014,17 +1016,17 @@ def _align_run(secs, **overrides):
 
 
 def test_alignment_parts_and_the_dataset_step():
-    """FIX_SPEC R2. The parts keep their thresholds; id share 1 relabels the provider parts provider_count_mismatch.
-    Per dataset_id and tag: one of three is a review tag; two of three are dataset-wide notes plus one information
-    line; a single section gets the no_siblings note; one of two is dataset-wide (a tie); a non-evaluable sibling does
-    not count in n; --align_dataset_share moves the cut."""
+    """FIX_SPEC R2. The parts keep their thresholds; only an id share of exactly 1 relabels the provider parts
+    provider_count_mismatch. Per dataset_id (not dataset unit) and tag: one of three is a review tag; two of three are
+    dataset-wide notes plus one information line; a single section gets the no_siblings note; one of two is
+    dataset-wide (a tie); a non-evaluable sibling does not count in n; --align_dataset_share moves the cut."""
     def parts(s):
         return OrderedDict((tag, [text for _, text in p]) for tag, p in s['_align'].items())
     assert parts(_align_sec('1_batch0', exceed=0.4, om=1.0)) == {'provider_count_mismatch': ['provider_exceed=0.4']}
     assert parts(_align_sec('1_batch0', exceed=0.4, spearman=0.5, below=0.2, om=1.0)) == OrderedDict([
         ('obs_misaligned', ['n_genes_below=0.2']),
         ('provider_count_mismatch', ['provider_exceed=0.4', 'provider_spearman=0.5'])])
-    for om in (0.5, 0.0, NAN):            # id share in (0, 1), 0 or NaN: every part is obs_misaligned
+    for om in (0.5, 0.0, NAN, 0.995):     # id share in (0, 1), 0 or NaN: every part is obs_misaligned
         want = ['provider_exceed=0.4', 'provider_spearman=0.5'] + (['original_id=0.5'] if om == 0.5 else [])
         assert parts(_align_sec('1_batch0', exceed=0.4, spearman=0.5, om=om)) == {'obs_misaligned': want}
     assert parts(_align_sec('1_batch0', exceed=0.01, spearman=0.9, below=0.01, om=0.99)) == {}
@@ -1080,6 +1082,13 @@ def test_alignment_parts_and_the_dataset_step():
     assert review['7_batch0'][1] == 'provider_count_mismatch:provider_exceed=0.4'
     assert review['7_batch1'][1] == 'obs_misaligned:n_genes_below=0.3'
     assert got == [('8', 'obs_misaligned', 'dataset_wide', 2, 2)]
+    # the dataset, not its unit: 2 of 5 sections of dataset 9 carry parts, both in unit p1 (2 of 2 there): review tags
+    secs = [_align_sec('9_batch0', exceed=0.4, unit='p1'), _align_sec('9_batch1', exceed=0.3, unit='p1')] + [
+        _align_sec(f'9_batch{k}', unit='p2') for k in (2, 3, 4)]
+    review, got, _ = _align_run(secs)
+    assert [review[f'9_batch{k}'][1] for k in (0, 1)] == ['obs_misaligned:provider_exceed=0.4',
+                                                          'obs_misaligned:provider_exceed=0.3']
+    assert got == [] and [s['_notes'] for s in secs] == [[]] * 5
     review, got, _ = _align_run([_align_sec('7_batch0', exceed=0.4), _align_sec('7_batch1'), _align_sec('7_batch2'),
                                  _align_sec('7_batch3')], align_dataset_share=0.25)
     assert got == [('7', 'obs_misaligned', 'dataset_wide', 1, 4)]
