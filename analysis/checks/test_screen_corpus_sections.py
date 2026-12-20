@@ -216,17 +216,23 @@ def fx_r3(fx_r):
     return screen
 
 
+# Fixture D's decide options wherever its duplicate results are pinned. --floor_share_exclude none keeps its
+# decisions and pairs as at 8470eb28, so 9110_batch0 (floor share 0.7475) still exercises the few-eligible guard
+# (FIX_SPEC N1 (1)); test_floor_share_exclusion_of_fixture_d decides it at the default threshold (N1 (2)).
+D_ARGS = ('--max_sections_per_hash', 4, '--floor_share_exclude', 'none')
+
+
 @pytest.fixture(scope='module')
 def fx_d(tmp_path_factory):
-    """Fixture D, measured and decided with --max_sections_per_hash 4 and an all-clean audit."""
+    """Fixture D, measured and decided with D_ARGS (--max_sections_per_hash 4, --floor_share_exclude none) and an
+    all-clean audit."""
     base = tmp_path_factory.mktemp('fixture_d')
     fx = sss.build_fixture_d(base / 'data')
     screen = base / 'screen'
     code, so, se = run_cli(measure_cmd(fx, screen, '--shard', '0', '--n_shards', '1'))
     assert code == 0, se
     prefix = base / 'decide' / 'corpus_screen'
-    code, so, se = run_cli(decide_cmd(screen, prefix, '--no_plots', '--max_sections_per_hash', 4,
-                                      audit=fx['audit_tsv']))
+    code, so, se = run_cli(decide_cmd(screen, prefix, '--no_plots', *D_ARGS, audit=fx['audit_tsv']))
     assert code == 0, se
     return SimpleNamespace(fx=fx, base=base, screen=screen, prefix=prefix, stdout=so, stderr=se)
 
@@ -1039,7 +1045,8 @@ def test_alignment_parts_and_the_dataset_step():
                                           ['obs_misaligned_dataset_wide:provider_exceed=0.2,provider_spearman=0.8'], []]
     assert got == [('3', 'obs_misaligned', 'dataset_wide', 2, 3)]
     line = lines[0]
-    assert (line['sections'], line['train_sections'], line['train_cells']) == (['3_batch0', '3_batch1'], ['3_batch0'], 10)
+    assert (line['sections'], line['train_sections'], line['train_cells']) == (
+        ['3_batch0', '3_batch1'], ['3_batch0'], 10)
     comps = OrderedDict((c['component'], (c['column'], c['violating'], c['min'], c['max'])) for c in line['components'])
     assert list(comps) == ['provider_exceed', 'provider_spearman', 'n_genes_below', 'original_id']
     assert comps['provider_exceed'] == ('provider_exceed_share', 2, 0.0, 0.4)
@@ -1058,7 +1065,8 @@ def test_alignment_parts_and_the_dataset_step():
     assert review['5_batch0'] == ['before', 'after'] and got == [('5', 'obs_misaligned', 'dataset_wide', 1, 2)]
     assert secs[0]['_notes'] == ['obs_misaligned_dataset_wide:provider_exceed=0.4']
     # a non-evaluable sibling (all four metrics NaN) is no member: 1 of 2 (dataset-wide), not 1 of 3
-    secs = [_align_sec('6_batch0', exceed=0.4), _align_sec('6_batch1'), _align_sec('6_batch2', exceed=NAN, spearman=NAN)]
+    secs = [_align_sec('6_batch0', exceed=0.4), _align_sec('6_batch1'),
+            _align_sec('6_batch2', exceed=NAN, spearman=NAN)]
     review, got, _ = _align_run(secs)
     assert review['6_batch0'] == ['before', 'after'] and got == [('6', 'obs_misaligned', 'dataset_wide', 1, 2)]
     secs = [_align_sec('6_batch0', exceed=0.4), _align_sec('6_batch1'), _align_sec('6_batch2', exceed=NAN, om=1.0)]
@@ -1229,6 +1237,49 @@ def test_top_gene_and_cell_loss_against_other_datasets_are_notes(fx_r, tmp_path,
         ('9013', ['bin'], ['9013_batch7'])]
     assert (loss[0]['sections'][0]['ratio'], loss[0]['ratio_min'], loss[0]['ratio_max']) == (2.0, 2.0, 2.0)
     assert _summary(fx_r.prefix)['information']['top_gene_vs'] == []
+
+
+def _rule_section(split='train', floor_share=0.2):
+    """A readable section on which rule_pass fires nothing (no flags, clean coordinates and X, no alignment metric),
+    with the given split and floor_share; its unit is 'u'."""
+    return {'section': '1_batch0', 'dataset_id': '1', 'split': split, 'cells': 100, '_notes': [],
+            '_shares': {'nonfinite': 0.0, 'zero': 0.0, 'duplicated': 0.0}, 'degenerate': False,
+            'hash_repeats_same_xy': 0, 'hash_eligible': 100, 'dataset_unit': 'u', 'floor_share': floor_share,
+            'gene_dropouts': NAN, 'chance_rate': NAN, 'peer_chance_rate': NAN, 'x_noninteger_share': 0.0,
+            'x_noninteger': 0, 'x_negative': 0, 'x_nonfinite': 0, 'provider_exceed_share': NAN,
+            'provider_spearman': NAN, 'n_genes_below_share': NAN, 'original_id_match_share': NAN,
+            'coordinates': 'ok', 'section_source': 'cell_id'}
+
+
+def test_floor_share_absolute_rule(fx_d):
+    """FIX_SPEC N1, rule_pass: a training section with floor_share >= --floor_share_exclude (default 0.5) gets the
+    exclude tag floor_share_absolute:<g6>; exactly 0.5 is excluded and 0.4999 is not; a held-out section at 0.9 gets
+    the note and no tag; none (any case) and a threshold above 1 disable the rule; NaN never fires. Bad values are
+    usage errors (exit 2)."""
+    def run(fs, split='train', **kw):
+        s = _rule_section(split, fs)
+        excl, review = scs.rule_pass(s, {'u': {'sections': [s]}}, None, scs.decide_defaults(**kw))
+        return excl, review, s['_notes']
+    assert scs.decide_defaults().floor_share_exclude == 0.5
+    assert run(0.5) == (['floor_share_absolute:0.5'], [], [])
+    assert run(0.4999) == ([], [], [])
+    assert run(0.7475) == (['floor_share_absolute:0.7475'], [], [])
+    for split in ('validation', 'test'):
+        assert run(0.9, split) == ([], [], ['floor_share_absolute:0.9'])
+    assert run(0.4999, 'validation') == ([], [], [])
+    for off in ('none', 'None', None, 1.5, float('inf'), '2'):
+        assert run(1.0, floor_share_exclude=off) == ([], [], []), off
+        assert run(1.0, 'test', floor_share_exclude=off) == ([], [], []), off
+    assert run(1.0, floor_share_exclude=1.0) == (['floor_share_absolute:1'], [], [])
+    assert run(0.3, floor_share_exclude='0.25') == (['floor_share_absolute:0.3'], [], [])
+    assert run(NAN) == ([], [], []) and run(NAN, 'test') == ([], [], [])
+    assert scs.decide_defaults(floor_share_exclude='none').floor_share_exclude is None
+    for bad in (0, -0.1, NAN, 'abc', ''):
+        with pytest.raises(scs.UsageError, match='floor_share_exclude must be a share > 0 or none'):
+            scs.decide_defaults(floor_share_exclude=bad)
+    code, so, se = run_cli(decide_cmd(fx_d.screen, fx_d.base / 'n1_bad' / 'p', '--floor_share_exclude', 'abc'))
+    assert code == 2 and "--floor_share_exclude must be a share > 0 or none, got 'abc'" in se, se
+    assert not (fx_d.base / 'n1_bad').exists()
 
 
 # ------------------------------------------------------------------------------------------------------ 7. overlay
@@ -1730,7 +1781,7 @@ def test_overrides(fx_r, fx_d, tmp_path):
     path = _write_overrides(tmp_path / 'ov_d.tsv', [('9109_batch0', 'keep', 'the validation section is the copy'),
                                                      ('9101_batch0', 'exclude', 'the origin of the chain is dropped')])
     prefix = tmp_path / 'ov_d' / 'p'
-    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', '--max_sections_per_hash', 4, '--overrides',
+    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', *D_ARGS, '--overrides',
                                       path, audit=fxd['audit_tsv']))
     assert code == 0, se
     dec = by_section(read_tsv(outputs(prefix, 'decisions_proposed.tsv')))
@@ -1791,9 +1842,12 @@ def test_dataset_rows_never_cover_copy_or_leak_rows(tmp_path):
     assert list(out['applied']) == ['1_batch0', '1_batch1', '1_batch2'] and dict(out['dataset_skipped']) == {}
     # L9: X (keep), C (exclude: a copy of X), B (keep), R (review). With C and R as section rows the dataset line
     # matches nothing; with only C as a section row it resolves R
-    l9 = OrderedDict([('7_batch0', _r6_row('7', 'keep', [])), ('7_batch1', _r6_row('7', 'exclude', ['duplicate_of:7_batch0'])),
-                      ('7_batch2', _r6_row('7', 'keep', [])), ('7_batch3', _r6_row('7', 'review', ['low_vs_panel:tx_median']))])
-    path = _write_overrides(tmp_path / 'l9_both.tsv', [('7_batch1', 'keep', 'copy kept'), ('7_batch3', 'keep', 'map checked'),
+    l9 = OrderedDict([('7_batch0', _r6_row('7', 'keep', [])),
+                      ('7_batch1', _r6_row('7', 'exclude', ['duplicate_of:7_batch0'])),
+                      ('7_batch2', _r6_row('7', 'keep', [])),
+                      ('7_batch3', _r6_row('7', 'review', ['low_vs_panel:tx_median']))])
+    path = _write_overrides(tmp_path / 'l9_both.tsv', [('7_batch1', 'keep', 'copy kept'),
+                                                       ('7_batch3', 'keep', 'map checked'),
                                                        ('dataset:7', 'keep', 'pasted from the report')])
     with pytest.raises(scs.Failure, match=re.escape('dataset:7 matches no training review row without a section row')):
         scs.read_overrides(path, l9)
@@ -1815,7 +1869,7 @@ def test_dataset_rows_and_copy_rows_in_decide(fx_d, tmp_path):
     path = tmp_path / 'r6_9109.tsv'
     path.write_text('section\tdecision\treason\n' + line + 'pasted from the report\n')
     prefix = tmp_path / 'r6_9109' / 'p'
-    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', '--max_sections_per_hash', 4, '--overrides',
+    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', *D_ARGS, '--overrides',
                                       path, audit=fx_d.fx['audit_tsv']))
     assert code == 1 and 'dataset:9109 matches no training review row without a section row (rows with a copy or ' \
                          'leak tag need a section row: 9109_batch1)' in se, se
@@ -1823,7 +1877,7 @@ def test_dataset_rows_and_copy_rows_in_decide(fx_d, tmp_path):
     rows = [dict(r, verdict='close_pairs') if r['section'] == '9105_batch2' else dict(r) for r in fx_d.fx['audit_rows']]
     audit = sss.write_audit_tsv(str(tmp_path / 'audit_r6.tsv'), rows)
     first = tmp_path / 'r6_first' / 'p'
-    code, so, se = run_cli(decide_cmd(fx_d.screen, first, '--no_plots', '--max_sections_per_hash', 4, audit=audit))
+    code, so, se = run_cli(decide_cmd(fx_d.screen, first, '--no_plots', *D_ARGS, audit=audit))
     assert code == 0, se
     dec1 = by_section(read_tsv(outputs(first, 'decisions_proposed.tsv')))
     assert [(s, dec1[s]['decision'], dec1[s]['reason']) for s in ('9105_batch0', '9105_batch1', '9105_batch2')] == [
@@ -1833,7 +1887,7 @@ def test_dataset_rows_and_copy_rows_in_decide(fx_d, tmp_path):
     path = _write_overrides(tmp_path / 'r6_pass2.tsv', [('dataset:9105', 'keep', 'close pairs checked on the map'),
                                                          ('9109_batch1', 'keep', 'five shared cells are acceptable')])
     prefix = tmp_path / 'r6_pass2' / 'p'
-    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', '--max_sections_per_hash', 4, '--overrides',
+    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', *D_ARGS, '--overrides',
                                       path, audit=audit))
     assert code == 0, se
     dec = by_section(read_tsv(outputs(prefix, 'decisions_proposed.tsv')))
@@ -2122,7 +2176,7 @@ def _decide_d_with_overlays(fx_d, tmp_path, name, overlays):
     rows = [dict(r, verdict='overlay') if r['section'] in overlays else dict(r) for r in fx_d.fx['audit_rows']]
     audit = sss.write_audit_tsv(str(tmp_path / f'audit_{name}.tsv'), rows)
     prefix = tmp_path / name / 'p'
-    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', '--max_sections_per_hash', 4, audit=audit))
+    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', *D_ARGS, audit=audit))
     assert code == 0, se
     dec = by_section(read_tsv(outputs(prefix, 'decisions_proposed.tsv')))
     pairs = {(r['section_a'], r['section_b']): r['relation'] for r in read_tsv(outputs(prefix, 'section_pairs.tsv'))}
@@ -2155,6 +2209,61 @@ def test_heldout_exclude_tag_does_not_protect_training_copies(fx_d, tmp_path):
     assert (dec['9109_batch1']['decision'], dec['9109_batch1']['reason']) == (
         'review', 'shares_heldout_cells:9108_batch0:5')
     assert pairs[('9108_batch0', '9109_batch0')] == 'duplicate_excluded_b'
+
+
+def test_few_eligible_copy_is_reviewed_not_excluded():
+    """FIX_SPEC N1 (3): the reviewer's direct duplicate_pass test of the few-eligible guard
+    (r2b/fewelig/test_few_eligible_guard.py; kills mutant S24), independent of fixture D and of N1. x (400 cells,
+    100 hash-eligible: 0.25 < --dup_min_eligible_share 0.5) has all its eligible cells in y: share_x = 1 >=
+    --dup_exclude_share, but x is only reviewed (duplicate_few_eligible), never excluded."""
+    args = scs.decide_defaults()
+    info = OrderedDict([('1_batch0', {'split': 'train', 'cells': 400, 'hash_eligible': 100, 'excluded': False}),
+                        ('1_batch1', {'split': 'train', 'cells': 400, 'hash_eligible': 400, 'excluded': False})])
+    pairs = [_dup_pair('1_batch0', '1_batch1', {'1_batch0': 400, '1_batch1': 400}, 100,
+                       eligible={'1_batch0': 100, '1_batch1': 400})]
+    dup = scs.duplicate_pass(pairs, info, {}, args)
+    assert dup['excluded'] == {}
+    assert dup['tags']['1_batch0'] == ['duplicate_few_eligible:1_batch1:0.25']   # shared / cells of x
+    assert dup['blocked'] == {'1_batch0': '1_batch1'}
+    assert dup['relations'] == ['duplicate_blocked_a']
+    assert dup['tags']['1_batch1'] == ['shares_cells:1_batch0:100']             # the partner still lists x
+
+
+def test_floor_share_exclusion_of_fixture_d(fx_d, tmp_path):
+    """FIX_SPEC N1 (2): fixture D decided at the default --floor_share_exclude (0.5). 9110_batch0 (training, floor
+    share 0.7475) is excluded as floor_share_absolute and is therefore gone for the duplicate pass: 9101_batch0 no
+    longer shares cells with it (shares_cells:9101_batch2:150 only) and their pair becomes partial (not
+    duplicate_blocked_b). Nothing else moves. The setting is in the summary, report section 3 shows the class, and the
+    composition guard counts the exclusion (dataset=9110 loses its only section)."""
+    prefix = tmp_path / 'n1' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', '--max_sections_per_hash', 4,
+                                      audit=fx_d.fx['audit_tsv']))
+    assert code == 0, se
+    dec = by_section(read_tsv(outputs(prefix, 'decisions_proposed.tsv')))
+    off = by_section(read_tsv(outputs(fx_d.prefix, 'decisions_proposed.tsv')))
+    assert (dec['9110_batch0']['decision'], dec['9110_batch0']['reason']) == ('exclude', 'floor_share_absolute:0.7475')
+    assert (dec['9101_batch0']['decision'], dec['9101_batch0']['reason']) == ('review', 'shares_cells:9101_batch2:150')
+    assert [s for s in dec if dec[s] != off[s]] == ['9101_batch0', '9110_batch0']
+    assert (off['9110_batch0']['decision'], off['9101_batch0']['reason']) == (
+        'review', 'shares_cells:9101_batch2:150,9110_batch0:100')
+    secs = by_section(read_tsv(outputs(prefix, 'sections.tsv')))
+    assert secs['9110_batch0']['floor_share'] == '0.7475'
+    assert [s for s, r in secs.items() if 'floor_share_absolute' in r['all_reasons'] + r['notes']] == ['9110_batch0']
+    pairs = read_tsv(outputs(prefix, 'section_pairs.tsv'))
+    pairs_off = read_tsv(outputs(fx_d.prefix, 'section_pairs.tsv'))
+    assert [(p['section_a'], p['section_b'], q['relation'], p['relation']) for p, q in zip(pairs, pairs_off)
+            if p != q] == [('9101_batch0', '9110_batch0', 'duplicate_blocked_b', 'partial')]
+    summary, summary_off = _summary(prefix), _summary(fx_d.prefix)
+    assert (summary['settings']['thresholds']['floor_share_exclude'],
+            summary_off['settings']['thresholds']['floor_share_exclude']) == (0.5, None)
+    cells = int(dec['9110_batch0']['cells'])
+    assert summary['reasons']['floor_share_absolute'] == {'sections': 1, 'cells': cells}
+    group = next(g for g in summary['guard']['groups'] if g['token'] == 'dataset=9110')
+    assert (group['excluded_sections'], group['excluded_cells'], group['triggered']) == (1, cells, True)
+    assert group['by_tag'] == {'floor_share_absolute': 1.0}
+    assert 'dataset=9110' in summary['guard']['triggered'] and 'dataset=9110' not in summary_off['guard']['triggered']
+    section3 = outputs(prefix, 'report.txt').read_text().split('\n3. ')[1].split('\n4. ')[0]
+    assert f'    floor_share_absolute: 1 sections, {cells} cells' in section3.split('\n')
 
 
 # ------------------------------------------------------------------------------------------------------ 17. near copies

@@ -57,7 +57,9 @@ The rules (decide; thresholds are options, all recorded in the summary):
   the leave-one-out median and at most half of it, when none of four gates
   applies (another expression profile, a condition held by a minority of the
   unit, smaller or differently segmented cells, more than 25 % of the unit
-  low).
+  low); and an absolute floor share: at least --floor_share_exclude (0.5)
+  of the cells have only 10-19 genes (floor_share_absolute; a held-out
+  section gets a note).
 - Review (never excluded by a rule): every gated depth outlier; depth lows
   against the panel or bin peers (units of fewer than 5 sections, and whole
   datasets); a high floor share; dead tiles or FOVs; a high negative-control
@@ -2984,6 +2986,16 @@ def depth_rule(s, units, args):
     return excl, review
 
 
+def floor_share_rule(s, args):
+    """FIX_SPEC N1, the absolute floor-share exclusion: 'floor_share_absolute:<g6>' when --floor_share_exclude is set
+    and the section's finite floor_share reaches it (an exclude tag for a training section, a note for a held-out
+    one), else ''. `none` disables the rule; so does a value above 1 (a share never reaches it)."""
+    threshold, fs = args.floor_share_exclude, s.get('floor_share')
+    if threshold is None or is_nan(fs) or float(fs) < float(threshold):
+        return ''
+    return f'floor_share_absolute:{g6(fs)}'
+
+
 def rule_pass(s, units, audit_entry, args):
     """Every tag of a readable section except the duplicate and sharing tags and the obs-alignment tags: (exclude
     tags, review tags), and notes added to s['_notes'] (A.4.6). The alignment parts go to s['_align'] (and their
@@ -3008,6 +3020,9 @@ def rule_pass(s, units, audit_entry, args):
     d_excl, d_review = depth_rule(s, units, args)
     excl.extend(d_excl)
     review.extend(d_review)
+    tag = floor_share_rule(s, args)
+    if tag:                                   # FIX_SPEC N1: excluded in training, a note when held out
+        (excl if s['split'] == 'train' else notes).append(tag)
     if s.get('dead_area_share_flag'):
         review.append(f"dead_area:{s['dead_area_source']}:{g6(s['dead_area_share'])}")
     if s.get('neg_control_share_flag'):
@@ -3545,6 +3560,15 @@ COVERAGE_COLUMNS = ('gene', 'symbol', 'sections_before', 'cells_before', 'sectio
 PLOT_METRICS = ('tx_median', 'genes_median', 'floor_share', 'dead_area_share', 'neg_control_share', 'singleton_share',
                 'top10_share', 'tx_per_100_panel_genes', 'tx_per_area')
 LOG_METRICS = ('tx_median', 'genes_median', 'tx_per_100_panel_genes', 'tx_per_area')
+
+
+def float_or_none(value):
+    """An option value: a number, or none / None (the rule is off). Raises ValueError otherwise."""
+    if value is None or str(value).strip().lower() == 'none':
+        return None
+    return float(value)
+
+
 THRESHOLD_OPTIONS = (
     ('min_unit_sections', int, 5), ('min_group_sections', int, 5), ('min_peer_units', int, 3),
     ('jaccard', str, '0.99'), ('unit_jaccard', str, '0.9'), ('size_bins', str, '200,400,700,1500,3500'),
@@ -3561,6 +3585,7 @@ THRESHOLD_OPTIONS = (
     ('dup_rows_review', float, 0.005), ('dup_rows_exclude', float, 0.05), ('within_copies_min', float, 0.01),
     ('within_copies_factor', float, 10.0), ('noninteger_review', float, 0.01), ('align_review_share', float, 0.01),
     ('align_min_spearman', float, 0.9), ('align_dataset_share', float, 0.5),
+    ('floor_share_exclude', str, 0.5),
     ('near_min_shared_genes', float, 0.9), ('near_min_r', float, 0.995),
     ('near_ratio_low', float, 0.8), ('near_ratio_high', float, 1.25), ('pair_min_cells', int, 3),
     ('dup_chance_factor', float, 10.0), ('dup_exclude_share', float, 0.5), ('dup_min_cells', int, 100),
@@ -3568,7 +3593,9 @@ THRESHOLD_OPTIONS = (
     ('guard_share', float, 0.25), ('guard_dataset_share', float, 0.5), ('guard_gene_share', float, 0.25))
 THRESHOLD_HELP = {
     'align_dataset_share': 'obs_misaligned / provider_count_mismatch is a review tag only when fewer than this share '
-                           'of the evaluable sections of its dataset carry it (else a dataset-wide note)'}
+                           'of the evaluable sections of its dataset carry it (else a dataset-wide note)',
+    'floor_share_exclude': 'a training section with floor_share (cells with 10-19 genes) at or above this share is '
+                           'excluded (floor_share_absolute; held out: a note); none, or a value above 1, disables it'}
 
 
 def decide_defaults(**overrides):
@@ -3593,6 +3620,13 @@ def _finish_thresholds(args):
     share = float(args.align_dataset_share)
     if not (math.isfinite(share) and share > 0):
         raise UsageError(f'--align_dataset_share must be a share > 0, got {args.align_dataset_share!r}')
+    try:                                      # FIX_SPEC N1: a share > 0, or none (a value above 1 never fires)
+        fse = float_or_none(args.floor_share_exclude)
+    except (TypeError, ValueError):
+        fse = float('nan')
+    if fse is not None and not fse > 0:
+        raise UsageError(f'--floor_share_exclude must be a share > 0 or none, got {args.floor_share_exclude!r}')
+    args.floor_share_exclude = fse
 
 
 def _decide_outputs(prefix):
