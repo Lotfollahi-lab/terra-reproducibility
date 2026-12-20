@@ -1902,6 +1902,111 @@ def test_dataset_rows_and_copy_rows_in_decide(fx_d, tmp_path):
         {'section': '9105_batch1', 'decision': 'review', 'copy_or_leak': ['shares_cells:9105_batch0:150']}]}]
     assert summary['decisions_written'] is False
     assert any(re.match(r'\d+ review rows remain \(e\.g\. .*9105_batch0', r) for r in summary['not_written_because'])
+    # the section keep line of the leak row: listed with its tag for the report (T1's list of R6 rows)
+    assert summary['information']['manual_keeps_copy_or_leak'] == [{
+        'section': '9109_batch1', 'dataset_id': '9109', 'cells': int(dec['9109_batch1']['cells']),
+        'rule_decision': 'review', 'copy_or_leak': ['shares_heldout_cells:9108_batch0:5'],
+        'reason': 'five shared cells are acceptable', 'override': '9109_batch1'}]
+
+
+def _causes(pairs, info, manual):
+    """duplicate_pass without and with the manual decisions, the changed sections (an exclude or a review tag gained
+    or lost, without a manual row of their own) and manual_pass_causes of them."""
+    args = scs.decide_defaults()
+    first = scs.duplicate_pass(pairs, info, {}, args)
+    final = scs.duplicate_pass(pairs, info, manual, args)
+
+    def decision(dup, s):
+        return 'exclude' if s in dup['excluded'] else 'review' if dup['tags'][s] else 'keep'
+    changed = [s for s in info if s not in manual and decision(first, s) != decision(final, s)]
+    return first, final, changed, scs.manual_pass_causes(pairs, first, final, set(manual), changed)
+
+
+def test_manual_pass_causes():
+    """FIX_SPEC T1 (r2-pass2-fixes-and-recalibration-3): the manual rows named by a row that the manual pass changed.
+    Direct: X is a copy of P; P excluded by hand frees X, which names P. Chain (the review's probe): P holds 200 cells
+    of X, X 100 of Y, P and Y share nothing; P excluded by hand frees X and makes Y a copy of X: both name P. Sharing:
+    S and M share 120 cells (partial, both reviewed); M excluded by hand drops S's shares_cells tag while the pair stays
+    partial, so only the 'gone' side of the pair links S to M; a chance pair with another manual row Q links nothing."""
+    cells = OrderedDict([('1_batch0', 400), ('1_batch1', 400)])
+    first, final, changed, causes = _causes([_dup_pair('1_batch0', '1_batch1', cells, 300)], _dup_info(cells),
+                                            OrderedDict([('1_batch0', 'exclude')]))
+    assert (dict(first['excluded']), dict(final['excluded'])) == ({'1_batch1': '1_batch0'}, {})
+    assert changed == ['1_batch1'] and causes == {'1_batch1': ['1_batch0']}
+    cells = OrderedDict([('1_batch0', 500), ('1_batch1', 300), ('1_batch2', 180)])          # P, X, Y
+    pairs = [_dup_pair('1_batch0', '1_batch1', cells, 200), _dup_pair('1_batch1', '1_batch2', cells, 100)]
+    first, final, changed, causes = _causes(pairs, _dup_info(cells), OrderedDict([('1_batch0', 'exclude')]))
+    assert (dict(first['excluded']), dict(final['excluded'])) == ({'1_batch1': '1_batch0'}, {'1_batch2': '1_batch1'})
+    assert causes == {'1_batch1': ['1_batch0'], '1_batch2': ['1_batch0']}
+    assert first['gone'] == {'1_batch1'} and final['gone'] == {'1_batch0', '1_batch2'}
+    cells = OrderedDict([('2_batch0', 400), ('2_batch1', 400), ('2_batch2', 400), ('3_batch0', 400)])  # S, M, Q, K
+    pairs = [_dup_pair('2_batch0', '2_batch1', cells, 120), dict(_dup_pair('2_batch0', '2_batch2', cells, 5),
+                                                                 beyond_chance=False)]
+    manual = OrderedDict([('2_batch1', 'exclude'), ('2_batch2', 'exclude'), ('3_batch0', 'keep')])
+    first, final, changed, causes = _causes(pairs, _dup_info(cells), manual)
+    assert first['tags']['2_batch0'] == ['shares_cells:2_batch1:120'] and final['tags']['2_batch0'] == []
+    assert first['relations'] == final['relations'] == ['partial', 'chance']
+    assert changed == ['2_batch0'] and causes == {'2_batch0': ['2_batch1']}
+
+
+def test_manual_pass_changes_are_named(fx_d, tmp_path):
+    """FIX_SPEC T1 on fixture D: sections.tsv has rule_reasons (the first-pass reasons) next to all_reasons. A row
+    whose decision the manual pass changed without an override row of its own gets the note
+    decision_changed_by_manual_pass:<manual rows>: 9102_batch1 (its copy partner 9102_batch0 excluded by hand), and
+    the chain 9101_batch0 (excluded by hand) -> 9101_batch1 (freed) -> 9101_batch2 (now a copy of 9101_batch1), where
+    both name 9101_batch0. The summary lists every changed training row (keep included) with both reason lists, and
+    every manual keep of a copy or leak row."""
+    header = outputs(fx_d.prefix, 'sections.tsv').read_text().split('\n')[0].split('\t')
+    assert header[header.index('rule_reasons') + 1] == 'all_reasons'
+    plain = by_section(read_tsv(outputs(fx_d.prefix, 'sections.tsv')))
+    assert all(r['rule_reasons'] == r['all_reasons'] for r in plain.values())
+    assert not [s for s, r in plain.items() if 'decision_changed_by_manual_pass' in r['notes']]
+    info = _summary(fx_d.prefix)['information']
+    assert (info['decision_changes'], info['manual_keeps_copy_or_leak']) == ([], [])
+    path = _write_overrides(tmp_path / 't1.tsv', [('9101_batch0', 'exclude', 'the origin of the chain is dropped'),
+                                                   ('9102_batch0', 'exclude', 'the original is dropped'),
+                                                   ('9109_batch0', 'keep', 'the validation section is the copy'),
+                                                   ('9109_batch1', 'keep', 'five shared cells are acceptable')])
+    prefix = tmp_path / 't1' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', *D_ARGS, '--overrides', path,
+                                      audit=fx_d.fx['audit_tsv']))
+    assert code == 0, se
+    secs = by_section(read_tsv(outputs(prefix, 'sections.tsv')))
+    got = OrderedDict((s, (r['rule_decision'], r['rule_reasons'], r['decision'], r['decision_source'], r['all_reasons'],
+                           [t for t in _tokens(r['notes']) if t.startswith('decision_changed_by_manual_pass')]))
+                      for s, r in secs.items() if r['decision'] != r['rule_decision'] or s == '9102_batch2')
+    assert got == OrderedDict([
+        ('9101_batch0', ('review', 'shares_cells:9101_batch2:150,9110_batch0:100', 'exclude', 'manual', '', [])),
+        ('9101_batch1', ('exclude', 'duplicate_of:9101_batch0', 'keep', 'rule', '',
+                         ['decision_changed_by_manual_pass:9101_batch0'])),
+        ('9101_batch2', ('review', 'shares_cells:9101_batch0:150', 'exclude', 'rule', 'duplicate_of:9101_batch1',
+                         ['decision_changed_by_manual_pass:9101_batch0'])),
+        ('9102_batch0', ('keep', '', 'exclude', 'manual', '', [])),
+        ('9102_batch1', ('exclude', 'duplicate_of:9102_batch0', 'keep', 'rule', '',
+                         ['decision_changed_by_manual_pass:9102_batch0'])),
+        ('9102_batch2', ('exclude', 'duplicate_of:9102_batch0', 'exclude', 'rule', 'duplicate_of:9102_batch1', [])),
+        ('9109_batch0', ('exclude', 'duplicate_of:9108_batch0', 'keep', 'manual',
+                         'shares_heldout_cells:9108_batch0:260', [])),
+        ('9109_batch1', ('review', 'shares_heldout_cells:9108_batch0:5', 'keep', 'manual',
+                         'shares_heldout_cells:9108_batch0:5', []))])
+    assert secs['9110_batch0']['decision'] == secs['9110_batch0']['rule_decision'] == 'review'
+    assert 'duplicate_few_eligible' in secs['9110_batch0']['rule_reasons']
+    assert 'duplicate_few_eligible' not in secs['9110_batch0']['all_reasons']
+    info = _summary(prefix)['information']
+    changes = OrderedDict((c['section'], c) for c in info['decision_changes'])
+    assert list(changes) == [s for s in got if s != '9102_batch2']
+    assert changes['9101_batch2'] == {
+        'section': '9101_batch2', 'dataset_id': '9101', 'cells': int(secs['9101_batch2']['cells']),
+        'rule_decision': 'review', 'rule_reasons': ['shares_cells:9101_batch0:150'], 'decision': 'exclude',
+        'decision_source': 'rule', 'reason': 'duplicate_of:9101_batch1', 'all_reasons': ['duplicate_of:9101_batch1'],
+        'override': '', 'manual_rows': ['9101_batch0']}
+    assert [(c['decision_source'], c['override'], c['manual_rows']) for c in changes.values()] == [
+        ('manual', '9101_batch0', []), ('rule', '', ['9101_batch0']), ('rule', '', ['9101_batch0']),
+        ('manual', '9102_batch0', []), ('rule', '', ['9102_batch0']), ('manual', '9109_batch0', []),
+        ('manual', '9109_batch1', [])]
+    assert [(k['section'], k['copy_or_leak'], k['override']) for k in info['manual_keeps_copy_or_leak']] == [
+        ('9109_batch0', ['duplicate_of:9108_batch0', 'shares_heldout_cells:9108_batch0:260'], '9109_batch0'),
+        ('9109_batch1', ['shares_heldout_cells:9108_batch0:5'], '9109_batch1')]
 
 
 # ------------------------------------------------------------------------------------------------------ 13. guard
@@ -2264,6 +2369,41 @@ def test_floor_share_exclusion_of_fixture_d(fx_d, tmp_path):
     assert 'dataset=9110' in summary['guard']['triggered'] and 'dataset=9110' not in summary_off['guard']['triggered']
     section3 = outputs(prefix, 'report.txt').read_text().split('\n3. ')[1].split('\n4. ')[0]
     assert f'    floor_share_absolute: 1 sections, {cells} cells' in section3.split('\n')
+
+
+def test_chance_pairs_with_copy_sized_shares_are_listed(fx_d, tmp_path, monkeypatch):
+    """FIX_SPEC T2 (decide-joins-2, listing only): the summary lists every pair with relation chance and max(share_a,
+    share_b) >= --dup_exclude_share, and counts the dataset units with peer_chance_rate > 0. Fixture D: none such pair
+    (9104's chance pairs share 0.25), one unit (9104) with a positive rate; with (9107_batch0, 9107_batch1), two
+    identical sections, forced to chance, that pair is listed."""
+    info = _summary(fx_d.prefix)['information']
+    secs = by_section(read_tsv(outputs(fx_d.prefix, 'sections.tsv')))
+    unit_9104 = secs['9104_batch0']['dataset_unit']
+    assert info['chance_pairs'] == []
+    assert (info['peer_chance_units']['units'], info['peer_chance_units']['list']) == (1, [unit_9104])
+    assert info['peer_chance_units']['of'] == len({r['dataset_unit'] for r in secs.values()})
+    assert float(secs['9104_batch0']['peer_chance_rate']) > 0
+    original = scs.pair_rows
+
+    def forced(*a, **kw):
+        rows = original(*a, **kw)
+        for p in rows:
+            if (p['section_a'], p['section_b']) == ('9107_batch0', '9107_batch1'):
+                p['beyond_chance'] = False
+        return rows
+    monkeypatch.setattr(scs, 'pair_rows', forced)
+    prefix = tmp_path / 't2' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', *D_ARGS, audit=fx_d.fx['audit_tsv']))
+    assert code == 0, se
+    pairs = {(r['section_a'], r['section_b']): r['relation'] for r in read_tsv(outputs(prefix, 'section_pairs.tsv'))}
+    assert pairs[('9107_batch0', '9107_batch1')] == 'chance'
+    assert [p for p, r in pairs.items() if r == 'chance'] == [
+        ('9104_batch0', '9104_batch1'), ('9104_batch0', '9104_batch2'), ('9104_batch1', '9104_batch2'),
+        ('9107_batch0', '9107_batch1')]
+    assert _summary(prefix)['information']['chance_pairs'] == [{
+        'section_a': '9107_batch0', 'section_b': '9107_batch1', 'split_a': 'train', 'split_b': 'train',
+        'cells_a': int(secs['9107_batch0']['cells']), 'cells_b': int(secs['9107_batch1']['cells']), 'shared': 400,
+        'share_a': 1.0, 'share_b': 1.0, 'expected_chance': 0.0}]
 
 
 # ------------------------------------------------------------------------------------------------------ 17. near copies

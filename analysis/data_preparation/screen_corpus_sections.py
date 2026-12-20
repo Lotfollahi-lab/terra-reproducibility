@@ -3170,7 +3170,8 @@ def duplicate_pass(pairs, sections, fixed, args):
     'exclude' (manual decisions: excludes count as excluded, keeps are never excluded). Only a training section is
     ever gone: a held-out section with an exclude tag still protects nothing, so its training copy is excluded
     (decide-rules-1). Returns {'excluded': {section: partner}, 'blocked': {section: partner}, 'tags': {section:
-    [review tags]}, 'notes': {section: [notes]}, 'relations': [relation per pair]}."""
+    [review tags]}, 'notes': {section: [notes]}, 'relations': [relation per pair], 'gone': {the sections gone at the
+    end: rule-excluded training sections not kept by hand, manual excludes and the copies excluded here}}."""
     fixed = fixed or {}
     gone = {s for s, info in sections.items()
             if info['split'] == 'train' and info.get('excluded') and fixed.get(s) != 'keep'}
@@ -3257,7 +3258,37 @@ def duplicate_pass(pairs, sections, fixed, args):
         else:
             rel = 'beyond_chance'
         relations.append(rel)
-    return {'excluded': excluded, 'blocked': blocked, 'tags': tags, 'notes': notes, 'relations': relations}
+    return {'excluded': excluded, 'blocked': blocked, 'tags': tags, 'notes': notes, 'relations': relations,
+            'gone': gone}
+
+
+def manual_pass_causes(pairs, first, final, manual_rows, changed):
+    """FIX_SPEC T1 (r2-pass2-fixes-and-recalibration-3): the manual rows behind each section of `changed` (training
+    rows whose final decision differs from rule_decision without an override row of their own). `first` and `final`
+    are duplicate_pass() over `pairs` without and with the manual decisions; `manual_rows`: the sections an override
+    row applies to. The manual rows of a changed row are those reachable from it through pairs whose state differs
+    between the two passes: the relation, or (beyond chance) whether a side is gone. This covers chains (P excluded by
+    hand frees X, and Y becomes a copy of X: X and Y both name P) and the sharing review (a row loses shares_cells
+    because its partner is excluded by hand, while the pair stays partial). Returns {section: [manual rows in natural
+    order]}."""
+    def gone_differs(s):
+        return (s in first['gone']) != (s in final['gone'])
+    edges = collections.defaultdict(set)
+    for p, before, after in zip(pairs, first['relations'], final['relations']):
+        a, b = p['section_a'], p['section_b']
+        if before != after or (p['beyond_chance'] and (gone_differs(a) or gone_differs(b))):
+            edges[a].add(b)
+            edges[b].add(a)
+    out = OrderedDict()
+    for s in changed:
+        seen, todo = {s}, [s]
+        while todo:
+            for y in edges[todo.pop()]:
+                if y not in seen:
+                    seen.add(y)
+                    todo.append(y)
+        out[s] = sorted((y for y in seen if y in manual_rows and y != s), key=natural_key)
+    return out
 
 
 def near_copies(secs, args):
@@ -3541,7 +3572,7 @@ SECTION_COLUMNS = (tuple(c for c in SHARD_COLUMNS if c not in TIMING_COLUMNS and
                    + ('profile_r', 'profile_threshold', 'gene_dropouts', 'dropout_genes', 'peer_chance_rate',
                       'density_ratio', 'area_ratio', 'condition_share', 'top1_peer_share', 'hash_common_cells',
                       'audit_verdict', 'audit_flagged', 'rule_decision', 'decision', 'decision_source', 'reason',
-                      'all_reasons', 'notes'))
+                      'rule_reasons', 'all_reasons', 'notes'))
 FILE_COLUMNS = (tuple(c for c in SHARD_COLUMNS if c not in TIMING_COLUMNS)
                 + ('audit_verdict', 'dead_area_share', 'dead_area_source', 'dead_area_units_evaluated',
                    'dead_area_units_dead'))
@@ -3873,6 +3904,7 @@ def run_decide(args, command):
     for s in sections:
         name = s['section']
         decision, ex, rv = decide_rule(name, final_dup)
+        s['rule_reasons'] = ';'.join(rule[name][1] + rule[name][2])     # FIX_SPEC T1: behind rule_decision
         s['all_reasons'] = ';'.join(ex + rv)
         if name in final_dup['notes']:
             s['_notes'].extend(final_dup['notes'][name])
@@ -3888,14 +3920,50 @@ def run_decide(args, command):
         entry = audit_join.get(name)
         s['audit_verdict'] = entry['verdict'] if entry and entry['verdict'] else ''
         s['audit_flagged'] = s['audit_verdict'] in FLAGGED
+    train = [s for s in sections if s['split'] == 'train']
+    # FIX_SPEC T1: a training row whose decision the manual pass changed without an override row of its own names the
+    # manual rows behind the change; the report lists every changed row and every manual keep of a copy or leak row
+    changed = [s['section'] for s in train if s['decision_source'] == 'rule' and s['decision'] != s['rule_decision']]
+    causes = manual_pass_causes(pairs, first, final_dup, set(manual), changed) if changed else OrderedDict()
+    for name, partners in causes.items():
+        by_name[name]['_notes'].append('decision_changed_by_manual_pass:' + (','.join(partners) or 'unattributed'))
+    for s in sections:
         s['notes'] = ';'.join(OrderedDict.fromkeys(s['_notes']))
+
+    def tokens(text):
+        return [t for t in str(text or '').split(';') if t]
+    information['decision_changes'] = [OrderedDict([
+        ('section', s['section']), ('dataset_id', s['dataset_id']), ('cells', int(s['cells'])),
+        ('rule_decision', s['rule_decision']), ('rule_reasons', tokens(s['rule_reasons'])),
+        ('decision', s['decision']), ('decision_source', s['decision_source']), ('reason', s['reason']),
+        ('all_reasons', tokens(s['all_reasons'])), ('override', manual[s['section']][2] if s['section'] in manual
+                                                    else ''), ('manual_rows', causes.get(s['section'], []))])
+        for s in train if s['decision'] != s['rule_decision']]
+    information['manual_keeps_copy_or_leak'] = []
+    for s in train:
+        tags = copy_or_leak_tags(OrderedDict.fromkeys(tokens(s['rule_reasons']) + tokens(s['all_reasons'])))
+        if s['decision_source'] == 'manual' and s['decision'] == 'keep' and tags:
+            information['manual_keeps_copy_or_leak'].append(OrderedDict([
+                ('section', s['section']), ('dataset_id', s['dataset_id']), ('cells', int(s['cells'])),
+                ('rule_decision', s['rule_decision']), ('copy_or_leak', tags), ('reason', s['reason']),
+                ('override', manual[s['section']][2])]))
     # FIX_SPEC R6: the copy or leak rows that dataset rows left to section rows (with their final decision)
     information['dataset_rows_skipped'] = [OrderedDict([
         ('dataset_id', d), ('line', overrides['dataset_rows'][d][2]),
         ('sections', [OrderedDict([('section', s), ('decision', by_name[s]['decision']),
                                    ('copy_or_leak', copy_or_leak_tags(rule[s][1] + rule[s][2]))]) for s in rows])])
         for d, rows in (overrides['dataset_skipped'] if overrides else {}).items()]
-    train = [s for s in sections if s['split'] == 'train']
+    # FIX_SPEC T2 (decide-joins-2, listing only): pairs called chance although one side holds a copy-sized share, and
+    # the dataset units whose capped chance rate is above zero (where the chance baseline can hide a copy)
+    information['chance_pairs'] = [
+        OrderedDict((k, p[k]) for k in ('section_a', 'section_b', 'split_a', 'split_b', 'cells_a', 'cells_b', 'shared',
+                                        'share_a', 'share_b', 'expected_chance'))
+        for p in pairs if p['relation'] == 'chance'
+        and max(_finite((p['share_a'], p['share_b'])) or [0.0]) >= float(args.dup_exclude_share)]
+    positive = sorted({s['dataset_unit'] for s in stat_secs
+                       if not is_nan(s.get('peer_chance_rate')) and s['peer_chance_rate'] > 0}, key=natural_key)
+    information['peer_chance_units'] = OrderedDict([('units', len(positive)), ('of', len(units)),
+                                                    ('list', positive)])
     guard = composition_guard(train, decisions, args)
     signed = set(args.guard_sign_off or [])
     unsigned = [t for t in guard['triggered'] if t not in signed]
