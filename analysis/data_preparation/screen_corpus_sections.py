@@ -4007,6 +4007,22 @@ def run_decide(args, command):
                        if not is_nan(s.get('peer_chance_rate')) and s['peer_chance_rate'] > 0}, key=natural_key)
     information['peer_chance_units'] = OrderedDict([('units', len(positive)), ('of', len(units)),
                                                     ('list', positive)])
+    # FIX_SPEC P (r2-review-surface-2): every partner of a possible_copy or shares_heldout_cells row (held out
+    # included), for the maps and report section 6; the tags name at most three. The pairs hold only pairs with
+    # >= --pair_min_cells shared cells (pair_rows)
+    partners = OrderedDict()
+    for s in train:
+        kinds = {t.split(':')[0] for t in tokens(s['all_reasons'])}
+        names = []
+        if 'possible_copy' in kinds:
+            names += sorted(set(copy_partners.get(s['section'], [])),
+                            key=lambda y: (by_name[y]['split'] == 'train', natural_key(y)))
+        if 'shares_heldout_cells' in kinds:
+            held = [(p['section_b'] if p['section_a'] == s['section'] else p['section_a'], p['shared']) for p in pairs
+                    if p['relation'] == 'heldout_sharing' and s['section'] in (p['section_a'], p['section_b'])]
+            names += [y for y, _ in sorted(held, key=lambda t: (-t[1], natural_key(t[0])))]
+        if names:
+            partners[s['section']] = list(OrderedDict.fromkeys(names))
     guard = composition_guard(train, decisions, args)
     signed = set(args.guard_sign_off or [])
     unsigned = [t for t in guard['triggered'] if t not in signed]
@@ -4064,7 +4080,7 @@ def run_decide(args, command):
     write_tsv(outputs['gene_coverage.tsv'], COVERAGE_COLUMNS, guard['coverage'])
     plots = []
     if not args.no_plots:
-        plots = make_plots(sections, units, plots_dir, args)
+        plots = make_plots(sections, units, plots_dir, args, partners=partners)
     # summary and report
     counts = OrderedDict()
     by = OrderedDict()
@@ -4365,18 +4381,144 @@ def build_report(args, shards, sections, zero_cells, multi, counts, reason_count
 
 
 # --------------------------------------------------------------------------------------------- decide: plots
-def make_plots(sections, units, plots_dir, args):
-    """Strip plots per assay and metric, section maps, index.tsv and index.html (A.4.11). Without matplotlib:
-    a warning and no plots."""
+def map_units(s, row, block, args):
+    """The units a section map outlines for one file (FIX_SPEC P, r2-review-surface-1). (share, source, n_eval,
+    n_dead) = row['_dead'], the file's dead-area statistic. A unit is low-depth when it holds >= --tile_min_cells cells
+    and its median transcripts per cell lie below --dead_tile_factor x the section's tx_median (the dead units of
+    dead_area). The low-depth units of the statistic's source (tile or fov) are 'rule' units when n_dead >=
+    --dead_min_dead; every other low-depth unit is 'other'. Returns {'tiles': (rule mask, other mask), 'fovs': (rule
+    mask, other mask), 'dead': (share, source, n_eval, n_dead)} over the file's tiles and FOVs."""
+    share, source, n_eval, n_dead = row.get('_dead') or (float('nan'), '', 0, 0)
+    ref = s['tx_median']
+    rule_on = source in ('tile', 'fov') and n_dead >= int(args.dead_min_dead)
+    out = {'dead': (share, source, n_eval, n_dead)}
+    for kind, cells, med in (('tiles', 'tile_cells', 'tile_median_tx'), ('fovs', 'fov_cells', 'fov_median_tx')):
+        n = len(block[cells])
+        low = np.zeros(n, dtype=bool)
+        usable = n and not is_nan(ref) and (kind == 'fovs' or (not is_nan(block['tile_size'])
+                                                                and len(block['tile_ix'])))
+        if usable:
+            low = (np.asarray(block[cells]) >= int(args.tile_min_cells)) & (
+                np.asarray(block[med], dtype=np.float64) < float(args.dead_tile_factor) * float(ref))
+        is_rule = rule_on and source == ('tile' if kind == 'tiles' else 'fov')
+        out[kind] = (low if is_rule else np.zeros(n, dtype=bool), np.zeros(n, dtype=bool) if is_rule else low)
+    return out
+
+
+MAP_STYLE = {'rule_tiles': {'edgecolor': 'red', 'linewidth': 0.8, 'linestyle': '-'},
+             'rule_fovs': {'edgecolor': 'orange', 'linewidth': 1.0, 'linestyle': '--'},
+             'other': {'edgecolor': '0.72', 'linewidth': 0.6, 'linestyle': '-'}}
+
+
+def _draw_section_map(mpl, s, path, args, headline):
+    """One section map (A.4.11; FIX_SPEC P): per file a scatter of the downsampled cells coloured by log10(tx + 1),
+    the low-depth units of map_units (the rule's source in colour, other low-depth units light grey), the holes, a
+    legend, and a suptitle with the dead-area share and source, tx_median and genes_median. `mpl`: (pyplot,
+    Rectangle, Patch, Line2D), imported by make_plots. Returns (per-file counts of the outlines drawn, suptitle)."""
+    plt, Rectangle, Patch, Line2D = mpl
+    files = s.get('_files') or []
+    n = max(1, len(files))
+    fig, axes = plt.subplots(1, n, figsize=(5.0 * n, 5.4), squeeze=False)
+    counts = []
+    for ax, (row, block) in zip(axes[0], files):
+        x, y, t = block['ds_x'], block['ds_y'], block['ds_tx']
+        if len(x):
+            sc = ax.scatter(x, y, c=np.log10(np.where(np.isfinite(t), t, 0) + 1), s=2, cmap='viridis', linewidths=0)
+            fig.colorbar(sc, ax=ax, fraction=0.04, label='log10(tx + 1)')
+        units = map_units(s, row, block, args)
+        c = OrderedDict([('file', f"{row['folder']}/{row['file']}"), ('dead_area_share', units['dead'][0]),
+                         ('dead_area_source', units['dead'][1]), ('units_evaluated', units['dead'][2]),
+                         ('units_dead', units['dead'][3]), ('rule_tiles', 0), ('rule_fovs', 0), ('other_tiles', 0),
+                         ('other_fovs', 0), ('holes', 0)])
+        size = block['tile_size']
+        if not is_nan(size) and len(block['tile_ix']):
+            for mask, key, style in ((units['tiles'][1], 'other_tiles', 'other'),
+                                     (units['tiles'][0], 'rule_tiles', 'rule_tiles')):
+                for ix, iy in zip(block['tile_ix'][mask], block['tile_iy'][mask]):
+                    ax.add_patch(Rectangle((block['tile_x0'] + ix * size, block['tile_y0'] + iy * size), size, size,
+                                           fill=False, **MAP_STYLE[style]))
+                    c[key] += 1
+            hx, hy = hole_positions(block['tile_ix'], block['tile_iy'])
+            if len(hx):
+                ax.scatter(block['tile_x0'] + (hx + 0.5) * size, block['tile_y0'] + (hy + 0.5) * size, marker='x',
+                           color='magenta', s=18, linewidths=0.8)
+            c['holes'] = int(len(hx))
+        for mask, key, style in ((units['fovs'][1], 'other_fovs', 'other'), (units['fovs'][0], 'rule_fovs',
+                                                                            'rule_fovs')):
+            for k in np.flatnonzero(mask):
+                x0, x1, y0, y1 = (block['fov_xmin'][k], block['fov_xmax'][k], block['fov_ymin'][k],
+                                  block['fov_ymax'][k])
+                if np.isfinite([x0, x1, y0, y1]).all():
+                    ax.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, **MAP_STYLE[style]))
+                    c[key] += 1
+        ax.set_aspect('equal', adjustable='datalim')
+        ax.set_title(f"{row['folder']}/{row['file']}", fontsize=7)
+        counts.append(c)
+    suptitle = (f"{headline}\n"
+                f"tx_per_area {g6(s.get('tx_per_area'))}, duplicate-row share {g6(s.get('_dup_share'))}, "
+                f"audit {s.get('audit_verdict') or '-'}\n"
+                f"dead area {g6(s.get('dead_area_share'))} ({s.get('dead_area_source') or 'no source'}), "
+                f"tx_median {g6(s.get('tx_median'))}, genes_median {g6(s.get('genes_median'))}")
+    fig.suptitle(suptitle, fontsize=7)
+    handles = [Patch(fill=False, label='rule tiles', **MAP_STYLE['rule_tiles']),
+               Patch(fill=False, label='rule FOVs', **MAP_STYLE['rule_fovs']),
+               Patch(fill=False, label='other low-depth units', **MAP_STYLE['other']),
+               Line2D([], [], marker='x', color='magenta', linestyle='none', markersize=5, label='holes')]
+    fig.legend(handles=handles, loc='lower center', ncol=4, fontsize=6, frameon=False)
+    fig.tight_layout(rect=(0, 0.05, 1, 1))
+    fig.savefig(path, dpi=90)
+    plt.close(fig)
+    return counts, suptitle
+
+
+def _map_entry(name, kind, s, counts, suptitle):
+    """An index entry of a section map: the index.tsv columns, then (not in index.tsv) the per-file outline counts,
+    their sums and the suptitle."""
+    entry = OrderedDict([('file', name), ('kind', kind), ('assay', s.get('_assay', '')), ('metric', ''),
+                         ('section', s['section'])])
+    entry['files'] = counts
+    for key in ('rule_tiles', 'rule_fovs', 'other_tiles', 'other_fovs', 'holes'):
+        entry[key] = int(sum(c[key] for c in counts))
+    entry['suptitle'] = suptitle
+    return entry
+
+
+def strip_tick_labels(unit_ids, units):
+    """The x tick labels of a strip plot (FIX_SPEC P, r2-review-surface-9): the dataset id, or
+    '<dataset_id>:<unit_panel[3:9]>' when its (dataset_id, assay) has more than one unit in the plot."""
+    def key(u):
+        unit = units.get(u) or {}
+        parts = u.split('|')
+        return (unit.get('dataset_id', parts[0]), unit.get('assay', parts[1] if len(parts) > 1 else ''))
+    n = collections.Counter(key(u) for u in unit_ids)
+    out = []
+    for u in unit_ids:
+        dataset_id = key(u)[0]
+        if n[key(u)] > 1:
+            panel = str((units.get(u) or {}).get('unit_panel') or (u.split('|') + ['', ''])[2])
+            out.append(f'{dataset_id}:{panel[3:9]}')
+        else:
+            out.append(dataset_id)
+    return out
+
+
+def make_plots(sections, units, plots_dir, args, partners=None):
+    """Strip plots per assay and metric, section maps, index.tsv and index.html (A.4.11). `partners`: section ->
+    the sections whose maps are drawn too, as its possible_copy / shares_heldout_cells partners (FIX_SPEC P). The
+    returned index entries carry, beyond the index.tsv columns, the tick labels of a strip plot ('ticks') and the
+    outline counts and suptitle of a map. Without matplotlib: a warning and no plots."""
     try:
         import matplotlib
         matplotlib.use('Agg')
         import matplotlib.pyplot as plt
-        from matplotlib.patches import Rectangle
+        from matplotlib.lines import Line2D
+        from matplotlib.patches import Patch, Rectangle
     except Exception as e:                                   # ImportError, or a broken installation
         log(f'warning: matplotlib cannot be imported ({type(e).__name__}: {e}); no plots are written')
         return []
     os.makedirs(plots_dir, exist_ok=True)
+    mpl = (plt, Rectangle, Patch, Line2D)
+    partners = partners or {}
     index = []
     colours = {'keep': '0.6', 'review': 'tab:orange', 'exclude': 'tab:red'}
     stat = [s for s in sections if not s.get('_unreadable')]
@@ -4384,6 +4526,7 @@ def make_plots(sections, units, plots_dir, args):
         members = [s for s in stat if s['_assay'] == assay]
         unit_ids = sorted({s['dataset_unit'] for s in members}, key=natural_key)
         xpos = {u: i for i, u in enumerate(unit_ids)}
+        ticks = strip_tick_labels(unit_ids, units)
         for metric in PLOT_METRICS:
             fig, ax = plt.subplots(figsize=(max(6.0, 0.35 * len(unit_ids) + 2), 4.0))
             any_point = False
@@ -4400,8 +4543,8 @@ def make_plots(sections, units, plots_dir, args):
             if metric in LOG_METRICS and any_point:
                 ax.set_yscale('log')
             ax.set_xticks(range(len(unit_ids)))
-            ax.set_xticklabels([u.split('|')[0] for u in unit_ids], rotation=90, fontsize=6)
-            ax.set_xlabel('dataset unit (dataset id)')
+            ax.set_xticklabels(ticks, rotation=90, fontsize=6)
+            ax.set_xlabel('dataset unit (dataset id, or id:panel when a dataset has several units)', fontsize=8)
             ax.set_ylabel(metric)
             ax.set_title(f'{assay}: {metric} (grey keep, orange review, red exclude, open held out)', fontsize=8)
             fig.tight_layout()
@@ -4409,59 +4552,40 @@ def make_plots(sections, units, plots_dir, args):
             fig.savefig(os.path.join(plots_dir, name), dpi=90)
             plt.close(fig)
             index.append(OrderedDict([('file', name), ('kind', 'metric'), ('assay', assay), ('metric', metric),
-                                      ('section', '')]))
+                                      ('section', ''), ('ticks', ticks)]))
     rank = {'exclude': 0, 'review': 1}
     chosen = [s for s in sections if s['decision'] in ('exclude', 'review')
               or s.get('audit_verdict') in ('overlay', 'fov_local')]
     chosen.sort(key=lambda s: (rank.get(s['decision'], 2), natural_key(s['section'])))
-    for s in chosen[:int(args.max_plots)]:
-        files = s.get('_files') or []
-        n = max(1, len(files))
-        fig, axes = plt.subplots(1, n, figsize=(5.0 * n, 5.0), squeeze=False)
-        for ax, (row, block) in zip(axes[0], files):
-            x, y, t = block['ds_x'], block['ds_y'], block['ds_tx']
-            if len(x):
-                sc = ax.scatter(x, y, c=np.log10(np.where(np.isfinite(t), t, 0) + 1), s=2, cmap='viridis',
-                                linewidths=0)
-                fig.colorbar(sc, ax=ax, fraction=0.04, label='log10(tx + 1)')
-            ref = s['tx_median']
-            size = block['tile_size']
-            if not is_nan(size) and len(block['tile_ix']) and not is_nan(ref):
-                dead = (block['tile_cells'] >= int(args.tile_min_cells)) & (
-                    block['tile_median_tx'] < float(args.dead_tile_factor) * ref)
-                for ix, iy in zip(block['tile_ix'][dead], block['tile_iy'][dead]):
-                    ax.add_patch(Rectangle((block['tile_x0'] + ix * size, block['tile_y0'] + iy * size), size, size,
-                                           fill=False, edgecolor='red', linewidth=0.8))
-                hx, hy = hole_positions(block['tile_ix'], block['tile_iy'])
-                if len(hx):
-                    ax.scatter(block['tile_x0'] + (hx + 0.5) * size, block['tile_y0'] + (hy + 0.5) * size, marker='x',
-                               color='magenta', s=18, linewidths=0.8)
-            if len(block['fov_cells']) and not is_nan(ref):
-                dead = (block['fov_cells'] >= int(args.tile_min_cells)) & (
-                    block['fov_median_tx'] < float(args.dead_tile_factor) * ref)
-                for k in np.flatnonzero(dead):
-                    x0, x1, y0, y1 = (block['fov_xmin'][k], block['fov_xmax'][k], block['fov_ymin'][k],
-                                      block['fov_ymax'][k])
-                    if np.isfinite([x0, x1, y0, y1]).all():
-                        ax.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, edgecolor='orange',
-                                               linewidth=1.0, linestyle='--'))
-            ax.set_aspect('equal', adjustable='datalim')
-            ax.set_title(f"{row['folder']}/{row['file']}", fontsize=7)
+    chosen = chosen[:int(args.max_plots)]
+    for s in chosen:
         reason = s['reason'] if len(s['reason']) < 160 else s['reason'][:157] + '...'
-        fig.suptitle(f"{s['section']} ({s['split']}): {s['decision']}  {reason}\n"
-                     f"tx_per_area {g6(s.get('tx_per_area'))}, duplicate-row share {g6(s.get('_dup_share'))}, "
-                     f"audit {s.get('audit_verdict') or '-'}", fontsize=7)
-        fig.tight_layout()
         name = f"section_{_safe(s['section'])}.png"
-        fig.savefig(os.path.join(plots_dir, name), dpi=90)
-        plt.close(fig)
-        index.append(OrderedDict([('file', name), ('kind', 'section'), ('assay', s.get('_assay', '')),
-                                  ('metric', ''), ('section', s['section'])]))
+        counts, suptitle = _draw_section_map(mpl, s, os.path.join(plots_dir, name), args,
+                                             f"{s['section']} ({s['split']}): {s['decision']}  {reason}")
+        index.append(_map_entry(name, 'section', s, counts, suptitle))
+    by_name = {s['section']: s for s in stat}
+    drawn = {s['section'] for s in chosen}
+    partner_of = OrderedDict()
+    for s in chosen:
+        for p in partners.get(s['section'], []):
+            if p in by_name and p not in drawn:
+                partner_of.setdefault(p, []).append(s['section'])
+    for p, rows in partner_of.items():
+        s = by_name[p]
+        name = f"section_{_safe(p)}.png"
+        counts, suptitle = _draw_section_map(mpl, s, os.path.join(plots_dir, name), args,
+                                             f"{p} ({s['split']}): {s['decision']}; partner of {_partners(rows, 5)}")
+        entry = _map_entry(name, 'partner', s, counts, suptitle)
+        entry['partner_of'] = rows
+        index.append(entry)
     write_tsv(os.path.join(plots_dir, 'index.tsv'), ('file', 'kind', 'assay', 'metric', 'section'), index)
     page = ['<!DOCTYPE html>', '<html><head><meta charset="utf-8"><title>corpus screen plots</title></head><body>']
     for e in index:
-        label = html.escape(e['section'] or f"{e['assay']} {e['metric']}")
-        page.append(f'<p>{label}<br><img src="{html.escape(e["file"])}" loading="lazy"></p>')
+        label = e['section'] or f"{e['assay']} {e['metric']}"
+        if e['kind'] == 'partner':
+            label += f" (partner of {', '.join(e['partner_of'])})"
+        page.append(f'<p>{html.escape(label)}<br><img src="{html.escape(e["file"])}" loading="lazy"></p>')
     page.append('</body></html>')
     write_text_atomic(os.path.join(plots_dir, 'index.html'), '\n'.join(page) + '\n')
     return index

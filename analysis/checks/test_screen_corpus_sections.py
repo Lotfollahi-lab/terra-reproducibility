@@ -2627,10 +2627,82 @@ def test_robust_statistics():
 
 
 # ------------------------------------------------------------------------------------------------------ 19. plots
-def test_plots_with_matplotlib(fx_r, tmp_path):
+def _capture_plots(monkeypatch):
+    """Wrap scs.make_plots: the returned index entries (with the counts that index.tsv does not hold) go to a list."""
+    captured = []
+    original = scs.make_plots
+
+    def wrapped(*a, **kw):
+        index = original(*a, **kw)
+        captured.extend(index)
+        return index
+    monkeypatch.setattr(scs, 'make_plots', wrapped)
+    return captured
+
+
+RED, ORANGE, GREY = (1.0, 0.0, 0.0, 1.0), (1.0, 0.6470588235294118, 0.0, 1.0), (0.72, 0.72, 0.72, 1.0)
+OUTLINE_KINDS = {(RED, '-'): 'rule_tiles', (ORANGE, '--'): 'rule_fovs', (GREY, '-'): 'other'}   # FIX_SPEC P's styles
+
+
+def _capture_figures(monkeypatch):
+    """Wrap matplotlib's Figure.savefig: per saved file name what the figure holds as drawn: the suptitle, the legend
+    entries (label, edge colour or None), and per axes its title, x tick labels and unfilled rectangles (edge colour,
+    line style)."""
+    from matplotlib.colors import to_rgba
+    from matplotlib.figure import Figure
+    from matplotlib.patches import Rectangle
+    drawn = OrderedDict()
+    original = Figure.savefig
+
+    def savefig(self, fname, *a, **kw):
+        result = original(self, fname, *a, **kw)
+        legend = [(t.get_text(), to_rgba(h.get_edgecolor()) if hasattr(h, 'get_edgecolor') else None)
+                  for lg in self.legends for t, h in zip(lg.get_texts(), lg.legend_handles)]
+        axes = [SimpleNamespace(title=ax.get_title(), ticks=[t.get_text() for t in ax.get_xticklabels()],
+                                outlines=[(to_rgba(p.get_edgecolor()), p.get_linestyle()) for p in ax.patches
+                                          if isinstance(p, Rectangle) and not p.get_fill()]) for ax in self.axes]
+        drawn[Path(fname).name] = SimpleNamespace(suptitle=self.get_suptitle(), legend=legend, axes=axes)
+        return result
+    monkeypatch.setattr(Figure, 'savefig', savefig)
+    return drawn
+
+
+def test_map_units_follow_the_rule_source():
+    """FIX_SPEC P (r2-review-surface-1): map_units on a hand-made block. Low-depth units: >= --tile_min_cells cells
+    and a median below --dead_tile_factor x tx_median. They are rule units only for the source of row['_dead'] and
+    only when its n_dead >= --dead_min_dead; every other low-depth unit is 'other'."""
+    block = {'tile_cells': np.array([25, 30, 10, 40, 50]), 'tile_median_tx': np.array([10.0, 20.0, 5.0, 30.0, 24.0]),
+             'tile_size': 50.0, 'tile_ix': np.arange(5), 'tile_iy': np.zeros(5, dtype=int),
+             'fov_cells': np.array([100, 20, 200, 300]), 'fov_median_tx': np.array([24.9, 1.0, 25.0, 3.0])}
+    s = {'tx_median': 100.0}
+    tiles, fovs = [True, True, False, False, True], [True, True, False, True]      # at 20 cells and 0.25 x 100
+    none5, none4 = [False] * 5, [False] * 4
+
+    def run(dead, s=s, block=block, **overrides):
+        row = {} if dead is None else {'_dead': dead}
+        out = scs.map_units(s, row, block, scs.decide_defaults(**overrides))
+        return {k: tuple(v.tolist() for v in out[k]) for k in ('tiles', 'fovs')}, out['dead']
+    assert run((0.6, 'tile', 5, 3)) == ({'tiles': (tiles, none5), 'fovs': (none4, fovs)}, (0.6, 'tile', 5, 3))
+    assert run((0.4, 'tile', 5, 2))[0] == {'tiles': (none5, tiles), 'fovs': (none4, fovs)}
+    assert run((0.4, 'tile', 5, 2), dead_min_dead=2)[0] == {'tiles': (tiles, none5), 'fovs': (none4, fovs)}
+    assert run((0.5, 'fov', 4, 3))[0] == {'tiles': (none5, tiles), 'fovs': (fovs, none4)}
+    assert run((0.5, 'fov', 4, 3), dead_min_dead=4)[0] == {'tiles': (none5, tiles), 'fovs': (none4, fovs)}
+    assert run((0.0, '', 0, 0))[0] == {'tiles': (none5, tiles), 'fovs': (none4, fovs)}
+    got, dead = run(None)
+    assert got == {'tiles': (none5, tiles), 'fovs': (none4, fovs)} and dead[1:] == ('', 0, 0) and is_nan(dead[0])
+    assert run((0.6, 'tile', 5, 3), tile_min_cells=26, dead_tile_factor=0.31)[0] == {
+        'tiles': ([False, True, False, True, True], none5), 'fovs': (none4, [True, False, True, True])}
+    assert run((0.6, 'tile', 5, 3), block=dict(block, tile_size=NAN))[0] == {'tiles': (none5, none5),
+                                                                            'fovs': (none4, fovs)}
+    assert run((0.6, 'tile', 5, 3), s={'tx_median': NAN})[0] == {'tiles': (none5, none5), 'fovs': (none4, none4)}
+
+
+def test_plots_with_matplotlib(fx_r, tmp_path, monkeypatch):
     pytest.importorskip('matplotlib')
     fx = fx_r.fx
     prefix = tmp_path / 'plots' / 'p'
+    captured = _capture_plots(monkeypatch)
+    drawn = _capture_figures(monkeypatch)
     code, so, se = run_cli(decide_cmd(fx_r.screen, prefix, audit=fx['audit_tsv']))
     assert code == 0, se
     plots = Path(f'{prefix}_plots')
@@ -2648,6 +2720,126 @@ def test_plots_with_matplotlib(fx_r, tmp_path):
     assert _summary(prefix)['plots'] == len(index)
     for name in DECIDE_TSVS:
         assert outputs(prefix, name).read_bytes() == outputs(fx_r.prefix, name).read_bytes(), name
+    # FIX_SPEC P (r2-review-surface-1): the outlines drawn per file follow row['_dead'] (files.tsv): the rule's
+    # source in colour only when n_dead >= --dead_min_dead; index.tsv keeps its columns
+    assert (plots / 'index.tsv').read_text().split('\n')[0] == 'file\tkind\tassay\tmetric\tsection'
+    assert [(e['file'], e['kind'], e['section']) for e in captured] == [(r['file'], r['kind'], r['section'])
+                                                                        for r in index]
+    maps = OrderedDict((e['section'], e) for e in captured if e['kind'] != 'metric')
+    files = OrderedDict((f"{r['folder']}/{r['file']}", r) for r in read_tsv(outputs(prefix, 'files.tsv')))
+    for s, e in maps.items():
+        for c in e['files']:
+            f = files[c['file']]
+            assert (f['section'], f['dead_area_source'], f['dead_area_units_dead'], f['dead_area_units_evaluated']) == (
+                s, c['dead_area_source'], str(c['units_dead']), str(c['units_evaluated'])), c
+            assert f['dead_area_share'] == ('' if is_nan(c['dead_area_share']) else g6(c['dead_area_share'])), c
+            rule = c['units_dead'] if c['units_dead'] >= 3 else 0
+            assert (c['rule_tiles'], c['rule_fovs']) == ((rule, 0) if c['dead_area_source'] == 'tile' else
+                                                         (0, rule) if c['dead_area_source'] == 'fov' else (0, 0)), c
+    counts = {s: (maps[s]['rule_tiles'], maps[s]['rule_fovs']) for s in ('9004_batch5', '9001_batch5')}
+    assert counts == {'9004_batch5': (0, 4), '9001_batch5': (5, 0)}
+    assert maps['9004_batch5']['other_tiles'] > 0           # the low-depth tiles of an FOV-sourced statistic: grey
+    assert 'dead area 0.133333 (fov)' in maps['9004_batch5']['suptitle']
+    assert maps['9004_batch5']['suptitle'].split('\n')[2] == 'dead area 0.133333 (fov), tx_median 170, genes_median 119'
+    assert 'dead area 0.138889 (tile)' in maps['9001_batch5']['suptitle']
+    # as drawn: per panel the outlines by style (rule tiles red, rule FOVs orange dashed, other low-depth units light
+    # grey) equal the returned counts; the legend and the suptitle of every map
+    assert list(drawn) == [e['file'] for e in captured]
+    legend = [('rule tiles', RED), ('rule FOVs', ORANGE), ('other low-depth units', GREY), ('holes', None)]
+    for s, e in maps.items():
+        fig = drawn[e['file']]
+        assert fig.legend == legend and fig.suptitle == e['suptitle'], s
+        panels = {ax.title: ax for ax in fig.axes if ax.title}
+        assert list(panels) == [c['file'] for c in e['files']], s
+        for c in e['files']:
+            kinds = Counter(OUTLINE_KINDS.get(o, o) for o in panels[c['file']].outlines)
+            assert kinds == Counter({k: v for k, v in (('rule_tiles', c['rule_tiles']), ('rule_fovs', c['rule_fovs']),
+                                                       ('other', c['other_tiles'] + c['other_fovs'])) if v}), c
+    assert Counter(OUTLINE_KINDS[o] for o in drawn['section_9004_batch5.png'].axes[0].outlines)['rule_fovs'] == 4
+    for e in captured:
+        if e['kind'] == 'metric':
+            assert [ax.ticks for ax in drawn[e['file']].axes] == [e['ticks']], e['file']
+    # the partner of a possible_copy row is mapped, held out included
+    partner = [e for e in captured if e['kind'] == 'partner']
+    assert [(e['section'], e['partner_of'], e['file']) for e in partner] == [
+        ('9041_batch0', ['9040_batch0'], 'section_9041_batch0.png')]
+    assert {r['section'] for r in index if r['kind'] == 'partner'} == {'9041_batch0'}
+    # one tick label per dataset unit (every dataset of fixture R has one unit)
+    ticks = [e['ticks'] for e in captured if e['kind'] == 'metric' and e['assay'] == 'xenium']
+    assert ticks and all(t == ticks[0] for t in ticks)
+    assert ticks[0] == sorted({r['dataset_id'] for r in secs if r['assay'] == 'xenium'}, key=scs.natural_key)
+
+
+def test_partner_maps_of_fixture_d(fx_d, tmp_path, monkeypatch):
+    """FIX_SPEC P (r2-review-surface-2): fixture D decided with plots maps the held-out partner 9108_batch0 of the
+    shares_heldout_cells row 9109_batch1; the tables are those of the run without plots."""
+    pytest.importorskip('matplotlib')
+    prefix = tmp_path / 'plots_d' / 'p'
+    captured = _capture_plots(monkeypatch)
+    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, *D_ARGS, audit=fx_d.fx['audit_tsv']))
+    assert code == 0, se
+    plots = Path(f'{prefix}_plots')
+    assert [(e['section'], e['partner_of']) for e in captured if e['kind'] == 'partner'] == [
+        ('9108_batch0', ['9109_batch1'])]
+    assert (plots / 'section_9108_batch0.png').read_bytes()[:8] == b'\x89PNG\r\n\x1a\n'
+    for name in DECIDE_TSVS:
+        assert outputs(prefix, name).read_bytes() == outputs(fx_d.prefix, name).read_bytes(), name
+
+
+def test_map_of_a_two_file_section(tmp_path, monkeypatch):
+    """FIX_SPEC P (r2-review-surface-1): a section with two files gets one panel per file, each outlined from its own
+    row['_dead']. File one (tile source, n_dead 3): three red rule tiles, its low FOV grey, one hole. File two (FOV
+    source, n_dead 2 < --dead_min_dead): every low unit grey. The index entry sums the two files."""
+    pytest.importorskip('matplotlib')
+    drawn = _capture_figures(monkeypatch)
+    grid = [(0, 0), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2), (2, 2)]          # (1, 1) is a hole
+    one = {'ds_x': np.array([1.0, 25.0]), 'ds_y': np.array([1.0, 25.0]), 'ds_tx': np.array([10.0, 100.0]),
+           'tile_size': 10.0, 'tile_x0': 0.0, 'tile_y0': 0.0, 'tile_ix': np.array([g[0] for g in grid]),
+           'tile_iy': np.array([g[1] for g in grid]), 'tile_cells': np.array([30] * 7 + [5]),
+           'tile_median_tx': np.array([10.0] * 3 + [100.0] * 4 + [1.0]), 'fov_cells': np.array([90, 90]),
+           'fov_median_tx': np.array([10.0, 100.0]), 'fov_xmin': np.zeros(2), 'fov_xmax': np.full(2, 30.0),
+           'fov_ymin': np.array([0.0, 15.0]), 'fov_ymax': np.array([15.0, 30.0])}
+    two = {'ds_x': np.array([1.0]), 'ds_y': np.array([1.0]), 'ds_tx': np.array([50.0]), 'tile_size': 10.0,
+           'tile_x0': 0.0, 'tile_y0': 0.0, 'tile_ix': np.array([0, 1]), 'tile_iy': np.array([0, 0]),
+           'tile_cells': np.array([40, 40]), 'tile_median_tx': np.array([5.0, 200.0]),
+           'fov_cells': np.array([50, 50, 50]), 'fov_median_tx': np.array([1.0, 2.0, 300.0]),
+           'fov_xmin': np.array([0.0, 10.0, 20.0]), 'fov_xmax': np.array([10.0, 20.0, 30.0]),
+           'fov_ymin': np.zeros(3), 'fov_ymax': np.full(3, 10.0)}
+    s = {'section': '7_batch0', 'split': 'train', 'decision': 'review', 'reason': 'dead_area:tile:0.5',
+         'audit_verdict': 'clean', '_assay': 'xenium', 'dataset_unit': '7|xenium|gp-aaaaaa111111', 'tx_median': 100.0,
+         'genes_median': 50.0, 'dead_area_share': 0.5, 'dead_area_source': 'tile',
+         '_files': [({'folder': 'xfa7', 'file': 'one.h5ad', '_dead': (0.5, 'tile', 8, 3)}, one),
+                    ({'folder': 'xfa7', 'file': 'two.h5ad', '_dead': (0.4, 'fov', 3, 2)}, two)]}
+    index = scs.make_plots([s], {}, str(tmp_path / 'plots'), scs.decide_defaults(max_plots=400))
+    entry = next(e for e in index if e['kind'] == 'section')
+    keys = ('rule_tiles', 'rule_fovs', 'other_tiles', 'other_fovs', 'holes')
+    assert [(c['file'], c['units_dead']) + tuple(c[k] for k in keys) for c in entry['files']] == [
+        ('xfa7/one.h5ad', 3, 3, 0, 0, 1, 1), ('xfa7/two.h5ad', 2, 0, 0, 1, 2, 0)]
+    assert [entry[k] for k in keys] == [3, 0, 1, 3, 1]
+    fig = drawn[entry['file']]
+    panels = {ax.title: Counter(OUTLINE_KINDS[o] for o in ax.outlines) for ax in fig.axes if ax.title}
+    assert panels == {'xfa7/one.h5ad': Counter(rule_tiles=3, other=1), 'xfa7/two.h5ad': Counter(other=3)}
+    assert fig.suptitle.split('\n')[2] == 'dead area 0.5 (tile), tx_median 100, genes_median 50'
+
+
+def test_strip_plot_ticks_of_a_two_unit_dataset(tmp_path, monkeypatch):
+    """FIX_SPEC P (r2-review-surface-9): when a (dataset_id, assay) has more than one unit, each tick reads
+    '<dataset_id>:<unit_panel[3:9]>'; a dataset with one unit keeps its id."""
+    pytest.importorskip('matplotlib')
+    drawn = _capture_figures(monkeypatch)
+    units = OrderedDict((f'{d}|xenium|{p}', {'dataset_id': d, 'assay': 'xenium', 'unit_panel': p})
+                        for d, p in (('7', 'gp-aaaaaa111111'), ('7', 'gp-bbbbbb222222'), ('8', 'gp-aaaaaa111111')))
+    sections = [{'section': f'{u.split("|")[0]}_batch{k}', 'split': 'train', 'decision': 'keep', 'reason': '',
+                 'audit_verdict': '', '_assay': 'xenium', 'dataset_unit': u, 'tx_median': 100.0 + k}
+                for k, u in enumerate(units)]
+    index = scs.make_plots(sections, units, str(tmp_path / 'plots'), scs.decide_defaults(max_plots=400))
+    ticks = [e['ticks'] for e in index if e['kind'] == 'metric']
+    assert len(ticks) == len(scs.PLOT_METRICS) and all(t == ['7:aaaaaa', '7:bbbbbb', '8'] for t in ticks)
+    assert [[ax.ticks for ax in drawn[e['file']].axes] for e in index] == [[['7:aaaaaa', '7:bbbbbb', '8']]] * len(index)
+    assert scs.strip_tick_labels(list(units)[:1] + list(units)[2:], units) == ['7', '8']
+    assert scs.strip_tick_labels(['9|cosmx|gp-cccccc333333', '9|xenium|gp-dddddd444444'], {}) == ['9', '9']
+    assert scs.strip_tick_labels(['9|xenium|gp-cccccc333333', '9|xenium|gp-dddddd444444'], {}) == ['9:cccccc',
+                                                                                                    '9:dddddd']
 
 
 def test_plots_without_matplotlib(fx_r, tmp_path, monkeypatch):
