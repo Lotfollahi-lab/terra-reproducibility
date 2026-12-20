@@ -1712,6 +1712,94 @@ def test_shard_integrity_and_failed_files(fx_r, fx_r3, fx_fail, tmp_path):
     assert _summary(tmp_path / 'fail_ok' / 'p')['failed']['unreadable_sections'] == ['9002_batch9']
 
 
+def test_shard_inputs_by_content_and_one_measuring_script(fx_r, fx_a, tmp_path):
+    """FIX_SPEC L5 (measure-metrics-2, farm-compat-ops-1). decide compares the names files, the held-out module and
+    the token dictionary of the shard records by sha256 and counts, not by path: fixture A measured as two shards, the
+    second from byte-identical copies in another folder (a re-export), is accepted and decides exactly as one shard; a
+    token dictionary with other bytes is refused. Shards of different scripts (script sha256 or commit) are refused
+    unless --allow_mixed_scripts; the summary (inputs) and report section 1 list the measuring scripts."""
+    fx = dict(token_dict=fx_r.fx['token_dict'], heldout=fx_r.fx['heldout'])
+    export_b = tmp_path / 'export_b'
+    export_b.mkdir()
+    copies = {}
+    for key, path in (('names', fx_a.names), ('token_dict', fx['token_dict']), ('heldout', fx['heldout'])):
+        copies[key] = str(export_b / Path(path).name)
+        shutil.copyfile(path, copies[key])
+    fx_b = dict(token_dict=copies['token_dict'], heldout=copies['heldout'])
+    screen = tmp_path / 'screen'
+    for i, (inputs, names) in enumerate(((fx, fx_a.names), (fx_b, copies['names']))):
+        code, so, se = run_cli(measure_cmd(inputs, screen, '--shard', i, '--n_shards', 2, names=[names],
+                                           roots=[fx_a.root]))
+        assert code == 0, se
+    paths = sorted((screen / 'shards').glob('*.json'))
+    settings = [json.loads(p.read_text())['metric_settings'] for p in paths]
+    for key in ('heldout', 'token_dictionary'):
+        assert settings[0][key]['path'] != settings[1][key]['path'], key
+        assert settings[0][key]['sha256'] == settings[1][key]['sha256'], key
+    prefix = tmp_path / 'd' / 'p'
+    code, so, se = run_cli(decide_cmd(screen, prefix, '--no_plots'))
+    assert code == 0, se
+    assert_same_decide(fx_a.prefix, prefix, drop_names=True)
+    summary = _summary(prefix)
+    script_sha = hashlib.sha256(SCRIPT.read_bytes()).hexdigest()
+    scripts = summary['inputs']['measuring_scripts']
+    assert [(s['sha256'], s['records']) for s in scripts] == [(script_sha, 2)]
+    commit = scripts[0]['commit']
+    assert [(e['script_sha256'], e['script_commit']) for e in summary['inputs']['shards']] == [(script_sha, commit)] * 2
+    report = outputs(prefix, 'report.txt').read_text().split('\n')
+    assert f'  measured by: commit {commit or "unknown"}, script sha256 {script_sha} (2 shard records)' in report
+    assert not [ln for ln in report if 'MIXED SCRIPTS' in ln]
+    assert summary['settings']['flags']['allow_mixed_scripts'] is False
+    # the held-out module named by the first record is gone (its export removed): the second record's copy is read
+    screen_h = _copy_screen(screen, tmp_path / 'screen_h')
+    first_record = screen_h / 'shards' / 'shard000of002.json'
+    record = json.loads(first_record.read_text())
+    record['metric_settings']['heldout']['path'] = str(tmp_path / 'removed_export' / Path(fx['heldout']).name)
+    first_record.write_text(json.dumps(record, indent=1))
+    prefix_h = tmp_path / 'dh' / 'p'
+    code, so, se = run_cli(decide_cmd(screen_h, prefix_h, '--no_plots'))
+    assert code == 0, se
+    assert summary['inputs']['heldout_source'] == _summary(prefix_h)['inputs']['heldout_source'] == 'module'
+    assert outputs(prefix_h, 'decisions_proposed.tsv').read_bytes() == outputs(prefix, 'decisions_proposed.tsv').read_bytes()
+    # a token dictionary with the same genes but other bytes is another input
+    changed = tmp_path / 'export_c' / Path(fx['token_dict']).name
+    changed.parent.mkdir()
+    changed.write_bytes(Path(fx['token_dict']).read_bytes() + b'\n')
+    screen_c = tmp_path / 'screen_c'
+    (screen_c / 'shards').mkdir(parents=True)
+    for p in (screen / 'shards').glob('shard000of002*'):
+        shutil.copyfile(p, screen_c / 'shards' / p.name)
+    code, so, se = run_cli(measure_cmd(dict(fx_b, token_dict=str(changed)), screen_c, '--shard', 1, '--n_shards', 2,
+                                       names=[copies['names']], roots=[fx_a.root]))
+    assert code == 0, se
+    code, so, se = run_cli(decide_cmd(screen_c, tmp_path / 'dc' / 'p', '--no_plots'))
+    assert code == 1 and 'the shards were measured with different settings (token_dictionary)' in se, se
+    # mixed scripts: another script sha256, or another commit, in the second record
+    screen_m = _copy_screen(screen, tmp_path / 'screen_m')
+    record_path = screen_m / 'shards' / 'shard001of002.json'
+    record = json.loads(record_path.read_text())
+    for field, value in (('commit', 'f' * 40), ('sha256', '0' * 64)):
+        mixed = json.loads(json.dumps(record))
+        mixed['script'][field] = value
+        record_path.write_text(json.dumps(mixed, indent=1))
+        code, so, se = run_cli(decide_cmd(screen_m, tmp_path / f'dm_{field}' / 'p', '--no_plots'))
+        assert code == 1 and 'the shards were measured by different scripts: ' in se, se
+        other = f"script sha256 {mixed['script']['sha256']}, commit {mixed['script']['commit']}: 1 records"
+        assert other in se and '--allow_mixed_scripts' in se, se
+        assert not outputs(tmp_path / f'dm_{field}' / 'p', 'decisions_proposed.tsv').exists()
+    prefix_m = tmp_path / 'dm' / 'p'
+    code, so, se = run_cli(decide_cmd(screen_m, prefix_m, '--no_plots', '--allow_mixed_scripts'))
+    assert code == 0, se
+    assert outputs(prefix_m, 'decisions_proposed.tsv').read_bytes() == outputs(prefix, 'decisions_proposed.tsv').read_bytes()
+    summary = _summary(prefix_m)
+    assert [(s['sha256'], s['commit'], s['records']) for s in summary['inputs']['measuring_scripts']] == [
+        (script_sha, commit, 1), ('0' * 64, commit, 1)]
+    assert summary['settings']['flags']['allow_mixed_scripts'] is True
+    report = outputs(prefix_m, 'report.txt').read_text().split('\n')
+    assert f'  measured by: commit {commit or "unknown"}, script sha256 {"0" * 64} (1 shard records)' in report
+    assert '  MIXED SCRIPTS: the shards were measured by different scripts (accepted with --allow_mixed_scripts)' in report
+
+
 # ------------------------------------------------------------------------------------------------------ 12. overrides
 def _section_info(prefix):
     return OrderedDict((r['section'], {'split': r['split'], 'dataset_id': r['dataset_id'],
@@ -2124,6 +2212,39 @@ def test_final_file_conditions(fx_r, fx_fail, guard_inputs, tmp_path):
                                       audit=fx['audit_tsv']))
     assert code == 0, se
     assert not final.exists() and outputs(prefix_q, 'decisions_proposed.tsv').exists()
+
+
+def test_final_file_is_written_last(fx_r, guard_inputs, tmp_path, monkeypatch):
+    """FIX_SPEC L6 (farm-compat-ops-2, r2-pass2-4): a qualifying decide validates the final decisions into a temporary
+    file in the same folder, records its sha256 in summary outputs, writes the report and the summary, and moves the
+    file into place as the very last step. A failure before that step (here in the summary's provenance, after the
+    report) leaves neither the final file, also where an earlier pass wrote one, nor the temporary file."""
+    fx = fx_r.fx
+    full = ['--overrides', guard_inputs.path, '--guard_sign_off', *guard_inputs.tokens]
+    prefix = tmp_path / 'l6' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_r.screen, prefix, '--no_plots', *full, audit=fx['audit_tsv']))
+    assert code == 0, se
+    final = outputs(prefix, 'decisions.tsv')
+    summary = _summary(prefix)
+    assert summary['decisions_written'] is True
+    assert summary['outputs']['decisions.tsv'] == hashlib.sha256(final.read_bytes()).hexdigest()
+    names, _ = scs._decide_outputs('p')
+    assert list(summary['outputs']) == [n for n in names if n != 'summary.json']
+    staged = Path(f'{final}.tmp-{os.getpid()}')
+    seen = []
+
+    def failing(*args, **kwargs):
+        seen.append((staged.exists(), final.exists()))
+        raise RuntimeError('killed before the summary was written')
+    monkeypatch.setattr(scs, 'provenance', failing)
+    with pytest.raises(RuntimeError, match='killed before the summary'):
+        run_cli(decide_cmd(fx_r.screen, prefix, '--no_plots', *full, '--overwrite', audit=fx['audit_tsv']))
+    monkeypatch.undo()
+    assert seen == [(True, False)]               # validated and staged, not yet in place
+    assert not final.exists() and not staged.exists()
+    assert [p.name for p in final.parent.iterdir() if '.tmp-' in p.name] == []
+    # not qualifying: no staged file, and summary outputs have no decisions.tsv
+    assert 'decisions.tsv' not in _summary(fx_r.prefix)['outputs']
 
 
 # ------------------------------------------------------------------------------------------------- 15. corpus sections

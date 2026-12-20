@@ -1872,9 +1872,31 @@ def _block_views(arrays, k):
     return block
 
 
-def load_shards(screen_dir, allow_partial):
+def _comparable_settings(settings):
+    """metric_settings without the paths of the names files, the held-out module and the token dictionary: those
+    inputs are compared by sha256 and counts, and their paths stay in the records as provenance (FIX_SPEC L5,
+    measure-metrics-2 / farm-compat-ops-1: a byte-identical re-export elsewhere measures the same)."""
+    out = json.loads(json.dumps(settings or {}))
+    for entry in out.get('names_files') or []:
+        if isinstance(entry, dict):
+            entry.pop('path', None)
+    for key in ('heldout', 'token_dictionary'):
+        if isinstance(out.get(key), dict):
+            out[key].pop('path', None)
+    return out
+
+
+def _script_identity(record):
+    script = record.get('script') if isinstance(record.get('script'), dict) else {}
+    return script.get('sha256'), script.get('commit')
+
+
+def load_shards(screen_dir, allow_partial, allow_mixed_scripts=False):
     """Every shard record of <screen_dir>/shards, verified (A.4.1(1)): the TSV and NPZ sha256, every NPZ block
-    against its TSV row, equal metric_settings, no folder in two shards, and the coverage of the names files."""
+    against its TSV row, equal metric_settings (the names files, the held-out module and the token dictionary by
+    sha256 and counts, not by path), one measuring script (script sha256 and commit; else a refusal unless
+    allow_mixed_scripts), no folder in two shards, and the coverage of the names files. Returns the records, rows,
+    metric_settings (of the first record), the folder lists and 'scripts': [{'sha256', 'commit', 'records'}]."""
     shard_dir = os.path.join(screen_dir, 'shards')
     records = []
     for path in sorted(glob.glob(os.path.join(shard_dir, '*.json'))):
@@ -1889,14 +1911,23 @@ def load_shards(screen_dir, allow_partial):
         records.append((path, record))
     if not records:
         raise Failure(f'no shard records ({SHARD_FORMAT}) in {shard_dir}: run measure first')
-    reference = json.dumps(records[0][1].get('metric_settings'), sort_keys=True)
+    a = _comparable_settings(records[0][1].get('metric_settings'))
+    reference = json.dumps(a, sort_keys=True)
     for path, record in records[1:]:
-        if json.dumps(record.get('metric_settings'), sort_keys=True) != reference:
-            a, b = records[0][1].get('metric_settings') or {}, record.get('metric_settings') or {}
+        b = _comparable_settings(record.get('metric_settings'))
+        if json.dumps(b, sort_keys=True) != reference:
             keys = sorted(k for k in set(a) | set(b) if json.dumps(a.get(k), sort_keys=True)
                           != json.dumps(b.get(k), sort_keys=True))
             raise Failure(f'the shards were measured with different settings ({", ".join(keys)}): '
                           f'{records[0][0]} and {path}; measure them again with one setting')
+    scripts = OrderedDict()
+    for path, record in records:
+        scripts.setdefault(_script_identity(record), []).append(path)
+    if len(scripts) > 1 and not allow_mixed_scripts:
+        raise Failure('the shards were measured by different scripts: '
+                      + '; '.join(f'script sha256 {sha}, commit {commit}: {len(paths)} records (e.g. {paths[0]})'
+                                  for (sha, commit), paths in scripts.items())
+                      + '; measure them again from one export, or give --allow_mixed_scripts')
     folders_all = records[0][1].get('folders_all')
     for path, record in records:
         if record.get('folders_all') != folders_all:
@@ -1963,7 +1994,9 @@ def load_shards(screen_dir, allow_partial):
         raise Failure(f'{len(missing)} of {len(folders_all)} folders have no shard (e.g. {", ".join(missing[:10])}); '
                       'measure them, or give --allow_partial (which never writes decisions.tsv)')
     return {'records': records, 'rows': rows, 'metric_settings': records[0][1].get('metric_settings'),
-            'folders_all': list(folders_all or []), 'missing_folders': missing, 'partial': bool(missing)}
+            'folders_all': list(folders_all or []), 'missing_folders': missing, 'partial': bool(missing),
+            'scripts': [OrderedDict([('sha256', sha), ('commit', commit), ('records', len(paths))])
+                        for (sha, commit), paths in scripts.items()]}
 
 
 def failed_rows(shards):
@@ -3667,14 +3700,20 @@ def _decide_outputs(prefix):
 
 
 def _heldout_lists(shards):
-    """section -> split from the recorded heldout module when it is unchanged, else from the measured rows."""
-    info = (shards['metric_settings'] or {}).get('heldout') or {}
-    path = info.get('path')
-    if path and os.path.isfile(path) and sha256_file(path) == info.get('sha256'):
-        try:
-            return read_heldout(path), 'module'
-        except UsageError:
-            pass
+    """section -> split from the recorded heldout module when it is unchanged, else from the measured rows. Every
+    record's path is tried (FIX_SPEC L5: the records may name byte-identical copies at different paths)."""
+    tried = set()
+    for _, record in shards.get('records') or [(None, {'metric_settings': shards.get('metric_settings')})]:
+        info = (record.get('metric_settings') or {}).get('heldout') or {}
+        path = info.get('path')
+        if not path or path in tried:
+            continue
+        tried.add(path)
+        if os.path.isfile(path) and sha256_file(path) == info.get('sha256'):
+            try:
+                return read_heldout(path), 'module'
+            except UsageError:
+                pass
     out = OrderedDict()
     for r in shards['rows']:
         if r['section'] and r['split'] in ('validation', 'test'):
@@ -3735,7 +3774,7 @@ def run_decide(args, command):
                 os.remove(os.path.join(plots_dir, name))
     os.makedirs(os.path.dirname(os.path.abspath(prefix)), exist_ok=True)
     log(f'decide: reading the shards of {args.screen_dir}')
-    shards = load_shards(args.screen_dir, args.allow_partial)
+    shards = load_shards(args.screen_dir, args.allow_partial, getattr(args, 'allow_mixed_scripts', False))
     heldout, heldout_source = _heldout_lists(shards)
     rows = shards['rows']
     failed, failed_records = failed_rows(shards)
@@ -3991,8 +4030,6 @@ def run_decide(args, command):
                                      ('split', s['split']), ('cells', int(s['cells'])), ('decision', s['decision']),
                                      ('reason', s['reason']), ('source', s['decision_source'])]))
     _write_decisions(outputs['decisions_proposed.tsv'], dec_rows, final=False)
-    if write_final:
-        _write_decisions(outputs['decisions.tsv'], dec_rows, final=True)
     write_tsv(outputs['sections.tsv'], SECTION_COLUMNS, sections)
     file_rows = []
     for r in sorted((r for r in rows if r['status'] != 'missing'), key=order_key):
@@ -4057,7 +4094,9 @@ def run_decide(args, command):
     summary['inputs'] = OrderedDict([
         ('screen_dir', os.path.abspath(args.screen_dir)),
         ('shards', [OrderedDict([('record', p), ('sha256', sha256_file(p)), ('shard_id', rec.get('shard_id')),
-                                 ('status', rec.get('status'))]) for p, rec in shards['records']]),
+                                 ('status', rec.get('status')), ('script_sha256', _script_identity(rec)[0]),
+                                 ('script_commit', _script_identity(rec)[1])]) for p, rec in shards['records']]),
+        ('measuring_scripts', shards['scripts']),                  # FIX_SPEC L5
         ('overlay_tsv', OrderedDict([('path', os.path.abspath(args.overlay_tsv)),
                                      ('sha256', sha256_file(args.overlay_tsv)),
                                      ('rows', len(audit))]) if args.overlay_tsv else None),
@@ -4070,7 +4109,8 @@ def run_decide(args, command):
     summary['settings'] = OrderedDict([
         ('thresholds', OrderedDict((name, getattr(args, name)) for name, _, _ in THRESHOLD_OPTIONS)),
         ('flags', OrderedDict((k, bool(getattr(args, k))) for k in (
-            'allow_partial', 'allow_failed_files', 'allow_missing_audit_rows', 'no_overlay_audit', 'no_plots'))),
+            'allow_partial', 'allow_failed_files', 'allow_missing_audit_rows', 'allow_mixed_scripts',
+            'no_overlay_audit', 'no_plots'))),
         ('max_plots', args.max_plots), ('guard_sign_off', sorted(signed)),
         ('metric_settings', shards['metric_settings'])])
     summary['counts'] = counts
@@ -4097,12 +4137,26 @@ def run_decide(args, command):
                           summary['composition'], pairs, near, audit_join, failed, failed_unknown + failed_nosection,
                           failed_heldout, plots, plots_dir, outputs, write_final, reasons, heldout_source, composition,
                           information=information)
-    write_text_atomic(outputs['report.txt'], report)
-    summary['outputs'] = OrderedDict((name, sha256_file(p)) for name, p in outputs.items()
-                                     if os.path.exists(p) and name != 'summary.json')
-    summary['plots'] = len(plots)
-    summary['provenance'] = provenance(command, started)
-    write_text_atomic(outputs['summary.json'], json.dumps(jsonable(summary, 6), indent=1, sort_keys=False) + '\n')
+    # FIX_SPEC L6 (farm-compat-ops-2, r2-pass2-4): the final file is validated into a temporary file, its sha256 goes
+    # into the summary, and it replaces <prefix>_decisions.tsv as the very last step: a run that fails or is killed
+    # before then leaves no final file beside the outputs of an earlier pass
+    staged = None
+    try:
+        if write_final:
+            staged = _write_decisions(outputs['decisions.tsv'], dec_rows, final=True, stage=True)
+        write_text_atomic(outputs['report.txt'], report)
+        summary['outputs'] = OrderedDict(
+            (name, sha256_file(staged if name == 'decisions.tsv' and staged else p)) for name, p in outputs.items()
+            if name != 'summary.json' and (os.path.exists(p) or (name == 'decisions.tsv' and staged)))
+        summary['plots'] = len(plots)
+        summary['provenance'] = provenance(command, started)
+        write_text_atomic(outputs['summary.json'], json.dumps(jsonable(summary, 6), indent=1, sort_keys=False) + '\n')
+        if staged:
+            os.replace(staged, outputs['decisions.tsv'])
+            staged = None
+    finally:
+        if staged and os.path.exists(staged):
+            os.remove(staged)
     n_ex = sum(s['decision'] == 'exclude' for s in train)
     n_rv = sum(s['decision'] == 'review' for s in train)
     log(f'decide: {len(train)} training sections: {len(train) - n_ex - n_rv} keep, {n_rv} review, {n_ex} exclude; '
@@ -4120,18 +4174,23 @@ def run_decide(args, command):
     return 0
 
 
-def _write_decisions(path, rows, final):
-    """Write a decisions TSV (E.1) through a temporary file that is validated before it replaces `path`."""
+def _write_decisions(path, rows, final, stage=False):
+    """Write a decisions TSV (E.1) through a temporary file that is validated before it replaces `path`. stage=True
+    (FIX_SPEC L6): validate it and return the temporary path, which the caller moves into place last (or removes)."""
     text = '\t'.join(DECISION_COLUMNS) + '\n' + ''.join(
         '\t'.join(clean_cell(r[c]) for c in DECISION_COLUMNS) + '\n' for r in rows)
     tmp = f'{path}.tmp-{os.getpid()}'
+    staged = False
     try:
         with open(tmp, 'wb') as f:
             f.write(text.encode('utf-8'))
         read_decisions_contract(tmp, final=final)
+        if stage:
+            staged = True
+            return tmp
         os.replace(tmp, path)
     finally:
-        if os.path.exists(tmp):
+        if not staged and os.path.exists(tmp):
             os.remove(tmp)
 
 
@@ -4148,6 +4207,12 @@ def build_report(args, shards, sections, zero_cells, multi, counts, reason_count
     w('')
     w('1. Inputs')
     w(f'  screen folder: {os.path.abspath(args.screen_dir)} ({len(shards["records"])} shard records)')
+    scripts = shards.get('scripts') or []
+    for sc in scripts:                        # FIX_SPEC L5: the measuring script of the shards
+        w(f"  measured by: commit {sc['commit'] or 'unknown'}, script sha256 {sc['sha256'] or 'unknown'} "
+          f"({sc['records']} shard records)")
+    if len(scripts) > 1:
+        w('  MIXED SCRIPTS: the shards were measured by different scripts (accepted with --allow_mixed_scripts)')
     if shards['partial']:
         w(f'  PARTIAL: {len(shards["missing_folders"])} of {len(shards["folders_all"])} folders have no shard '
           f'(e.g. {", ".join(shards["missing_folders"][:5])})')
@@ -4439,6 +4504,8 @@ def build_parser():
                    '--corpus_sections)')
     d.add_argument('--allow_missing_audit_rows', action='store_true', help='a missing audit row is the review tag '
                    'audit_missing')
+    d.add_argument('--allow_mixed_scripts', action='store_true', help='accept shards measured by different scripts '
+                   '(script sha256 or commit; listed in the summary and the report)')
     d.add_argument('--no_plots', action='store_true', help='write no plots')
     d.add_argument('--max_plots', type=int, default=400, help='section maps at most')
     d.add_argument('--overwrite', action='store_true', help='replace existing outputs')
