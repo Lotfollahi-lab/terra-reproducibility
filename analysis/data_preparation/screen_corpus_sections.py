@@ -234,7 +234,7 @@ AUDIT_COLUMNS = ('section', 'folder', 'root', 'path', 'split', 'verdict', 'cells
 PROVIDER_TX_COLUMNS = ('transcript_counts', 'transcript_count', 'nCount_RNA')
 NEG_CONTROL_COLUMNS = ('control_probe_counts', 'control_codeword_counts', 'nCount_negprobes', 'nCount_falsecode')
 OTHER_CONTROL_COLUMNS = ('unassigned_codeword_counts', 'deprecated_codeword_counts', 'genomic_control_counts')
-AREA_COLUMNS = ('cell_area', 'Area.um2', 'Area', 'volume')
+AREA_COLUMNS = ('cell_area', 'Area.um2', 'Area', 'area', 'volume')   # exact names; 'area': dataset 80 (FIX_SPEC L12)
 
 DECISION_COLUMNS = ('section', 'dataset_id', 'split', 'cells', 'decision', 'reason', 'source')
 DECISIONS = ('keep', 'exclude', 'review', 'held_out')

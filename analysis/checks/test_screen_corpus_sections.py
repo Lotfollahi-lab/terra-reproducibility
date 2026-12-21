@@ -7,9 +7,9 @@ every X and obs layout for exact metrics) and on 53 real rows of the overlay aud
 - The keys: golden hash values, count codes, vectorized against Python ints.
 - measure: every shard column and per-cell array against a dense numpy reference, the hash blocks against a
   pure-Python-int hash, tiny block sizes give identical shards, empty rows and files without entries in every X
-  layout and block size, categorical code -1 of a legacy compound obs, nullable strings, enumeration (names files,
-  roots, symlinks, subfolders, missing folders, --datasets), every usage error, the overwrite guard, section ids and
-  their fallbacks (a file whose X fails included).
+  layout and block size, categorical code -1 of a legacy compound obs, nullable strings, the area column names,
+  enumeration (names files, roots, symlinks, subfolders, missing folders, --datasets), every usage error, the
+  overwrite guard, section ids and their fallbacks (a file whose X fails included).
 - decide: the 86 pinned decisions of fixture R and the 29 of fixture D (reasons included), the 19 pinned section
   pairs, near copies, the overlay audit mapping and refusals (synthetic and real rows), TERRA's panel rule,
   determinism over shard counts and names-file order, shard integrity, failed files, overrides, the composition
@@ -621,7 +621,7 @@ def test_tiny_blocks_give_identical_results(fx_r, t2, tmp_path, monkeypatch):
             assert za[name].dtype == zb[name].dtype
 
 
-# ------------------------------------------------------------------------ 3b. readers and empty blocks (FIX_SPEC L1-L4)
+# ------------------------------------------------------------------- 3b. readers and empty blocks (FIX_SPEC L1-L4, L12)
 RD_P = 12
 RD_IDS = sss.panel_ids(96, 10) + sss.panel_ids(96, 2, prefix='ENSG8')    # 10 vocabulary ids, then 2 outside it
 RD_VOCAB = frozenset(sss.panel_ids(96, 10))
@@ -839,6 +839,32 @@ def test_failed_file_takes_its_section_from_readable_cell_ids(tmp_path):
     assert failed('kept', 'no_x', obs=OrderedDict(cell_id=two, filter_pass=keep)) == from_ids
     assert failed('all_rows', 'no_x', obs=OrderedDict(cell_id=two)) == (
         '9600_batch5', 'cell_id', 'several_ids:9600_batch5,9600_batch6', 'section_id_mismatch:uns=9600_batch7')
+
+
+def test_area_columns_by_exact_name(tmp_path):
+    """FIX_SPEC L12 (r2-real-measure-semantics-4, tests-mutation-9): the cell area is the first of cell_area,
+    Area.um2, Area, area (dataset 80's lower-case column) and volume that obs holds, by exact name: AREA is none.
+    Each column gets its own values, so area_median says which one was read."""
+    n = 40
+    rng = np.random.default_rng(8)
+    X = rng.integers(1, 5, size=(n, RD_P)).astype(np.int64)
+    area = np.round(rng.uniform(20, 200, n), 3)
+    cases = [(('Area',), 'Area'), (('volume',), 'volume'), (('area',), 'area'), (('AREA',), ''),
+             (('area', 'volume'), 'area'), (('volume', 'area', 'Area'), 'Area'), (('Area', 'Area.um2'), 'Area.um2'),
+             (('volume', 'area', 'Area', 'Area.um2', 'cell_area'), 'cell_area')]
+    for k, (columns, want) in enumerate(cases):
+        obs = OrderedDict(cell_id=[f'9600_batch{k}_{i}' for i in range(n)])
+        for j, c in enumerate(columns):
+            obs[c] = area * (j + 1)
+        path = tmp_path / 'xft9600' / f'xft9600_batch{k}.h5ad'
+        row = _measure_quiet(path, _reader_file(path, X, obs=obs, k=k))['row']
+        assert (row['status'], row['area_column']) == ('ok', want), (columns, row['area_column'])
+        if want:
+            values = area * (columns.index(want) + 1)
+            assert row['area_median'] == float(np.median(values)), columns
+            assert row['tx_per_area'] == pytest.approx(X.sum() / values.sum(), rel=1e-12), columns
+        else:
+            assert is_nan(row['area_median']) and is_nan(row['tx_per_area']) and row['area_column'] == ''
 
 
 # ------------------------------------------------------------------------------------------------------ 4. enumeration
