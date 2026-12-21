@@ -3379,6 +3379,14 @@ def test_top_gene_peer_share_counts_the_peers_that_measure_it():
     assert [(p['_top1_peer_n'], is_nan(p['top1_peer_share'])) for p in peers] == [(0, True)] * 3
     assert scs.top_gene_text(s) == ('top gene A: share 0.6 vs 0.2 among the 2 of 3 bin peers that measure it (peer '
                                     'median top1 share 0.5)')
+    # as a top_gene_vs note (a bin-basis flag): information_lines carries the count, section 9 prints it
+    s.update(split='train', cells=100, dataset_id='1', top1_share_flag='high')
+    top = scs.information_lines([s], {})['top_gene_vs']
+    assert [(r['section'], r['top1_peer_n'], r['n_peers']) for e in top for r in e['sections']] == [('1_batch0', 2, 3)]
+    lines = scs.information_section_lines(scs.decide_defaults(), [], [], {'near_copies.tsv': 'NC.tsv'},
+                                          {'top_gene_vs': top})
+    assert ('      1_batch0 (train, 100 cells): bin, gene A, share 0.6, top1_peer_share 0.2 (over the 2 peers that '
+            'measure the gene), 3 peers, peer median top1 share 0.5') in lines
     s.update(top1_share_n_peers=2, _peers={'top1_share': peers[:2]})
     scs.peer_values([s], units, scs.decide_defaults())
     assert s['_top1_peer_n'] == 2
