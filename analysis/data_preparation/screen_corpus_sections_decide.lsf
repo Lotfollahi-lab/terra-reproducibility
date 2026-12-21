@@ -21,6 +21,10 @@
 #   CORPUS_SECTIONS   a sampler composition TSV for the cells check, e.g. $TOK/<name>_subsample_train_sub10pct_composition.tsv
 #   OVERRIDES         the reviewed overrides TSV (section or dataset:<id> rows; A.4.9)
 #   GUARD_SIGN_OFF    space-separated KIND=VALUE tokens, copied from the report (values never hold spaces)
+#   DECIDE_ARGS       further decide options, passed last; split at spaces, tabs and newlines, without glob
+#                     expansion; unset or empty: none. E.g. thresholds of A.4.5:
+#                     DECIDE_ARGS="--floor_share_exclude none --align_dataset_share 0.4" (summary.json records the
+#                     settings used)
 #   ALLOW_PARTIAL=1, ALLOW_FAILED_FILES=1, ALLOW_MISSING_AUDIT_ROWS=1, NO_PLOTS=1, OVERWRITE=1
 #   VENV              default /nfs/team361/sb75/.venvs/terra
 # Submit (farm22 head node, this folder of the export):
@@ -43,11 +47,13 @@ if [[ -n "${GUARD_SIGN_OFF:-}" ]]; then read -ra SIGN_OFF_LIST <<< "$GUARD_SIGN_
 [[ "${ALLOW_MISSING_AUDIT_ROWS:-0}" == 1 ]] && OPTIONS+=(--allow_missing_audit_rows)
 [[ "${NO_PLOTS:-0}" == 1 ]] && OPTIONS+=(--no_plots)
 [[ "${OVERWRITE:-0}" == 1 ]] && OPTIONS+=(--overwrite)
+if [[ -n "${DECIDE_ARGS:-}" ]]; then read -r -d '' -a DECIDE_ARG_LIST <<< "$DECIDE_ARGS" || true; OPTIONS+=(${DECIDE_ARG_LIST[@]+"${DECIDE_ARG_LIST[@]}"}); fi
 
 set -euo pipefail
 export HDF5_USE_FILE_LOCKING=FALSE OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONUNBUFFERED=1 MPLBACKEND=Agg
 COMMIT=$(cat ../../REPRO_COMMIT 2>/dev/null || git rev-parse HEAD 2>/dev/null || echo unknown)
 echo "screen decide: $(hostname), commit $COMMIT, $(date -u +%FT%TZ)"
+if [[ -n "${DECIDE_ARGS:-}" ]]; then echo "DECIDE_ARGS: $DECIDE_ARGS"; fi
 "$VENV/bin/python" -B -c "import sys, h5py, numpy, scipy.spatial; print('python', sys.version.split()[0], 'numpy', numpy.__version__, 'scipy', scipy.__version__, 'h5py', h5py.__version__)" || { echo "ERROR: $VENV lacks h5py / numpy / scipy." >&2; exit 2; }
 "$VENV/bin/python" -B screen_corpus_sections.py decide --screen_dir "$OUT" --out_prefix "$OUT_PREFIX" ${OPTIONS[@]+"${OPTIONS[@]}"}
 if [[ -f "${OUT_PREFIX}_decisions.tsv" ]]; then

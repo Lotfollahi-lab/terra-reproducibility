@@ -16,7 +16,7 @@ every X and obs layout for exact metrics) and on 53 real rows of the overlay aud
   guard, the final-file conditions, --corpus_sections, robust statistics on hand-computed vectors, the report's
   sections against the tables, plots (outlines, legend and tick labels as drawn; their absence without
   matplotlib), Python 3.10 grammar and the LSF scripts (run by bash with a stand-in python: DATASETS refused in an
-  array element).
+  array element, DECIDE_ARGS passed on).
 - Opt-in: SCREEN_STRESS_DIR=<folder> measures a 1,617,614 x 5,000 file with 400 entries per cell (about 8 GB,
   removed afterwards) in a subprocess; SCREEN_REAL_AUDIT_TSV=<the per-file TSV of audit job 33170> checks the full
   real audit table (set but unreadable: the test fails, it never skips).
@@ -4125,6 +4125,36 @@ def test_measure_lsf_refuses_datasets_in_an_array_element(tmp_path):
     assert ' '.join(calls[0]).endswith('--shard 2 --n_shards 158 --expect_folders 158'), calls
     code, calls, so, se = _run_lsf(MEASURE_LSF, tmp_path, {})                     # neither: refused, as before
     assert (code, calls) == (2, []) and 'not an array element' in se, (code, calls, se)
+
+
+def test_decide_lsf_passes_decide_args(tmp_path):
+    """FIX_SPEC L8 (decide-rules-4): DECIDE_ARGS reaches decide after the other options, split at spaces, tabs and
+    newlines and never glob-expanded; unset, empty or blank, decide gets exactly the options it got before. The
+    settings comment block names DECIDE_ARGS."""
+    base = ['-B', 'screen_corpus_sections.py', 'decide', '--screen_dir', str(tmp_path / 'out'), '--out_prefix',
+            str(tmp_path / 'out' / 'decide' / 'corpus_screen')]
+    for value in (None, '', '  \t '):
+        env = dict(NO_OVERLAY_AUDIT='1') if value is None else dict(NO_OVERLAY_AUDIT='1', DECIDE_ARGS=value)
+        code, calls, so, se = _run_lsf(DECIDE_LSF, tmp_path, env)
+        assert code == 0 and 'unbound variable' not in se, (value, code, se)
+        assert calls == [base + ['--no_overlay_audit']], (value, calls)
+        assert value or 'DECIDE_ARGS:' not in so, so
+    args = '--floor_share_exclude none  --align_dataset_share 0.4\t--z_low 3.5\n--overrides /x/*.tsv'
+    env = dict(NO_OVERLAY_AUDIT='1', GUARD_SIGN_OFF='dataset=7  tissue=skin', DECIDE_ARGS=args)
+    code, calls, so, se = _run_lsf(DECIDE_LSF, tmp_path, env)
+    assert code == 0, se
+    assert calls == [base + ['--no_overlay_audit', '--guard_sign_off', 'dataset=7', 'tissue=skin',
+                             '--floor_share_exclude', 'none', '--align_dataset_share', '0.4', '--z_low', '3.5',
+                             '--overrides', '/x/*.tsv']], calls
+    assert 'DECIDE_ARGS: --floor_share_exclude none' in so, so
+    # decide's parser takes the list: the options exist, the later value wins, the values parse
+    parsed = scs.build_parser().parse_args(calls[0][2:])
+    assert (parsed.floor_share_exclude, parsed.align_dataset_share, parsed.z_low, parsed.overrides) == (
+        'none', 0.4, 3.5, '/x/*.tsv')
+    assert parsed.guard_sign_off == ['dataset=7', 'tissue=skin'] and parsed.no_overlay_audit is True
+    head = DECIDE_LSF.read_text().split('\nVENV=')[0]
+    settings = ' '.join(line.lstrip('# ').strip() for line in head.splitlines() if line.startswith('#'))
+    assert 'DECIDE_ARGS further decide options, passed last' in ' '.join(settings.split()), settings
 
 
 # ------------------------------------------------------------------------------------------------------ 21. stress
