@@ -3326,9 +3326,15 @@ def test_value_texts_of_section_6():
          'top1_share_n_peers': 16, 'top1_share_basis': 'panel', 'top1_share_peer_median': 0.0712602}
     assert scs.top_gene_text(s) == ('top gene SERPINA1 (ENSG1): share 0.297237 vs 0.0050638 among 16 panel peers (peer '
                                     'median top1 share 0.0712602)')
+    # top1_peer_share is taken over the peers that measure the gene (_top1_peer_n): named when fewer than the peers
+    assert scs.top_gene_text(dict(s, _top1_peer_n=16)) == scs.top_gene_text(s)
+    assert scs.top_gene_text(dict(s, _top1_peer_n=10)) == (
+        'top gene SERPINA1 (ENSG1): share 0.297237 vs 0.0050638 among the 10 of 16 panel peers that measure it (peer '
+        'median top1 share 0.0712602)')
     s.update(top1_peer_share=NAN, _symbols={}, top1_share_basis='bin', top1_share_n_peers=18)
     assert scs.top_gene_text(s) == ('top gene ENSG1: share 0.297237, not measured by any peer (18 bin peers; peer '
                                     'median top1 share 0.0712602)')
+    assert scs.top_gene_text(dict(s, _top1_peer_n=0)) == scs.top_gene_text(s)
     medians = {('42', 'provider_spearman'): 0.99, ('42', 'provider_exceed_share'): 0.002}
     s = {'dataset_id': '42', 'provider_tx_ratio': NAN, 'provider_exceed_share': 0.001, 'provider_spearman': 0.779347,
          'n_genes_below_share': NAN, 'original_id_match_share': 1.0}
@@ -3350,6 +3356,44 @@ def test_value_texts_of_section_6():
             {'dataset_id': '43', 'split': 'validation', 'provider_spearman': 0.375}]
     assert scs.dataset_medians(secs, ['provider_spearman', 'provider_exceed_share']) == {
         ('42', 'provider_spearman'): 0.5, ('43', 'provider_spearman'): 0.375}
+
+
+def test_top_gene_peer_share_counts_the_peers_that_measure_it():
+    """FIX_SPEC P (r2-review-surface-6): top1_peer_share is the median share of the section's top gene over the
+    top1_share peers that measure the gene. peer_values counts them (_top1_peer_n); the section-6 line names the count
+    when it is below top1_share_n_peers, and so does the section-9 line of a top_gene_vs note."""
+    def sec(name, totals, top=''):
+        ids = np.asarray(sorted(totals), dtype='U')
+        tot = np.asarray([totals[g] for g in ids], dtype=np.float64)
+        return {'section': name, 'dataset_unit': 'u', 'peer_group': 'g', 'chance_rate': NAN, 'area_column': '',
+                'tx_per_area': NAN, 'area_median': NAN, 'condition': 'healthy', '_top_gene': top, '_peers': {},
+                '_gene_set': set(totals), '_gene_ids': ids, '_gene_totals': tot, '_gene_sum': float(tot.sum())}
+    s = sec('1_batch0', {'A': 60.0, 'B': 40.0}, top='A')
+    peers = [sec('2_batch0', {'A': 10.0, 'B': 90.0}), sec('3_batch0', {'A': 30.0, 'C': 70.0}),
+             sec('4_batch0', {'B': 50.0, 'C': 50.0})]                       # 4_batch0 does not measure A
+    s.update(top1_share=0.6, top1_share_basis='bin', top1_share_n_peers=3, top1_share_peer_median=0.5, _symbols={},
+             _peers={'top1_share': peers})
+    units = {'u': {'sections': [s] + peers}}
+    scs.peer_values([s] + peers, units, scs.decide_defaults())
+    assert (s['top1_peer_share'], s['_top1_peer_n']) == (pytest.approx(0.2), 2)       # median of 0.1 and 0.3
+    assert [(p['_top1_peer_n'], is_nan(p['top1_peer_share'])) for p in peers] == [(0, True)] * 3
+    assert scs.top_gene_text(s) == ('top gene A: share 0.6 vs 0.2 among the 2 of 3 bin peers that measure it (peer '
+                                    'median top1 share 0.5)')
+    s.update(top1_share_n_peers=2, _peers={'top1_share': peers[:2]})
+    scs.peer_values([s], units, scs.decide_defaults())
+    assert s['_top1_peer_n'] == 2
+    assert scs.top_gene_text(s) == 'top gene A: share 0.6 vs 0.2 among 2 bin peers (peer median top1 share 0.5)'
+    # section 9: the top_gene_vs line of a note names the count when it is below n_peers
+    row = {'section': '22_batch0', 'split': 'train', 'cells': 100, 'basis': 'bin', 'gene': 'ENSG1', 'symbol': 'X',
+           'share': 0.3, 'top1_peer_share': 0.01, 'n_peers': 18, 'peer_median': 0.07}
+    for over, peer in ((3, 'top1_peer_share 0.01 (over the 3 peers that measure the gene)'),
+                       (18, 'top1_peer_share 0.01'), (0, 'not measured by any peer')):
+        r = dict(row, top1_peer_n=over, top1_peer_share=0.01 if over else NAN)
+        information = {'top_gene_vs': [{'dataset_id': '22', 'bases': ['bin'], 'share_min': 0.3, 'share_max': 0.3,
+                                        'train_cells': 100, 'sections': [r]}]}
+        lines = scs.information_section_lines(scs.decide_defaults(), [], [], {'near_copies.tsv': 'NC.tsv'}, information)
+        assert (f'      22_batch0 (train, 100 cells): bin, gene X (ENSG1), share 0.3, {peer}, 18 peers, peer median '
+                'top1 share 0.07') in lines, peer
 
 
 def test_near_copy_categories_and_section_9_lines():

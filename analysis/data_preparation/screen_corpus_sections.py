@@ -2790,6 +2790,7 @@ def peer_values(secs, units, args):
                 if gene in p['_gene_set'] and p['_gene_sum'] > 0:
                     shares.append(float(_totals_on(p, np.asarray([gene], dtype='U'))[0]) / p['_gene_sum'])
         s['top1_peer_share'] = float(np.median(shares)) if shares else float('nan')
+        s['_top1_peer_n'] = len(shares)          # the top1_share peers that measure the gene (for the report)
 
 
 def recompute_dead_area(s, args):
@@ -2955,7 +2956,8 @@ def information_lines(secs, units):
         ('section', s['section']), ('split', s['split']), ('cells', int(s['cells'])), ('basis', s['top1_share_basis']),
         ('gene', s['_top_gene']), ('symbol', (s.get('_symbols') or {}).get(s['_top_gene'], '')),
         ('share', s['top1_share']), ('top1_peer_share', s['top1_peer_share']),
-        ('n_peers', s['top1_share_n_peers']), ('peer_median', s['top1_share_peer_median'])]))
+        ('top1_peer_n', s.get('_top1_peer_n', 0)), ('n_peers', s['top1_share_n_peers']),
+        ('peer_median', s['top1_share_peer_median'])]))
 
     def loss_entry(s):
         ratio, n_area = _spacing_peer_area_ratio(s)
@@ -4349,16 +4351,20 @@ def depth_value_text(d, metric):
 def top_gene_text(s):
     """The top gene of a section with a top1_share flag, for report section 6 (FIX_SPEC P, r2-review-surface-6): its
     share, its median share among the peers (top1_peer_share; 'not measured by any peer' when NaN), the peers and their
-    median top1 share."""
+    median top1 share. top1_peer_share is taken over the top1_share peers that measure the gene (_top1_peer_n of the
+    top1_share_n_peers); when that is fewer, the line says so."""
     gene = s.get('_top_gene') or ''
     symbol = (s.get('_symbols') or {}).get(gene) or ''
     name = f'{symbol} ({gene})' if symbol and symbol != gene else gene
-    peers = f"{s.get('top1_share_n_peers') or 0} {s.get('top1_share_basis') or 'none'} peers"
+    n, basis = s.get('top1_share_n_peers') or 0, s.get('top1_share_basis') or 'none'
+    peers = f'{n} {basis} peers'
     median = g6(s.get('top1_share_peer_median'))
     share = g6(s.get('top1_share'))
     if is_nan(s.get('top1_peer_share')):
         return f'top gene {name}: share {share}, not measured by any peer ({peers}; peer median top1 share {median})'
-    return (f"top gene {name}: share {share} vs {g6(s['top1_peer_share'])} among {peers} (peer median top1 share "
+    measured = s.get('_top1_peer_n')
+    among = peers if measured is None or measured == n else f'the {measured} of {n} {basis} peers that measure it'
+    return (f"top gene {name}: share {share} vs {g6(s['top1_peer_share'])} among {among} (peer median top1 share "
             f'{median})')
 
 
@@ -4524,6 +4530,8 @@ def information_section_lines(args, sections, near, outputs, information):
             gene = f"{r['symbol']} ({r['gene']})" if r['symbol'] and r['symbol'] != r['gene'] else r['gene']
             peer = ('not measured by any peer' if is_nan(r['top1_peer_share'])
                     else f"top1_peer_share {g6(r['top1_peer_share'])}")
+            if not is_nan(r['top1_peer_share']) and r.get('top1_peer_n', r['n_peers']) != r['n_peers']:
+                peer += f" (over the {r['top1_peer_n']} peers that measure the gene)"
             w(f"      {r['section']} ({r['split']}, {r['cells']} cells): {r['basis']}, gene {gene}, share "
               f"{g6(r['share'])}, {peer}, {r['n_peers']} peers, peer median top1 share {g6(r['peer_median'])}")
     if not information.get('top_gene_vs'):
