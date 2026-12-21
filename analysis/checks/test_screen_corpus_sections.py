@@ -4130,7 +4130,8 @@ def test_measure_lsf_refuses_datasets_in_an_array_element(tmp_path):
 def test_decide_lsf_passes_decide_args(tmp_path):
     """FIX_SPEC L8 (decide-rules-4): DECIDE_ARGS reaches decide after the other options, split at spaces, tabs and
     newlines and never glob-expanded; unset, empty or blank, decide gets exactly the options it got before. The
-    settings comment block names DECIDE_ARGS."""
+    settings comment block names DECIDE_ARGS, and the GUARD_SIGN_OFF comment says that an override pass can trigger
+    new guard groups (FIX_SPEC D)."""
     base = ['-B', 'screen_corpus_sections.py', 'decide', '--screen_dir', str(tmp_path / 'out'), '--out_prefix',
             str(tmp_path / 'out' / 'decide' / 'corpus_screen')]
     for value in (None, '', '  \t '):
@@ -4155,6 +4156,9 @@ def test_decide_lsf_passes_decide_args(tmp_path):
     head = DECIDE_LSF.read_text().split('\nVENV=')[0]
     settings = ' '.join(line.lstrip('# ').strip() for line in head.splitlines() if line.startswith('#'))
     assert 'DECIDE_ARGS further decide options, passed last' in ' '.join(settings.split()), settings
+    for phrase in ('guard counts manual excludes too', 'dataset=<id>', 'its own report section 4',
+                   'summary.json guard.triggered', 'A token signed earlier also accepts a larger loss'):
+        assert phrase in ' '.join(settings.split()), phrase
 
 
 # ------------------------------------------------------------------------------------------------------ 21. stress

@@ -20,7 +20,12 @@
 #   OVERLAY_TSV       the overlay audit's per-file TSV (bdfd393b; job 33170), or NO_OVERLAY_AUDIT=1 (never final)
 #   CORPUS_SECTIONS   a sampler composition TSV for the cells check, e.g. $TOK/<name>_subsample_train_sub10pct_composition.tsv
 #   OVERRIDES         the reviewed overrides TSV (section or dataset:<id> rows; A.4.9)
-#   GUARD_SIGN_OFF    space-separated KIND=VALUE tokens, copied from the report (values never hold spaces)
+#   GUARD_SIGN_OFF    space-separated KIND=VALUE tokens, copied from the report (values never hold spaces). The
+#                     guard counts manual excludes too, so a pass with OVERRIDES can trigger groups that no earlier
+#                     report lists (excluding every training section of a dataset, or half or more of its cells, adds
+#                     dataset=<id>): run the OVERRIDES pass, take the tokens and shares from its own report section 4
+#                     (or summary.json guard.triggered), and rerun with them. A token signed earlier also accepts a
+#                     larger loss, so check the shares.
 #   DECIDE_ARGS       further decide options, passed last; split at spaces, tabs and newlines, without glob
 #                     expansion; unset or empty: none. E.g. thresholds of A.4.5:
 #                     DECIDE_ARGS="--floor_share_exclude none --align_dataset_share 0.4" (summary.json records the
