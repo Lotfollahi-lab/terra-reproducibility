@@ -4128,10 +4128,10 @@ def test_measure_lsf_refuses_datasets_in_an_array_element(tmp_path):
 
 
 def test_decide_lsf_passes_decide_args(tmp_path):
-    """FIX_SPEC L8 (decide-rules-4): DECIDE_ARGS reaches decide after the other options, split at spaces, tabs and
-    newlines and never glob-expanded; unset, empty or blank, decide gets exactly the options it got before. The
-    settings comment block names DECIDE_ARGS, and the GUARD_SIGN_OFF comment says that an override pass can trigger
-    new guard groups (FIX_SPEC D)."""
+    """FIX_SPEC L8 (decide-rules-4): DECIDE_ARGS reaches decide after the other options (so its value of an option
+    wins), split at spaces, tabs and newlines and never glob-expanded (the glob matches files in the LSF's folder);
+    unset, empty or blank, decide gets exactly the options it got before. The settings comment block names
+    DECIDE_ARGS, and the GUARD_SIGN_OFF comment says that an override pass can trigger new guard groups (FIX_SPEC D)."""
     base = ['-B', 'screen_corpus_sections.py', 'decide', '--screen_dir', str(tmp_path / 'out'), '--out_prefix',
             str(tmp_path / 'out' / 'decide' / 'corpus_screen')]
     for value in (None, '', '  \t '):
@@ -4140,18 +4140,22 @@ def test_decide_lsf_passes_decide_args(tmp_path):
         assert code == 0 and 'unbound variable' not in se, (value, code, se)
         assert calls == [base + ['--no_overlay_audit']], (value, calls)
         assert value or 'DECIDE_ARGS:' not in so, so
-    args = '--floor_share_exclude none  --align_dataset_share 0.4\t--z_low 3.5\n--overrides /x/*.tsv'
-    env = dict(NO_OVERLAY_AUDIT='1', GUARD_SIGN_OFF='dataset=7  tissue=skin', DECIDE_ARGS=args)
+    args = ('--floor_share_exclude none  --align_dataset_share 0.4\t--z_low 3.5\n'
+            '--overrides screen_corpus_sections_*.lsf')
+    assert len(list(DECIDE_LSF.parent.glob('screen_corpus_sections_*.lsf'))) >= 2     # the glob would expand there
+    env = dict(NO_OVERLAY_AUDIT='1', OVERRIDES='/y/overrides.tsv', GUARD_SIGN_OFF='dataset=7  tissue=skin',
+               DECIDE_ARGS=args)
     code, calls, so, se = _run_lsf(DECIDE_LSF, tmp_path, env)
     assert code == 0, se
-    assert calls == [base + ['--no_overlay_audit', '--guard_sign_off', 'dataset=7', 'tissue=skin',
-                             '--floor_share_exclude', 'none', '--align_dataset_share', '0.4', '--z_low', '3.5',
-                             '--overrides', '/x/*.tsv']], calls
+    assert calls == [base + ['--no_overlay_audit', '--overrides', '/y/overrides.tsv', '--guard_sign_off', 'dataset=7',
+                             'tissue=skin', '--floor_share_exclude', 'none', '--align_dataset_share', '0.4',
+                             '--z_low', '3.5', '--overrides', 'screen_corpus_sections_*.lsf']], calls
     assert 'DECIDE_ARGS: --floor_share_exclude none' in so, so
-    # decide's parser takes the list: the options exist, the later value wins, the values parse
+    # decide's parser takes the list: the options exist, the values parse, and the --overrides of DECIDE_ARGS (passed
+    # last) wins over the one of OVERRIDES
     parsed = scs.build_parser().parse_args(calls[0][2:])
     assert (parsed.floor_share_exclude, parsed.align_dataset_share, parsed.z_low, parsed.overrides) == (
-        'none', 0.4, 3.5, '/x/*.tsv')
+        'none', 0.4, 3.5, 'screen_corpus_sections_*.lsf')
     assert parsed.guard_sign_off == ['dataset=7', 'tissue=skin'] and parsed.no_overlay_audit is True
     head = DECIDE_LSF.read_text().split('\nVENV=')[0]
     settings = ' '.join(line.lstrip('# ').strip() for line in head.splitlines() if line.startswith('#'))
