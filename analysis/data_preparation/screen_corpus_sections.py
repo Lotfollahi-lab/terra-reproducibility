@@ -4342,8 +4342,8 @@ def _z_text(z):
 
 
 def depth_value_text(d, metric):
-    """A flagged metric for report section 6: 'tx_median 133 vs 301 (panel, z -4.1)', i.e. the value, the peer
-    median, the basis and the robust z (FIX_SPEC P, r2-review-surface-7). `d`: a section or a dataset unit."""
+    """A flagged metric for report section 6, e.g. 'tx_median 133 vs 300.894 (panel, z -4.1)': the value and the peer
+    median (six significant digits), basis and robust z (one decimal); FIX_SPEC P. `d`: a section or a dataset unit."""
     return (f"{metric} {g6(d.get(metric))} vs {g6(d.get(f'{metric}_peer_median'))} "
             f"({d.get(f'{metric}_basis') or 'none'}, z {_z_text(d.get(f'{metric}_z'))})")
 
