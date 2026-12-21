@@ -7,8 +7,8 @@ every X and obs layout for exact metrics) and on 53 real rows of the overlay aud
 - The keys: golden hash values, count codes, vectorized against Python ints.
 - measure: every shard column and per-cell array against a dense numpy reference, the hash blocks against a
   pure-Python-int hash, tiny block sizes give identical shards, empty rows and files without entries in every X
-  layout and block size, enumeration (names files, roots, symlinks, subfolders, missing folders, --datasets), every
-  usage error, the overwrite guard, section ids and their fallbacks.
+  layout and block size, categorical code -1 of a legacy compound obs, enumeration (names files, roots, symlinks,
+  subfolders, missing folders, --datasets), every usage error, the overwrite guard, section ids and their fallbacks.
 - decide: the 86 pinned decisions of fixture R and the 29 of fixture D (reasons included), the 19 pinned section
   pairs, near copies, the overlay audit mapping and refusals (synthetic and real rows), TERRA's panel rule,
   determinism over shard counts and names-file order, shard integrity, failed files, overrides, the composition
@@ -620,7 +620,7 @@ def test_tiny_blocks_give_identical_results(fx_r, t2, tmp_path, monkeypatch):
             assert za[name].dtype == zb[name].dtype
 
 
-# --------------------------------------------------------------------------------------- 3b. empty blocks (FIX_SPEC L1)
+# ----------------------------------------------------------------------- 3b. readers and empty blocks (FIX_SPEC L1, L2)
 RD_P = 12
 RD_IDS = sss.panel_ids(96, 10) + sss.panel_ids(96, 2, prefix='ENSG8')    # 10 vocabulary ids, then 2 outside it
 RD_VOCAB = frozenset(sss.panel_ids(96, 10))
@@ -705,6 +705,41 @@ def test_empty_rows_and_blocks_without_entries(tmp_path, monkeypatch, nnz_block,
     r = rows[('no_entries', 'csr')]
     assert (r['cells'], r['x_entries'], r['tx_median'], r['genes_median'], r['hash_eligible']) == (4, 0, 0.0, 0.0, 0)
     assert (r['panel_detected_share'], r['top_genes']) == (0.0, '') and is_nan(r['vocab_tx_share'])
+
+
+def test_compound_categorical_code_minus_one_is_missing(tmp_path):
+    """FIX_SPEC L2 (measure-reader-2): in a legacy compound obs (anndata < 0.7), categorical code -1 is missing, as
+    anndata reads it (NaN), and no longer the last category. filter_pass: a missing value is not 1, so its row is
+    not a cell (TERRA's filter_cells); a text column counts no value there; a numeric QC column has NaN there. The
+    same columns in a group obs give the same row (that branch masked -1 already).
+    count_genes_per_cell.py:90 has the same defect; SPEC 0.1 keeps that file unchanged, so the screen reads with its
+    own _read_column."""
+    n = 12
+    X = np.random.default_rng(5).integers(1, 4, size=(n, RD_P)).astype(np.int64)
+    fp = [1] * n
+    fp[3], fp[7], fp[8] = 0, -1, -1
+    seg = [0, 1] * (n // 2)
+    seg[1], seg[4] = -1, -1
+    tc = [0, 1, 1] * (n // 3)
+    tc[5] = -1
+    rows = OrderedDict()
+    for layout in ('compound', 'group'):
+        obs = OrderedDict(cell_id=[f'9600_batch0_{i}' for i in range(n)], filter_pass=sss.Categorical([0, 1], fp),
+                          segmentation_method=sss.Categorical(['boundary', 'nucleus'], seg),
+                          transcript_counts=sss.Categorical(['50', '70'], tc))
+        path = tmp_path / layout / 'xft9600' / 'xft9600_batch0.h5ad'
+        rows[layout] = _measure_quiet(path, _reader_file(path, X, obs=obs, obs_layout=layout))
+    kept = np.array([c == 1 for c in fp])
+    res = rows['compound']
+    r = res['row']
+    assert (r['status'], r['filter_pass_column'], r['cells']) == ('ok', True, 9)
+    np.testing.assert_array_equal(res['arrays']['kept'], kept)
+    seg_kept = Counter(['boundary', 'nucleus'][c] for c, k in zip(seg, kept) if k and c >= 0)
+    assert seg_kept == Counter(boundary=4, nucleus=3)
+    assert r['segmentation_methods'] == 'boundary:4,nucleus:3'
+    assert r['provider_tx_column'] == 'transcript_counts' and r['provider_tx_coverage'] == pytest.approx(8 / 9)
+    _assert_same_row(r, rows['group']['row'], skip=('root',), where='compound vs group')
+    np.testing.assert_array_equal(rows['group']['arrays']['kept'], kept)
 
 
 # ------------------------------------------------------------------------------------------------------ 4. enumeration

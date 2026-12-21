@@ -157,7 +157,7 @@ import numpy as np  # noqa: E402
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / 'checks'))
 from count_genes_per_cell import (  # noqa: E402
-    _n_obs, _read_column, _read_str_array, _sparse_format)
+    _n_obs, _read_column as _shared_read_column, _read_str_array, _sparse_format)
 import h5py  # noqa: E402
 
 # Block sizes, read at call time (tests set them on this module)
@@ -805,6 +805,26 @@ def dead_area(cells, medians, ref_median, min_cells, factor, min_units, min_dead
 
 
 # ------------------------------------------------------------------------------------------------- measure: reading
+def _read_column(f, frame, name):
+    """Column `name` of obs / var, or None if absent: count_genes_per_cell._read_column with a correction that the
+    shared module does not get (SPEC 0.1: nobody edits it), so every caller here (cell ids, filter_pass, Ensembl ids,
+    the QC columns, decide's multi-file check) reads a legacy compound frame's categorical code -1 as missing (None),
+    as anndata reads it (NaN), not as the last category (FIX_SPEC L2). Everything else is the shared reader's."""
+    df = f[frame]
+    if isinstance(df, h5py.Dataset):                                      # legacy compound dataset
+        cats = f.get(f'uns/{name}_categories')
+        if cats is not None and name in (df.dtype.names or ()):
+            codes = np.asarray(df[name])
+            if codes.dtype.kind in 'iu':
+                cats = np.asarray(cats.asstr()[...] if cats.dtype.kind in 'SO' else cats[...], dtype=object)
+                out = np.empty(codes.shape, dtype=object)
+                ok = codes >= 0
+                out[ok] = cats[codes[ok]]
+                out[~ok] = None
+                return out
+    return _shared_read_column(f, frame, name)
+
+
 def _attr_text(value, default):
     if value is None:
         return default
