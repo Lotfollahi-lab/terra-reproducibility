@@ -9,7 +9,7 @@ every X and obs layout for exact metrics) and on 53 real rows of the overlay aud
   pure-Python-int hash, tiny block sizes give identical shards, empty rows and files without entries in every X
   layout and block size, categorical code -1 of a legacy compound obs, nullable strings, enumeration (names files,
   roots, symlinks, subfolders, missing folders, --datasets), every usage error, the overwrite guard, section ids and
-  their fallbacks.
+  their fallbacks (a file whose X fails included).
 - decide: the 86 pinned decisions of fixture R and the 29 of fixture D (reasons included), the 19 pinned section
   pairs, near copies, the overlay audit mapping and refusals (synthetic and real rows), TERRA's panel rule,
   determinism over shard counts and names-file order, shard integrity, failed files, overrides, the composition
@@ -621,7 +621,7 @@ def test_tiny_blocks_give_identical_results(fx_r, t2, tmp_path, monkeypatch):
             assert za[name].dtype == zb[name].dtype
 
 
-# ------------------------------------------------------------------------ 3b. readers and empty blocks (FIX_SPEC L1-L3)
+# ------------------------------------------------------------------------ 3b. readers and empty blocks (FIX_SPEC L1-L4)
 RD_P = 12
 RD_IDS = sss.panel_ids(96, 10) + sss.panel_ids(96, 2, prefix='ENSG8')    # 10 vocabulary ids, then 2 outside it
 RD_VOCAB = frozenset(sss.panel_ids(96, 10))
@@ -790,6 +790,55 @@ def test_nullable_string_columns_read_as_text(tmp_path):
     assert r['genes_median'] == float(np.median(pos.sum(axis=1)))
     assert r['segmentation_methods'] == 'boundary:19,nucleus:10'
     _assert_same_row(r, rows['plain'], skip=('root',), where='nullable vs plain')
+
+
+def test_failed_file_takes_its_section_from_readable_cell_ids(tmp_path):
+    """FIX_SPEC L4 (measure-reader-4): X is read before obs, so a file whose X failed took its section from uns,
+    never from its cell ids (A.3.5 puts the cell ids first). The fallback now reads the cell ids with the checks of
+    A.3.2 (the length only when X gave n_obs) and the kept rows of filter_pass; ids that fail the checks leave the
+    uns and file-name fallbacks as before."""
+    import h5py
+    n = 10
+    X = np.ones((n, RD_P), dtype=np.int64)
+
+    def failed(name, change, obs=None):
+        path = tmp_path / name / 'xft9600' / 'xft9600_batch5.h5ad'
+        info = _reader_file(path, X, obs=obs, k=5, uns_batch='batch7')
+        with h5py.File(path, 'a') as f:
+            if change == 'no_x':
+                del f['X']
+            elif change == 'no_shape':
+                del f['X'].attrs['shape']
+            elif change == 'short_indptr':                 # X fails after the cell ids are read
+                ip = f['X']['indptr'][...]
+                del f['X']['indptr']
+                f['X'].create_dataset('indptr', data=ip[:-1])
+            elif change == 'short_ids':                    # X readable, n_obs known: the ids have one value less
+                ids = [x.decode() for x in f['obs']['cell_id'][...]]
+                del f['obs']['cell_id']
+                f['obs'].create_dataset('cell_id', data=np.array(ids[:-1], dtype=object),
+                                        dtype=h5py.string_dtype('utf-8'))
+        row = _measure_quiet(path, info)['row']
+        assert row['status'] == 'error', (name, row)
+        return row['section'], row['section_source'], row['section_note'], row['notes']
+
+    from_ids = ('9600_batch5', 'cell_id', '', 'section_id_mismatch:uns=9600_batch7')
+    from_uns = ('9600_batch7', 'uns', '', 'section_id_mismatch:file=9600_batch5')
+    assert failed('no_x', 'no_x') == from_ids
+    assert failed('no_shape', 'no_shape') == from_ids
+    assert failed('short_indptr', 'short_indptr') == from_ids                  # as before the fix
+    assert failed('no_cell_id', 'no_x', obs=OrderedDict(other=np.arange(n))) == from_uns
+    assert failed('int_ids', 'no_x', obs=OrderedDict(cell_id=np.arange(n))) == from_uns
+    none_ids = [f'9600_batch5_{i}' for i in range(n)]
+    none_ids[3] = None
+    assert failed('none_id', 'no_x', obs=OrderedDict(cell_id=sss.categorical_of(none_ids))) == from_uns
+    assert failed('short_ids', 'short_ids') == from_uns
+    # two prefixes: filter_pass keeps only the 9600_batch5 rows, as A.3.5 takes the kept rows' ids
+    two = [f'9600_batch5_{i}' for i in range(6)] + [f'9600_batch6_{i}' for i in range(4)]
+    keep = np.array([1] * 6 + [0] * 4, dtype=np.int64)
+    assert failed('kept', 'no_x', obs=OrderedDict(cell_id=two, filter_pass=keep)) == from_ids
+    assert failed('all_rows', 'no_x', obs=OrderedDict(cell_id=two)) == (
+        '9600_batch5', 'cell_id', 'several_ids:9600_batch5,9600_batch6', 'section_id_mismatch:uns=9600_batch7')
 
 
 # ------------------------------------------------------------------------------------------------------ 4. enumeration

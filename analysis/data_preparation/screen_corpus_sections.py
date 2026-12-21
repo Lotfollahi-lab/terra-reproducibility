@@ -1213,8 +1213,49 @@ def _section_identity(state, folder_info):
     return section, source, note, notes
 
 
+def _read_cell_ids(f, n_obs=None):
+    """obs/cell_id as an object array of str (A.3.2, required). Raises ValueError when the column is absent, has
+    another length than n_obs (when n_obs is known) or holds a value that is not a string."""
+    ids = _read_column(f, 'obs', 'cell_id')
+    if ids is None:
+        raise ValueError("obs has no 'cell_id' column")
+    ids = np.asarray(ids, dtype=object)
+    if n_obs is not None and len(ids) != n_obs:
+        raise ValueError(f'obs/cell_id has {len(ids)} values for {n_obs} rows')
+    if not all(isinstance(v, str) for v in ids.tolist()):
+        raise ValueError("obs/cell_id holds a value that is not a string")
+    return ids
+
+
+def _read_kept(f, n_obs):
+    """(kept rows, whether obs/filter_pass is present) by the semantics of count_genes_per_cell.genes_per_cell
+    (A.3.2): numeric fp == 1, otherwise elementwise isinstance(v, (bool, int, float, np.number)) and v == 1; absent,
+    every row. Raises ValueError when the column has another length than n_obs."""
+    fp = _read_column(f, 'obs', 'filter_pass')
+    if fp is None:
+        return np.ones(n_obs, dtype=bool), False
+    fp = np.asarray(fp)
+    if len(fp) != n_obs:
+        raise ValueError(f'obs/filter_pass has {len(fp)} values for {n_obs} rows')
+    if fp.dtype.kind in 'biuf':
+        return fp == 1, True
+    return np.fromiter((isinstance(v, (bool, int, float, np.number)) and v == 1 for v in fp), dtype=bool,
+                       count=len(fp)), True
+
+
 def _fallback_uns(path, state):
-    """uns dataset_id / batch for the section fallback of a failed file (its own try)."""
+    """The section fallbacks of a failed file (A.3.2, A.3.5), each in its own try.
+    - The cell ids, when the failure came before they were read (FIX_SPEC L4: e.g. X unreadable, which is read
+      first): with the checks of A.3.2 (the length only when X gave n_obs), and then the kept rows of filter_pass if
+      that reads too. A file whose ids fail those checks keeps the uns / file-name fallbacks, as before.
+    - uns dataset_id / batch, when not read yet."""
+    if state.get('cell_ids') is None:
+        try:
+            with h5py.File(path, 'r') as f:
+                state['cell_ids'] = _read_cell_ids(f, state.get('n_obs'))
+                state['kept'] = _read_kept(f, len(state['cell_ids']))[0]
+        except Exception:
+            pass
     if state.get('uns_read'):
         return
     try:
@@ -1288,30 +1329,9 @@ def _measure_body(path, folder_info, vocab, settings, row, notes, state, arrays)
         for key in ('assay', 'tissue', 'species', 'condition'):
             row[key] = _uns_scalar(f, key, notes).lower()
         # required: cell ids
-        ids = _read_column(f, 'obs', 'cell_id')
-        if ids is None:
-            raise ValueError("obs has no 'cell_id' column")
-        ids = np.asarray(ids, dtype=object)
-        if len(ids) != n_obs:
-            raise ValueError(f'obs/cell_id has {len(ids)} values for {n_obs} rows')
-        if not all(isinstance(v, str) for v in ids.tolist()):
-            raise ValueError("obs/cell_id holds a value that is not a string")
-        state['cell_ids'] = ids
+        state['cell_ids'] = _read_cell_ids(f, n_obs)
         # required: filter_pass (as count_genes_per_cell.genes_per_cell / TERRA's filter_cells)
-        fp = _read_column(f, 'obs', 'filter_pass')
-        if fp is None:
-            kept = np.ones(n_obs, dtype=bool)
-            row['filter_pass_column'] = False
-        else:
-            fp = np.asarray(fp)
-            if len(fp) != n_obs:
-                raise ValueError(f'obs/filter_pass has {len(fp)} values for {n_obs} rows')
-            if fp.dtype.kind in 'biuf':
-                kept = fp == 1
-            else:
-                kept = np.fromiter((isinstance(v, (bool, int, float, np.number)) and v == 1 for v in fp),
-                                   dtype=bool, count=len(fp))
-            row['filter_pass_column'] = True
+        kept, row['filter_pass_column'] = _read_kept(f, n_obs)
         state['kept'] = kept
         # required: var ensembl ids
         ens = _read_column(f, 'var', 'ensembl_id')
