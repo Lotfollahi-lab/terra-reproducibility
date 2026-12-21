@@ -3604,8 +3604,8 @@ def test_plots_with_matplotlib(fx_r, tmp_path, monkeypatch):
 
 def test_partner_maps_of_fixture_d(fx_d, tmp_path, monkeypatch):
     """FIX_SPEC P (r2-review-surface-2): fixture D decided with plots maps the held-out partner 9108_batch0 of the
-    shares_heldout_cells row 9109_batch1; report section 6 names the map; the tables are those of the run without
-    plots."""
+    shares_heldout_cells row 9109_batch1; report section 6 names the map of every exclude and review row once, and the
+    partner map; the tables are those of the run without plots."""
     pytest.importorskip('matplotlib')
     prefix = tmp_path / 'plots_d' / 'p'
     captured = _capture_plots(monkeypatch)
@@ -3615,8 +3615,16 @@ def test_partner_maps_of_fixture_d(fx_d, tmp_path, monkeypatch):
     assert [(e['section'], e['partner_of']) for e in captured if e['kind'] == 'partner'] == [
         ('9108_batch0', ['9109_batch1'])]
     assert (plots / 'section_9108_batch0.png').read_bytes()[:8] == b'\x89PNG\r\n\x1a\n'
-    entry = _entry(_report(prefix)[1][6], '  review 9109_batch1 (')
+    six = _report(prefix)[1][6]
+    entry = _entry(six, '  review 9109_batch1 (')
     assert entry[-1] == f'      partner maps: 9108_batch0 (validation): {plots / "section_9108_batch0.png"}'
+    listed = [r for r in read_tsv(outputs(prefix, 'sections.tsv'))
+              if r['split'] == 'train' and r['decision'] in ('exclude', 'review')]
+    assert len(listed) == 14 and len([ln for ln in six if re.match(r'  (exclude|review) ', ln)]) == len(listed)
+    for r in listed:
+        entry = _entry(six, f"  {r['decision']} {r['section']} (")
+        assert entry[1].endswith(f"; map: {plots / ('section_' + r['section'] + '.png')}"), entry
+        assert (plots / f"section_{r['section']}.png").is_file(), r['section']
     for name in DECIDE_TSVS:
         assert outputs(prefix, name).read_bytes() == outputs(fx_d.prefix, name).read_bytes(), name
 
