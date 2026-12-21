@@ -83,13 +83,15 @@ TERRA's check_n_nonzero_tokens at the parent's rows (before the scan); the
 baseline's record, if any, names the baseline file and, when it names the
 current parent, its quotas are the baseline's cells per section; the labels'
 manifest exists and lists every parent section; per section the json and npz
-fit the contract, the npz has the sha256 of its json and of the manifest, and
-its cell ids are exactly the section's parent cells. Before writing: the
+fit the contract, the npz has the sha256 of its json and of the manifest, the
+json's medians are those of the npz's QC arrays, and its cell ids are exactly
+the section's parent cells. Before writing: the
 total and every section's count are the baseline's, the rows are unique,
 ascending, rows of the parent and of no excluded batch, every section of the
 baseline is present, every cluster has its allocated cells, the coupling with
 the baseline holds (when expected), the cell ids of 1000 subset rows read back
-through the corpus, and each sliced list passes check_n_nonzero_tokens. After
+through the corpus and their clusters those their cell ids have in the label
+files (read again), and each sliced list passes check_n_nonzero_tokens. After
 writing, the split is read back through TERRA (it must hold exactly the
 checked rows, the parent's identity record and excluded ids), each list and
 its record are read back and checked against the corpus at the rows read back,
@@ -157,8 +159,11 @@ DEFAULT_LOW_QUALITY_RATIO = '0.5'
 DEFAULT_LAYOUTS = sts.DEFAULT_LAYOUTS
 # Rare clusters of the summary: fewer cells than 1 % of their section
 RARE_SHARE = Fraction(1, 100)
-# Medians of the json recomputed from the npz (a warning only: the
-# allocation reads the json's) may differ by float32 rounding
+# Medians of the json recomputed from the npz's total_counts and n_genes:
+# cluster_sections.py writes the json's from the same arrays (equal values);
+# a difference beyond this relative tolerance (far above float32 rounding)
+# means that the json does not describe the npz's cells, and is refused (the
+# allocation's low-quality flags read the json's medians)
 MEDIAN_RTOL = 1e-5
 BOOST_QUANTILES = (0.0, 0.05, 0.25, 0.5, 0.75, 0.95, 1.0)
 MAX_LISTED = 20
@@ -392,9 +397,10 @@ def read_section_labels(labels_dir, section, entry):
     medians, the section's medians) and npz (sha256 = the json's = the
     manifest's; id64 strictly ascending; one cluster in [0, K) per cell; the
     json's cluster sizes; the cell and cluster counts of the json and the
-    manifest). Medians of the json that differ from those recomputed from
-    the npz's total_counts and n_genes are returned as warnings (the
-    allocation reads the json's).
+    manifest; the section's and every cluster's medians of the json are
+    those of the npz's total_counts and n_genes, within MEDIAN_RTOL: the
+    allocation's low-quality flags read the json's). An npz without these
+    arrays is returned with a warning (medians not recomputed).
     """
     base = os.path.join(labels_dir, 'sections', section)
     json_path, npz_path = base + '.json', base + '.npz'
@@ -491,7 +497,7 @@ def read_section_labels(labels_dir, section, entry):
         raise LabelProblem(f'{section}: the cluster sizes of sections/'
                            f'{section}.npz {counts.tolist()[:10]} are not '
                            f"those of its json {sizes[:10]}")
-    warnings = []
+    warnings, differing = [], []
     order = None
     for key, column in (('median_total_counts', 'total_counts'),
                         ('median_n_genes', 'n_genes')):
@@ -502,20 +508,68 @@ def read_section_labels(labels_dir, section, entry):
             continue
         values = values.astype(np.float64)
         if not _close(np.median(values), info[key]):
-            warnings.append(f'{section}: section {key} {info[key]}, the npz '
-                            f'gives {float(np.median(values))}')
+            differing.append(f'section {key} {info[key]}, the npz gives '
+                             f'{float(np.median(values))}')
         if order is None:
             order = np.argsort(cluster, kind='stable')
         parts = np.split(values[order], np.cumsum(counts)[:-1])
-        for c, part in enumerate(parts):
-            if not _close(np.median(part), clusters[c][key]):
-                warnings.append(f'{section}: cluster {c} {key} '
-                                f'{clusters[c][key]}, the npz gives '
-                                f'{float(np.median(part))}')
-                break
+        differing += [f'cluster {c} {key} {clusters[c][key]}, the npz gives '
+                      f'{float(np.median(part))}'
+                      for c, part in enumerate(parts)
+                      if not _close(np.median(part), clusters[c][key])]
+    if differing:
+        raise LabelProblem(
+            f'{section}: the medians of sections/{section}.json are not '
+            f'those of its npz (the json does not describe its cells; the '
+            f'low-quality flags read them): {"; ".join(differing[:4])}'
+            + (f' ... ({len(differing)} medians)' if len(differing) > 4
+               else ''))
     return {'info': info, 'id64': ids, 'cluster': cluster.astype(np.int32),
             'npz_sha256': digest, 'json_sha256': sha256(json_path),
             'warnings': warnings}
+
+
+def label_clusters_of(labels_dir, section, ids):
+    """The cluster each id64 of `ids` has in sections/<section>.npz, read
+    again from the file (not through read_section_labels); -1 for an id the
+    file does not hold."""
+    path = os.path.join(labels_dir, 'sections', f'{section}.npz')
+    with np.load(path, allow_pickle=False) as z:
+        label_ids, cluster = z['id64'], z['cluster']
+    if label_ids.dtype == np.int64:
+        label_ids = label_ids.view(np.uint64)
+    ids = np.asarray(ids, dtype=np.uint64)
+    if not len(label_ids):
+        return np.full(len(ids), -1, dtype=np.int64)
+    at = np.minimum(np.searchsorted(label_ids, ids), len(label_ids) - 1)
+    return np.where(label_ids[at] == ids, cluster[at].astype(np.int64), -1)
+
+
+def check_clusters_read_back(labels_dir, split, sections, rows, sec_codes,
+                             assigned, ids):
+    """
+    Refuses (Failure) unless each of the corpus `rows` read back is in the
+    cluster its cell id (id64 `ids`, read back through the corpus) has in its
+    section's label file: `assigned` is the job's cluster of the row (within
+    the section sections[sec_codes]). The label files are read again, so
+    this checks the assignment of labels to rows, which the counts, the
+    coupling and the tables cannot see (they hold for any partition of a
+    section).
+    """
+    label = np.empty(len(rows), dtype=np.int64)
+    for s in np.unique(sec_codes).tolist():
+        at = np.flatnonzero(sec_codes == s)
+        label[at] = label_clusters_of(labels_dir, sections[s], ids[at])
+    bad = np.flatnonzero(label != assigned)
+    if len(bad):
+        raise Failure(
+            f'{split}: {len(bad)} of the {len(rows)} rows read back are not '
+            'in the cluster their cell id has in the label files (the labels '
+            'were given to other rows than their cells):' + _listed(
+                f'row {int(rows[i])} ({sections[int(sec_codes[i])]}): '
+                f'cluster {int(assigned[i])}, the label file '
+                f"{int(label[i]) if label[i] >= 0 else 'has no such cell'}"
+                for i in bad))
 
 
 # ---------------------------------------------------------------------------
@@ -1188,7 +1242,7 @@ def run(args, command):
         raise AssertionError('a parent row without a cluster.')
     n_clusters_total = offset
     if warnings:
-        logger.warning(f'{len(warnings)} label medians differ from those '
+        logger.warning(f'{len(warnings)} label medians could not be '
                        'recomputed from the npz (the allocation reads the '
                        "json's):" + _listed(warnings))
     sections_sha256 = hashlib.sha256(''.join(
@@ -1271,19 +1325,27 @@ def run(args, command):
             f'{seed} and the keys {KEY_VERSION}, so its rows are not those '
             'that subsample_train_split.py selects with them.')
     # the cell ids of evenly spaced subset rows, read back through the corpus
-    check = rows[sts._evenly_spaced(len(rows))]
+    picked = sts._evenly_spaced(len(rows))
+    check = rows[picked]
     ids = sts._cell_ids_at(ds, check)
     back = [str(b) for b in _batch_ids_from_cell_ids(
         np.asarray(ids, dtype='U'))]
-    if not np.array_equal(sts.id64_many(ids), id_all[check]) or back != [
+    read_ids = sts.id64_many(ids)
+    if not np.array_equal(read_ids, id_all[check]) or back != [
             names[c] for c in sec_all[check]] or any(b in excluded_set
                                                     for b in back):
         raise Failure(f'{split}: the corpus rows read back do not hold the '
                       'cells and sections the scan found, or excluded ones.')
+    # and their clusters: those their cell ids have in the label files
+    check_sec = sec[new_pos[picked]]
+    check_clusters_read_back(
+        labels_dir, split, sections, check, check_sec,
+        gcl[new_pos[picked]].astype(np.int64)
+        - np.asarray(offsets, dtype=np.int64)[check_sec], read_ids)
     logger.info(f'{split}: {len(rows):,} rows checked: the baseline counts '
-                f'per section, rows of {parent}, no excluded batch; overlap '
-                f'with the baseline {int(overlap.sum()):,} rows (coupled: '
-                f'{coupled})')
+                f'per section, rows of {parent}, no excluded batch, the '
+                f'clusters of {len(check):,} rows read back; overlap with the '
+                f'baseline {int(overlap.sum()):,} rows (coupled: {coupled})')
 
     # ---- lengths lists: the parent's at the subset's positions
     lengths, tokens_new, tokens_base, token_summary, derived_from = \

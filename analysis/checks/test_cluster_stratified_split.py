@@ -29,12 +29,16 @@ sections/<section>.npz + .json), without clustering.
   --overwrite, the overwrite guard (before the corpus is read) and --dry_run
   (no file written or changed in the output, tokenizer or labels folder);
   refusals (labels missing a section, a cell-id set that is not the
-  section's, sha256 mismatches, no manifest, a baseline with rows outside
-  the parent, a baseline record of another file, a coupling the baseline's
-  record promises but its rows break); the job script (a dry run through
-  bash); check_cluster_split.py on the outputs (alpha 0.5, and alpha 0 with
-  ties) and on tampered copies (a clusters table, a lengths list, labels
-  re-clustered after the split).
+  section's, sha256 mismatches, json medians that are not the npz's, no
+  manifest, a baseline with rows outside the parent, a baseline record of
+  another file, a coupling the baseline's record promises but its rows
+  break, labels given to other rows than their cells); the job script (a
+  dry run through bash); check_cluster_split.py on the outputs (alpha 0.5,
+  alpha 0 with ties, binding and dropped caps, the 5 % baseline) and on
+  tampered copies (a clusters table, a cap, a lengths list, labels
+  re-clustered after the split, the cell sets of the records) and on the
+  outputs of a job with a regression (labels given to other rows, json
+  medians taken unchecked).
 
   local:   PYTHONPATH=<terra>/src python -m pytest analysis/checks/test_cluster_stratified_split.py -q
   farm22:  analysis/checks/run_terra_tests.lsf with PYTEST_ARGS="-q -p no:cacheprovider $PWD/test_cluster_stratified_split.py"
@@ -764,16 +768,31 @@ def test_rare_clusters_gain_and_low_quality_keep_their_share(written):
     assert summary['caps']['sections_caps_dropped'] == []
 
 
+def _check_passes(folder, split):
+    """check_cluster_split.py passes the subset in the folder, with the
+    allocation recomputed seat by seat; returns its lines."""
+    result = _check(folder)
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[-1] == 'RESULT: PASS'
+    assert (f'PASS {split}: allocation recomputed from the labels and the '
+            'settings (exact, seat by seat) = the clusters table') in lines
+    return lines
+
+
 def test_caps_bind_and_are_dropped_when_infeasible(toy, written, tmp_path):
     """max_boost 1.5: clusters stop at their caps (fewer cells than without
     caps, which never bind at 25 % with max_boost 10); max_boost 0.5: where
     the caps cannot hold the quota they are dropped, and those sections get
-    the uncapped allocation; the totals stay the baseline's."""
+    the uncapped allocation; the totals stay the baseline's. The 5 %
+    baseline with the default max_boost has caps below the cluster sizes,
+    as the 1 % baseline on the farm. check_cluster_split.py passes all
+    three (its caps, capped seats and dropped caps) and fails a clusters
+    table with a capped cluster's cap changed."""
     default = {(r['section'], int(r['cluster'])): r
                for r in _read_tsv(_paths(written['out'])['clusters'])}
     assert not [r for r in default.values() if r['rule'] == 'cap']
-    out = tmp_path / 'b1p5'
-    out.mkdir()
+    out = _copy_tok(toy, tmp_path / 'b1p5')
     res = _run(toy, out, '--max_boost', '1.5')
     split = 'train_sub25pct_cs_a0p5_b1p5'
     assert res['split'] == split
@@ -790,8 +809,27 @@ def test_caps_bind_and_are_dropped_when_infeasible(toy, written, tmp_path):
     assert res['summary']['caps']['n_clusters_at_cap'] == len(binding)
     assert res['summary']['caps']['sections_caps_dropped'] == []
     assert res['quotas'] == written['result']['quotas']
-    out = tmp_path / 'b0p5'
-    out.mkdir()
+    _check_passes(out, split)
+    # a capped cluster's cap changed in the clusters table: the check's own
+    # caps differ
+    tampered = tmp_path / 'b1p5_cap'
+    shutil.copytree(out, tampered)
+    path = _paths(tampered, split)['clusters']
+    lines = path.read_text().split('\n')
+    header = lines[0].split('\t')
+    rows = [line.split('\t') for line in lines[1:] if line]
+    i = next(i for i, r in enumerate(rows)
+             if r[header.index('rule')] == 'cap')
+    rows[i][header.index('cap')] = str(int(rows[i][header.index('cap')]) + 1)
+    path.write_text('\n'.join(['\t'.join(header)]
+                              + ['\t'.join(r) for r in rows]) + '\n')
+    result = _check(tampered)
+    assert result.returncode == 1, result.stdout[-3000:] + result.stderr
+    assert [line for line in result.stdout.splitlines() if line.startswith(
+        f'FAIL {split}: allocation recomputed') and f"'{rows[i][0]} (clusters "
+        f"[{rows[i][header.index('cluster')]}])'" in line], \
+        result.stdout[-3000:]
+    out = _copy_tok(toy, tmp_path / 'b0p5')
     res = _run(toy, out, '--max_boost', '0.5')
     split = 'train_sub25pct_cs_a0p5_b0p5'
     sections = {r['section']: r
@@ -810,6 +848,18 @@ def test_caps_bind_and_are_dropped_when_infeasible(toy, written, tmp_path):
             assert int(r['n']) <= int(r['cap'])
     assert len(res['rows']) == 228
     assert res['quotas'] == written['result']['quotas']
+    _check_passes(out, split)
+    # the 5 % baseline, default max_boost: caps below the cluster sizes
+    out = _copy_tok(toy, tmp_path / 'b5pct')
+    res = _run(toy, out, baseline='train_sub5pct')
+    split = 'train_sub5pct_cs_a0p5'
+    assert res['split'] == split
+    clusters = _read_tsv(_paths(out, split)['clusters'])
+    below = [r for r in clusters if r['cap'] and int(r['cap']) < int(
+        r['size'])]
+    assert len(below) >= 5
+    assert [r for r in below if r['rule'] == 'cap']
+    _check_passes(out, split)
 
 
 def test_alpha0_seed1_ties_and_check(toy, tmp_path, caplog):
@@ -955,6 +1005,32 @@ def _reordered(arrays, ids):
         arrays[key] = arrays[key][order]
 
 
+def _swap_medians(labels, section, a, b):
+    """Two clusters' medians swapped in a section's json (its npz, the
+    sha256 and the manifest unchanged)."""
+    path = Path(labels) / 'sections' / f'{section}.json'
+    info = json.loads(path.read_text())
+    first, second = info['clusters'][a], info['clusters'][b]
+    for key in ('median_total_counts', 'median_n_genes'):
+        first[key], second[key] = second[key], first[key]
+    path.write_text(json.dumps(info, indent=2))
+
+
+def _labels_of_other_rows(monkeypatch, section='23_batch0'):
+    """The job reads one section's labels reversed (its cluster sizes kept),
+    as a job that gives the labels to other rows than their cells would:
+    every count, the coupling (it holds for any partition of a section) and
+    the tables stay consistent."""
+    real = css.read_section_labels
+
+    def reversed_labels(labels_dir, name, entry):
+        out = real(labels_dir, name, entry)
+        if name == section:
+            out = dict(out, cluster=out['cluster'][::-1].copy())
+        return out
+    monkeypatch.setattr(css, 'read_section_labels', reversed_labels)
+
+
 def test_refused_labels(toy, tmp_path):
     """Labels without a manifest, without a parent section, with a section
     not done, with cell ids that are not the section's parent cells, or with
@@ -1020,6 +1096,13 @@ def test_refused_labels(toy, tmp_path):
     _refused(toy, tmp_path, r'1000_batch11: the cluster sizes of '
              r'sections/1000_batch11.npz \[80, 15\] are not those of its json '
              r'\[81, 14\]', labels=labels)
+    # json medians that are not those of the npz (two clusters' swapped:
+    # the low-quality flags would follow the json)
+    labels = _labels_copy(toy, tmp_path, 'swapped_medians')
+    _swap_medians(labels, '23_batch0', 2, 3)
+    _refused(toy, tmp_path, r'23_batch0: the medians of sections/23_batch0'
+             r'\.json are not those of its npz .*cluster 2 median_',
+             labels=labels)
     # several problems are reported together
     labels = _labels_copy(toy, tmp_path, 'two')
     (labels / 'sections' / '1000_batch11.json').unlink()
@@ -1027,6 +1110,23 @@ def test_refused_labels(toy, tmp_path):
     _refused(toy, tmp_path, r'(?s)2 sections whose labels do not fit.*'
              r'23_batch0: no sections/23_batch0.npz.*1000_batch11',
              labels=labels)
+
+
+def test_labels_given_to_other_rows_are_refused(toy, tmp_path, monkeypatch):
+    """The job looks up the clusters of the rows it reads back by cell id in
+    the label files, read again: labels given to other rows than their
+    cells' (one section's labels reversed, its cluster sizes kept, so every
+    count, the coupling and the tables hold) are refused, nothing written."""
+    _labels_of_other_rows(monkeypatch)
+    out = tmp_path / 'out'
+    out.mkdir()
+    with pytest.raises(sts.Failure, match='rows read back are not in the '
+                       'cluster their cell id has in the label files') as e:
+        _run(toy, out)
+    listed = re.findall(r'row \d+ \((\w+)\): cluster \d+, the label file '
+                        r'\d+', str(e.value))
+    assert listed and set(listed) == {'23_batch0'}, str(e.value)
+    assert not list(out.iterdir())
 
 
 def test_refused_baselines(toy, tmp_path):
@@ -1124,6 +1224,30 @@ def _check(folder, *extra):
 
 ALLOCATION_CHECK = (f'{SPLIT}: allocation recomputed from the labels and the '
                     'settings (exact, seat by seat) = the clusters table')
+CELLS_CHECK = (f'{SPLIT}: the cells of every cluster, recomputed from the '
+               'label files (its n smallest keys of seed 0), are the '
+               "subset's (cell_set_sha256 of the record)")
+BASELINE_CELLS_CHECK = (
+    f"{SPLIT}: {BASELINE}'s cells, recomputed from the label files (the Q "
+    'smallest keys of each section, seed 0), are those of its record '
+    "(cell_set_sha256; the record the subset's record names, of the split "
+    'file as it is now)')
+BASELINE_COUNTS_CHECK = (f"{SPLIT}: the clusters table's n_baseline and "
+                         'n_overlap = those recounted per cluster from these '
+                         'cells')
+LABEL_FILES_CHECK = (f'{SPLIT}: label files: every section in the manifest, '
+                     'npz sha256 = json = manifest, npz cluster sizes = json, '
+                     'cells = N_parent, id64 ascending, json medians = npz, '
+                     'sections_sha256 of the record')
+
+
+def _check_failures(folder):
+    """The FAIL lines of check_cluster_split.py on a folder (it must fail)."""
+    result = _check(folder)
+    assert result.returncode == 1, result.stdout[-3000:] + result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[-1].startswith('RESULT: FAIL')
+    return [line for line in lines if line.startswith('FAIL')]
 
 
 def test_check_cluster_split(toy, written, tmp_path):
@@ -1138,7 +1262,9 @@ def test_check_cluster_split(toy, written, tmp_path):
     assert lines[-1] == 'RESULT: PASS'
     assert not [line for line in lines if line.startswith('FAIL')]
     assert sum(line.startswith('PASS ') for line in lines) >= 15
-    assert f'PASS {ALLOCATION_CHECK}' in lines
+    for text in (ALLOCATION_CHECK, CELLS_CHECK, BASELINE_CELLS_CHECK,
+                 BASELINE_COUNTS_CHECK, LABEL_FILES_CHECK):
+        assert f'PASS {text}' in lines, text
     assert sum(line.startswith(f'PASS {SPLIT} ') for line in lines) == \
         3 * len(LAYOUTS)      # per list: values, record, tokens
     # the subset named on the command line: the same checks
@@ -1203,6 +1329,59 @@ def test_check_cluster_split(toy, written, tmp_path):
                for line in failed), failed
     assert any(line.startswith(f'FAIL {ALLOCATION_CHECK}')
                and '1000_batch11' in line for line in failed), failed
+
+
+def test_check_recomputes_the_cells(toy, written, tmp_path, monkeypatch):
+    """check_cluster_split.py recomputes the cells from the label files
+    alone (keys of the id64 and the seed). It fails the outputs of a job that
+    gave one section's labels to other rows than their cells (and has no
+    read-back of the clusters of its own), whose counts, coupling,
+    allocation, tables and lists are all consistent: the subset's cells and
+    the clusters table's baseline counts of that section are not those of
+    the label files, the baseline's cells are. It fails a record with
+    another cell_set_sha256, and a baseline record with another one."""
+    _labels_of_other_rows(monkeypatch)
+    monkeypatch.setattr(css, 'check_clusters_read_back', lambda *args: None)
+    out = _copy_tok(toy, tmp_path / 'other_rows')
+    _run(toy, out)
+    failed = _check_failures(out)
+    assert failed == [f'FAIL {CELLS_CHECK}', f'FAIL {BASELINE_COUNTS_CHECK} '
+                      "(not: ['23_batch0'])"], failed
+    # another cell set in the subset's record
+    folder = tmp_path / 'cell_set'
+    shutil.copytree(written['out'], folder)
+    record = json.loads(_paths(folder)['record'].read_text())
+    record['cell_set_sha256'] = '0' * 64
+    _paths(folder)['record'].write_text(json.dumps(record))
+    assert _check_failures(folder) == [f'FAIL {CELLS_CHECK}']
+    # another cell set in the baseline's record
+    folder = tmp_path / 'baseline_cell_set'
+    shutil.copytree(written['out'], folder)
+    path = folder / f'{NAME}_precomputed_split_{BASELINE}.pkl.json'
+    record = json.loads(path.read_text())
+    record['cell_set_sha256'] = '0' * 64
+    path.write_text(json.dumps(record))
+    assert _check_failures(folder) == [f'FAIL {BASELINE_CELLS_CHECK}']
+
+
+def test_check_recomputes_the_medians(toy, tmp_path, monkeypatch):
+    """check_cluster_split.py recomputes the json medians from the npz: a
+    job that took a json whose medians are not its npz's (two clusters'
+    swapped; the job's own median check off) flips the low-quality flags,
+    and the check fails its label files, though the allocation follows
+    those jsons."""
+    labels = _labels_copy(toy, tmp_path, 'swapped_medians')
+    _swap_medians(labels, '23_batch0', 2, 3)
+    monkeypatch.setattr(css, '_close', lambda a, b, rtol=None: True)
+    out = _copy_tok(toy, tmp_path / 'tok')
+    _run(toy, out, labels=labels)
+    flags = {int(r['cluster']): r['low_quality']
+             for r in _read_tsv(_paths(out)['clusters'])
+             if r['section'] == '23_batch0'}
+    assert (flags[2], flags[3]) == ('false', 'true')
+    assert _check_failures(out) == [
+        f'FAIL {LABEL_FILES_CHECK} (not: [\'23_batch0: the json medians are '
+        "not those of the npz'])"]
 
 
 # ---------------------------------------------------- the job script

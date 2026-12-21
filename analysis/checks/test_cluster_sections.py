@@ -13,6 +13,8 @@ dataset_id and batch, var ensembl_id, obsm spatial, raw integer counts in CSR X)
                 together, genes aligned by ensembl_id
   78_batch3     500 cells x 40 genes (fewer than 50: 39 components), int32 X, obs filter_pass 0 for 25 cells
   78_batch9     a held-out section in a corpus folder, not in the composition (not planned)
+  9_batch0      (its own plan) 9,000 cells x 300 genes, five types, one rare (100 cells): scanpy's kNN search of
+                8,192 cells or more (pynndescent), the path of nearly every training section
 
 What is checked:
 - plan: plan.tsv (columns, tiers, task indices largest first, files ';'-joined in path order, n_vars of the two
@@ -25,21 +27,24 @@ What is checked:
   total counts and detected genes recomputed from the planted counts; per-cluster and section medians;
   clusters relabelled by decreasing size (ties by label, unit test); the rare type recovered as its own cluster;
   the planted types of the two-file section recovered across its files (gene alignment); one cluster below 50
-  cells; determinism (another process writes identical npz bytes); done sections skipped, --overwrite redoes
+  cells; the CPU and BLAS recorded; determinism (another process writes identical npz bytes); the pynndescent
+  path (a spy counts its calls, n_jobs = --threads; the getnnz shim) with the planted types recovered and
+  identical npz bytes from two processes at --threads 2; done sections skipped, --overwrite redoes
   them; an invalid result (npz other than its json's sha256) is redone without --overwrite; refusals: no plan,
   task index out of range, unknown sections, conflicting selections, an edited plan.tsv, silver files changed
   after the plan, duplicate cell ids, cell ids of another section, id64 collisions (unit test); the getnnz shim.
 - status: before, during and after the clustering (counts, missing and failed sections, their array elements
-  per tier as LSF index lists, exit 3 without a manifest), the manifest's content, an npz other than its json's
-  sha256, mixed settings; the labels read back by cluster_stratified_split.py's own readers (when that script
-  is present).
+  per tier as LSF index lists and bsub commands with each tier's options, exit 3 without a manifest), the
+  manifest's content, an npz other than its json's sha256, mixed settings (a reworded recipe text is not), the
+  CPUs of the done sections; the labels read back by cluster_stratified_split.py's own readers (when that
+  script is present).
 
   local:   cd <repro> && python -m pytest analysis/checks/test_cluster_sections.py -q -p no:cacheprovider
            (TERRA is not needed; scanpy, leidenalg, igraph and pynndescent are)
   farm22:  as test_subsample_train_split.py: run_terra_tests.lsf with
            PYTEST_ARGS="-q -p no:cacheprovider $PWD/test_cluster_sections.py"
-Clustering runs are CLI subprocesses with --threads 1 (byte-identical results need the same thread settings);
-about 45 s on a laptop.
+Clustering runs are CLI subprocesses with --threads 1 (byte-identical results need the same thread settings),
+the 9,000-cell section's with --threads 2; about 80 s on a laptop (half of it pynndescent's compilation).
 """
 
 import hashlib
@@ -424,6 +429,14 @@ def test_run_outputs_and_contract(toy, clustered):
         assert record['npz_sha256'] == _sha256(labels / 'sections' / f'{section}.npz')
         assert (record['resolution'], record['n_iterations'], record['seed']) == (1.0, 2, 0)
         assert record['settings']['n_top_genes'] == N_TOP_GENES and record['threads'] == 1
+        # the CPU and BLAS the labels depend on (outside the settings, which status compares)
+        assert set(record['platform']) == {'machine', 'cpu_model', 'numpy_cpu_features', 'threadpools'}
+        assert record['platform']['cpu_model'] and set(record['platform']['numpy_cpu_features']) == {
+            'AVX2', 'AVX512F', 'AVX512_SKX'}
+        assert isinstance(record['platform']['threadpools'], list) and all(    # (macOS's Accelerate is not listed)
+            set(p) == {'user_api', 'internal_api', 'version', 'architecture', 'threading_layer', 'num_threads'}
+            for p in record['platform']['threadpools'])
+        assert 'platform' not in record['settings']
         # the npz: the contract's arrays and dtypes, keyed by the id64 of the cell ids
         assert list(arrays) == ['id64', 'cluster', 'total_counts', 'n_genes']
         assert [arrays[k].dtype.str for k in arrays] == ['<u8', '<i4', '<f8', '<i4']
@@ -498,6 +511,76 @@ def test_planted_types_recovered(toy, clustered):
         assert (t['types'][cluster == best] == planted).mean() >= 0.9
 
 
+# A section past scanpy's exact kNN search (below 8,192 cells for euclidean data): 9,000 cells, a rare type of 100
+LARGE_SECTION_TYPES = [4000, 2500, 1500, 900, 100]
+# cluster_sections.py run in a process whose pynndescent transformer counts its fit_transform calls (with its
+# n_jobs); the thread variables are set first, as main() sets them before numpy loads
+SPY = '''
+import os
+import sys
+for key in {variables!r}:
+    os.environ[key] = sys.argv[1]
+import pynndescent
+calls = []
+real = pynndescent.PyNNDescentTransformer.fit_transform
+
+
+def fit_transform(self, *args, **kwargs):
+    calls.append(self.n_jobs)
+    return real(self, *args, **kwargs)
+
+
+pynndescent.PyNNDescentTransformer.fit_transform = fit_transform
+sys.path.insert(0, {folder!r})
+import cluster_sections
+code = cluster_sections.main(sys.argv[2:])
+print('pynndescent fit_transform calls (n_jobs):', calls, flush=True)
+sys.exit(code)
+'''
+
+
+def test_knn_path_of_8192_cells_or_more(tmp_path):
+    """A section of 9,000 cells takes scanpy's kNN search of 8,192 cells or more, the path of all but about 12 of
+    the 416 training sections of hst_corpus_110m (the other sections of these tests take the exact search):
+    pynndescent's transformer with n_jobs = --threads (counted by a spy), then scanpy's getnnz call on its result
+    (the shim, where the result is a scipy sparse array). The planted types are recovered (every cluster mostly
+    one type, the rare type, 1.1 %, a cluster of its own), and two processes with the same --threads (2) write
+    identical npz bytes."""
+    rng = np.random.default_rng(8192)
+    counts, types, _ = _planted_counts(rng, 300, LARGE_SECTION_TYPES)
+    ids = [f'9_batch0_{i}' for i in range(len(types))]
+    _write_silver(tmp_path / 'silver' / 'xds9' / '9_batch0.h5ad', '9', 'batch0', counts, ids, _gene_ids(300), rng)
+    (tmp_path / 'names.txt').write_text('xds9\n')
+    write_composition(tmp_path / 'composition.tsv', {'9_batch0': len(ids)})
+    planned = tmp_path / 'planned'
+    assert _main('plan', '--composition_file_path', tmp_path / 'composition.tsv',
+                 '--silver_directory_path', tmp_path / 'silver', '--corpus_dataset_names_file_path',
+                 tmp_path / 'names.txt', '--labels_folder_path', planned) == 0
+    first, second = _copy(planned, tmp_path / 'first'), _copy(planned, tmp_path / 'second')
+    spy = tmp_path / 'spy.py'
+    spy.write_text(SPY.format(variables=tuple(cs.THREAD_VARIABLES), folder=str(DATA_PREPARATION)))
+    argv = ['run', '--sections', '9_batch0', '--threads', '2', *RUN_OPTIONS]
+    result = subprocess.run([sys.executable, str(spy), '2', *argv, '--labels_folder_path', str(first)],
+                            capture_output=True, text=True, env=_env(), timeout=900)
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+    assert 'pynndescent fit_transform calls (n_jobs): [2]' in result.stdout, result.stdout[-2000:]
+    result = _cli(*argv, '--labels_folder_path', second)
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+    npz = [folder / 'sections' / '9_batch0.npz' for folder in (first, second)]
+    assert npz[0].read_bytes() == npz[1].read_bytes()
+    record = _record(first, '9_batch0')
+    assert record['n_cells'] == 9000 >= 8192 and record['threads'] == 2
+    assert (record['clustering'], record['n_neighbors'], record['n_comps']) == ('leiden', 15, 50)
+    cluster = _arrays(first, '9_batch0')['cluster']
+    planted = types[np.argsort(sts.id64_many(ids))]                # in the npz's order (ascending id64)
+    for c in range(record['n_clusters']):
+        member = cluster == c
+        assert np.bincount(planted[member]).max() >= 0.9 * member.sum(), (c, np.bincount(planted[member]))
+    rare = planted == len(LARGE_SECTION_TYPES) - 1
+    best = np.bincount(cluster[rare]).argmax()
+    assert (cluster[rare] == best).mean() >= 0.9 and (planted[cluster == best] == planted[rare][0]).mean() >= 0.9
+
+
 def test_relabel_by_size():
     """Labels 0..K-1 by decreasing size, ties by the original label as a number (2 < 5 < 12)."""
     labels = np.array([5, 5, 2, 2, 9, 9, 9, 1, 12, 12], dtype=np.int64)
@@ -556,7 +639,8 @@ def test_job_script_refusals(toy, tmp_path):
                    'BSUB -e ../../logs/data_preparation/cluster_sections/cluster_sections_%J_%I.err'):
         assert option in bsub, option
     text = JOB.read_text()
-    assert '-n 8 -M 192G -R "select[mem>192G] rusage[mem=192G] span[hosts=1]" -W 12:00' in text
+    assert '-n 8 -M 64G -R "select[mem>64G] rusage[mem=64G] span[hosts=1]" -W 12:00' in text
+    assert cs.TIER_BSUB_OPTIONS['large'] in text and 'mkdir -p ../../logs/data_preparation/cluster_sections' in text
     assert 'REPRO_COMMIT' in text and 'cluster_sections.py status' in text and 'cluster_sections.py plan' in text
 
     def refused(match, **env):
@@ -677,8 +761,8 @@ def test_shared_genes():
 
 
 def test_getnnz_shim():
-    """The shim gives scipy's sparse arrays the getnnz of the sparse matrices where scipy (>= 1.17) removed it,
-    and changes nothing where they have it (the farm's scipy 1.15)."""
+    """The shim gives scipy's sparse arrays (which have no getnnz in scipy 1.15, the farm's, and 1.17) the getnnz
+    of the sparse matrices, and changes nothing where they have it."""
     had = {name: hasattr(getattr(sp, name), 'getnnz') for name in ('csr_array', 'csc_array', 'coo_array')
            if hasattr(sp, name)}
     original = {name: getattr(sp, name).getnnz for name, has in had.items() if has}
@@ -698,13 +782,17 @@ def test_getnnz_shim():
 # status and the manifest
 # ---------------------------------------------------------------------------
 
-def test_status_and_manifest(toy, clustered, tmp_path, capsys):
+def test_status_and_manifest(toy, clustered, tmp_path, capsys, caplog):
     # before the clustering
     code, out = _status(toy['labels'], capsys)
     assert code == 3 and 'done: 0, missing: 4, failed: 0' in out
     assert 'missing (4): 47_batch0 78_batch3 1000_batch1 1000_batch11' in out and 'no manifest' in out
-    assert ('array elements to (re)submit: small [1-3] (bsub -J "cluster_sections_small[1-3]"); large [1] (bsub -J '
-            '"cluster_sections_large[1]")') in out
+    assert 'array elements to (re)submit: small [1-3]; large [1]\n' in out
+    assert 'resubmit only elements that bjobs no longer lists' in out
+    labels = toy['labels']
+    assert f'  LABELS={labels} TIER=small bsub -J "cluster_sections_small[1-3]" < cluster_sections.lsf\n' in out
+    assert (f'  LABELS={labels} TIER=large bsub -J "cluster_sections_large[1]" -n 8 -M 64G -R "select[mem>64G] '
+            'rusage[mem=64G] span[hosts=1]" -W 12:00 < cluster_sections.lsf\n') in out
     assert not (toy['labels'] / 'manifest.json').exists()
 
     # one section not done: element 2 of the small tier
@@ -712,7 +800,9 @@ def test_status_and_manifest(toy, clustered, tmp_path, capsys):
     (labels / 'sections' / '78_batch3.json').unlink()
     code, out = _status(labels, capsys)
     assert code == 3 and 'done: 3, missing: 1, failed: 0' in out and 'missing (1): 78_batch3' in out
-    assert 'array elements to (re)submit: small [2] (bsub -J "cluster_sections_small[2]")\n' in out
+    assert 'array elements to (re)submit: small [2]\n' in out
+    assert f'  LABELS={labels} TIER=small bsub -J "cluster_sections_small[2]" < cluster_sections.lsf\n' in out
+    assert 'TIER=large' not in out
     assert not (labels / 'manifest.json').exists()
 
     # complete
@@ -722,6 +812,8 @@ def test_status_and_manifest(toy, clustered, tmp_path, capsys):
     assert 'missing (' not in out and 'array elements' not in out
     assert '1 sections are one cluster (fewer than 50 cells: 1)' in out
     assert 'threads of the done sections: 1 (4 sections)' in out
+    cpu = _record(labels, '1000_batch1')['platform']['cpu_model']
+    assert f'CPUs of the done sections: {cpu} (4 sections)' in out
     manifest = json.loads((labels / 'manifest.json').read_text())
     assert manifest['format'] == 'terra_cluster_sections_manifest_v1'
     assert (manifest['n_sections'], manifest['n_cells']) == (4, sum(COMPOSITION.values()))
@@ -736,6 +828,22 @@ def test_status_and_manifest(toy, clustered, tmp_path, capsys):
     code, out = _status(labels, capsys)                       # unchanged sections: the same manifest
     assert code == 0 and 'is up to date' in out and (labels / 'manifest.json').read_text() == text
 
+    # the recipe text reworded in one section (a later commit's wording; the same parameters and npz): the same
+    # settings for run and status, a manifest
+    reworded = _copy(labels, tmp_path / 'reworded')
+    path = reworded / 'sections' / '1000_batch11.json'
+    record = json.loads(path.read_text())
+    record['settings']['recipe'] += '; kNN: pynndescent for 8,192 cells or more'
+    path.write_text(json.dumps(record, indent=2))
+    (reworded / 'manifest.json').unlink()
+    caplog.set_level(logging.INFO, logger='cluster_sections')
+    caplog.clear()
+    assert _main('run', '--labels_folder_path', reworded, '--sections', '1000_batch11', '--threads', 1,
+                 *RUN_OPTIONS) == 0
+    assert '1000_batch11: done; skipped' in caplog.text and 'other settings' not in caplog.text
+    code, out = _status(reworded, capsys)
+    assert code == 0 and 'mixed settings' not in out and (reworded / 'manifest.json').exists()
+
     # mixed settings: one section redone with another resolution
     mixed = _copy(labels, tmp_path / 'mixed')
     assert _main('run', '--labels_folder_path', mixed, '--sections', '1000_batch11', '--threads', 1, '--overwrite',
@@ -743,6 +851,7 @@ def test_status_and_manifest(toy, clustered, tmp_path, capsys):
     assert not (mixed / 'manifest.json').exists()             # a written section removes the manifest
     code, out = _status(mixed, capsys)
     assert code == 3 and 'mixed settings' in out and not (mixed / 'manifest.json').exists()
+    assert '"resolution": 0.5' in out and '"recipe"' not in out
 
 
 def test_lsf_index_list():
@@ -766,7 +875,8 @@ def test_sha256_check_and_redo(clustered, tmp_path, capsys, caplog):
     code, out = _status(labels, capsys)
     assert code == 3 and 'done: 3, missing: 0, failed: 1' in out
     assert "failed: 1000_batch11: its npz's sha256 is not the json's npz_sha256" in out
-    assert 'array elements to (re)submit: small [3] (bsub -J "cluster_sections_small[3]")' in out
+    assert 'array elements to (re)submit: small [3]\n' in out
+    assert f'  LABELS={labels} TIER=small bsub -J "cluster_sections_small[3]" < cluster_sections.lsf\n' in out
     assert 'removed the stale' in out and not (labels / 'manifest.json').exists()
 
     caplog.set_level(logging.INFO, logger='cluster_sections')

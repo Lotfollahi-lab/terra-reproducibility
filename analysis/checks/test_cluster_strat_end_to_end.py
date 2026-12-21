@@ -36,7 +36,7 @@ What is checked:
   baseline (in total and in every section that has it); the low-count cluster is flagged low quality and keeps
   its proportional share; coupled with the baseline (within every cluster one subset holds the other, the
   one-cluster section has exactly the baseline's rows); the dry run selects the same rows and writes nothing;
-  check_cluster_split.py passes;
+  check_cluster_split.py passes (the cells of the subset and the baseline recomputed from the label files);
 - TERRA: prepare_dataset (the split's record passes the held-out check), train()'s _check_n_nonzero_lengths,
   init_cell_dataset as train() calls it (it runs check_n_nonzero_tokens on compact data), check_n_nonzero_tokens
   on every row, the lists equal TERRA's lengths at the rows and every index cell the cell dataset returns holds
@@ -525,7 +525,8 @@ def test_subset_counts_rare_share_low_quality_and_coupling(e2e):
 def test_dry_run_and_checker(e2e):
     """The dry run selects the rows of the real run and writes nothing (tokenizer and labels folders unchanged);
     the real run writes the split, its record, the tables, the summary and the lists; check_cluster_split.py
-    passes on them."""
+    passes on them, with the cells of the subset and of the baseline recomputed from the label files (their
+    cell_set_sha256, computed by the jobs from the corpus cell ids)."""
     assert e2e['after_dry_run'] == e2e['before']
     assert 'record' not in e2e['dry'] and 'record' in e2e['split']
     assert e2e['dry']['rows'].tolist() == e2e['rows']
@@ -538,6 +539,11 @@ def test_dry_run_and_checker(e2e):
     assert check.returncode == 0, check.stdout[-6000:] + check.stderr[-3000:]
     lines = check.stdout.strip().splitlines()
     assert lines[-1] == 'RESULT: PASS' and not any(line.startswith('FAIL') for line in lines)
+    for text in (f'PASS {SPLIT}: the cells of every cluster, recomputed from the label files',
+                 f"PASS {SPLIT}: {BASELINE}'s cells, recomputed from the label files",
+                 f"PASS {SPLIT}: the clusters table's n_baseline and n_overlap = those recounted",
+                 f'PASS {SPLIT}: label files: every section in the manifest'):
+        assert [line for line in lines if line.startswith(text)], text
 
 
 def test_terra_reads_the_subset_as_train_does(e2e, caplog):

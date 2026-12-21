@@ -42,17 +42,24 @@ run      Clusters sections: line --task_index of tasks_<--tier>.txt (one LSF arr
          done section is skipped unless --overwrite; an invalid result (see status) is redone. A section that fails
          leaves sections/<section>.failed (why; removed when it succeeds); the job exits 1 after its other sections.
          --threads (default: LSF's slots) sets the OpenMP, MKL, OpenBLAS and numba threads before numpy loads and
-         scanpy's n_jobs. Labels are deterministic for given threads and software. For sections of 8,192 cells or
-         more, scanpy's kNN search (pynndescent) can find another graph with another thread count, and so other
-         labels; the json records the threads.
+         scanpy's n_jobs. The labels of a section are one fixed partition: a rerun reproduces them only with the
+         same thread count, software and CPU type (numpy's SIMD paths, e.g. float32 log1p with or without
+         AVX-512, OpenBLAS's kernels and numba's compiled code depend on the CPU). Another thread count changes
+         the PCA (multithreaded BLAS) of a section of any size, and for sections of 8,192 cells or more scanpy's
+         kNN search (pynndescent) can find another graph: the labels can then differ substantially (a large
+         population split another way). The json records the threads, the CPU and the BLAS. Do not redo sections
+         once a subset has been built from the labels; archive the labels folder with its manifest.json (the
+         subset's record names its sha256).
 
 status   Checks every section of the plan and prints the done, missing and failed counts, the sections that are
-         not done and their array elements per tier (to resubmit). A section is done if its json is valid: its
-         format and section, the plan's files and cell count, an npz whose sha256 is the json's npz_sha256, holding
-         the four arrays (dtypes as below, n_cells each, id64 strictly ascending, labels 0..K-1 with the json's
-         cluster sizes, non-increasing). It is failed if its result is invalid, or it has no result and its last run
-         failed. When every section is done with the same settings, writes manifest.json (exit 0); else exit 3
-         without it (and a stale manifest.json is removed).
+         not done and their array elements per tier, with the bsub command of each tier (its options, so its
+         thread count: TIER_BSUB_OPTIONS) to resubmit them; it cannot tell a missing section from one whose element
+         is still pending or running. A section is done if its json is valid: its format and section, the plan's
+         files and cell count, an npz whose sha256 is the json's npz_sha256, holding the four arrays (dtypes as
+         below, n_cells each, id64 strictly ascending, labels 0..K-1 with the json's cluster sizes,
+         non-increasing). It is failed if its result is invalid, or it has no result and its last run failed. When
+         every section is done with the same settings (compared without the recipe text), writes manifest.json
+         (exit 0); else exit 3 without it (and a stale manifest.json is removed).
 
 Outputs in the labels folder:
   plan.tsv, tasks_small.txt, tasks_large.txt, plan.json      (plan)
@@ -61,7 +68,7 @@ Outputs in the labels folder:
                              npz with fixed zip timestamps, so equal arrays give equal bytes
   sections/<section>.json    format terra_cluster_sections_v1: files, counts, the effective PCA and kNN sizes,
                              per-cluster size and median QC, section medians, npz_sha256, settings, threads,
-                             timings, provenance
+                             the CPU and BLAS (platform), timings, provenance
   sections/<section>.failed  JSON: the error of the last failed run of the section
   manifest.json              (status) per section: n_cells, n_clusters, npz_sha256; the common settings
 Writing a section removes manifest.json (it no longer describes the sections), as does a new plan.
@@ -94,11 +101,13 @@ for _folder in (os.path.join(HERE, 'checks'), HERE):
 
 def _add_getnnz_to_sparse_arrays():
     """
-    Compatibility shim, guarded. scanpy 1.11 calls x.getnnz(axis=...) on scipy sparse arrays (the kNN distance
-    matrix of sc.pp.neighbors for 8,192 cells or more, scanpy._utils.axis_nnz), a method scipy >= 1.17 removed from
-    the sparse arrays (spmatrix keeps it). This adds it back, as spmatrix.getnnz defines it (stored values,
-    explicit zeros included, in all or per row / column), only to array classes that lack it: a no-op on scipy
-    < 1.17 (the farm's 1.15.3). Returns the classes it changed.
+    Compatibility shim, guarded. scanpy 1.11 calls d.getnnz(axis=1) on the kNN distance matrix of sc.pp.neighbors
+    for 8,192 cells or more (scanpy.neighbors._common, the pynndescent path). pynndescent >= 0.7 returns that
+    matrix as a scipy sparse array (csr_array; 0.6.0, the farm's, returns a csr_matrix), and scipy's sparse
+    arrays have no public getnnz (scipy 1.15.3, the farm's, and 1.17; spmatrix has it). This adds it, as
+    spmatrix.getnnz defines it (stored values, explicit zeros included, in all or per row / column), only to
+    array classes that lack it, so also on the farm's scipy (where pynndescent 0.6.0 does not need it). Returns
+    the classes it changed.
     """
     import scipy.sparse as sp
 
@@ -129,9 +138,14 @@ NPZ_DATE_TIME = (1980, 1, 1, 0, 0, 0)
 DEFAULT_LARGE_THRESHOLD = 600_000
 DEFAULTS = {'n_top_genes': 2000, 'n_comps': 50, 'n_neighbors': 15, 'resolution': 1.0, 'n_iterations': 2,
             'seed': 0, 'min_cells': 50}
+# Recorded in the settings, but not compared (compared_settings): rewording it changes no label
 RECIPE = ('genes with counts; normalize_total (median target); log1p; highly_variable_genes (seurat) if more '
           'than n_top_genes; pca (arpack); neighbors (umap connectivities, euclidean, on X_pca); leiden (igraph, '
           'undirected); labels by decreasing size, ties by the leiden label')
+# bsub options of each tier beyond the #BSUB lines of cluster_sections.lsf (-n 4, 48 GB, 6 h). Peak memory is
+# about 0.5 GB + 26 B per stored value of X (the large tier of hst_corpus_110m needs at most about 26 GB). Keep a
+# tier's -n when redoing its sections: the labels depend on the thread count.
+TIER_BSUB_OPTIONS = {'small': '', 'large': '-n 8 -M 64G -R "select[mem>64G] rusage[mem=64G] span[hosts=1]" -W 12:00'}
 THREAD_VARIABLES = ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMBA_NUM_THREADS',
                     'VECLIB_MAXIMUM_THREADS', 'NUMEXPR_NUM_THREADS')
 VERSION_PACKAGES = ('numpy', 'scipy', 'pandas', 'anndata', 'h5py', 'scanpy', 'scikit-learn', 'leidenalg',
@@ -177,6 +191,39 @@ def package_versions():
                 break
             except PackageNotFoundError:
                 pass
+    return out
+
+
+def host_platform():
+    """
+    The CPU and BLAS of this process, on which labels depend at a fixed thread count and software: the CPU model
+    (/proc/cpuinfo, else platform.processor()), numpy's dispatch flags AVX2, AVX512F and AVX512_SKX (None where
+    numpy does not know them), and the BLAS and OpenMP libraries threadpoolctl finds (call it after the
+    clustering, when they are loaded). Never fails: None for what cannot be read.
+    """
+    out = {'machine': platform.machine(), 'cpu_model': None, 'numpy_cpu_features': None, 'threadpools': None}
+    try:
+        with open('/proc/cpuinfo') as fh:
+            out['cpu_model'] = next((line.split(':', 1)[1].strip() for line in fh
+                                     if line.startswith('model name')), None)
+    except OSError:
+        pass
+    out['cpu_model'] = out['cpu_model'] or platform.processor() or None
+    try:
+        try:
+            from numpy._core._multiarray_umath import __cpu_features__ as features
+        except ImportError:   # numpy < 2
+            from numpy.core._multiarray_umath import __cpu_features__ as features
+        out['numpy_cpu_features'] = {k: features.get(k) for k in ('AVX2', 'AVX512F', 'AVX512_SKX')}
+    except Exception:   # (provenance only)
+        pass
+    try:
+        from threadpoolctl import threadpool_info
+        out['threadpools'] = [{k: d.get(k) for k in ('user_api', 'internal_api', 'version', 'architecture',
+                                                     'threading_layer', 'num_threads')}
+                              for d in threadpool_info()]
+    except Exception:   # (provenance only)
+        pass
     return out
 
 
@@ -707,8 +754,19 @@ def read_plan(labels):
 # run
 # ---------------------------------------------------------------------------
 
+def compared_settings(settings):
+    """The settings as run and status compare them: all but the free-text 'recipe' (rewording it changes no
+    label). A change of the computation must change or add a key of clustering_settings, so that sections
+    clustered before and after it count as clustered with other settings."""
+    if isinstance(settings, dict):
+        return {k: v for k, v in settings.items() if k != 'recipe'}
+    return settings
+
+
 def clustering_settings(args):
-    """The clustering settings of a run (checked); recorded in every section's json and in the manifest."""
+    """The clustering settings of a run (checked); recorded in every section's json and in the manifest. While a
+    labels folder is in use, keep the keys and values: status writes no manifest for sections clustered with
+    other settings (compared_settings)."""
     problems = []
     if args.n_top_genes < 2:
         problems.append('--n_top_genes: use 2 or more')
@@ -824,10 +882,11 @@ def count_qc(x):
 
 
 def _import_scanpy(threads):
-    """scanpy, quiet, with its n_jobs; adds the getnnz shim where scipy lacks it."""
+    """scanpy, quiet, with its n_jobs; adds the getnnz shim where scipy's sparse arrays lack it."""
+    import scipy
     added = _add_getnnz_to_sparse_arrays()
     if added:
-        logger.info(f'scipy compatibility shim: getnnz added to {added} (scipy >= 1.17)')
+        logger.info(f'scipy compatibility shim: getnnz added to {added} (scipy {scipy.__version__})')
     import scanpy as sc
     sc.settings.verbosity = 1
     sc.settings.n_jobs = threads
@@ -997,6 +1056,7 @@ def cluster_one_section(labels, section, row, settings, threads, command):
         'clustering': info['clustering'], 'single_cluster_reason': info['single_cluster_reason'],
         'genes_of_files': genes_mode, 'counts_integer': integer,
         'settings': settings, 'threads': threads,
+        'platform': host_platform(),   # (after the clustering: its libraries are loaded)
         'step_seconds': {k: round(v, 2) for k, v in steps.items()},
         'command': command,
     }
@@ -1043,8 +1103,8 @@ def cmd_run(args, command):
         row = plan['rows'][section]
         state, detail = section_result(labels, section, row)
         if state == 'done' and not args.overwrite:
-            note = ('' if detail.get('settings') == settings else
-                    f' (with other settings: {detail.get("settings")})')
+            note = ('' if compared_settings(detail.get('settings')) == compared_settings(settings) else
+                    f' (with other settings: {compared_settings(detail.get("settings"))})')
             logger.info(f'[{i}/{len(sections)}] {section}: done{note}; skipped (--overwrite redoes it)')
             if note:
                 logger.warning(f"{section} was clustered with other settings than this run's; status reports "
@@ -1148,6 +1208,15 @@ def section_result(labels, section, row):
     return 'done', record
 
 
+def resubmit_command(labels, tier, elements):
+    """The bsub command of array elements of a tier (an LSF index list), from the data_preparation folder of the
+    export, with the tier's options (TIER_BSUB_OPTIONS)."""
+    import shlex
+    options = TIER_BSUB_OPTIONS[tier]
+    return (f'LABELS={shlex.quote(labels)} TIER={tier} bsub -J "cluster_sections_{tier}[{elements}]"'
+            + (f' {options}' if options else '') + ' < cluster_sections.lsf')
+
+
 def lsf_index_list(indices):
     """Task indices as an LSF array index list, runs of consecutive indices as ranges: [7, 1, 2, 3] -> '1-3,7'."""
     indices = sorted(set(indices))
@@ -1185,12 +1254,17 @@ def cmd_status(args, command):
     for section, reason in failed.items():
         print(f'failed: {section}: {reason}')
     if missing or failed:
-        # (a rerun without --overwrite redoes failed sections; give it the tier's bsub options again)
+        # (a rerun without --overwrite redoes failed sections; the tier's bsub options keep its thread count)
         elements = {tier: lsf_index_list(plan['rows'][s]['task_index'] for s in (*missing, *failed)
                                          if plan['rows'][s]['tier'] == tier) for tier in TIERS}
         print('array elements to (re)submit: ' + '; '.join(
-            f'{tier} [{text}] (bsub -J "cluster_sections_{tier}[{text}]")' for tier, text in elements.items() if text))
-    stale =[s for s in done if os.path.exists(section_paths(labels, s)['failed'])]
+            f'{tier} [{text}]' for tier, text in elements.items() if text))
+        print('  (a missing section may still be pending or running: resubmit only elements that bjobs no longer '
+              'lists; from the data_preparation folder of the export)')
+        for tier, text in elements.items():
+            if text:
+                print('  ' + resubmit_command(labels, tier, text))
+    stale = [s for s in done if os.path.exists(section_paths(labels, s)['failed'])]
     if stale:
         print(f'note: {len(stale)} done sections still have a .failed file of an earlier run: {stale[:5]}')
     leftovers = sorted(p.name for p in Path(paths['sections']).glob('*.tmp-*')) if os.path.isdir(
@@ -1199,7 +1273,7 @@ def cmd_status(args, command):
         print(f'note: {len(leftovers)} temporary files of interrupted writes (safe to delete): {leftovers[:3]}')
     settings_used = collections.defaultdict(list)
     for section, record in done.items():
-        settings_used[json.dumps(record.get('settings'), sort_keys=True)].append(section)
+        settings_used[json.dumps(compared_settings(record.get('settings')), sort_keys=True)].append(section)
     if len(settings_used) > 1:
         print(f'mixed settings: the done sections were clustered with {len(settings_used)} settings:')
         for text, sections in settings_used.items():
@@ -1211,10 +1285,13 @@ def cmd_status(args, command):
         print(f'clusters per done section: min {n_clusters[0]}, median {n_clusters[len(n_clusters) // 2]}, max '
               f'{n_clusters[-1]}; {sum(single.values())} sections are one cluster'
               + (' (' + '; '.join(f'{k}: {v}' for k, v in sorted(single.items(), key=str)) + ')' if single else ''))
-        # (labels of sections of 8,192 cells or more depend on the thread count: see run)
+        # (labels depend on the thread count and the CPU type: see run)
         threads = collections.Counter(r.get('threads') for r in done.values())
         print('threads of the done sections: ' + ', '.join(f'{t} ({n} sections)'
                                                          for t, n in sorted(threads.items(), key=str)))
+        cpus = collections.Counter((r.get('platform') or {}).get('cpu_model') or 'not recorded'
+                                   for r in done.values())
+        print('CPUs of the done sections: ' + ', '.join(f'{c} ({n} sections)' for c, n in sorted(cpus.items())))
     if len(done) < n_planned or len(settings_used) > 1:
         if _remove(paths['manifest']):
             print(f"removed the stale {paths['manifest']}")

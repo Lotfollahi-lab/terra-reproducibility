@@ -26,11 +26,22 @@ the job's format, i.e. every complete one):
   per section is the sections table's;
 - the label files: every section in the manifest, the npz sha256 = the
   json's = the manifest's, the npz cluster sizes = the json's, the cells =
-  N_parent, and the record's sections_sha256;
+  N_parent, id64 strictly ascending, the json's section and cluster medians
+  those of the npz's total_counts and n_genes (the low-quality flags read
+  them), and the record's sections_sha256;
 - the allocation of every section, recomputed from the label jsons (sizes,
   medians) and the record's settings (alpha, max_boost, low_quality_ratio,
   seed): low-quality flags, n_F, caps (and whether they were dropped), the
   Webster weights and the cells per cluster equal the clusters table;
+- the cells, recomputed from the label files alone (a cell's key depends
+  only on its id64 and the seed, and the label files hold every cell's id64
+  and cluster): the n smallest keys of every cluster are the subset's cells
+  (the record's cell_set_sha256), which ties the clusters the job gave the
+  rows to the label files; when the baseline has a record of the same key
+  version, the Q smallest keys of each section with its seed are the
+  baseline's cells (its record's cell_set_sha256, computed from the corpus:
+  this ties the label files to the corpus cells), and the clusters table's
+  n_baseline and n_overlap, recounted per cluster from both sets;
 - the clusters table's baseline cells add up to Q per section, its overlaps
   to the sections table's (and are min(n, n_baseline) when the record says
   the subsets are coupled);
@@ -41,15 +52,13 @@ the job's format, i.e. every complete one):
 - the summary's split, rows, overlap and the new shares of rare and
   low-quality clusters.
 
-The cells within a cluster (the smallest keys) need the corpus's cell ids:
-the job checks them, and its tests check them independently.
-
 Prints one PASS or FAIL line per check (a subset whose files cannot be read
 gets a FAIL line, and the other subsets are still checked), then RESULT:
 PASS or RESULT: FAIL; exits 1 on any FAIL (2 on bad arguments). Memory: the
 parent split of hst_corpus_110m (96M rows) is read as Python ints, about
 3.5 GB, plus one parent lengths list (0.4 GB) at a time: run it on a compute
-node (e.g. bsub -Is -M 16G -R "select[mem>16G] rusage[mem=16G]" bash).
+node (e.g. bsub -Is -G team361 -q normal -M 16G
+-R "select[mem>16G] rusage[mem=16G]" bash).
 
 usage:
   python analysis/data_preparation/checks/check_cluster_split.py \\
@@ -79,11 +88,17 @@ SPLIT_KEYS = ('format', 'n_rows', 'identity_positions', 'identity_cell_ids',
 # blake2b-64 ids, SplitMix64 mixing; the cluster tie order of
 # cluster_stratified_split.py)
 MASK64 = (1 << 64) - 1
+MIX1 = 0xBF58476D1CE4E5B9
+MIX2 = 0x94D049BB133111EB
 PERSON = b'terra-subsample'
 DOMAIN = int.from_bytes(b'corpsubs', 'big')
+STREAM_ROW = 0xD1B54A32D192ED03
 STREAM_CLUSTER_TIE = 0x9E3779B97F4A7C15
 WEIGHT_SCALE = 1 << 20
 RARE = Fraction(1, 100)
+# The json medians are those of the npz arrays (cluster_sections.py writes
+# both from the same values); a relative tolerance far above float rounding
+MEDIAN_RTOL = 1e-5
 FAILED = []
 
 
@@ -151,9 +166,74 @@ def read_table(path, comments=False):
 
 def mix64(z):
     z &= MASK64
-    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & MASK64
-    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & MASK64
+    z = ((z ^ (z >> 30)) * MIX1) & MASK64
+    z = ((z ^ (z >> 27)) * MIX2) & MASK64
     return z ^ (z >> 31)
+
+
+def cell_keys(ids, seed):
+    """The selection key of each cell (a uint64 array of id64): mix64(id64 ^
+    mix64(seed_key ^ STREAM_ROW)), seed_key = mix64(mix64(DOMAIN ^ seed)),
+    as numpy uint64 array operations (they wrap modulo 2**64)."""
+    u = np.uint64
+    x = np.asarray(ids, dtype=np.uint64) ^ u(
+        mix64(mix64(mix64(DOMAIN ^ seed)) ^ STREAM_ROW))
+    x ^= x >> u(30)
+    x *= u(MIX1)
+    x ^= x >> u(27)
+    x *= u(MIX2)
+    x ^= x >> u(31)
+    return x
+
+
+def uint64_ids(ids):
+    """The id64 array of an npz as uint64 (int64 arrays are viewed)."""
+    return ids.view(np.uint64) if ids.dtype == np.int64 else np.asarray(
+        ids, dtype=np.uint64)
+
+
+def section_arrays(labels_dir, section):
+    """id64 (uint64) and cluster (int64) of a section's npz."""
+    with np.load(os.path.join(labels_dir, 'sections', f'{section}.npz'),
+                 allow_pickle=False) as z:
+        return uint64_ids(z['id64']), z['cluster'].astype(np.int64)
+
+
+def smallest_keys(keys, cluster, n):
+    """Whether each cell is among the n[c] smallest keys of its cluster c
+    (keys are distinct within a section: unique id64, a bijective mix)."""
+    order = np.lexsort((keys, cluster))
+    sizes = np.bincount(cluster, minlength=len(n))
+    starts = np.concatenate(([0], np.cumsum(sizes)[:-1]))
+    rank = np.empty(len(keys), dtype=np.int64)
+    rank[order] = np.arange(len(keys), dtype=np.int64) - starts[
+        cluster[order]]
+    return rank < np.asarray(n, dtype=np.int64)[cluster]
+
+
+def close(a, b):
+    return abs(float(a) - float(b)) <= MEDIAN_RTOL * max(1.0, abs(float(b)))
+
+
+def medians_match(info, cluster, qc):
+    """Whether the json's section and cluster medians are those of the npz's
+    total_counts and n_genes (`qc`)."""
+    if set(qc) != {'total_counts', 'n_genes'}:
+        return False
+    k = len(info['clusters'])
+    order = np.argsort(cluster, kind='stable')
+    bounds = np.cumsum(np.bincount(cluster, minlength=k))[:-1]
+    for key, column in (('median_total_counts', 'total_counts'),
+                        ('median_n_genes', 'n_genes')):
+        values = qc[column].astype(np.float64)
+        if values.shape != cluster.shape or not close(np.median(values),
+                                                      info[key]):
+            return False
+        for c, part in enumerate(np.split(values[order], bounds)):
+            if not len(part) or not close(np.median(part),
+                                          info['clusters'][c][key]):
+                return False
+    return True
 
 
 def id64(text):
@@ -291,7 +371,8 @@ def main():
               and inputs['parent'].get('n_rows') == len(parent_rows),
               f'{split}: the record names {parent_name} as it is now '
               '(sha256, rows)')
-        check(inputs['baseline'].get('sha256') == sha256(base_path)
+        base_sha256 = sha256(base_path)
+        check(inputs['baseline'].get('sha256') == base_sha256
               and inputs['baseline'].get('n_rows') == len(base_rows),
               f'{split}: the record names {base_name} as it is now '
               '(sha256, rows)')
@@ -409,7 +490,7 @@ def main():
               f'{split}: the record names the labels manifest as it is now '
               '(sha256)')
         manifest = read_json(manifest_path)
-        problems, infos, lines = [], {}, []
+        problems, infos, lines, unusable = [], {}, [], set()
         for s, n_s in zip(names, sizes):
             entry = (manifest.get('sections') or {}).get(s)
             if entry is None:
@@ -421,24 +502,49 @@ def main():
             digest = sha256(npz_path)
             lines.append(f'{s}\t{digest}\t{sha256(json_path)}\n')
             with np.load(npz_path, allow_pickle=False) as z:
-                cluster, n_ids = z['cluster'], len(z['id64'])
+                cluster, ids = z['cluster'], uint64_ids(z['id64'])
+                qc = {c: z[c] for c in ('total_counts', 'n_genes')
+                      if c in z.files}
             k = len(info['clusters'])
+            found = len(problems)
             if not info.get('npz_sha256') == digest == entry.get(
                     'npz_sha256'):
                 problems.append(f'{s}: npz sha256')
             elif (np.bincount(cluster, minlength=k).tolist()
                   != [c['size'] for c in info['clusters']]
                   or [c['cluster'] for c in info['clusters']]
-                  != list(range(k)) or n_ids != n_s
+                  != list(range(k)) or len(ids) != n_s
                   or info.get('n_cells') != n_s):
                 problems.append(f'{s}: cluster sizes or cells')
+            elif len(ids) > 1 and not bool(np.all(ids[1:] > ids[:-1])):
+                problems.append(f'{s}: id64 not strictly ascending')
+            if len(problems) > found:   # (no cells recomputed from them)
+                unusable.add(s)
+            elif len(qc) < 2:
+                problems.append(f'{s}: no total_counts or n_genes in the npz '
+                                '(the json medians cannot be recomputed)')
+            elif not medians_match(info, cluster, qc):
+                problems.append(f'{s}: the json medians are not those of '
+                                'the npz')
             infos[s] = info
         check(not problems and hashlib.sha256(''.join(lines).encode())
               .hexdigest() == inputs['labels'].get('sections_sha256'),
               f'{split}: label files: every section in the manifest, npz '
               'sha256 = json = manifest, npz cluster sizes = json, cells = '
-              'N_parent, sections_sha256 of the record'
-              + (f' (not: {problems[:5]})' if problems else ''))
+              'N_parent, id64 ascending, json medians = npz, sections_sha256 '
+              'of the record' + (f' (not: {problems[:5]})' if problems else ''))
+        # the baseline's keys: those of its record (subsample_train_split.py)
+        base_record_path = base_path + '.json'
+        base_rec = (read_json(base_record_path)
+                    if os.path.isfile(base_record_path) else None)
+        sampling = (base_rec or {}).get('sampling') or {}
+        base_seed = sampling.get('seed') if (
+            sampling.get('key_version') == KEY_VERSION
+            and isinstance(sampling.get('seed'), int)) else None
+        if base_seed is None:
+            print(f'INFO {split}: {base_name} has no record of '
+                  f'{KEY_VERSION} keys: its cells and the clusters table\'s '
+                  'n_baseline and n_overlap are not recomputed', flush=True)
 
         # ---- the allocation, recomputed
         alpha = decimal.Decimal(settings['alpha'])
@@ -450,7 +556,8 @@ def main():
         by_section = {}
         for r in clusters_table:
             by_section.setdefault(r['section'], []).append(r)
-        mismatches = []
+        mismatches, base_mismatches, not_recomputed = [], [], []
+        new_ids, base_ids = [], []
         low_n = rare_n = 0
         for r in sections:
             s, q, n_s = r['section'], int(r['Q']), int(r['N_parent'])
@@ -458,6 +565,7 @@ def main():
             table = by_section.get(s, [])
             if info is None:
                 mismatches.append(f'{s}: no labels')
+                not_recomputed.append(s)
                 continue
             clusters = info['clusters']
             k = len(clusters)
@@ -486,9 +594,59 @@ def main():
             low_n += sum(v for v, f in zip(n, low) if f)
             rare_n += sum(v for v, size in zip(n, c_sizes)
                           if size * RARE.denominator < n_s * RARE.numerator)
+            # the cells: the n smallest keys of every cluster; the baseline's,
+            # the Q smallest keys of the section
+            if s in unusable:
+                not_recomputed.append(s)
+                continue
+            ids, cluster = section_arrays(labels_dir, s)
+            keys = cell_keys(ids, seed)
+            new = smallest_keys(keys, cluster, n)
+            new_ids.append(ids[new])
+            if base_seed is not None:
+                base_keys = keys if base_seed == seed else cell_keys(
+                    ids, base_seed)
+                in_base = np.zeros(len(ids), dtype=bool)
+                in_base[np.argsort(base_keys, kind='stable')[:q]] = True
+                base_ids.append(ids[in_base])
+                n_base = np.bincount(cluster[in_base], minlength=k)
+                n_both = np.bincount(cluster[in_base & new], minlength=k)
+                if {int(t['cluster']): (int(t['n_baseline']),
+                                        int(t['n_overlap'])) for t in table} \
+                        != {c: (int(n_base[c]), int(n_both[c]))
+                            for c in range(k)}:
+                    base_mismatches.append(s)
         check(not mismatches, f'{split}: allocation recomputed from the '
               'labels and the settings (exact, seat by seat) = the clusters '
               'table' + (f': {mismatches[:5]}' if mismatches else ''))
+        cell_set = np.sort(np.concatenate(new_ids)) if new_ids else \
+            np.zeros(0, dtype=np.uint64)
+        skipped = (f' (not recomputed for {not_recomputed[:5]})'
+                   if not_recomputed else '')
+        check(not not_recomputed and hashlib.sha256(cell_set.astype(
+            '<u8').tobytes()).hexdigest() == rec.get('cell_set_sha256'),
+              f'{split}: the cells of every cluster, recomputed from the '
+              f'label files (its n smallest keys of seed {seed}), are the '
+              "subset's (cell_set_sha256 of the record)" + skipped)
+        if base_seed is not None:
+            base_set = np.sort(np.concatenate(base_ids)) if base_ids else \
+                np.zeros(0, dtype=np.uint64)
+            check(not not_recomputed
+                  and (inputs['baseline'].get('record') or {}).get(
+                      'sha256') == sha256(base_record_path)
+                  and base_rec.get('split_sha256') == base_sha256
+                  and hashlib.sha256(base_set.astype('<u8').tobytes())
+                  .hexdigest() == base_rec.get('cell_set_sha256'),
+                  f"{split}: {base_name}'s cells, recomputed from the label "
+                  f'files (the Q smallest keys of each section, seed '
+                  f'{base_seed}), are those of its record (cell_set_sha256; '
+                  "the record the subset's record names, of the split file "
+                  'as it is now)' + skipped)
+            check(not not_recomputed and not base_mismatches,
+                  f"{split}: the clusters table's n_baseline and n_overlap = "
+                  f'those recounted per cluster from these cells'
+                  + (f' (not: {base_mismatches[:5]})' if base_mismatches
+                     else '') + skipped)
         coupled = bool(rec['results']['overlap'].get('coupled'))
         consistent = all(
             sum(int(t['n_baseline']) for t in by_section.get(r['section'],

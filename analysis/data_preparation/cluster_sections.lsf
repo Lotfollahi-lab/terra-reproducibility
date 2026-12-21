@@ -16,8 +16,11 @@
 # tier listed largest first). Writes $LABELS/sections/<section>.npz and .json (the json
 # last: a section is done once it exists). A done section is skipped (EXTRA=--overwrite
 # redoes it); a section that fails leaves sections/<section>.failed (why) and its element
-# exits 1. Labels depend on the thread count for sections of 8,192 cells or more (the kNN
-# search), so keep -n of a tier when redoing sections; the json records the threads.
+# exits 1. The labels are one fixed partition: a rerun reproduces them only with the same
+# thread count, software and CPU type (sections of any size; most for 8,192 cells or more,
+# the kNN search), so keep -n of a tier when redoing sections (the json records the threads,
+# CPU and BLAS), do not redo sections once a subset has been built from them, and archive
+# the labels folder with its manifest.json.
 # Settings (bsub passes the environment on):
 #   LABELS    the labels folder of the plan (required)
 #   TIER      small (default) or large: the task list the array runs
@@ -35,12 +38,15 @@
 # 1. Plan (reads the metadata of every silver file of the corpus datasets; minutes):
 #   mkdir -p ../../logs/data_preparation/cluster_sections && bsub -G team361 -q normal -n 1 -M 8G -R "select[mem>8G] rusage[mem=8G]" -W 1:00 -J cluster_sections_plan -o ../../logs/data_preparation/cluster_sections/plan_%J.out -e ../../logs/data_preparation/cluster_sections/plan_%J.err "source /nfs/team361/sb75/.venvs/terra/bin/activate && python cluster_sections.py plan --composition_file_path $COMP --silver_directory_path $SIL --corpus_dataset_names_file_path $NAMES --labels_folder_path $LABELS"
 #   (it prints the array sizes: the line counts of tasks_small.txt and tasks_large.txt)
-# 2. Both tiers (an empty task list needs no array):
-#   NS=$(wc -l < $LABELS/tasks_small.txt) && LABELS=$LABELS TIER=small bsub -J "cluster_sections_small[1-$NS]" < cluster_sections.lsf
-#   NL=$(wc -l < $LABELS/tasks_large.txt) && LABELS=$LABELS TIER=large bsub -J "cluster_sections_large[1-$NL]" -n 8 -M 192G -R "select[mem>192G] rusage[mem=192G] span[hosts=1]" -W 12:00 < cluster_sections.lsf
-#   Resubmit failed or missing elements with the same tier and bsub options: status prints
-#   them per tier, e.g. -J "cluster_sections_small[3,17-19]" (a failed section is redone
-#   without --overwrite; its .failed file says why it failed).
+# 2. Both tiers (an empty task list needs no array; peak memory about 0.5 GB + 26 B per
+#    stored value of X: at most about 11 GB in the small tier and 26 GB in the large tier of
+#    hst_corpus_110m):
+#   mkdir -p ../../logs/data_preparation/cluster_sections && NS=$(wc -l < $LABELS/tasks_small.txt) && LABELS=$LABELS TIER=small bsub -J "cluster_sections_small[1-$NS]" < cluster_sections.lsf
+#   NL=$(wc -l < $LABELS/tasks_large.txt) && LABELS=$LABELS TIER=large bsub -J "cluster_sections_large[1-$NL]" -n 8 -M 64G -R "select[mem>64G] rusage[mem=64G] span[hosts=1]" -W 12:00 < cluster_sections.lsf
+#   Resubmit failed or missing elements with the same tier and -n: status prints the bsub
+#   command of each tier, e.g. -J "cluster_sections_small[3,17-19]", but lists elements that
+#   are still pending or running too (check bjobs first); a failed section is redone without
+#   --overwrite (its .failed file says why it failed).
 # 3. Status (exit 0 and manifest.json once every planned section is done, else exit 3 with
 #    the missing and failed sections; reads every npz, about 2 GB; fine on the head node):
 #   source /nfs/team361/sb75/.venvs/terra/bin/activate && python cluster_sections.py status --labels_folder_path $LABELS
