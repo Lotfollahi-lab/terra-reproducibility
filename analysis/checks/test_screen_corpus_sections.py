@@ -2838,8 +2838,8 @@ def test_report_sections_against_the_tables(fx_r, fx_d, tmp_path):
     sections.tsv; sections 4 and 5 against summary.json; every exclude and review row once in section 6 with its
     reason, map and measured values (sections.tsv, datasets.tsv); section 7's rows, marks and paste lines against
     sections.tsv, and both ways of pasting them (all section lines; the marked rows' section lines plus the dataset
-    lines) accepted by read_overrides; datasets.tsv against sections.tsv; files.tsv's dead-area columns against the
-    sections'."""
+    lines) accepted by read_overrides; section 9's near copies by category against near_copies.tsv and summary.json;
+    datasets.tsv against sections.tsv; files.tsv's dead-area columns against the sections'."""
     for tag, prefix in (('r', fx_r.prefix), ('d', fx_d.prefix)):
         headings, rep = _report(prefix)
         assert headings == REPORT_HEADINGS
@@ -2913,6 +2913,38 @@ def test_report_sections_against_the_tables(fx_r, fx_d, tmp_path):
         assert sorted(out['applied']) == sorted(marks)
         assert {k for k in out['applied'].values() if k[2].startswith('dataset:')} == {
             ('keep', 'checked', f"dataset:{secs[s]['dataset_id']}") for s, m in marks.items() if m is None}
+        # section 9: the near copies by category, recomputed from near_copies.tsv, equal summary near_copies
+        # (FIX_SPEC R5, r2-review-surface-2; fixture D: the 9107 group and the 9111 pair, same dataset, both kept)
+        near = read_tsv(outputs(prefix, 'near_copies.tsv'))
+        cats = OrderedDict((k, []) for k in ('tagged', 'same_dataset_train_train', 'cross_split_untagged',
+                                             'heldout_only'))
+        for p in near:
+            n_train = (p['split_a'] == 'train') + (p['split_b'] == 'train')
+            if p['tagged'] == 'true':
+                cats['tagged'].append(p)
+            elif n_train == 2 and p['same_dataset'] == 'true':
+                cats['same_dataset_train_train'].append(p)
+            elif n_train == 1 and p['same_dataset'] == 'true':
+                cats['cross_split_untagged'].append(p)
+            elif n_train == 0:
+                cats['heldout_only'].append(p)
+        assert sum(len(v) for v in cats.values()) == len(near)
+        assert summary['near_copies'] == {
+            'pairs': len(near), 'tagged': len(cats['tagged']),
+            'same_dataset': sum(p['same_dataset'] == 'true' for p in near),
+            'categories': {k: len(v) for k, v in cats.items()}}
+        assert (f"  near copies: {len(near)} pairs in {outputs(prefix, 'near_copies.tsv')}: tagged "
+                f"{len(cats['tagged'])}; same-dataset training/training {len(cats['same_dataset_train_train'])}; "
+                f"cross-split (same dataset, one training and one held-out side, untagged) "
+                f"{len(cats['cross_split_untagged'])}; held-out only {len(cats['heldout_only'])}") in rep[9]
+        assert [ln for ln in rep[9] if ln.startswith('    untagged cross-split pair: ')] == [
+            f"    untagged cross-split pair: {p['section_a']} ({p['split_a']}) / {p['section_b']} ({p['split_b']}): "
+            f"profile r {p['profile_r']}, cells ratio {p['cells_ratio']}" for p in cats['cross_split_untagged']]
+        assert [(p['section_a'], p['section_b']) for p in cats['same_dataset_train_train']
+                if p['section_a'].startswith('9111')] == ([('9111_batch0', '9111_batch1')] if tag == 'd' else [])
+        assert {k: len(v) for k, v in cats.items()} == (
+            {'tagged': 1, 'same_dataset_train_train': 0, 'cross_split_untagged': 0, 'heldout_only': 0} if tag == 'r'
+            else {'tagged': 0, 'same_dataset_train_train': 7, 'cross_split_untagged': 0, 'heldout_only': 0})
         # datasets.tsv against sections.tsv
         units = read_tsv(outputs(prefix, 'datasets.tsv'))
         assert sum(int(u['n_sections']) for u in units) == len(secs)
