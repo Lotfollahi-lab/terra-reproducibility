@@ -7,8 +7,9 @@ every X and obs layout for exact metrics) and on 53 real rows of the overlay aud
 - The keys: golden hash values, count codes, vectorized against Python ints.
 - measure: every shard column and per-cell array against a dense numpy reference, the hash blocks against a
   pure-Python-int hash, tiny block sizes give identical shards, empty rows and files without entries in every X
-  layout and block size, categorical code -1 of a legacy compound obs, enumeration (names files, roots, symlinks,
-  subfolders, missing folders, --datasets), every usage error, the overwrite guard, section ids and their fallbacks.
+  layout and block size, categorical code -1 of a legacy compound obs, nullable strings, enumeration (names files,
+  roots, symlinks, subfolders, missing folders, --datasets), every usage error, the overwrite guard, section ids and
+  their fallbacks.
 - decide: the 86 pinned decisions of fixture R and the 29 of fixture D (reasons included), the 19 pinned section
   pairs, near copies, the overlay audit mapping and refusals (synthetic and real rows), TERRA's panel rule,
   determinism over shard counts and names-file order, shard integrity, failed files, overrides, the composition
@@ -620,7 +621,7 @@ def test_tiny_blocks_give_identical_results(fx_r, t2, tmp_path, monkeypatch):
             assert za[name].dtype == zb[name].dtype
 
 
-# ----------------------------------------------------------------------- 3b. readers and empty blocks (FIX_SPEC L1, L2)
+# ------------------------------------------------------------------------ 3b. readers and empty blocks (FIX_SPEC L1-L3)
 RD_P = 12
 RD_IDS = sss.panel_ids(96, 10) + sss.panel_ids(96, 2, prefix='ENSG8')    # 10 vocabulary ids, then 2 outside it
 RD_VOCAB = frozenset(sss.panel_ids(96, 10))
@@ -740,6 +741,55 @@ def test_compound_categorical_code_minus_one_is_missing(tmp_path):
     assert r['provider_tx_column'] == 'transcript_counts' and r['provider_tx_coverage'] == pytest.approx(8 / 9)
     _assert_same_row(r, rows['group']['row'], skip=('root',), where='compound vs group')
     np.testing.assert_array_equal(rows['group']['arrays']['kept'], kept)
+
+
+def _nullable_strings(path, frame, name, values):
+    """Rewrite column `name` of obs / var as anndata's nullable-string-array: 'values' (None written as '') and
+    'mask' (True = missing)."""
+    import h5py
+    with h5py.File(path, 'a') as f:
+        del f[frame][name]
+        g = f[frame].create_group(name)
+        g.attrs['encoding-type'] = 'nullable-string-array'
+        g.attrs['encoding-version'] = '0.1.0'
+        v = g.create_dataset('values', data=np.array(['' if x is None else x for x in values], dtype=object),
+                             dtype=h5py.string_dtype('utf-8'))
+        v.attrs['encoding-type'] = 'string-array'
+        v.attrs['encoding-version'] = '0.2.0'
+        m = g.create_dataset('mask', data=np.array([x is None for x in values], dtype=bool))
+        m.attrs['encoding-type'] = 'array'
+        m.attrs['encoding-version'] = '0.2.0'
+
+
+def test_nullable_string_columns_read_as_text(tmp_path):
+    """FIX_SPEC L3 (measure-reader-3): anndata's nullable-string-array (written when pandas infers strings, the
+    pandas 3 default) reads as str with the masked entries missing, no longer as bytes. var/ensembl_id gave 0
+    vocabulary genes without a note, obs/cell_id failed the file, and a text QC column held bytes. The file now
+    equals the same columns written as a string array and categoricals with code -1."""
+    n = 30
+    X = np.random.default_rng(6).integers(0, 4, size=(n, RD_P)).astype(np.int64)
+    ens = list(RD_IDS)
+    ens[2] = None                                          # one column without an id
+    cell_ids = [f'9600_batch0_{i}' for i in range(n)]
+    seg = ['nucleus' if i % 3 == 0 else 'boundary' for i in range(n)]
+    seg[4] = None
+    rows = OrderedDict()
+    for kind in ('plain', 'nullable'):
+        obs = OrderedDict(cell_id=list(cell_ids), segmentation_method=sss.categorical_of(seg))
+        path = tmp_path / kind / 'xft9600' / 'xft9600_batch0.h5ad'
+        info = _reader_file(path, X, obs=obs, ensembl_ids=ens)
+        if kind == 'nullable':
+            _nullable_strings(path, 'var', 'ensembl_id', ens)
+            _nullable_strings(path, 'obs', 'cell_id', cell_ids)
+            _nullable_strings(path, 'obs', 'segmentation_method', seg)
+        rows[kind] = _measure_quiet(path, info)['row']
+    r = rows['nullable']
+    assert (r['status'], r['section'], r['section_source']) == ('ok', '9600_batch0', 'cell_id'), r['error']
+    assert (r['panel_genes'], r['vocab_panel_genes'], r['missing_ensembl_columns']) == (12, 9, 1)
+    pos = (X > 0) & np.array([g in RD_VOCAB for g in ens])[None, :]
+    assert r['genes_median'] == float(np.median(pos.sum(axis=1)))
+    assert r['segmentation_methods'] == 'boundary:19,nucleus:10'
+    _assert_same_row(r, rows['plain'], skip=('root',), where='nullable vs plain')
 
 
 # ------------------------------------------------------------------------------------------------------ 4. enumeration

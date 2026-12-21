@@ -806,10 +806,14 @@ def dead_area(cells, medians, ref_median, min_cells, factor, min_units, min_dead
 
 # ------------------------------------------------------------------------------------------------- measure: reading
 def _read_column(f, frame, name):
-    """Column `name` of obs / var, or None if absent: count_genes_per_cell._read_column with a correction that the
+    """Column `name` of obs / var, or None if absent: count_genes_per_cell._read_column with two corrections that the
     shared module does not get (SPEC 0.1: nobody edits it), so every caller here (cell ids, filter_pass, Ensembl ids,
-    the QC columns, decide's multi-file check) reads a legacy compound frame's categorical code -1 as missing (None),
-    as anndata reads it (NaN), not as the last category (FIX_SPEC L2). Everything else is the shared reader's."""
+    the QC columns, decide's multi-file check) reads:
+    - a legacy compound frame's categorical code -1 as missing (None), as anndata reads it (NaN), not as the last
+      category (FIX_SPEC L2);
+    - a nullable-string-array column ({'values', 'mask'} with string values, which anndata writes when pandas infers
+      strings) as str with the masked entries None, not as bytes (FIX_SPEC L3).
+    Everything else is the shared reader's."""
     df = f[frame]
     if isinstance(df, h5py.Dataset):                                      # legacy compound dataset
         cats = f.get(f'uns/{name}_categories')
@@ -822,6 +826,14 @@ def _read_column(f, frame, name):
                 out[ok] = cats[codes[ok]]
                 out[~ok] = None
                 return out
+    elif name in df:
+        node = df[name]
+        if (isinstance(node, h5py.Group) and 'categories' not in node and 'values' in node
+                and node['values'].dtype.kind in 'SO'):                   # nullable-string-array
+            values = np.asarray(node['values'].asstr()[...], dtype=object)
+            if 'mask' in node:
+                values[np.asarray(node['mask'][...], dtype=bool)] = None
+            return values
     return _shared_read_column(f, frame, name)
 
 
