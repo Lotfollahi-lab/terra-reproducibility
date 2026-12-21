@@ -15,7 +15,8 @@ every X and obs layout for exact metrics) and on 53 real rows of the overlay aud
   determinism over shard counts and names-file order, shard integrity, failed files, overrides, the composition
   guard, the final-file conditions, --corpus_sections, robust statistics on hand-computed vectors, the report's
   sections against the tables, plots (outlines, legend and tick labels as drawn; their absence without
-  matplotlib), Python 3.10 grammar and the LSF scripts.
+  matplotlib), Python 3.10 grammar and the LSF scripts (run by bash with a stand-in python: DATASETS refused in an
+  array element).
 - Opt-in: SCREEN_STRESS_DIR=<folder> measures a 1,617,614 x 5,000 file with 400 entries per cell (about 8 GB,
   removed afterwards) in a subprocess; SCREEN_REAL_AUDIT_TSV=<the per-file TSV of audit job 33170> checks the full
   real audit table (set but unreadable: the test fails, it never skips).
@@ -4072,6 +4073,58 @@ def test_python_310_and_lsf():
     plot_start = next(i for i, ln in enumerate(lines) if ln.startswith('def make_plots('))
     plot_end = next(i for i, ln in enumerate(lines) if i > plot_start and ln.startswith('def '))
     assert mpl and all(plot_start < i < plot_end for i in mpl)
+
+
+def _run_lsf(lsf, tmp_path, env):
+    """Run an LSF script with bash in its folder, with a stand-in venv python: the version check (python -B -c ...)
+    prints 'fake'; any other call logs its arguments, one per line. Returns (exit code, the logged calls as lists of
+    arguments, stdout, stderr). Settings the test does not give are removed from the environment."""
+    venv = tmp_path / 'venv' / 'bin'
+    venv.mkdir(parents=True, exist_ok=True)
+    log = tmp_path / 'argv.log'
+    fake = venv / 'python'
+    fake.write_text('#!/bin/bash\nif [[ "$2" == -c ]]; then echo fake; exit 0; fi\n'
+                    f'{{ printf "%s\\n" "$@"; echo "<end>"; }} >> {log}\n')
+    fake.chmod(0o755)
+    e = dict(os.environ, VENV=str(tmp_path / 'venv'), OUT=str(tmp_path / 'out'), TOKEN_DICT='/dev/null')
+    for k in ('DATASETS', 'LSB_JOBINDEX', 'OVERWRITE', 'N_SHARDS', 'DECIDE_ARGS', 'OVERLAY_TSV', 'NO_OVERLAY_AUDIT',
+              'CORPUS_SECTIONS', 'OVERRIDES', 'GUARD_SIGN_OFF', 'ALLOW_PARTIAL', 'ALLOW_FAILED_FILES',
+              'ALLOW_MISSING_AUDIT_ROWS', 'NO_PLOTS', 'OUT_PREFIX'):
+        e.pop(k, None)
+    e.update(env)
+    if log.exists():
+        log.unlink()
+    p = subprocess.run(['bash', str(lsf)], cwd=str(lsf.parent), env=e, capture_output=True, text=True)
+    calls, call = [], []
+    for line in (log.read_text().split('\n')[:-1] if log.exists() else []):
+        if line == '<end>':
+            calls.append(call)
+            call = []
+        else:
+            call.append(line)
+    return p.returncode, calls, p.stdout, p.stderr
+
+
+def test_measure_lsf_refuses_datasets_in_an_array_element(tmp_path):
+    """FIX_SPEC L7 (farm-compat-ops-3): DATASETS is for a single (non-array) job. The array submitted without
+    -J screen_measure_smoke, or with DATASETS left exported, gave elements that each measured the whole smoke set
+    into one datasets_<sha8> shard; such an element now exits 2 before python runs. LSF's LSB_JOBINDEX is 0 or unset
+    for a non-array job."""
+    code, calls, so, se = _run_lsf(MEASURE_LSF, tmp_path, dict(DATASETS='1011,57', LSB_JOBINDEX='3'))
+    assert (code, calls) == (2, []), (code, calls, se)
+    assert 'DATASETS is for a single (non-array) job' in se and 'element 3' in se and 'screen_measure_smoke' in se, se
+    code, calls, so, se = _run_lsf(MEASURE_LSF, tmp_path, dict(DATASETS='1011,57', LSB_JOBINDEX='3', OVERWRITE='1'))
+    assert (code, calls) == (2, []), (code, calls, se)                          # a rerun of the element too
+    for env in (dict(DATASETS='1011,57', LSB_JOBINDEX='0'), dict(DATASETS='1011,57')):       # the smoke job
+        code, calls, so, se = _run_lsf(MEASURE_LSF, tmp_path, env)
+        assert code == 0 and len(calls) == 1, (env, code, calls, se)
+        assert calls[0][:3] == ['-B', 'screen_corpus_sections.py', 'measure'], calls
+        assert calls[0][calls[0].index('--datasets') + 1] == '1011,57' and '--shard' not in calls[0], calls
+    code, calls, so, se = _run_lsf(MEASURE_LSF, tmp_path, dict(LSB_JOBINDEX='3'))  # an array element, unchanged
+    assert code == 0 and len(calls) == 1 and '--datasets' not in calls[0], (code, calls, se)
+    assert ' '.join(calls[0]).endswith('--shard 2 --n_shards 158 --expect_folders 158'), calls
+    code, calls, so, se = _run_lsf(MEASURE_LSF, tmp_path, {})                     # neither: refused, as before
+    assert (code, calls) == (2, []) and 'not an array element' in se, (code, calls, se)
 
 
 # ------------------------------------------------------------------------------------------------------ 21. stress

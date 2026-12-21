@@ -16,7 +16,10 @@
 # Settings (bsub passes the environment on):
 #   OUT         screen output folder (required); a DATASETS run always gets its own OUT
 #   DATASETS    comma-separated folder names or dataset ids: one job measuring only these (smoke run); submit it as
-#               `bsub -J screen_measure_smoke < screen_corpus_sections_measure.lsf` so that no array is made
+#               `bsub -J screen_measure_smoke < screen_corpus_sections_measure.lsf` so that no array is made. DATASETS
+#               is for a single (non-array) job: an array element (LSB_JOBINDEX set and not 0) with DATASETS set
+#               exits 2 before python runs, so a forgotten -J or an exported DATASETS cannot make every element
+#               measure the smoke set into one shard
 #   N_SHARDS    default 158 (must equal the array size above)
 #   TOKEN_DICT  default $D/tokenizer/token_dictionary_homo_sapiens.pkl
 #   VENV        default /nfs/team361/sb75/.venvs/terra
@@ -34,6 +37,10 @@ VENV=${VENV:-/nfs/team361/sb75/.venvs/terra}
 N_SHARDS=${N_SHARDS:-158}
 if [[ -z "${OUT:-}" ]]; then
     echo "ERROR: set OUT to the screen output folder." >&2
+    exit 2
+fi
+if [[ -n "${DATASETS:-}" && -n "${LSB_JOBINDEX:-}" && "${LSB_JOBINDEX}" != 0 ]]; then
+    echo "ERROR: DATASETS is for a single (non-array) job, but this is array element ${LSB_JOBINDEX}: submit the smoke run with -J screen_measure_smoke, or unset DATASETS for the array." >&2
     exit 2
 fi
 OPTIONS=(--out_dir "$OUT" --token_dict "$TOKEN_DICT")
