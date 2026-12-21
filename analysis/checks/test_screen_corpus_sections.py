@@ -263,7 +263,7 @@ def test_golden_values_and_count_codes():
     assert (scs.STREAM_COUNT, scs.STREAM_CELL, scs.STREAM_SAMPLE) == (
         0x9E3779B97F4A7C15, 0xC2B2AE3D27D4EB4F, 0x165667B19E3779F9)
     assert scs.HASH_VERSION == 'blake2b64-splitmix64-cellhash-v1'
-    assert scs.METRICS_VERSION == 'screen-metrics-v2'
+    assert scs.METRICS_VERSION == 'screen-metrics-v3'       # FIX_SPEC L: L1-L4 and L12 can change measured values
     assert scs.gene_key('ENSG00000141510') == 0x8078474771beef56 == py_gene_key('ENSG00000141510')
     assert scs.count_code(3) == 3
     assert scs.count_code(2.5) == 0xc004000000000000
