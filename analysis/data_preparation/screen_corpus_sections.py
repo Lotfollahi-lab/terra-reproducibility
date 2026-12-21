@@ -946,17 +946,20 @@ def _merge_duplicates(major, minor, vals):
 
 
 def _row_block(cols, vals, local, nrow, vocab, gkey, kept_blk, n_vars):
-    """Per-row tx, g_all, g, vtx, s and hash sums of a canonical row block, and its gene-total contribution."""
+    """Per-row tx, g_all, g, vtx, s and hash sums of a canonical row block, and its gene-total contribution.
+    A block without stored entries is valid (empty rows, an all-zero dense block, a file with nnz = 0): np.bincount of
+    an empty input returns int64 zeros whatever the weights, so tx and vtx are cast to float64 before NaN can be
+    assigned (FIX_SPEC L1)."""
     rid = np.repeat(np.arange(nrow, dtype=np.int64), np.diff(local))
     fin = np.isfinite(vals)
-    tx = np.bincount(rid, weights=np.where(fin, vals, 0.0), minlength=nrow)
+    tx = np.bincount(rid, weights=np.where(fin, vals, 0.0), minlength=nrow).astype(np.float64, copy=False)
     tx[np.bincount(rid, weights=(~fin).astype(np.float64), minlength=nrow) > 0] = np.nan
     posall = fin & (vals > 0)
     pos = vocab[cols] & posall
     g_all = np.bincount(rid, weights=posall.astype(np.float64), minlength=nrow).astype(np.int64)
     g = np.bincount(rid, weights=pos.astype(np.float64), minlength=nrow).astype(np.int64)
     s = np.bincount(rid, weights=(pos & (vals == 1)).astype(np.float64), minlength=nrow).astype(np.int64)
-    vtx = np.bincount(rid, weights=np.where(pos, vals, 0.0), minlength=nrow)
+    vtx = np.bincount(rid, weights=np.where(pos, vals, 0.0), minlength=nrow).astype(np.float64, copy=False)
     e = np.zeros(len(vals), dtype=np.uint64)
     if pos.any():
         e[pos] = mix64(gkey[cols[pos]] ^ mix64(count_codes(vals[pos]), STREAM_COUNT))

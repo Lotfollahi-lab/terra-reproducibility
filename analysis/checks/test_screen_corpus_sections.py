@@ -6,8 +6,9 @@ every X and obs layout for exact metrics) and on 53 real rows of the overlay aud
 
 - The keys: golden hash values, count codes, vectorized against Python ints.
 - measure: every shard column and per-cell array against a dense numpy reference, the hash blocks against a
-  pure-Python-int hash, tiny block sizes give identical shards, enumeration (names files, roots, symlinks,
-  subfolders, missing folders, --datasets), every usage error, the overwrite guard, section ids and their fallbacks.
+  pure-Python-int hash, tiny block sizes give identical shards, empty rows and files without entries in every X
+  layout and block size, enumeration (names files, roots, symlinks, subfolders, missing folders, --datasets), every
+  usage error, the overwrite guard, section ids and their fallbacks.
 - decide: the 86 pinned decisions of fixture R and the 29 of fixture D (reasons included), the 19 pinned section
   pairs, near copies, the overlay audit mapping and refusals (synthetic and real rows), TERRA's panel rule,
   determinism over shard counts and names-file order, shard integrity, failed files, overrides, the composition
@@ -617,6 +618,93 @@ def test_tiny_blocks_give_identical_results(fx_r, t2, tmp_path, monkeypatch):
         for name in za.files:
             np.testing.assert_array_equal(za[name], zb[name], err_msg=name)
             assert za[name].dtype == zb[name].dtype
+
+
+# --------------------------------------------------------------------------------------- 3b. empty blocks (FIX_SPEC L1)
+RD_P = 12
+RD_IDS = sss.panel_ids(96, 10) + sss.panel_ids(96, 2, prefix='ENSG8')    # 10 vocabulary ids, then 2 outside it
+RD_VOCAB = frozenset(sss.panel_ids(96, 10))
+RD_SETTINGS = argparse.Namespace(hash_min_transcripts=2.0, tile_spacings=5.0, tile_min_cells=3, dead_tile_factor=0.25,
+                                 downsample=50000, seed=0, heldout_split={})
+
+
+def _reader_file(path, X, obs=None, k=0, uns_batch=None, ensembl_ids=None, x_layout='csr', obs_layout='group'):
+    """A small silver file of dataset 9600 (cell ids 9600_batch<k>_<i> unless `obs` is given; uns batch<k> unless
+    uns_batch) and its folder_info."""
+    n = X.shape[0]
+    obs = OrderedDict(cell_id=[f'9600_batch{k}_{i}' for i in range(n)]) if obs is None else obs
+    sss.write_h5ad(str(path), X, RD_IDS if ensembl_ids is None else ensembl_ids, obs=obs,
+                   spatial=np.c_[np.arange(n) % 5, np.arange(n) // 5].astype(float),
+                   uns={'dataset_id': '9600', 'batch': uns_batch or f'batch{k}', 'assay': 'xenium'},
+                   x_layout=x_layout, obs_layout=obs_layout)
+    return {'folder': path.parent.name, 'dataset_id': '9600', 'root': str(path.parent.parent), 'file': path.name,
+            'file_index': k}
+
+
+def _measure_quiet(path, info):
+    with contextlib.redirect_stderr(io.StringIO()):        # a failed file prints its traceback
+        return scs.measure_file(str(path), info, RD_VOCAB, RD_SETTINGS)
+
+
+def _cells_reference(X, ids, vocab):
+    """tx, g_all, g, vtx, s and h of every row of a dense integer matrix (A.3.3); h by Python ints."""
+    posall = X > 0
+    pos = posall & np.array([g in vocab for g in ids])[None, :]
+    return OrderedDict(
+        tx=X.sum(axis=1).astype(np.float64), g_all=posall.sum(axis=1), g=pos.sum(axis=1),
+        vtx=np.where(pos, X, 0).sum(axis=1).astype(np.float64), s=(pos & (X == 1)).sum(axis=1),
+        h=np.array([py_cell_hash((ids[c], X[i, c]) for c in np.flatnonzero(pos[i])) for i in range(len(X))],
+                   dtype=np.uint64))
+
+
+def _assert_same_row(a, b, skip=(), where=''):
+    """Two shard rows hold the same values (NaN equals NaN), timing and `skip` columns aside."""
+    for c in scs.SHARD_COLUMNS:
+        if c in scs.TIMING_COLUMNS or c in skip:
+            continue
+        assert (is_nan(a[c]) and is_nan(b[c])) or a[c] == b[c], (where, c, a[c], b[c])
+
+
+def _empty_rows_matrix():
+    """Rows 0, 2-3 and 7-9 are empty: first, right after rows longer than a block of 3 (rows 1, 4 and 6) and at the
+    end. Entries in the non-vocabulary columns 10 and 11, and singleton counts."""
+    X = np.zeros((10, RD_P), dtype=np.int64)
+    X[1, :6] = [1, 2, 1, 3, 1, 2]
+    X[4, :7] = 2
+    X[4, 10] = 5
+    X[5, 0] = 1
+    X[6, [3, 5, 7, 9, 11]] = [1, 1, 4, 1, 2]
+    return X
+
+
+@pytest.mark.parametrize('nnz_block,dense_values', [(1, 1), (3, 2 * RD_P), (7, 1), (4_000_000, 4_000_000)])
+def test_empty_rows_and_blocks_without_entries(tmp_path, monkeypatch, nnz_block, dense_values):
+    """FIX_SPEC L1 (measure-reader-1 = measure-metrics-1): a row block without stored entries no longer fails the
+    file (np.bincount of an empty input is int64, and NaN cannot be assigned into it). CSR, CSC and dense X with
+    empty rows first, right after rows longer than a block and at the end (dense: one-row blocks, or two-row blocks
+    of which rows 2-3 and 8-9 are all zero), and the same layouts without any stored entry (nnz = 0): every per-cell
+    array equals the dense reference, and every row value equals the CSC file's (CSC adds with np.add.at and never
+    had the defect)."""
+    monkeypatch.setattr(scs, 'NNZ_BLOCK', nnz_block)
+    monkeypatch.setattr(scs, 'DENSE_BLOCK_VALUES', dense_values)
+    rows = OrderedDict()
+    for name, X in (('rows', _empty_rows_matrix()), ('no_entries', np.zeros((4, RD_P), dtype=np.int64))):
+        ref = _cells_reference(X, RD_IDS, RD_VOCAB)
+        for layout in ('csc', 'csr', 'dense'):
+            path = tmp_path / f'{name}_{layout}' / 'xft9600' / 'xft9600_batch0.h5ad'
+            res = _measure_quiet(path, _reader_file(path, X, x_layout=layout))
+            row = res['row']
+            assert row['status'] == 'ok', (name, layout, row['error'])
+            for a in ('tx', 'g_all', 'g', 'vtx', 's', 'h'):
+                np.testing.assert_array_equal(res['arrays'][a], ref[a], err_msg=f'{name}:{layout}:{a}')
+            if layout != 'csc':
+                _assert_same_row(row, rows[(name, 'csc')], skip=('root', 'x_format'), where=(name, layout))
+            rows[(name, layout)] = row
+    r = rows[('rows', 'csr')]
+    assert (r['cells'], r['x_entries'], r['tx_mean'], r['genes_mean'], r['tx_median']) == (10, 20, 3.9, 1.8, 0.0)
+    r = rows[('no_entries', 'csr')]
+    assert (r['cells'], r['x_entries'], r['tx_median'], r['genes_median'], r['hash_eligible']) == (4, 0, 0.0, 0.0, 0)
+    assert (r['panel_detected_share'], r['top_genes']) == (0.0, '') and is_nan(r['vocab_tx_share'])
 
 
 # ------------------------------------------------------------------------------------------------------ 4. enumeration
