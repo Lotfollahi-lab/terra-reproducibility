@@ -4810,16 +4810,19 @@ def map_units(s, row, block, args):
     return out
 
 
-MAP_STYLE = {'rule_tiles': {'edgecolor': 'red', 'linewidth': 0.8, 'linestyle': '-'},
-             'rule_fovs': {'edgecolor': 'orange', 'linewidth': 1.0, 'linestyle': '--'},
-             'other': {'edgecolor': '0.72', 'linewidth': 0.6, 'linestyle': '-'}}
+# zorder: the rule's outlines lie above the grey ones (a grey FOV never hides a red tile edge), the holes above both
+MAP_STYLE = {'rule_tiles': {'edgecolor': 'red', 'linewidth': 0.8, 'linestyle': '-', 'zorder': 3},
+             'rule_fovs': {'edgecolor': 'orange', 'linewidth': 1.0, 'linestyle': '--', 'zorder': 3},
+             'other': {'edgecolor': '0.72', 'linewidth': 0.6, 'linestyle': '-', 'zorder': 2}}
+HOLE_ZORDER = 4
 
 
 def _draw_section_map(mpl, s, path, args, headline):
     """One section map (A.4.11; FIX_SPEC P): per file a scatter of the downsampled cells coloured by log10(tx + 1),
-    the low-depth units of map_units (the rule's source in colour, other low-depth units light grey), the holes, a
-    legend, and a suptitle with the dead-area share and source, tx_median and genes_median. `mpl`: (pyplot,
-    Rectangle, Patch, Line2D), imported by make_plots. Returns (per-file counts of the outlines drawn, suptitle)."""
+    the low-depth units of map_units (the rule's source in colour, drawn above the other low-depth units in light
+    grey), the holes, a legend, and a suptitle with the dead-area share and source, tx_median and genes_median.
+    `mpl`: (pyplot, Rectangle, Patch, Line2D), imported by make_plots. Returns (per-file counts of the outlines drawn,
+    suptitle)."""
     plt, Rectangle, Patch, Line2D = mpl
     files = s.get('_files') or []
     n = max(1, len(files))
@@ -4846,7 +4849,7 @@ def _draw_section_map(mpl, s, path, args, headline):
             hx, hy = hole_positions(block['tile_ix'], block['tile_iy'])
             if len(hx):
                 ax.scatter(block['tile_x0'] + (hx + 0.5) * size, block['tile_y0'] + (hy + 0.5) * size, marker='x',
-                           color='magenta', s=18, linewidths=0.8)
+                           color='magenta', s=18, linewidths=0.8, zorder=HOLE_ZORDER)
             c['holes'] = int(len(hx))
         for mask, key, style in ((units['fovs'][1], 'other_fovs', 'other'), (units['fovs'][0], 'rule_fovs',
                                                                             'rule_fovs')):

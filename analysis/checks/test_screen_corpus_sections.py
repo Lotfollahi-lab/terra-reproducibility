@@ -3480,8 +3480,8 @@ OUTLINE_KINDS = {(RED, '-'): 'rule_tiles', (ORANGE, '--'): 'rule_fovs', (GREY, '
 
 def _capture_figures(monkeypatch):
     """Wrap matplotlib's Figure.savefig: per saved file name what the figure holds as drawn: the suptitle, the legend
-    entries (label, edge colour or None), and per axes its title, x tick labels and unfilled rectangles (edge colour,
-    line style)."""
+    entries (label, edge colour or None), and per axes its title, x tick labels, unfilled rectangles (edge colour,
+    line style), their zorders and the zorders of the scatters without a colour array (the holes)."""
     from matplotlib.colors import to_rgba
     from matplotlib.figure import Figure
     from matplotlib.patches import Rectangle
@@ -3492,9 +3492,15 @@ def _capture_figures(monkeypatch):
         result = original(self, fname, *a, **kw)
         legend = [(t.get_text(), to_rgba(h.get_edgecolor()) if hasattr(h, 'get_edgecolor') else None)
                   for lg in self.legends for t, h in zip(lg.get_texts(), lg.legend_handles)]
+
+        def rects(ax):
+            return [p for p in ax.patches if isinstance(p, Rectangle) and not p.get_fill()]
         axes = [SimpleNamespace(title=ax.get_title(), ticks=[t.get_text() for t in ax.get_xticklabels()],
-                                outlines=[(to_rgba(p.get_edgecolor()), p.get_linestyle()) for p in ax.patches
-                                          if isinstance(p, Rectangle) and not p.get_fill()]) for ax in self.axes]
+                                outlines=[(to_rgba(p.get_edgecolor()), p.get_linestyle()) for p in rects(ax)],
+                                zorders=[((to_rgba(p.get_edgecolor()), p.get_linestyle()), p.get_zorder())
+                                         for p in rects(ax)],
+                                hole_zorders=[c.get_zorder() for c in ax.collections if c.get_array() is None])
+                for ax in self.axes]
         drawn[Path(fname).name] = SimpleNamespace(suptitle=self.get_suptitle(), legend=legend, axes=axes)
         return result
     monkeypatch.setattr(Figure, 'savefig', savefig)
@@ -3639,8 +3645,9 @@ def test_partner_maps_of_fixture_d(fx_d, tmp_path, monkeypatch):
 
 def test_map_of_a_two_file_section(tmp_path, monkeypatch):
     """FIX_SPEC P (r2-review-surface-1): a section with two files gets one panel per file, each outlined from its own
-    row['_dead']. File one (tile source, n_dead 3): three red rule tiles, its low FOV grey, one hole. File two (FOV
-    source, n_dead 2 < --dead_min_dead): every low unit grey. The index entry sums the two files."""
+    row['_dead']. File one (tile source, n_dead 3): three red rule tiles, its low FOV grey, one hole; the red outlines
+    lie above the grey one (whose edges they share), the hole above both. File two (FOV source, n_dead 2 <
+    --dead_min_dead): every low unit grey. The index entry sums the two files."""
     pytest.importorskip('matplotlib')
     drawn = _capture_figures(monkeypatch)
     grid = [(0, 0), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2), (2, 2)]          # (1, 1) is a hole
@@ -3670,6 +3677,10 @@ def test_map_of_a_two_file_section(tmp_path, monkeypatch):
     fig = drawn[entry['file']]
     panels = {ax.title: Counter(OUTLINE_KINDS[o] for o in ax.outlines) for ax in fig.axes if ax.title}
     assert panels == {'xfa7/one.h5ad': Counter(rule_tiles=3, other=1), 'xfa7/two.h5ad': Counter(other=3)}
+    first = next(ax for ax in fig.axes if ax.title == 'xfa7/one.h5ad')
+    z = {kind: {zo for o, zo in first.zorders if OUTLINE_KINDS[o] == kind} for kind in ('rule_tiles', 'other')}
+    assert len(z['rule_tiles']) == len(z['other']) == 1 and min(z['rule_tiles']) > max(z['other'])
+    assert len(first.hole_zorders) == 1 and first.hole_zorders[0] > max(z['rule_tiles'])
     assert fig.suptitle.split('\n')[2] == 'dead area 0.5 (tile), tx_median 100, genes_median 50'
 
 
