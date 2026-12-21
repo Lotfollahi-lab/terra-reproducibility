@@ -1,0 +1,106 @@
+#!/bin/bash
+#BSUB -G team361
+#BSUB -J cluster_stratified_split                                                                  # Job name
+#BSUB -o ../../logs/data_preparation/cluster_stratified_split/cluster_stratified_split_%J.out     # Standard output (the summary)
+#BSUB -e ../../logs/data_preparation/cluster_stratified_split/cluster_stratified_split_%J.err     # Standard error (the progress log)
+#BSUB -q normal                                                                                    # Queue name (CPU only)
+#BSUB -n 32                                                                                        # One core per worker process
+#BSUB -M 96G                                                                                       # Memory (the scan as in subsample_train_split, 24 GB peak with 32 processes, plus per-row clusters, keys and sort orders of the 96M parent rows)
+#BSUB -R "select[mem>96G] rusage[mem=96G] span[hosts=1]"                                           # Resource requirements: one host
+#BSUB -W 4:00                                                                                      # Walltime (hh:mm)
+
+# Cluster-stratified subset of the corpus's training split (DESIGN:
+# rebuttal/cluster_strat_2026-12-20): the per-section counts of the baseline subset
+# (default train_sub1pct, subsample_train_split.py), spread within each section over the
+# Leiden clusters of the labels folder with weights N_c ** ALPHA (low-quality clusters
+# keep their proportional share, caps MAX_BOOST x the proportional share), the cells of a
+# cluster those with the smallest keys of the baseline (coupled draws). One pass over the
+# cell ids (one process per job slot), then the parent's lengths lists at the subset's
+# rows. Writes to $OUT (default $TOK, next to the baseline; SPLIT =
+# <baseline>_cs_a<alpha>[_b<max_boost>][_lq<ratio>][_seed<seed>], e.g.
+# train_sub1pct_cs_a0p5):
+#   <corpus name>_precomputed_split_SPLIT.pkl (+ .json, the record, written last)
+#   <corpus name>_n_nonzero_tokens_SPLIT_<layout>.pkl (+ .json)
+#   <corpus name>_clusterstrat_SPLIT_sections.tsv, _clusters.tsv and _summary.json
+# Train on it as on the baseline (make_test_run_configs.py --precomputed_split ...
+# --precomputed_n_nonzero_tokens ...). Check the outputs without a corpus pass:
+# checks/check_cluster_split.py --tokenizer_folder_path $OUT --name <corpus name>.
+# Needs the labels' manifest.json (the clustering job's status command writes it once
+# every section is done).
+# Settings (bsub passes the environment on):
+#   CORPUS, TOK, OUT          corpus, tokenizer folder (parent and baseline splits, the
+#                             parent's lists), output
+#   LABELS                    the cluster labels folder (manifest.json, sections/)
+#   PARENT, BASELINE          default train, train_sub1pct
+#   ALPHA                     default 0.5 (cluster weights N_c ** ALPHA)
+#   MAX_BOOST                 default 10 (cap: MAX_BOOST x the proportional share)
+#   LOW_QUALITY_RATIO         default 0.5 (medians below this x the section's: no boost)
+#   SEED                      default 0 (the baseline's keys: coupled draws)
+#   LAYOUTS                   default "16x512 16x256 10x512 10x256 6x256"
+#   OVERWRITE=1               replace existing outputs
+#   DRY_RUN=1                 check everything, write nothing
+#   TERRA_SRC                 the src folder of a TERRA export to run with, put first on
+#                             PYTHONPATH (default: the venv's TERRA)
+#   VENV                      default /nfs/team361/sb75/.venvs/terra
+# Run from a `git archive` export of this repository (e.g. a review branch), write its
+# commit to REPRO_COMMIT at the top of the export, so that the record names the script's
+# commit. Submit from this folder; the logs directory must exist first:
+#   mkdir -p ../../logs/data_preparation/cluster_stratified_split && DRY_RUN=1 bsub < cluster_stratified_split.lsf
+#   mkdir -p ../../logs/data_preparation/cluster_stratified_split && bsub < cluster_stratified_split.lsf
+
+D=/lustre/scratch126/cellgen/lotfollahi/DATASETS
+TOK=${TOK:-$D/tokenizer}
+OUT=${OUT:-$TOK}
+CORPUS=${CORPUS:-$D/gold/cell-graph-tokenizer/hst_corpus_110m/hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704.dataset}
+LABELS=${LABELS:-$D/cluster_labels/hst_corpus_110m/leiden_log1p_r1}
+PARENT=${PARENT:-train}
+BASELINE=${BASELINE:-train_sub1pct}
+VENV=${VENV:-/nfs/team361/sb75/.venvs/terra}
+TERRA_SRC=${TERRA_SRC:-}
+read -ra LAYOUT_LIST <<< "${LAYOUTS:-16x512 16x256 10x512 10x256 6x256}"
+OPTIONS=(--alpha "${ALPHA:-0.5}" --max_boost "${MAX_BOOST:-10}"
+         --low_quality_ratio "${LOW_QUALITY_RATIO:-0.5}" --seed "${SEED:-0}")
+[[ "${OVERWRITE:-0}" == 1 ]] && OPTIONS+=(--overwrite)
+[[ "${DRY_RUN:-0}" == 1 ]] && OPTIONS+=(--dry_run)
+
+set -euo pipefail
+
+EXPECTED=""  # the folder 'import terra' must resolve to
+if [[ -n "$TERRA_SRC" ]]; then
+    if [[ ! -f "$TERRA_SRC/terra/__init__.py" ]]; then
+        echo "ERROR: TERRA_SRC='$TERRA_SRC' holds no terra package (give the src folder of a TERRA export)." >&2
+        exit 2
+    fi
+    EXPECTED=$(cd "$TERRA_SRC" && pwd -P)  # canonical path, to compare with Python's below
+    export PYTHONPATH="$EXPECTED${PYTHONPATH:+:$PYTHONPATH}"
+fi
+
+# Load your environment (some activate scripts read unset variables)
+set +u
+# shellcheck disable=SC1091
+source "$VENV/bin/activate"
+set -u
+# Progress lines reach the log as they happen
+export PYTHONUNBUFFERED=1
+
+TERRA_FILE=$(python -c "import os, terra; print(os.path.realpath(terra.__file__))")
+echo "TERRA imported from $TERRA_FILE"
+if [[ -n "$EXPECTED" ]]; then
+    case "$TERRA_FILE" in
+        "$EXPECTED"/*) ;;
+        *) echo "ERROR: 'import terra' resolves to $TERRA_FILE, not to the exported TERRA in $EXPECTED (the venv's install takes precedence over PYTHONPATH)." >&2
+           exit 2 ;;
+    esac
+fi
+
+# Run the Python script
+python cluster_stratified_split.py \
+    --tokenized_data_folder_path "$CORPUS" \
+    --tokenizer_folder_path "$TOK" \
+    --output_folder_path "$OUT" \
+    --labels_folder_path "$LABELS" \
+    --parent_split "$PARENT" \
+    --baseline_split "$BASELINE" \
+    --layouts "${LAYOUT_LIST[@]}" \
+    --workers "${LSB_DJOB_NUMPROC:-32}" \
+    "${OPTIONS[@]}"

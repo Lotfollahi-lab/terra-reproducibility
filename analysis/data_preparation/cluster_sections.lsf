@@ -1,0 +1,89 @@
+#!/bin/bash
+#BSUB -G team361
+#BSUB -J cluster_sections                                                                      # Job name (give the array at submission: -J "name[1-N]")
+#BSUB -o ../../logs/data_preparation/cluster_sections/cluster_sections_%J_%I.out              # Standard output (the progress log of the section)
+#BSUB -e ../../logs/data_preparation/cluster_sections/cluster_sections_%J_%I.err              # Standard error
+#BSUB -q normal                                                                                # Queue name (CPU only)
+#BSUB -n 4                                                                                     # Threads of PCA, kNN search (pynndescent) and BLAS
+#BSUB -M 48G                                                                                   # Memory (small tier: sections of up to 600,000 cells; the large tier overrides it)
+#BSUB -R "select[mem>48G] rusage[mem=48G] span[hosts=1]"                                       # Resource requirements: one host
+#BSUB -W 6:00                                                                                  # Walltime (hh:mm)
+
+# Leiden clusters of the cells of the training sections, for the cluster-stratified
+# training subset (cluster_sections.py; DESIGN: rebuttal/cluster_strat_2026-12-20). One
+# section per array element: element K clusters line K of $LABELS/tasks_$TIER.txt (written
+# by the plan subcommand: sections of more than 600,000 cells are in the large tier, each
+# tier listed largest first). Writes $LABELS/sections/<section>.npz and .json (the json
+# last: a section is done once it exists). A done section is skipped (EXTRA=--overwrite
+# redoes it); a section that fails leaves sections/<section>.failed (why) and its element
+# exits 1. Labels depend on the thread count for sections of 8,192 cells or more (the kNN
+# search), so keep -n of a tier when redoing sections; the json records the threads.
+# Settings (bsub passes the environment on):
+#   LABELS    the labels folder of the plan (required)
+#   TIER      small (default) or large: the task list the array runs
+#   VENV      default /nfs/team361/sb75/.venvs/terra
+#   EXTRA     more arguments of the run subcommand, e.g. "--overwrite" (the clustering
+#             options must be the same for every section, or status writes no manifest)
+# Run from a `git archive` export of this repository with its commit in REPRO_COMMIT at the
+# top of the export (the plan and section records name it), from its data_preparation
+# folder. Export on the farm22 head node (B: the branch to run):
+#   cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && B=origin/review/cluster-stratified-split && R=/nfs/team361/sb75/retok_checks/review_cluster_strat/repro_$(git rev-parse --short=8 $B) && if [ ! -d "$R/analysis" ]; then mkdir -p "$R" && git archive $B analysis/checks analysis/model_training analysis/data_preparation analysis/inference utils | tar -x -C "$R" && git rev-parse $B > "$R/REPRO_COMMIT"; fi && cd "$R/analysis/data_preparation"
+# Paths, from that folder. COMP: the baseline subset's composition (its quotas); SIL: the
+# silver root the corpus was tokenized from, $D/silver ($D/silver/hst_corpus_110m only holds
+# copies of or links to its dataset folders):
+#   D=/lustre/scratch126/cellgen/lotfollahi/DATASETS && NAME=hst_corpus_110m_32_None_None_None_None_None_shifted_log_knn_16_8704 && COMP=$D/tokenizer/${NAME}_subsample_train_sub1pct_composition.tsv && SIL=$D/silver && NAMES=$PWD/hst_corpus_110m/hst_corpus_110m_dataset_names.txt && LABELS=$D/cluster_labels/hst_corpus_110m/leiden_log1p_r1
+# 1. Plan (reads the metadata of every silver file of the corpus datasets; minutes):
+#   mkdir -p ../../logs/data_preparation/cluster_sections && bsub -G team361 -q normal -n 1 -M 8G -R "select[mem>8G] rusage[mem=8G]" -W 1:00 -J cluster_sections_plan -o ../../logs/data_preparation/cluster_sections/plan_%J.out -e ../../logs/data_preparation/cluster_sections/plan_%J.err "source /nfs/team361/sb75/.venvs/terra/bin/activate && python cluster_sections.py plan --composition_file_path $COMP --silver_directory_path $SIL --corpus_dataset_names_file_path $NAMES --labels_folder_path $LABELS"
+#   (it prints the array sizes: the line counts of tasks_small.txt and tasks_large.txt)
+# 2. Both tiers (an empty task list needs no array):
+#   NS=$(wc -l < $LABELS/tasks_small.txt) && LABELS=$LABELS TIER=small bsub -J "cluster_sections_small[1-$NS]" < cluster_sections.lsf
+#   NL=$(wc -l < $LABELS/tasks_large.txt) && LABELS=$LABELS TIER=large bsub -J "cluster_sections_large[1-$NL]" -n 8 -M 192G -R "select[mem>192G] rusage[mem=192G] span[hosts=1]" -W 12:00 < cluster_sections.lsf
+#   Resubmit failed or missing elements with the same tier and bsub options: status prints
+#   them per tier, e.g. -J "cluster_sections_small[3,17-19]" (a failed section is redone
+#   without --overwrite; its .failed file says why it failed).
+# 3. Status (exit 0 and manifest.json once every planned section is done, else exit 3 with
+#    the missing and failed sections; reads every npz, about 2 GB; fine on the head node):
+#   source /nfs/team361/sb75/.venvs/terra/bin/activate && python cluster_sections.py status --labels_folder_path $LABELS
+
+LABELS=${LABELS:-}
+TIER=${TIER:-small}
+VENV=${VENV:-/nfs/team361/sb75/.venvs/terra}
+read -ra EXTRA_ARGS <<< "${EXTRA:-}"
+
+set -euo pipefail
+
+if [[ -z "$LABELS" ]]; then
+    echo "ERROR: set LABELS to the labels folder of the plan (cluster_sections.py plan)." >&2
+    exit 2
+fi
+if [[ ! -f "$LABELS/plan.json" ]]; then
+    echo "ERROR: '$LABELS' holds no plan.json: run the plan subcommand first." >&2
+    exit 2
+fi
+if [[ "$TIER" != small && "$TIER" != large ]]; then
+    echo "ERROR: TIER='$TIER': use small or large." >&2
+    exit 2
+fi
+if [[ -z "${LSB_JOBINDEX:-}" || "${LSB_JOBINDEX}" == 0 ]]; then
+    echo "ERROR: not an array element (LSB_JOBINDEX is '${LSB_JOBINDEX:-}'): submit with -J \"cluster_sections_$TIER[1-N]\", N the lines of tasks_$TIER.txt." >&2
+    exit 2
+fi
+THREADS=${LSB_DJOB_NUMPROC:-1}
+
+# Load your environment (some activate scripts read unset variables)
+set +u
+# shellcheck disable=SC1091
+source "$VENV/bin/activate"
+set -u
+# Progress lines reach the log as they happen
+export PYTHONUNBUFFERED=1
+
+echo "cluster_sections: tier $TIER, task $LSB_JOBINDEX, $THREADS threads, labels $LABELS, host $(hostname)"
+
+# Run the Python script
+python cluster_sections.py run \
+    --labels_folder_path "$LABELS" \
+    --tier "$TIER" \
+    --task_index "$LSB_JOBINDEX" \
+    --threads "$THREADS" \
+    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
