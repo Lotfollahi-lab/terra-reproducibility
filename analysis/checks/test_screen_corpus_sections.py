@@ -3536,6 +3536,28 @@ def test_manual_keep_of_a_rule_excluded_section_keeps_its_heldout_tags():
         assert out['tags']['1_batch0'] == [] and out['notes']['1_batch0'] == [] and out['gone'] == {'1_batch0'}
 
 
+def test_gene_dropout_list_holds_only_noted_sections():
+    """rv-mut-6 (N08; R1): the gene-dropout list holds the sections with the NOTE (n >= need), not every section with
+    a dropout: 1_batch1 (2 dropouts, below need, no note) is not listed."""
+    base = {'dataset_id': '1', 'dataset_unit': '1|u', 'split': 'train', 'cells': 100}
+    secs = [dict(base, section='1_batch0', gene_dropouts=6, dropout_genes='a,b,c,d,e', _dropout_note=True),
+            dict(base, section='1_batch1', gene_dropouts=2, dropout_genes='a,b', _dropout_note=False)]
+    info = scs.information_lines(secs, {'1|u': {'dataset_id': '1'}})
+    assert [(e['unit'], [r['section'] for r in e['sections']]) for e in info['gene_dropouts']] == [
+        ('1|u', ['1_batch0'])]
+
+
+def test_alignment_member_by_original_id_or_n_genes_below_alone():
+    """rv-mut-3 (N19, also N18; R2 members: at least one of the FOUR metrics finite): a sibling whose only finite
+    metric is original_id_match_share (or n_genes_below_share) counts in n: 1 of 3, a review tag, not 1 of 2
+    (dataset-wide)."""
+    for kw in (dict(exceed=NAN, spearman=NAN, om=1.0), dict(exceed=NAN, spearman=NAN, below=0.0)):
+        secs = [_align_sec('6_batch0', exceed=0.4), _align_sec('6_batch1'), _align_sec('6_batch2', **kw)]
+        review, got, _ = _align_run(secs)
+        assert [(s['_align_member'], s['_align_n']) for s in secs] == [(True, 3)] * 3, kw
+        assert review['6_batch0'] == ['before', 'obs_misaligned:provider_exceed=0.4', 'after'] and got == [], kw
+
+
 # ----------------------------------------------------------------------------------------------- 18. robust statistics
 ROBUST_CASES = [
     # case, value, peers, metric whose spec applies, threshold overrides, n_peers, peer median, z, flag
