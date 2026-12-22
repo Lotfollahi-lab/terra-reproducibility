@@ -3353,6 +3353,48 @@ def test_near_copies_one_condition_at_a_time():
     assert near == []
 
 
+def _provider_file(tmp_path, name, obs_extra, n=120, index_name=None):
+    """tm-10 / tm-17: one small Xenium-like file of section 9401_batch0, measured with measure_file: (row, X)."""
+    ids = sss.panel_ids(90, 40)
+    w = sss.gene_weights('k', name, np.arange(40))
+    X = sss.draw_cells(f'k:{name}', n, 60, w)
+    obs = OrderedDict([('cell_id', np.array([f'9401_batch0_{i}' for i in range(n)], dtype=object))])
+    obs.update(obs_extra)
+    path = tmp_path / 'xfk9401' / f'{name}.h5ad'
+    uns = {'dataset_id': '9401', 'batch': 'batch0', 'assay': 'xenium', 'tissue': 'skin', 'species': 'human',
+           'condition': 'healthy'}
+    sss.write_h5ad(path, X, ids, obs=obs, obs_index=[f'c{i}' for i in range(n)], spatial=sss.grid(11)[:n], uns=uns)
+    if index_name:
+        import h5py
+        with h5py.File(path, 'r+') as f:
+            f['obs'].move('_index', index_name)
+            f['obs'].attrs['_index'] = index_name
+    settings = argparse.Namespace(hash_min_transcripts=20.0, tile_spacings=25.0, tile_min_cells=20,
+                                  dead_tile_factor=0.25, downsample=50000, seed=0, heldout_split={})
+    info = {'folder': 'xfk9401', 'dataset_id': '9401', 'root': str(tmp_path), 'file': path.name, 'file_index': 0}
+    return scs.measure_file(str(path), info, frozenset(ids), settings)['row'], X
+
+
+def test_control_columns_and_an_obs_index_by_its_attribute(tmp_path):
+    """tm-10 (S08): Xenium's unassigned codewords are 'other' controls, not negative ones (A.3.4). tm-17 (S55): an obs
+    index stored under another name than '_index' is found through the group's _index attribute (107 real files),
+    so original_cell_id is compared with it."""
+    n = 120
+    ctl = OrderedDict([('transcript_counts', np.full(n, 100.0)), ('control_probe_counts', np.full(n, 1.0)),
+                       ('control_codeword_counts', np.full(n, 1.5)), ('unassigned_codeword_counts', np.full(n, 8.0)),
+                       ('deprecated_codeword_counts', np.full(n, 1.0)), ('genomic_control_counts', np.full(n, 1.0))])
+    row, _ = _provider_file(tmp_path, 'controls', ctl, n=n)
+    assert row['neg_control_columns'] == 'control_probe_counts,control_codeword_counts'
+    assert row['other_control_columns'] == ('unassigned_codeword_counts,deprecated_codeword_counts,'
+                                            'genomic_control_counts')
+    assert row['neg_control_share'] == pytest.approx(2.5 / 102.5)
+    assert row['other_control_share'] == pytest.approx(10.0 / 110.0)
+    orig = np.array([f'c{i}' for i in range(n)], dtype=object)
+    orig[:12] = 'other'                                        # 10 % differ
+    row, _ = _provider_file(tmp_path, 'cell_index', OrderedDict([('original_cell_id', orig)]), n=n, index_name='cell')
+    assert row['status'] == 'ok' and row['original_id_match_share'] == pytest.approx(0.9)
+
+
 # ----------------------------------------------------------------------------------------------- 18. robust statistics
 ROBUST_CASES = [
     # case, value, peers, metric whose spec applies, threshold overrides, n_peers, peer median, z, flag
