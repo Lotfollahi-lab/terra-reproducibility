@@ -4725,8 +4725,10 @@ def test_measure_lsf_refuses_datasets_in_an_array_element(tmp_path):
 def test_decide_lsf_passes_decide_args(tmp_path):
     """FIX_SPEC L8 (decide-rules-4): DECIDE_ARGS reaches decide after the other options (so its value of an option
     wins), split at spaces, tabs and newlines and never glob-expanded (the glob matches files in the LSF's folder);
-    unset, empty or blank, decide gets exactly the options it got before. The settings comment block names
-    DECIDE_ARGS, and the GUARD_SIGN_OFF comment says that an override pass can trigger new guard groups (FIX_SPEC D)."""
+    unset, empty or blank, decide gets exactly the options it got before. --out_prefix and --screen_dir, also
+    abbreviated or with '=', are refused before python runs (review rv-ops-1: the LSF's last line reads
+    ${OUT_PREFIX}_decisions.tsv). The settings comment block names DECIDE_ARGS, and the GUARD_SIGN_OFF comment says
+    that an override pass can trigger new guard groups (FIX_SPEC D)."""
     base = ['-B', 'screen_corpus_sections.py', 'decide', '--screen_dir', str(tmp_path / 'out'), '--out_prefix',
             str(tmp_path / 'out' / 'decide' / 'corpus_screen')]
     for value in (None, '', '  \t '):
@@ -4752,6 +4754,14 @@ def test_decide_lsf_passes_decide_args(tmp_path):
     assert (parsed.floor_share_exclude, parsed.align_dataset_share, parsed.z_low, parsed.overrides) == (
         'none', 0.4, 3.5, 'screen_corpus_sections_*.lsf')
     assert parsed.guard_sign_off == ['dataset=7', 'tissue=skin'] and parsed.no_overlay_audit is True
+    # rv-ops-1: DECIDE_ARGS may not move the outputs or the measure folder (the LSF's last line tests
+    # ${OUT_PREFIX}_decisions.tsv); argparse also takes abbreviations and the = form, so these are refused too
+    for value in ('--out_prefix /y/p', '--out_prefix=/y/p', '--out /y/p', '--z_low 3.5\n--screen_dir /z', '--scr=/z'):
+        ns = scs.build_parser().parse_args(base[2:] + ['--no_overlay_audit'] + value.split())
+        assert (ns.screen_dir, ns.out_prefix) != (base[4], base[6]), value      # decide alone would take it
+        code, calls, so, se = _run_lsf(DECIDE_LSF, tmp_path, dict(NO_OVERLAY_AUDIT='1', DECIDE_ARGS=value))
+        assert (code, calls) == (2, []), (value, code, calls, se)
+        assert 'set OUT / OUT_PREFIX instead' in se, (value, se)
     head = DECIDE_LSF.read_text().split('\nVENV=')[0]
     settings = ' '.join(line.lstrip('# ').strip() for line in head.splitlines() if line.startswith('#'))
     assert 'DECIDE_ARGS further decide options, passed last' in ' '.join(settings.split()), settings

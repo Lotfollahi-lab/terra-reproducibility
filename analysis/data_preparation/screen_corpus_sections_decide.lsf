@@ -29,7 +29,8 @@
 #   DECIDE_ARGS       further decide options, passed last; split at spaces, tabs and newlines, without glob
 #                     expansion; unset or empty: none. E.g. thresholds of A.4.5:
 #                     DECIDE_ARGS="--floor_share_exclude none --align_dataset_share 0.4" (summary.json records the
-#                     settings used)
+#                     settings used). --out_prefix and --screen_dir are refused (exit 2; the last line of the .out
+#                     reads ${OUT_PREFIX}_decisions.tsv): set OUT_PREFIX / OUT instead
 #   ALLOW_PARTIAL=1, ALLOW_FAILED_FILES=1, ALLOW_MISSING_AUDIT_ROWS=1, NO_PLOTS=1, OVERWRITE=1
 #   VENV              default /nfs/team361/sb75/.venvs/terra
 # Submit (farm22 head node, this folder of the export):
@@ -53,6 +54,13 @@ if [[ -n "${GUARD_SIGN_OFF:-}" ]]; then read -ra SIGN_OFF_LIST <<< "$GUARD_SIGN_
 [[ "${NO_PLOTS:-0}" == 1 ]] && OPTIONS+=(--no_plots)
 [[ "${OVERWRITE:-0}" == 1 ]] && OPTIONS+=(--overwrite)
 if [[ -n "${DECIDE_ARGS:-}" ]]; then read -r -d '' -a DECIDE_ARG_LIST <<< "$DECIDE_ARGS" || true; OPTIONS+=(${DECIDE_ARG_LIST[@]+"${DECIDE_ARG_LIST[@]}"}); fi
+for ARG in ${DECIDE_ARG_LIST[@]+"${DECIDE_ARG_LIST[@]}"}; do    # argparse also takes abbreviations and the = form
+    NAME=${ARG%%=*}
+    if [[ ${#NAME} -ge 4 && ( "--out_prefix" == "$NAME"* || "--screen_dir" == "$NAME"* ) ]]; then
+        echo "ERROR: DECIDE_ARGS holds '$ARG': the status line below reads \${OUT_PREFIX}_decisions.tsv; set OUT / OUT_PREFIX instead." >&2
+        exit 2
+    fi
+done
 
 set -euo pipefail
 export HDF5_USE_FILE_LOCKING=FALSE OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONUNBUFFERED=1 MPLBACKEND=Agg

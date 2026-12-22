@@ -116,7 +116,8 @@ of the branch, with REPRO_COMMIT at its top):
   counts manual excludes, so if that pass's report section 4 (or summary.json
   guard.triggered) lists groups that no earlier report listed, rerun with
   their tokens, and check the shares: a token signed earlier also accepts a
-  larger loss; further decide options go in DECIDE_ARGS):
+  larger loss; further decide options go in DECIDE_ARGS, which refuses
+  --out_prefix and --screen_dir: set OUT_PREFIX / OUT instead):
     OUT=<folder> OVERLAY_TSV=<audit TSV> bsub < screen_corpus_sections_decide.lsf
   local (any env with numpy, scipy, h5py; matplotlib for the plots):
     python -B screen_corpus_sections.py measure --out_dir out --token_dict token_dictionary_homo_sapiens.pkl \\
