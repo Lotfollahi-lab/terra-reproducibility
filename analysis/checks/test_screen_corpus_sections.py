@@ -3263,6 +3263,96 @@ def test_rule_pass_shares_and_thresholds():
         assert run(gene_dropouts=n_drop, _n_G=n_g) == ([], [], want), (n_g, n_drop)
 
 
+def _flag_section(name, unit, tx, assay='xenium', panel='P', size='700-1500'):
+    s = {'section': name, 'dataset_unit': unit, 'peer_group': f'{assay}|{panel}', '_assay': assay, 'size_bin': size,
+         '_notes': []}
+    for m in scs.METRIC_SPECS:
+        s[m] = NAN
+    s['tx_median'] = tx
+    return s
+
+
+def test_section_flags_panel_peers_exclude_the_own_unit():
+    """tm-13 (S43): panel peers are the sections of the panel group's OTHER dataset units; tm-22 (S14): exactly
+    --min_group_sections (5) panel peers are enough for the panel basis. A 2-section unit (too small for the dataset
+    basis) plus 5 single-section units of one panel."""
+    args = scs.decide_defaults()
+    secs = [_flag_section('20_batch0', 'uA', 60), _flag_section('20_batch1', 'uA', 62)] + [
+        _flag_section(f'{21 + k}_batch0', f'u{k}', 200 + 10 * k) for k in range(5)]
+    units = OrderedDict()
+    for s in secs:
+        units.setdefault(s['dataset_unit'], {'sections': []})['sections'].append(s)
+    scs.section_flags(secs, units, args)
+    a = secs[0]
+    assert (a['tx_median_basis'], a['tx_median_n_peers']) == ('panel', 5)
+    assert a['tx_median_peer_median'] == pytest.approx(220.0)
+    assert sorted(p['section'] for p in a['_peers']['tx_median']) == [f'{21 + k}_batch0' for k in range(5)]
+
+
+def _profile_section(name, totals, genes):
+    order = np.argsort(np.asarray(genes, dtype='U'))
+    ids = np.asarray(genes, dtype='U')[order]
+    return {'section': name, '_gene_set': frozenset(genes), '_gene_ids': ids,
+            '_gene_totals': np.asarray(totals, np.float64)[order]}
+
+
+def test_unit_profiles_edges():
+    """tm-18: gene dropouts only in units of >= 5 sections (S21); profile_r against median(ln1p CPM) of the peers,
+    which differs from ln1p(median CPM) for an even number of peers (S20)."""
+    args = scs.decide_defaults()
+    rng = np.random.default_rng(7)
+    genes = [f'ENSG{k:05d}' for k in range(40)]
+    base = rng.uniform(50, 500, size=40)
+    # 4 sections; the first has gene 0 dropped out: no dropout count in a unit of 4
+    members = []
+    for k in range(4):
+        t = base * rng.uniform(0.7, 1.3, size=40)
+        if k == 0:
+            t[0] = 0.0
+        members.append(_profile_section(f'30_batch{k}', t, genes))
+    scs.unit_profiles({'u30': {'sections': members}}, args)
+    assert all(is_nan(s['gene_dropouts']) and s['dropout_genes'] == '' for s in members)
+    # 5 sections (4 peers each): profile_r of the first against a dense reference
+    members = [_profile_section(f'31_batch{k}', base * rng.uniform(0.5, 1.5, size=40), genes) for k in range(5)]
+    scs.unit_profiles({'u31': {'sections': members}}, args)
+    M = np.vstack([s['_gene_totals'] for s in members])
+    cpm = 1e6 * M / M.sum(axis=1, keepdims=True)
+    lc = np.log1p(cpm)
+    sel = np.median(cpm[1:], axis=0) >= args.profile_min_cpm
+    want = float(np.corrcoef(lc[0, sel], np.median(lc[1:][:, sel], axis=0))[0, 1])
+    assert members[0]['profile_r'] == pytest.approx(want, rel=1e-12, abs=1e-15)
+
+
+def _near_section(name, split, cells, w, h, genes, totals, dataset=None):
+    order = np.argsort(np.asarray(genes, dtype='U'))
+    return {'section': name, 'split': split, 'dataset_id': dataset or name.split('_')[0], '_assay': 'xenium',
+            'cells': cells, 'x_min': 0.0, 'x_max': float(w), 'y_min': 0.0, 'y_max': float(h),
+            '_gene_set': frozenset(genes), '_gene_ids': np.asarray(genes, dtype='U')[order],
+            '_gene_totals': np.asarray(totals, np.float64)[order]}
+
+
+def test_near_copies_one_condition_at_a_time():
+    """tm-15: a rotated copy matches (S44); shared genes count against the LARGER gene set (S45); the cell-count
+    ratio alone rules a pair out (S19)."""
+    args = scs.decide_defaults()
+    rng = np.random.default_rng(3)
+    g5k = [f'ENSG{k:05d}' for k in range(5000)]
+    t5k = rng.uniform(1, 100, size=5000)
+    # x and y extents exchanged, train vs held out of another dataset
+    near = scs.near_copies([_near_section('8001_batch0', 'train', 10000, 1000, 500, g5k, t5k),
+                            _near_section('8002_batch0', 'test', 10000, 500, 1000, g5k, t5k)], args)
+    assert [(r['section_a'], r['section_b'], r['rotated'], r['tagged']) for r in near] == [
+        ('8001_batch0', '8002_batch0', True, True)]
+    # a 480-gene panel inside a 5,000-gene panel: not a near copy
+    near = scs.near_copies([_near_section('8003_batch0', 'train', 10000, 1000, 1000, g5k[:480], t5k[:480]),
+                            _near_section('8004_batch0', 'train', 10000, 1000, 1000, g5k, t5k)], args)
+    assert near == []
+    # identical genes and extents, twice the cells: not a near copy
+    near = scs.near_copies([_near_section('8005_batch0', 'train', 10000, 1000, 1000, g5k, t5k),
+                            _near_section('8006_batch0', 'train', 20000, 1000, 1000, g5k, t5k)], args)
+    assert near == []
+
+
 # ----------------------------------------------------------------------------------------------- 18. robust statistics
 ROBUST_CASES = [
     # case, value, peers, metric whose spec applies, threshold overrides, n_peers, peer median, z, flag
