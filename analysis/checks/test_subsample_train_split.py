@@ -2213,6 +2213,29 @@ def test_apply_decisions(toy, written, tmp_path, caplog):
     assert record['screen']['allow_cell_count_mismatch'] is True
 
 
+def test_apply_decisions_compares_the_cells_of_exclude_rows(toy, tmp_path):
+    """Mutation review tm-20 (B04): the cells of an exclude row are compared
+    with the section's parent rows as those of a keep row are (a stale
+    decisions file whose exclude rows disagree with the corpus is
+    refused, or recorded with allow_mismatch)."""
+    sections, sizes = _parent_sizes(_cell_ids(toy['corpus']))
+    parent = dict(zip(sections, sizes))
+    corpus = dict(parent)
+    corpus.update({'49_batch0': 60, '1002_batch1': 40, '1002_batch3': 90})
+    path = _write_decisions(tmp_path / 'exclude_cells.tsv', _changed(
+        DECISIONS, '59_batch1', cells=parent['59_batch1'] + 1))
+    with pytest.raises(sts.Failure,
+                       match=r"1 keep/exclude rows whose cells are not the "
+                             r"section's rows in the corpus(.|\n)*"
+                             r'59_batch1: cells 3, corpus rows 2'):
+        sts.apply_decisions(sts.read_decisions(str(path)), sections, sizes,
+                            corpus, sorted(VAL + TEST), False)
+    _, info = sts.apply_decisions(sts.read_decisions(str(path)), sections,
+                                  sizes, corpus, sorted(VAL + TEST), True)
+    assert info['cell_count_mismatches'] == [
+        {'section': '59_batch1', 'cells': 3, 'parent_rows': 2}]
+
+
 # ------------------------------------------------ 5. the screened run
 
 def test_screened_run(toy, written, screened):
@@ -2612,6 +2635,31 @@ def test_totals_and_match_records(toy, written, screened, tmp_path, caplog):
         f"{record['terra_commit']}: set TERRA_SRC to the same export")
     assert record['sampling']['matched_record']['terra_commit'] == 'abc1234'
     assert all(w in caplog.text for w in warnings)
+
+
+def test_match_record_size_and_population_floors(toy, screened, tmp_path):
+    """Mutation review tm-20 (B07, B08): a match record whose n_rows is not
+    its sampling T is refused; a total between the floors of the screened
+    population (8 sections) and those of the parent (10) is sampled, one
+    row per kept section and one more."""
+    sections, _ = _parent_sizes(_cell_ids(toy['corpus']))
+    decisions = str(screened['decisions'])
+    rec = json.loads(Path(screened['records'][0]).read_text())
+    T = rec['sampling']['T']
+    rec['n_rows'] = T + 1
+    edited = tmp_path / 'n_rows_not_T.pkl.json'
+    edited.write_text(json.dumps(rec))
+    _refuses(toy, tmp_path, f'n_rows {T + 1} is not its sampling T {T}',
+             '--exclude_sections', decisions, '--match_records', str(edited),
+             fractions=None)
+    out = tmp_path / 'total_9'
+    out.mkdir()
+    _run_with(sts, toy, out, '--exclude_sections', decisions, '--totals', '9',
+              fractions=None, layouts=['3x8'])
+    quotas = _quotas_of(out, 'train_qc_n9', sections)
+    assert sum(quotas) == 9
+    assert all((q == 0) if s in SCREENED_OUT else q >= 1
+               for s, q in zip(sections, quotas))
 
 
 # ------------------------------------ 7. TERRA reads the screened splits
@@ -3085,6 +3133,104 @@ def test_checker_reports_unreadable_records(written, tmp_path):
     result = _check_subsets(folder, '--no_heldout_file')
     assert result.returncode == 2
     assert result.stdout.startswith('ERROR: no subset of ')
+
+
+def test_checker_fails_rows_of_a_screened_out_section(toy, screened,
+                                                      tmp_path):
+    """Mutation review tm-16 (C06, C11, C12): one row of a kept section of
+    train_qc_sub5pct replaced by a row of the screened-out 59_batch1, and
+    the composition table changed to match (59_batch1 n = 1, the kept
+    section n - 1). T, the per-section recount and min(m, N) <= n still
+    hold, so the composition line fails only through 'screened out: n = 0'
+    and the recount only through 'no row of a screened-out section'."""
+    cell_ids = _cell_ids(toy['corpus'])
+
+    def plant(folder):
+        paths = _paths(folder, 'train_qc_sub5pct')
+        lines = paths['composition'].read_text().split('\n')
+        header = lines[1].split('\t')
+        col_n, col_d = header.index('n'), header.index('decision')
+        k = next(j for j, line in enumerate(lines[2:], 2)
+                 if line and line.split('\t')[col_d] == 'keep'
+                 and int(line.split('\t')[col_n]) >= 2)
+        i = next(j for j, line in enumerate(lines)
+                 if line.startswith('59_batch1\t'))
+        for j, delta in ((k, -1), (i, 1)):
+            row = lines[j].split('\t')
+            row[col_n] = str(int(row[col_n]) + delta)
+            lines[j] = '\t'.join(row)
+        paths['composition'].write_text('\n'.join(lines))
+        kept = lines[k].split('\t')[0]
+        split = pickle.loads(paths['split'].read_bytes())
+        drop = next(r for r in split['indices']
+                    if _batch_id(cell_ids[r]) == kept)
+        add = next(r for r, c in enumerate(cell_ids)
+                   if _batch_id(c) == '59_batch1')
+        split['indices'] = sorted([r for r in split['indices'] if r != drop]
+                                  + [add])
+        paths['split'].write_bytes(pickle.dumps(split))
+    result, failed, _ = _checker_lines(screened['out'], tmp_path, plant,
+                                       '--corpus_path', str(toy['corpus']))
+    assert result.returncode == 1, result.stdout[-3000:]
+    assert ('FAIL train_qc_sub5pct: composition table, 10 sections (2 '
+            'screened out), none held out; N_parent sums to train N, n to T; '
+            'screened out: n = 0, rule excluded; kept: min(m, N) <= n <= N'
+            ) in failed, failed
+    assert ('FAIL train_qc_sub5pct: rows recounted from the corpus cell ids: '
+            'n per section = the table, no row of a screened-out or held-out '
+            'section') in failed, failed
+
+
+def test_check_screen_cross_checks(screened, tmp_path):
+    """Mutation review tm-21 (C10, C08, C05): one changed copy per
+    cross-check of check_screen; each fails through the clause the mutant
+    drops."""
+    screened_line = ('FAIL train_qc_sub5pct: screened-out sections = the '
+                     'exclude rows of the decisions (2 sections, 286 parent '
+                     'rows)')
+
+    def record_edit(edit):
+        def change(folder):
+            path = _paths(folder, 'train_qc_sub5pct')['record']
+            rec = json.loads(path.read_text())
+            edit(rec)
+            path.write_text(json.dumps(rec))
+        return change
+    # C10: the record's excluded list in another order (same set, same
+    # cells, same sha256 of the table's list)
+    _, failed, _ = _checker_lines(screened['out'], tmp_path, record_edit(
+        lambda rec: rec['screen'].update(
+            excluded_sections=rec['screen']['excluded_sections'][::-1])))
+    assert screened_line in failed, failed
+    # C08: the record's n_rows_kept off by one
+    _, failed, _ = _checker_lines(screened['out'], tmp_path, record_edit(
+        lambda rec: rec['screen'].update(
+            n_rows_kept=rec['screen']['n_rows_kept'] + 1)))
+    assert ('FAIL train_qc_sub5pct: population N = 625 = sum of N_parent of '
+            'kept sections = summary N = record sampling.N') in failed, failed
+    # C05: a decisions file with a third exclude row (a held-out section),
+    # its sha256 recorded in the record and the summary of train_qc_sub5pct
+    edited = tmp_path / 'c05' / 'decisions.tsv'
+    _write_decisions(edited, _changed(DECISIONS, '49_batch0',
+                                      decision='exclude'))
+    digest = hashlib.sha256(edited.read_bytes()).hexdigest()
+
+    def new_sha(folder):
+        paths = _paths(folder, 'train_qc_sub5pct')
+        for key in ('record', 'summary'):
+            data = json.loads(paths[key].read_text())
+            data['screen']['decisions_sha256'] = digest
+            paths[key].write_text(json.dumps(data))
+    _, failed, lines = _checker_lines(screened['out'], tmp_path, new_sha,
+                                      '--decisions', str(edited))
+    assert ('PASS train_qc_sub5pct: decisions file decisions.tsv has the '
+            'recorded sha256') in lines
+    assert screened_line in failed, failed
+    # (L10: the exclude row of a section outside the table is reported, and
+    # does not stop the other lines)
+    assert ('FAIL train_qc_sub5pct: N_parent of every keep and exclude row '
+            '= its cells in the decisions (recorded mismatches: 0); differ: '
+            '49_batch0 (cells 60, N_parent none)') in failed, failed
 
 
 # ------------------------------------------------------- 10. faults
