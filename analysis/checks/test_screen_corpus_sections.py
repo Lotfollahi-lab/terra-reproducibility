@@ -2419,6 +2419,10 @@ def test_manual_pass_changes_are_named(fx_d, tmp_path):
     assert secs['9110_batch0']['decision'] == secs['9110_batch0']['rule_decision'] == 'review'
     assert 'duplicate_few_eligible' in secs['9110_batch0']['rule_reasons']
     assert 'duplicate_few_eligible' not in secs['9110_batch0']['all_reasons']
+    # review rv-report-1: section 7's mark gives the first-pass tag that the row's final reasons no longer show
+    assert (f"    9110_batch0: {secs['9110_batch0']['reason']}  [section line required: first-pass reasons hold "
+            'duplicate_few_eligible (not in the final reasons: duplicate_few_eligible:9101_batch0:0.25)]'
+            in _report(prefix)[1][7])
     info = _summary(prefix)['information']
     changes = OrderedDict((c['section'], c) for c in info['decision_changes'])
     assert list(changes) == [s for s in got if s != '9102_batch2']
@@ -3596,10 +3600,12 @@ def _expected_marks(secs):
     for s, r in secs.items():
         if r['split'] != 'train' or r['decision'] != 'review':
             continue
-        tags = list(OrderedDict.fromkeys(t.split(':')[0] for t in _tokens(r['rule_reasons'])
-                                         if t.split(':')[0] in COPY_LEAK))
+        full = [t for t in _tokens(r['rule_reasons']) if t.split(':')[0] in COPY_LEAK]
+        tags = list(OrderedDict.fromkeys(t.split(':')[0] for t in full))
+        hidden = [t for t in full if t not in _tokens(r['reason'])]
         out[s] = (f"first-pass decision {r['rule_decision']}" if r['rule_decision'] != 'review'
-                  else 'first-pass reasons hold ' + ', '.join(tags) if tags else None)
+                  else 'first-pass reasons hold ' + ', '.join(tags)
+                  + (f" (not in the final reasons: {';'.join(hidden)})" if hidden else '') if tags else None)
     return out
 
 
@@ -4037,7 +4043,8 @@ def test_section_7_marks_and_dataset_lines(tmp_path):
     B (400, sharing 40 with C) and R (300, a first-pass review row). With C and R overridden, section 7 lists only B
     (first-pass decision keep) and prints no dataset line; with only C overridden it lists B and R, and its dataset
     line is accepted by read_overrides and resolves R. The marks follow the first-pass reasons (rule_reasons), not the
-    final ones."""
+    final ones, and give in full the first-pass copy or leak tokens that the final reasons no longer show (review
+    rv-report-1)."""
     args = scs.decide_defaults()
     cells = OrderedDict([('7_batch0', 600), ('7_batch1', 500), ('7_batch2', 400), ('7_batch3', 300)])
     pairs = [_dup_pair('7_batch0', '7_batch1', cells, 400), _dup_pair('7_batch1', '7_batch2', cells, 40)]
@@ -4085,7 +4092,8 @@ def test_section_7_marks_and_dataset_lines(tmp_path):
              'rule_reasons': 'audit_close_pairs', 'all_reasons': 'audit_close_pairs;duplicate_few_eligible:8_batch2'}]
     assert scs.override_paste_lines(rows) == [
         '  dataset 8:',
-        '    8_batch0: audit_close_pairs  [section line required: first-pass reasons hold shares_cells]',
+        '    8_batch0: audit_close_pairs  [section line required: first-pass reasons hold shares_cells (not in the '
+        'final reasons: shares_cells:8_batch2:150)]',
         '    8_batch1: audit_close_pairs;duplicate_few_eligible:8_batch2', '8_batch0\tkeep\t', '8_batch1\tkeep\t',
         'dataset:8\tkeep\t']
     info = OrderedDict((r['section'], {'split': 'train', 'dataset_id': '8', 'rule_decision': 'review',

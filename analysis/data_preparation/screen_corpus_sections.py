@@ -4492,12 +4492,15 @@ def section_value_lines(s, units, medians):
 def section_line_required(s):
     """FIX_SPEC R6 / L9: a review row that a dataset:<id> override row does not resolve (read_overrides): its
     first-pass decision is not review, or its first-pass reasons hold a copy or leak tag. '' when a dataset row
-    resolves it, else the reason."""
+    resolves it, else the reason. The first-pass copy or leak tokens that the row's final reasons no longer show are
+    given in full (review rv-report-1), since report section 7 lists the final reasons only."""
     if s.get('rule_decision') != 'review':
         return f"first-pass decision {s.get('rule_decision')}"
     tags = copy_or_leak_tags(_tokens(s.get('rule_reasons')))
     if tags:
-        return 'first-pass reasons hold ' + ', '.join(OrderedDict.fromkeys(t.split(':')[0] for t in tags))
+        hidden = [t for t in tags if t not in _tokens(s.get('reason'))]
+        return ('first-pass reasons hold ' + ', '.join(OrderedDict.fromkeys(t.split(':')[0] for t in tags))
+                + (f" (not in the final reasons: {';'.join(hidden)})" if hidden else ''))
     return ''
 
 
