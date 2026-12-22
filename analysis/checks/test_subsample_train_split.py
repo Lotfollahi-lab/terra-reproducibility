@@ -3073,6 +3073,38 @@ def test_checker_compares_n_parent_with_the_decisions(toy, screened,
         for s in sorted(QC_SPLITS)], failed
 
 
+def test_recorded_mismatch_must_name_the_n_parent(toy, tmp_path):
+    """Review rv-mut-9 (N59; L10): a mismatch recorded by
+    --allow_cell_count_mismatch is exempt only if it names the N_parent of
+    the table too; the record's parent_rows edited from 130 to 129 is a FAIL
+    line like an edited cells field (the verifier's test, renamed from
+    test_rvkill_l10_recorded_mismatch_must_name_n_parent)."""
+    line = ('N_parent of every keep and exclude row = its cells in the '
+            'decisions (recorded mismatches: {})')
+    folder = tmp_path / 'allowed'
+    folder.mkdir()
+    for p in toy['tok'].iterdir():
+        shutil.copy(p, folder / p.name)
+    mismatch = _write_decisions(tmp_path / 'mismatch' / 'decisions.tsv',
+                                _changed(DECISIONS, '78_batch3', cells=131))
+    _run(toy, folder, '--exclude_sections', str(mismatch),
+         '--allow_cell_count_mismatch', fractions=['0.25'], layouts=['3x8'])
+    result = _check_subsets(folder, '--no_heldout_file')
+    assert result.returncode == 0, result.stdout[-3000:]
+
+    def change(copy_folder):
+        path = _paths(copy_folder, 'train_qc_sub25pct')['record']
+        rec = json.loads(path.read_text())
+        assert rec['screen']['cell_count_mismatches'][0]['parent_rows'] == 130
+        rec['screen']['cell_count_mismatches'][0].update(parent_rows=129)
+        path.write_text(json.dumps(rec, indent=2) + '\n')
+    result, failed, _ = _checker_lines(folder, tmp_path, change)
+    assert failed == [
+        f'FAIL train_qc_sub25pct: {line.format(0)}; differ: 78_batch3 '
+        '(cells 131, N_parent 130); recorded mismatches that do not name '
+        'the cells and N_parent of a differing section: 78_batch3'], failed
+
+
 def test_checker_reports_unreadable_records(written, tmp_path):
     """Fix round L11 (sampler-checker-2): a subset record that cannot be
     read while the checker finds the subsets is one FAIL line (no
