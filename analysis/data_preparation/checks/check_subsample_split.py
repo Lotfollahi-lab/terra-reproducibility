@@ -48,6 +48,12 @@ way, with these differences:
   of the record (and its excluded_sections_sha256, recomputed); the
   population N is the sum of the kept sections' N_parent, the summary's N and
   the record's sampling.N;
+- the cells of every keep and exclude row of the decisions file (the
+  screen's own count of the section) equal the section's N_parent in the
+  composition (the job's count of its parent rows), so that N does not rest
+  on the job's tables alone; exempt are the mismatches that the record lists
+  (screen.cell_count_mismatches, written with --allow_cell_count_mismatch),
+  each of which must name both counts, and an INFO line lists them;
 - the matched subset record of --match_records (its recorded path, else
   <folder>/<its name>) still holds T rows and its recorded sha256 (INFO if it
   is not found; INFO if it was made with another TERRA commit);
@@ -85,6 +91,7 @@ import hashlib
 import json
 import os
 import pickle
+import re
 import sys
 from fractions import Fraction
 
@@ -148,16 +155,16 @@ def read_composition(path):
     return list(reader)
 
 
-def read_decision_rows(path):
-    """section -> decision of a decisions TSV (header with the columns
-    section and decision; tab-separated; one trailing '\\r' per line
-    removed; empty lines skipped)."""
+def read_decision_rows(path, column='decision'):
+    """section -> the value in `column` (default: decision) of a decisions
+    TSV (header with the columns section and `column`; tab-separated; one
+    trailing '\\r' per line removed; empty lines skipped)."""
     with open(path, encoding='utf-8', newline='') as fh:
         lines = [line[:-1] if line.endswith('\r') else line
                  for line in fh.read().split('\n')]
     lines = [line for line in lines if line]
     header = lines[0].split('\t')
-    i, j = header.index('section'), header.index('decision')
+    i, j = header.index('section'), header.index(column)
     rows = {}
     for line in lines[1:]:
         fields = line.split('\t')
@@ -530,6 +537,81 @@ def main():
               and n_pop + rows_excluded == n_par == screen.get('n_rows_parent'),
               f'{split}: population N = {n_pop:,} = sum of N_parent of kept '
               'sections = summary N = record sampling.N')
+        check_cells(split, screen, dec_path, dec_sha, decisions, cells)
+
+    def check_cells(split, screen, dec_path, dec_sha, decisions, cells):
+        """N_parent of every keep and exclude row (cells: section ->
+        N_parent of the composition) = the cells of the decisions file, the
+        screen's own count, so that the population N does not rest on the
+        job's tables alone; a mismatch that the record lists (the job's
+        --allow_cell_count_mismatch) is exempt if it names both counts, and
+        an INFO line lists it."""
+        try:
+            dec_cells = (read_decision_rows(dec_path, 'cells')
+                         if dec_sha else None)
+        except (ValueError, IndexError):   # no cells column, a short row
+            dec_cells = None
+
+        def counted(s):
+            text = (dec_cells or {}).get(s)
+            return (int(text) if text is not None
+                    and re.fullmatch('[0-9]+', text) else None)
+        # the table's sections, then keep / exclude rows of the decisions
+        # for sections that the table does not hold
+        rows = list(cells) + [s for s, d in (decisions or {}).items()
+                              if d in ('keep', 'exclude') and s not in cells]
+        differ = [s for s in rows if dec_cells is not None
+                  and (counted(s) is None or counted(s) != cells.get(s))]
+        listed = screen.get('cell_count_mismatches') or []
+        if not isinstance(listed, list):
+            listed = [listed]
+        recorded, wrong = {}, []
+        for m in listed:
+            s = m.get('section') if isinstance(m, dict) else None
+            if (s in differ and s in cells and s not in recorded
+                    and counted(s) is not None
+                    and m.get('cells') == counted(s)
+                    and m.get('parent_rows') == cells[s]):
+                recorded[s] = m
+            else:
+                wrong.append(str(s))
+        unexplained = [s for s in differ if s not in recorded]
+        # the job records mismatches only with --allow_cell_count_mismatch
+        allowed = not listed or screen.get('allow_cell_count_mismatch') is True
+
+        def listing(names, text, limit=5):
+            return ', '.join(text(s) for s in names[:limit]) + (
+                f', +{len(names) - limit} more' if len(names) > limit else '')
+        detail = ''
+        if not dec_sha:
+            detail += '; no decisions file'
+        elif dec_cells is None:
+            detail += ('; the decisions file has no cells column, or a row '
+                       'without a cells field')
+        if unexplained:
+            detail += '; differ: ' + listing(unexplained, lambda s: (
+                f"{s} (cells {(dec_cells or {}).get(s, 'none')}, N_parent "
+                f"{cells.get(s, 'none')})"))
+        if wrong:
+            detail += ('; recorded mismatches that do not name the cells '
+                       'and N_parent of a differing section: '
+                       + listing(wrong, str))
+        if not allowed:
+            detail += ('; mismatches recorded without '
+                       'allow_cell_count_mismatch')
+        check(dec_cells is not None and not unexplained and not wrong
+              and allowed,
+              f'{split}: N_parent of every keep and exclude row = its cells '
+              f'in the decisions (recorded mismatches: {len(recorded)})'
+              + detail)
+        if recorded:
+            print(f'INFO {split}: cell count mismatches recorded by the job '
+                  '(--allow_cell_count_mismatch; the cells of the decisions '
+                  'against N_parent): ' + listing(
+                      list(recorded), lambda s: (
+                          f"{s} (cells {recorded[s]['cells']}, N_parent "
+                          f"{recorded[s]['parent_rows']})"), limit=10),
+                  flush=True)
 
     def check_matched(split, rec, matched, n_rows):
         """The subset record whose size a totals subset matched."""

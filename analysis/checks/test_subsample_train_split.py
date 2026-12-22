@@ -2856,6 +2856,170 @@ def test_check_screened_subsets(toy, written, screened, tmp_path,
                 and 'train_qc_sub5pct' not in line]
 
 
+def _checker_lines(source, tmp_path, change, *extra):
+    """The checker (--no_heldout_file) on a copy of `source` changed by
+    change(folder): its result, its FAIL lines and all its lines."""
+    folder = tmp_path / f'changed_{len(list(tmp_path.iterdir()))}'
+    shutil.copytree(source, folder)
+    change(folder)
+    result = _check_subsets(folder, '--no_heldout_file', *extra)
+    lines = result.stdout.splitlines()
+    return result, [ln for ln in lines if ln.startswith('FAIL')], lines
+
+
+def _shift_n_parent(folder, split, shift):
+    """Shift N_parent of sections in the composition table of `split`
+    (section -> shift) and keep every other file of the job consistent with
+    the table: the record (quotas_sha256, sampling.N, screen.n_rows_kept /
+    n_rows_excluded, the cells of screen.excluded_sections) and the summary
+    N. Only the decisions' cells still give the true section sizes."""
+    comp = _paths(folder, split)['composition']
+    lines = comp.read_text(encoding='utf-8').split('\n')
+    header = lines[1].split('\t')
+    i_s, i_n, i_q, i_d = (header.index(c) for c in
+                          ('section', 'N_parent', 'n', 'decision'))
+    for k in range(2, len(lines)):
+        f = lines[k].split('\t')
+        if lines[k] and f[i_s] in shift:
+            f[i_n] = str(int(f[i_n]) + shift[f[i_s]])
+            lines[k] = '\t'.join(f)
+    comp.write_text('\n'.join(lines), encoding='utf-8')
+    rows = [line.split('\t') for line in lines[2:] if line]
+    keep = sum(int(r[i_n]) for r in rows if r[i_d] == 'keep')
+    out = sum(int(r[i_n]) for r in rows if r[i_d] == 'exclude')
+    rec_path = _paths(folder, split)['record']
+    rec = json.loads(rec_path.read_text())
+    rec['sampling']['quotas_sha256'] = hashlib.sha256(''.join(
+        f'{r[i_s]}\t{r[i_n]}\t{r[i_q]}\n' for r in rows).encode()).hexdigest()
+    rec['sampling']['N'] = keep
+    rec['screen']['n_rows_kept'], rec['screen']['n_rows_excluded'] = keep, out
+    for e in rec['screen']['excluded_sections']:
+        e['cells'] = next(int(r[i_n]) for r in rows if r[i_s] == e['section'])
+    rec_path.write_text(json.dumps(rec, indent=2) + '\n')
+    summary_path = _paths(folder, split)['summary']
+    summary = json.loads(summary_path.read_text())
+    summary['N'] = keep
+    summary_path.write_text(json.dumps(summary, indent=2) + '\n')
+
+
+def test_checker_compares_n_parent_with_the_decisions(toy, screened,
+                                                      tmp_path):
+    """Fix round L10 (sampler-checker-1): N_parent of every keep and exclude
+    row must be the cells of the decisions file, the screen's own count, so
+    that the screened N does not rest on the job's tables alone; mismatches
+    that the record lists (--allow_cell_count_mismatch) are exempt only if
+    they name both counts, and an INFO line lists them."""
+    line = ('N_parent of every keep and exclude row = its cells in the '
+            'decisions (recorded mismatches: {})')
+    result = _check_subsets(screened['out'], '--no_heldout_file')
+    assert result.returncode == 0, result.stdout[-3000:]
+    lines = result.stdout.splitlines()
+    for split in QC_SPLITS:
+        assert f'PASS {split}: {line.format(0)}' in lines
+    assert sum(line.format(0) in ln for ln in lines) == len(QC_SPLITS)
+    # 3 parent rows moved from a kept to a screened-out section, every file
+    # of the job made consistent with the table: T = floor(622 / 4 + 1/2)
+    # is still 156, and only the decisions' cells (157 / 284) disagree
+    result, failed, lines = _checker_lines(
+        screened['out'], tmp_path, lambda folder: _shift_n_parent(
+            folder, 'train_qc_sub25pct', {'23_batch0': -3,
+                                          '1007_batch2': +3}))
+    assert result.returncode == 1, result.stdout[-3000:]
+    assert failed == [
+        f'FAIL train_qc_sub25pct: {line.format(0)}; differ: 23_batch0 '
+        '(cells 157, N_parent 154), 1007_batch2 (cells 284, N_parent 287)']
+    assert ('PASS train_qc_sub25pct: 156 rows = floor(f N + 1/2), f = 1/4, '
+            'N = 622 (screened population)') in lines
+    assert ('PASS train_qc_sub25pct: population N = 622 = sum of N_parent '
+            'of kept sections = summary N = record sampling.N') in lines
+    # a totals subset (no T to anchor N at all): 40 rows moved
+    result, failed, _ = _checker_lines(
+        screened['out'], tmp_path, lambda folder: _shift_n_parent(
+            folder, 'train_qc_n46', {'23_batch0': -40, '1007_batch2': +40}))
+    assert failed == [
+        f'FAIL train_qc_n46: {line.format(0)}; differ: 23_batch0 (cells 157, '
+        'N_parent 117), 1007_batch2 (cells 284, N_parent 324)']
+    # a run with --allow_cell_count_mismatch: the mismatch it records is
+    # exempt and listed in an INFO line
+    folder = tmp_path / 'allowed'
+    folder.mkdir()
+    for p in toy['tok'].iterdir():
+        shutil.copy(p, folder / p.name)
+    mismatch = _write_decisions(tmp_path / 'mismatch' / 'decisions.tsv',
+                                _changed(DECISIONS, '78_batch3', cells=131))
+    _run(toy, folder, '--exclude_sections', str(mismatch),
+         '--allow_cell_count_mismatch', fractions=['0.25'], layouts=['3x8'])
+    result = _check_subsets(folder, '--no_heldout_file')
+    assert result.returncode == 0, result.stdout[-3000:]
+    lines = result.stdout.splitlines()
+    assert f'PASS train_qc_sub25pct: {line.format(1)}' in lines
+    assert ('INFO train_qc_sub25pct: cell count mismatches recorded by the '
+            'job (--allow_cell_count_mismatch; the cells of the decisions '
+            'against N_parent): 78_batch3 (cells 131, N_parent 130)') in lines
+
+    def screen_edit(edit):
+        def change(copy_folder):
+            path = _paths(copy_folder, 'train_qc_sub25pct')['record']
+            rec = json.loads(path.read_text())
+            edit(rec['screen'])
+            path.write_text(json.dumps(rec, indent=2) + '\n')
+        return change
+    # ... not recorded; recorded with other cells; recorded although the
+    # job was not allowed to go on
+    for edit, detail in (
+            (lambda screen: screen.update(cell_count_mismatches=[]),
+             f'{line.format(0)}; differ: 78_batch3 (cells 131, N_parent '
+             '130)'),
+            (lambda screen: screen['cell_count_mismatches'][0].update(
+                cells=132),
+             f'{line.format(0)}; differ: 78_batch3 (cells 131, N_parent '
+             '130); recorded mismatches that do not name the cells and '
+             'N_parent of a differing section: 78_batch3'),
+            (lambda screen: screen.update(allow_cell_count_mismatch=False),
+             f'{line.format(1)}; mismatches recorded without '
+             'allow_cell_count_mismatch')):
+        result, failed, _ = _checker_lines(folder, tmp_path,
+                                           screen_edit(edit))
+        assert failed == [f'FAIL train_qc_sub25pct: {detail}'], failed
+    # a recorded mismatch for a section whose counts agree
+    _, failed, _ = _checker_lines(screened['out'], tmp_path, screen_edit(
+        lambda screen: screen.update(
+            cell_count_mismatches=[{'section': '23_batch0', 'cells': 157,
+                                    'parent_rows': 157}],
+            allow_cell_count_mismatch=True)))
+    assert failed == [
+        f'FAIL train_qc_sub25pct: {line.format(0)}; recorded mismatches that '
+        'do not name the cells and N_parent of a differing section: '
+        '23_batch0']
+    # a decisions file without the cells column, its sha256 recorded for
+    # every screened subset: only the new line fails, once per subset
+    no_cells = _write_decisions(
+        tmp_path / 'no_cells' / 'decisions.tsv',
+        [tuple(v for c, v in zip(DECISION_HEADER, row) if c != 'cells')
+         for row in DECISIONS],
+        header=tuple(c for c in DECISION_HEADER if c != 'cells'))
+    digest = hashlib.sha256(no_cells.read_bytes()).hexdigest()
+
+    def new_sha(copy_folder):
+        for split in QC_SPLITS:
+            for key in ('record', 'summary'):
+                path = _paths(copy_folder, split)[key]
+                data = json.loads(path.read_text())
+                data['screen']['decisions_sha256'] = digest
+                path.write_text(json.dumps(data))
+    _, failed, _ = _checker_lines(screened['out'], tmp_path, new_sha,
+                                  '--decisions', str(no_cells))
+    assert failed == [
+        f'FAIL {s}: {line.format(0)}; the decisions file has no cells column, '
+        'or a row without a cells field' for s in sorted(QC_SPLITS)], failed
+    # no decisions file at all
+    _, failed, _ = _checker_lines(screened['out'], tmp_path, lambda _: None,
+                                  '--decisions', str(tmp_path / 'absent.tsv'))
+    assert [ln for ln in failed if line.format(0) in ln] == [
+        f'FAIL {s}: {line.format(0)}; no decisions file'
+        for s in sorted(QC_SPLITS)], failed
+
+
 # ------------------------------------------------------- 10. faults
 
 def test_decisions_changed_while_the_job_runs(toy, tmp_path, monkeypatch):
