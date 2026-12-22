@@ -3558,6 +3558,60 @@ def test_alignment_member_by_original_id_or_n_genes_below_alone():
         assert review['6_batch0'] == ['before', 'obs_misaligned:provider_exceed=0.4', 'after'] and got == [], kw
 
 
+def test_top_gene_and_cell_loss_on_the_swapped_bases_are_notes(fx_r, tmp_path, monkeypatch):
+    """rv-mut-1 (N25 / N26 / N68, also N67; R3 / R4 with the bases swapped against
+    test_top_gene_and_cell_loss_against_other_datasets_are_notes): 9007_batch0 reads top1_share_basis 'bin' and
+    9013_batch7 spacing_basis 'panel'; both are keep with the notes top_gene_vs_bin and cell_loss_vs_panel and no tag,
+    and the information lists name the bases."""
+    force = {'9007_batch0': ('top1_share', 'bin'), '9013_batch7': ('spacing', 'panel')}
+    original = scs.rule_pass
+
+    def wrapped(s, *a, **kw):
+        if s.get('section') in force:
+            metric, basis = force[s['section']]
+            s[f'{metric}_basis'] = basis
+        return original(s, *a, **kw)
+    monkeypatch.setattr(scs, 'rule_pass', wrapped)
+    prefix = tmp_path / 'swap' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_r.screen, prefix, '--no_plots', audit=fx_r.fx['audit_tsv']))
+    assert code == 0, se
+    plain = by_section(read_tsv(outputs(fx_r.prefix, 'sections.tsv')))
+    probe = by_section(read_tsv(outputs(prefix, 'sections.tsv')))
+    notes = {'9007_batch0': 'top_gene_vs_bin:ENSG90700000000:0.399583', '9013_batch7': 'cell_loss_vs_panel:2'}
+    for s in force:
+        assert plain[s]['decision'] == 'review' and probe[s]['decision'] == 'keep', probe[s]
+        assert not [t for t in _tokens(probe[s]['all_reasons']) if t.startswith(('top_gene:', 'cell_loss:'))]
+        assert notes[s] in _tokens(probe[s]['notes'])
+    info = _summary(prefix)['information']
+    assert [(ln['dataset_id'], ln['bases'], [r['section'] for r in ln['sections']]) for ln in info['top_gene_vs']] == [
+        ('9007', ['bin'], ['9007_batch0'])]
+    assert [(ln['dataset_id'], ln['bases'], [r['section'] for r in ln['sections']]) for ln in info['cell_loss_vs']] == [
+        ('9013', ['panel'], ['9013_batch7'])]
+
+
+def test_area_ratio_to_the_spacing_peers_with_the_same_column():
+    """rv-mut-4 (N29 / N30 / N31; R4's area ratio where known): area_median over the median area_median of the spacing
+    peers with the SAME area column (finite only), and the number of those peers; unknown without an area column."""
+    peers = [{'area_column': 'cell_area', 'area_median': 20.0}, {'area_column': 'cell_area', 'area_median': 30.0},
+             {'area_column': 'Area', 'area_median': 1000.0}, {'area_column': 'cell_area', 'area_median': NAN}]
+    s = {'area_column': 'cell_area', 'area_median': 50.0, '_peers': {'spacing': peers}}
+    assert scs._spacing_peer_area_ratio(s) == (2.0, 2)
+    ratio, n = scs._spacing_peer_area_ratio(dict(s, area_column=''))
+    assert is_nan(ratio) and n == 0
+
+
+def test_information_lines_count_training_cells_only():
+    """rv-mut-7 (N69; R3 / R4 information lines): train_cells sums the training sections of the dataset only; a
+    flagged held-out section is listed but its cells are not training cells."""
+    def sec(name, split, cells):
+        return {'section': name, 'split': split, 'cells': cells, 'dataset_id': '1', 'dataset_unit': '1|u',
+                'top1_share_flag': 'high', 'top1_share_basis': 'panel', '_top_gene': 'A', '_symbols': {},
+                'top1_share': 0.6, 'top1_peer_share': 0.2, 'top1_share_n_peers': 3, 'top1_share_peer_median': 0.5}
+    info = scs.information_lines([sec('1_batch0', 'train', 100), sec('1_batch1', 'test', 40)], {})
+    assert [(e['dataset_id'], e['train_cells'], [r['section'] for r in e['sections']])
+            for e in info['top_gene_vs']] == [('1', 100, ['1_batch0', '1_batch1'])]
+
+
 # ----------------------------------------------------------------------------------------------- 18. robust statistics
 ROBUST_CASES = [
     # case, value, peers, metric whose spec applies, threshold overrides, n_peers, peer median, z, flag
