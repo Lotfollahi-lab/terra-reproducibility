@@ -7,7 +7,7 @@
 #                         tables (before any embedding job; the cell-set builder and the embedding job refuse draft);
 #   R2 status calibrated  r2: the calibration sha256 and the seeds decision (before any token arm is read).
 format: terra_metatoken_registry_v1
-status: registered       # draft (R0: rules) -> registered (R1: farm outcomes) -> calibrated (R2: seeds + calibration)
+status: calibrated       # draft (R0: rules) -> registered (R1: farm outcomes) -> calibrated (R2: seeds + calibration)
 claims:
   X: {status: active, primary_contrast: cervilla_cosmx_vs_mt}   # status not_tested only by a recorded user decision
   P: {status: active, primary_contrast: h2_5k_vs_256}
@@ -347,6 +347,122 @@ r1:          # R1: ref_list, h2_label_key, town_labelled_sections, cervilla_mt, 
     U15: "TG1 / TG2 secondary with a caveat: their run_A cells are training cells (via 1011_batch12/13, themselves
       overlays: B5)"
     U16: "no 5-seed trigger from the A2 / A0 SD ratio (the paired-interval verdict flag is reported)"
-r2: {}       # R2: calibration_sha256, gate (per primary + family), seeds decision, gate_override (reason) or null;
-             #     post_reading_registration (a label of its own) only for a registration made after a verdict was read
-             #     (SPEC 10.4); after calibrate, R2 may change only status and r2, otherwise the verdict refuses
+r2:          # R2 (2026-12-22): calibration_sha256, gate (per primary + family), seeds decision, gate_override (reason)
+             #     or null; post_reading_registration (a label of its own) only for a registration made after a verdict
+             #     was read (SPEC 10.4); after calibrate, R2 may change only status and r2, otherwise the verdict
+             #     refuses. The keys after gate_override are records for the reader: no code reads them.
+  calibration_sha256: 19f59d3fc0c2a64cee6fed319899ca21533b27de5e40d9f2b4d804e894550fc0
+  gate: {X: {extend_to_5_seeds: false, skipped: not testable}, P: {extend_to_5_seeds: false, skipped: not testable},
+         family: false}
+  seeds_decision: "3 seeds (the family gate did not fire)"
+  gate_override: null
+  u9: "answered at R2 (user, 2026-12-22): keep the registered seed gate. Both primary gates were skipped (not
+    testable), so the family gate did not fire; more seeds would not lift the Harmony gap to 0.05 (G per seed below
+    8e-05)."
+  calibration: "farm22 job 338851: summarize_metatoken_integration.py --stage calibrate (the step-10 command of the
+    runbook, run as a batch job with the same resources) on export a8648c98, node-13-07, 2026-12-21 16:58:19 GMT. Its
+    78 inputs: the 66 metric and controls files that the A0 metric jobs 331815-331817 wrote (no_metatk rep1-3) and the
+    12 records of these runs' A0 embeddings. Pins: rule_sha1 79bc5fa95b19fea6a7856ececb140156a2d2cdff, summary_sha1
+    052d83fa1ca63b9dc40322e363a730cc9768daba, registry_rules_sha256
+    70be1ff3541f78cd439eda57149731e2761ff27a5a15148f8488b1b1b050e315. An independent check (workflow wf_db9132d7-7c5,
+    2026-12-21) reproduced it exactly from the A0 files with the registered code: calibration.tsv byte for byte,
+    calibration.json byte for byte once the MI_ROOT paths are mapped."
+  untestable_primaries: "Neither primary is testable: the Harmony gap G is 3.09e-06 for cervilla_cosmx_vs_mt (X) and
+    3.08e-05 for h2_5k_vs_256 (P), against HARMONY_GAP_MIN 0.05. The A0 batches of both are essentially completely
+    separated (B_A0 3.9e-06 / 2.9e-05 against the pseudo-batch B 0.852 / 0.708; batch probe balanced accuracy 1.0;
+    cross-batch neighbour ratio CBNR 0 / at most 6.5e-05). In ports of harmonypy 0.0.10 (wf_db9132d7-7c5; harmonypy
+    itself was not rerun) every cluster of the registered Harmony anchor is at least 99.7 % one batch, and in a k-means
+    proxy of its clustering at least 99.5 % of the cells prefer their own batch by a log-odds gap larger than an upper
+    bound of the diversity penalty (92.8 to 93.9 % on cervilla_mt_vs_5k, where Harmony does act: G 0.0153), so the
+    anchor leaves B unchanged (G about 0): a batch effect the anchor cannot correct, not the absence of one. Here the
+    registered UNTESTABLE answer text ('no correctable batch effect') is literally true and is to be read in this sense
+    (it was written with a small batch effect in mind). Under the registered rules X and P can now read only
+    UNTESTABLE, NO via HURTS_BIOLOGY (cross-batch label transfer F lost) or INVALID; YES and NO EFFECT are out of reach.
+    The only testable contrast is the reference xhs1022_tg3 (G 0.078), which answers no claim."
+  harmony_anchor: "harmonypy 0.0.10 of the farm venv: run_harmony(Z, meta, ['batch'], random_state=0) on the PCA-50 of
+    the scored cells' neighbourhood embedding (metatoken_metrics_core.harmony_space), with no other parameter, so with
+    the package defaults theta 1, sigma 0.1, nclust min(round(N/30), 100) and max_iter_harmony 10 (inferred, not read
+    from the installed package: the harmonypy 0.0.10 ports of wf_db9132d7-7c5 reproduce the farm's iteration counts
+    with them, and not with theta 2). In 4 of the 33 A0 fits harmonypy did not converge within the 10-iteration cap
+    ('Stopped before convergence': no_metatk rep1 xhs1022_tg2 and xhs1022_tg3, rep2 xhs1022_tg1 and xhs1022_tg2);
+    every primary fit converged."
+  reporting: "Decided by the user on 2026-12-22 (answer 'Yes, R2 + step 11' to the proposal), before any A1/A2 metric
+    was computed: R2 as printed, under the registered rules and with 3 seeds (the alternative, a new registration with
+    another anchor, was recommended against and not chosen); records in r2, not in r1 (r1 is inside
+    registry_rules_sha256), of why X and P are untestable and of the Harmony settings; if claim X reads UNTESTABLE, the
+    rebuttal takes no cross-assay integration credit for the batch metatoken and reports Delta B (mean_dB, the observed
+    difference; dB is the SESOI) as exploratory; the Delta B and its 95 % CI that the verdict prints for an untestable
+    primary are descriptive only; a disclosure that the partial ablation figures of 2026-12-17 were opened before R1; a
+    step-11 check that the metric code is unchanged since the calibration (metric_code). As proposed, no follow-up
+    testbed is planned (D1 stays deferred) unless the user asks for one. For claim P no decision was taken beyond its
+    registered answer texts."
+  disclosures: "Exposure to the corpus-ablation niche-clustering scores (xhs1022 NMI/ARI, k-means and k-grid) of the
+    same 9 checkpoints, as far as the Claude Code session transcripts of this project (with their workflows) and the
+    Finder dates show; the user's activity outside them cannot be observed. None of these scores is a registered
+    endpoint B or F, nor an endpoint any answer depends on (this test's descriptive kmeans_global NMI/ARI of the xhs1022
+    set is a metric of the same kind; the guard NMI_within, a k-means NMI per unit and batch, is related, and answers
+    depend on it only through its precondition that it exceed a random embedding's and through the noise level of the
+    guard's noise control, which A0's NMI_within set at the calibration). No A1/A2 metric of this test was computed or
+    read before R2. Base alone: farm check P0-12, run after R0 (2026-12-14 10:17 GMT) and pasted by the user at 13:51
+    GMT, printed the scores of the three base runs from the runs.tsv of 5 Dec, and the session recorded them in
+    farm_checks_2026-12-14.md (14:00 GMT). From then on, base scores alone were read many times: by the session, by
+    another session of this project (2026-12-16 20:32 GMT, from that file) and by agents of the workflows
+    wf_e42fc2ad-47a, wf_e0baab0a-31e, wf_ac9ae633-bda, wf_c69c05dc-ab2, wf_bd715d53-d1c, wf_3849b94e-3dd,
+    wf_84a84221-9b0, wf_06b5c021-deb, wf_db9132d7-7c5, wf_0f7d321b-776 and wf_a1bfab00-b39; from 2026-12-21 also the
+    final base scores, which the session wrote to the scoring NOTES.md and the project memory (11:50 GMT), and of which
+    it gave the user the base k-means NMI of all cells (11:52 GMT); and, after the R2 decisions, the corpus-screen
+    session of this project and agents of its workflows (from 2026-12-22 22:13 GMT; see below). The arms: the xhs1022
+    scores of the six no_metatk and metatoken_dropout runs were on the farm by 2026-12-06 (state 'evaluated' in the
+    k-means submission dry run pasted by the user at 19:18 GMT), and those of all nine runs, k-grid included, by
+    2026-12-09 at the latest (dry run of 06:49 GMT), but in no summary table until 2026-12-17: P0-12 read the runs.tsv
+    of 5 Dec and listed them as 'not evaluated yet'. No transcript shows their values before 2026-12-17. Before R1
+    (2026-12-19 22:56 GMT): the partial summary and figures of review/xhs1022-eval (export 93fd2b1a) were produced on
+    2026-12-17 (files of 10:23-10:25 GMT). All 20 partial figure PDFs (partial_2026-12-17) were opened on 2026-12-17,
+    last together at 10:45:24 GMT (Finder kMDItemLastUsedDate; use count 3 each); six of them show no_metatk and
+    metatoken_dropout against base: xhs1022_metatoken_{kmeans,kgrid}.pdf, xhs1022_ablations_{kmeans,kgrid}.pdf and
+    xhs1022_paired_differences_{kmeans,kgrid}.pdf (the other 14 show base beside the other ablation categories). The
+    session that later prepared R1 read one no_metatk-minus-base row (eczema NMI) of each of
+    paired_differences_kmeans.tsv and paired_differences_kgrid.tsv, matched by a grep for another run (10:49 GMT),
+    viewed xhs1022_ablations_{kmeans,kgrid}.png (10:50 GMT) and computed shared-k k-grid differences of both arms
+    against base from runs.tsv (20:46 GMT); on 2026-12-18 it viewed two redraws of the shared-k
+    xhs1022_paired_differences_kgrid.png (06:19 and 06:48 GMT) and caption crops of redrawn figures (11:39 GMT). Its
+    review workflows of the shared-k change, wf_63946ff2-092 and wf_a609a89a-c60 (2026-12-18), viewed shared-k figures,
+    among them the paired-difference figure, and read paired-difference rows of both arms, runs.tsv rows of base, and
+    summary rows of base, no_metatk and metatoken_dropout. After R1 and before the R2 decisions (2026-12-22 04:59 GMT),
+    all on 2026-12-21: agent review:registration of the step-9 verification wf_84a84221-9b0 printed the runs.tsv rows of
+    base, no_metatk and metatoken_dropout rep1 from the farm tables of 2026-12-18, with their NMI, ARI and k-grid scores
+    (01:42 GMT). The final summary of the 139 runs was produced at 11:39-11:40 GMT. The session viewed two final figures
+    that show no_metatk and metatoken_dropout against base (xhs1022_paired_differences_kmeans.png and
+    xhs1022_ablations_kmeans.png, 11:44:59-11:45:00 GMT), recorded a first-look grouping of all arms against base, these
+    arms included, in its context summary (11:48 GMT), printed the per-variant k-means scores, the no_metatk and
+    metatoken_dropout rows included (11:51 GMT), and reported to the user (11:52 GMT) that No Metatoken was among the
+    arms with the largest gains over base, with the range of these gains (k-means NMI of all cells), which it called no
+    clear gain; it named Metatoken Dropout in none of the groups it listed. All eight agent runs (seven roles) of its
+    results-digest workflow wf_0f7d321b-776 (11:47-12:12 and 16:30-16:57 GMT) viewed the final paired-difference
+    figures, which show these arms against base; its reader training_model, the checkers of training_model,
+    representation and normalization (the first run of the latter) and its synthesis agent also read score rows of these
+    arms, and read:training_model and verify:training_model viewed the final xhs1022_metatoken_kmeans.png (the synthesis
+    did not complete). The 47 copies of the final tables and figures in the Downloads folder (copied 11:44 GMT) carry no
+    Finder last-used date. After the R2 decisions, while this disclosure was written and checked (2026-12-22 and
+    2026-12-23): the session read a digest-journal excerpt (2026-12-22 16:05 GMT) with the no_metatk-minus-base
+    differences, effect classes and direction that the digest reader training_model reported, and a note of the checker
+    verify:training_model on the k-means/Leiden sign disagreements, which names No Metatoken ARI (all, psoriasis,
+    eczema) and Metatoken Dropout ARI and gives the no_metatk-minus-base eczema NMI difference under k-means and under
+    Leiden; its context summary (17:01 GMT) repeated the all-cells NMI and ARI differences and the direction. Otherwise
+    the session and the agents that reviewed and checked this text (in the R2 workflow wf_a1bfab00-b39 and in the
+    disclosure checks wf_63372a62-5a9, wf_1e632b02-645 and wf_d12bed6f-cce) saw arm results only without their values:
+    as wording, or as rows with every digit masked (by '#', or by 9 in scans of the R2 workflow's final agent), which
+    keep signs, direction labels and effect classes. Independently, the corpus-screen session of this project
+    (9331ae90), checking how its test-section leaks affect the ablation results, used these results with their values
+    from 2026-12-22 22:13 GMT on: agents of its workflows wf_6cdbf0ba-690 and wf_b72f25a2-803 read the paired
+    differences of both arms against base (first at 22:20 GMT), the session read some of them (23:12 GMT), and its notes
+    leak_verify_2026-12-22/statistics/notes.md (with values) and LEAK_IMPACT_2026-12-22.md (wording only) in
+    rebuttal/corpus_screen_2026-12-17 keep some of them; that work was still going on when this text was committed, and
+    its reads are not listed one by one."
+  metric_code: "analysis/inference/metatoken_r2_code.sha1 lists the sha1 of the 11 files of metric and summary code at
+    R1 (a8648c98), which R2 leaves unchanged; suite A pins all 11 values. Step 11 checks the export against it, prints
+    the shared venv's package versions for comparison with the versions record of the A0 metric files (numpy 2.2.6,
+    scipy 1.15.3, sklearn 1.7.2, scib_metrics 0.5.6, jax 0.6.2, pynndescent 0.6.0, harmonypy 0.0.10, pandas 2.3.3) and,
+    before the verdict, checks that all completion markers carry one code and versions record; the Phase 1a and 1b
+    metric lines and the verdict line run only if the export still matches the list (the calibration pins only
+    metatoken_decision.py and summarize_metatoken_integration.py)."

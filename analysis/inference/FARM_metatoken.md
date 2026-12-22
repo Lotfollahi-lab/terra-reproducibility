@@ -217,7 +217,7 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 4 -M 16G -R "select[mem>16G] rusage[mem=16G] span[hosts=1]" -W 2:00 -o ../../../logs/inference/metatoken_integration/test_C_%J.out -e ../../../logs/inference/metatoken_integration/test_C_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python ../../data_preparation/test_cervilla_platform_data.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_prepare_cervilla_data.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_corpus_eval.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml"
 ```
-**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 299;
+**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 306;
 B 159, then 70; C 51, 80, then 140 (as run locally on Python 3.11; the counts can only differ by SKIP lines). The A
 test's farm-check part needs `config/bronze_to_silver` (added to the export by its line). Report a FAIL line.
 
@@ -560,21 +560,58 @@ without status and r2) for the verdict. Report `calibration.tsv` and the gate. `
 
 ## 11. R2, then the Phase 1a metrics and the verdict
 
-R2: I commit r2 (the calibration sha256, the seeds decision or the user's gate override) with `status: calibrated` and
-push it; re-export (step 0). R2 changes nothing else: `calibration.json` pins `metatoken_decision.py` (`rule_sha1`),
-`summarize_metatoken_integration.py` (`summary_sha1`: its verdict rules and answer texts) and the registry without
-status and r2 (`registry_rules_sha256`), and the verdict refuses a change of any of them (`REFUSED: ... is not the
-decision rule ...`, `... is not the summary ...` or `... the registry changed after the registered calibration ...`:
-report it; a fix to either script after the calibration means calibrating and registering R2 again). If the
-seed gate extends to seeds 4000/5000, the 4 extra no_metatk and metatoken_dropout runs need a separate plan and manifest
-(not on this branch yet; I add it then), and before the verdict their Phase 1a embeddings, for the dropout runs also
-Phase 1b (step 12), and their a0 / 1a / 1b metrics, so that every A2 contrast is scored on all 5 seeds. Then (farm22
-head node):
+R2: I commit r2 (the calibration sha256, the seeds decision or the user's gate override, and the user's records) with
+`status: calibrated` and push it; re-export (step 0). R2 changes nothing that the calibration pins: `calibration.json`
+pins `metatoken_decision.py` (`rule_sha1`), `summarize_metatoken_integration.py` (`summary_sha1`: its verdict rules and
+answer texts) and the registry without status and r2 (`registry_rules_sha256`), and the verdict refuses a change of any
+of them (`REFUSED: ... is not the decision rule ...`, `... is not the summary ...` or `... the registry changed after
+the registered calibration ...`: report it; a fix to either script after the calibration means calibrating and
+registering R2 again). If the seed gate extends to seeds 4000/5000, the 4 extra no_metatk and metatoken_dropout runs
+need a separate plan and manifest (not on this branch yet; I add it then), and before the verdict their Phase 1a
+embeddings, for the dropout runs also Phase 1b (step 12), and their a0 / 1a / 1b metrics, so that every A2 contrast is
+scored on all 5 seeds.
+
+After the R2 re-export (step 0), and before the Phase 1a metric jobs, check that the export carries the metric and
+summary code of the calibration (farm22 head node; `metatoken_r2_code.sha1`, added by R2, lists their sha1 at R1: the
+calibration pins only the decision rule and the summary script, and the metric files record the code only as
+provenance, with the commit, so step 11 prints `NOTE: mixed code versions` for the A0 files of R1 and the Phase 1a
+files of R2 whether the code changed or not):
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash submit_metatoken_metrics.sh metatoken_integration.env 1a
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration && sha1sum -c --strict analysis/inference/metatoken_r2_code.sha1
 ```
+**Expected:** 11 `<path>: OK` lines, one per listed file. A `FAILED` line means other code than the calibration's: stop
+and report it. `No such file or directory` for `metatoken_r2_code.sha1` itself means an export from before R2: rerun
+step 0.
+
+Then the package versions of the shared venv, which the metric files record (farm22 head node, seconds):
 ```bash
-cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source ./metatoken_integration.env && M=(); for F in $MANIFEST_FILE_PATHS; do M+=(--manifest_file_path "$F"); done && "$ENV_PATH/bin/python" summarize_metatoken_integration.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" "${M[@]}" --stage verdict'
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash -c 'source ./metatoken_integration.env && "$ENV_PATH/bin/python" -B -c "import importlib.metadata as im, metatoken_integration_metrics as m, scanpy; print(m.package_versions(), scanpy.__name__, im.version(scanpy.__name__))"'
+```
+**Expected:** `{'numpy': '2.2.6', 'scipy': '1.15.3', 'sklearn': '1.7.2', 'scib_metrics': '0.5.6', 'jax': '0.6.2',
+'pynndescent': '0.6.0', 'harmonypy': '0.0.10', 'pandas': '2.3.3'} scanpy 1.11.5`: the versions record of the A0 metric
+files (jobs 331815-331817), then scanpy, which the metric code imports (evaluate_ablation_run.py) but no endpoint uses
+(not recorded; 1.11.5 in the venv on 2026-12-14). Another version of a recorded package: stop and report it (the Phase
+1a metrics would not be comparable with A0); another scanpy version: report it.
+
+Then (farm22 head node) the Phase 1a metric jobs and, once they have ended, the verdict. The metric line and the
+verdict line repeat the code check quietly and run only if it passes (otherwise they print the `FAILED` or `No such
+file or directory` lines and submit nothing):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration && sha1sum -c --strict --quiet analysis/inference/metatoken_r2_code.sha1 && cd analysis/inference && bash submit_metatoken_metrics.sh metatoken_integration.env 1a
+```
+Before the verdict, check that every metric job recorded the same code and package versions (the line prints only the
+`code` record, without the commit, and the `versions` record of the completion markers
+`MI_ROOT/metrics/<run id>/complete_<stage>.json`, which hold no metric values):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash -c 'source ./metatoken_integration.env && "$ENV_PATH/bin/python" -B -c "import collections, glob, json, os, sys; c = collections.Counter(json.dumps([{k: v for k, v in d[\"code\"].items() if k != \"repro_commit\"}, d[\"versions\"]], sort_keys=True) for d in (json.load(open(p)) for p in glob.glob(os.path.join(sys.argv[1], \"metrics\", \"*\", \"complete_*.json\")))); [print(n, r) for r, n in sorted(c.items())]; sys.exit(len(c) != 1)" "$MI_ROOT"'
+```
+**Expected:** one line, `9 [{"metatoken_integration_metrics.py": "aabd134b16e1d6e42ca8ae6bfb143745f23c5d98",
+"metatoken_metrics_core.py": "0072119fec1b244ed617a31a507ac1be804fbba0"}, {"harmonypy": "0.0.10", "jax": "0.6.2",
+"numpy": "2.2.6", "pandas": "2.3.3", "pynndescent": "0.6.0", "scib_metrics": "0.5.6", "scipy": "1.15.3", "sklearn":
+"1.7.2"}]`: the 3 A0 and the 6 Phase 1a markers. More than one line (exit code 1) means a job with other code or
+versions: stop and report it.
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration && sha1sum -c --strict --quiet analysis/inference/metatoken_r2_code.sha1 && cd analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source ./metatoken_integration.env && M=(); for F in $MANIFEST_FILE_PATHS; do M+=(--manifest_file_path "$F"); done && "$ENV_PATH/bin/python" summarize_metatoken_integration.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" "${M[@]}" --stage verdict'
 ```
 **Expected:** `verdicts.tsv`, `claims.json`, `summary_record.json` and the registered answer text of claims X and P
 (primary C2 = A2 PAD - A0 NONE) and C1. The first verdict also writes `summary/verdict_lock.json` (`... and
@@ -596,9 +633,15 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 then the same line without `DRY_RUN=1`. **Expected** per job: `IDCHECK pass (bitwise; 2048 rows of town; ...)`, one
 line per (set, mode) and `Successfully completed.`. A `REFUSED: ... target ... is untrained` or `... held-out section
 ... is trained` line means a lookup breaks the registered trainedness rules: report it. Then (farm22 head node)
-`bash submit_metatoken_metrics.sh metatoken_integration.env 1b`, the verdict line of step 11 again (the calibration of
-the step-11 reading: the read lock passes and is unchanged; the primary answers stay those of step 11), the figure and,
-optionally, the descriptive baselines:
+the versions line of step 11 again (the same **Expected**) and the Phase 1b metric jobs, which check the code first as
+in step 11:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration && sha1sum -c --strict --quiet analysis/inference/metatoken_r2_code.sha1 && cd analysis/inference && bash submit_metatoken_metrics.sh metatoken_integration.env 1b
+```
+Once they have ended, the record check of step 11 again (**Expected:** the same line with 15: the 3 A0, 6 Phase 1a and
+6 Phase 1b markers), the verdict line of step 11 again (it checks the code first; the calibration of the step-11
+reading: the read lock passes and is unchanged; the primary answers stay those of step 11), the figure and, optionally,
+the descriptive baselines:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source ./metatoken_integration.env && "$ENV_PATH/bin/python" plot_metatoken_integration.py --mi_root "$MI_ROOT"'
 ```

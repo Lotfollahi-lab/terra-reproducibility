@@ -139,9 +139,24 @@ def test_scripts():
         check(result.returncode == 0, f'bash -n {name}')
     import yaml
     registry = yaml.safe_load((TESTBEDS / 'registry.yaml').read_text())
-    check(registry['format'] == 'terra_metatoken_registry_v1' and registry['status'] == 'registered'
-          and registry['r1'] and registry['r1']['ref_list'] and registry['r2'] == {},
-          'the committed registry is the R1 registration (status registered, r1 filled, r2 empty)')
+    check(registry['format'] == 'terra_metatoken_registry_v1' and registry['status'] == 'calibrated'
+          and registry['r1'] and registry['r1']['ref_list']
+          and registry['r2']['calibration_sha256'] == R2_CALIBRATION_SHA256 and registry['r2']['gate'] == R2_GATE
+          and registry['r2']['seeds_decision'] == R2_SEEDS_DECISION and registry['r2']['gate_override'] is None
+          and list(registry['r2']) == R2_KEYS,
+          'the committed registry is the R2 registration (status calibrated, r1 filled, r2 with the calibration sha256 '
+          'of farm22 job 338851, its printed gate and seeds decision, no gate override, and exactly the keys '
+          f'{R2_KEYS}: no post_reading_registration)')
+    # R2 changes only status and r2: the registry rules that the calibration pinned (registry_rules_sha256 of
+    # summarize_metatoken_integration.py on the registry as its stages load it; in a subprocess, so that the summary's
+    # numba / jax settings stay out of this process) are those of R1
+    result = subprocess.run([sys.executable, '-B', '-c', 'import sys; import summarize_metatoken_integration as smi; '
+                             'print(smi.registry_rules_sha256(smi.load_registry(sys.argv[1])))',
+                             str(TESTBEDS / 'registry.yaml')], cwd=HERE, capture_output=True, text=True)
+    LOG.write(f'--- registry_rules_sha256 (exit {result.returncode})\n{result.stdout}{result.stderr}')
+    check(result.returncode == 0 and result.stdout.strip() == R2_REGISTRY_RULES_SHA256,
+          f"registry_rules_sha256 of the committed registry is the calibration's pin {R2_REGISTRY_RULES_SHA256[:8]} "
+          '(R2 changed only status and r2)')
     check(registry['runs']['seeds'] == [1000, 2000, 3000] and registry['runs']['base_seeds'] == [1000, 2000, 3000]
           and registry['runs']['arms'] == {'A0': 'no_metatk', 'A1': 'base', 'A2': 'metatoken_dropout'}
           and registry['inference']['terra_commit'] == COMMIT and registry['inference']['batch_size'] == 128
@@ -176,6 +191,50 @@ def test_scripts():
           and all(subprocess.run(['bash', '-n', '-c', c], capture_output=True).returncode == 0 for c in commands),
           f'FARM_metatoken.md: its {len(commands)} commands are one line each, single spaces, cd + git fetch first, '
           'and parse (bash -n)')
+    # metatoken_r2_code.sha1 (R2): the sha1 of the metric and summary code at R1 (R2_CODE_SHA1, with the decision
+    # rule and the summary that the calibration pinned: rule_sha1, summary_sha1), which steps 11-12 check the export
+    # against (sha1sum -c, from the export root) before the Phase 1a / 1b metric jobs and the verdict
+    listed = [re.fullmatch(r'([0-9a-f]{40})  (analysis/\S+)', line)
+              for line in (HERE / 'metatoken_r2_code.sha1').read_text().splitlines()]
+    code_sha1 = {m.group(2): m.group(1) for m in listed if m}
+    check(listed and all(listed) and len(code_sha1) == len(listed) and code_sha1 == R2_CODE_SHA1
+          and all((REPO_ROOT / path).is_file() and hashlib.sha1((REPO_ROOT / path).read_bytes()).hexdigest() == sha1
+                  for path, sha1 in code_sha1.items())
+          and R2_CODE_SHA1['analysis/inference/metatoken_decision.py'] == R2_RULE_SHA1
+          and R2_CODE_SHA1['analysis/inference/summarize_metatoken_integration.py'] == R2_SUMMARY_SHA1,
+          f'metatoken_r2_code.sha1: its {len(listed)} lines (sha1sum format, paths from the repository root) are the '
+          f'{len(R2_CODE_SHA1)} (path, sha1) pairs of the metric and summary code at R1 (the decision rule and the '
+          'summary those of the calibration) and match the files of this tree')
+    export = 'cd /nfs/team361/sb75/review_exports/metatoken_integration && '
+    code_check = 'sha1sum -c --strict --quiet analysis/inference/metatoken_r2_code.sha1 && cd analysis/inference && '
+    step_11 = farm.split('\n## 11. ', 1)[1].split('\n## ', 1)[0]
+    commands_11 = re.findall(r'```bash\n(.*?)```', step_11, flags=re.S)
+    check(len(commands_11) == 5
+          and commands_11[0] == f'{prefix}{export}sha1sum -c --strict analysis/inference/metatoken_r2_code.sha1\n'
+          and 'print(m.package_versions(), ' in commands_11[1]
+          and commands_11[2]
+          == f'{prefix}{export}{code_check}bash submit_metatoken_metrics.sh metatoken_integration.env 1a\n'
+          and 'complete_*.json' in commands_11[3]
+          and commands_11[4].startswith(f'{prefix}{export}{code_check}bsub -Is ')
+          and commands_11[4].endswith(" --stage verdict'\n"),
+          'FARM_metatoken.md step 11: the check of metatoken_r2_code.sha1 (from the export root), the package '
+          'versions, the Phase 1a metric jobs, the check of the code and versions records of the metric jobs, then the '
+          'verdict; the metric and verdict lines run only if the code check passes')
+    step_12 = farm.split('\n## 12. ', 1)[1].split('\n## ', 1)[0]
+    commands_12 = re.findall(r'```bash\n(.*?)```', step_12, flags=re.S)
+    text_12 = ' '.join(step_12.split())
+    submit_1b = f'{prefix}{export}{code_check}bash submit_metatoken_metrics.sh metatoken_integration.env 1b\n'
+    plots = [i for i, c in enumerate(commands_12) if 'plot_metatoken_integration.py' in c]
+    gated = [c for c in commands
+             if 'submit_metatoken_metrics.sh metatoken_integration.env 1' in c or '--stage verdict' in c]
+    check(submit_1b in commands_12 and len(plots) == 1 and commands_12.index(submit_1b) < plots[0]
+          and 'the versions line of step 11 again' in text_12 and 'the record check of step 11 again' in text_12
+          and 'the verdict line of step 11 again (it checks the code first;' in text_12
+          and 'submit_metatoken_metrics.sh metatoken_integration.env 1b`' not in step_12
+          and len(gated) == 3 and all(f'{export}{code_check}' in c for c in gated),
+          'FARM_metatoken.md step 12: the versions line of step 11, the Phase 1b metric jobs behind the code check, '
+          'the record check and the verdict line of step 11, before the figure; the 3 Phase 1a / 1b metric and verdict '
+          'lines of the runbook run the code check first')
     step_9 = farm.split('\n## 9. ', 1)[1].split('\n## ', 1)[0]
     check(any(c.endswith(' && EMBED_MEMORY=128G bash submit_metatoken_embeddings.sh metatoken_integration.env 1a\n')
               for c in re.findall(r'```bash\n(.*?)```', step_9, flags=re.S)) and 'TERM_RUNLIMIT' in step_9
@@ -237,6 +296,111 @@ def test_runbook_job_check(root: Path):
                       (0, 'no unfinished mtk_embed job', ['-o|jobid|-noheader|-J|mtk_embed_*|'])],
           'FARM_metatoken.md step 9: the bjobs line shows bjobs -l of the newest unfinished mtk_embed_* job (the '
           'largest id; the pattern quoted), or says that there is none')
+
+
+def test_runbook_r2_lines(root: Path):
+    """FARM_metatoken.md steps 11-12 (R2): the lines that check the export's code against metatoken_r2_code.sha1, the
+    shared venv's package versions and the code and versions records of the metric jobs' completion markers run here,
+    on stand-ins of the export, its env file and the venv (this Python)."""
+    farm = (HERE / 'FARM_metatoken.md').read_text()
+    step_11 = farm.split('\n## 11. ', 1)[1].split('\n## ', 1)[0]
+    step_12 = farm.split('\n## 12. ', 1)[1].split('\n## ', 1)[0]
+    text_11, text_12 = ' '.join(step_11.split()), ' '.join(step_12.split())
+    commands = re.findall(r'```bash\n(.*?)```', step_11, flags=re.S)
+    prefix = 'cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && '
+    inference = 'cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && '
+
+    def runnable(word):
+        found = [c for c in commands if word in c]
+        return found[0][len(prefix + inference):] if len(found) == 1 and found[0].startswith(prefix + inference) \
+            else 'false'
+    folder = (root / 'runbook_r2').resolve()
+    (folder / 'venv' / 'bin').mkdir(parents=True)
+    (folder / 'venv' / 'bin' / 'python').write_text(f'#!/bin/bash\nexec "{sys.executable}" "$@"\n')
+    (folder / 'venv' / 'bin' / 'python').chmod(0o755)
+    mi = folder / 'mi'
+    (folder / 'metatoken_integration.env').write_text(f'ENV_PATH="{folder / "venv"}"\nMI_ROOT="{mi}"\n')
+    env = {**os.environ, 'PYTHONPATH': os.pathsep.join([str(HERE)] + [p for p in [os.environ.get('PYTHONPATH')] if p])}
+    # The package versions: those that the metric files record (metatoken_integration_metrics.package_versions, in
+    # its order) and scanpy, which the metric code imports
+    result = subprocess.run(['bash', '-c', runnable('package_versions()')], cwd=folder, env=env, capture_output=True,
+                            text=True)
+    LOG.write(f'--- step 11 versions line (exit {result.returncode})\n{result.stdout}{result.stderr}')
+    printed = re.fullmatch(r'(\{.*\}) scanpy (\S+)\n', result.stdout)
+    versions = ast.literal_eval(printed.group(1)) if printed else {}
+    check(result.returncode == 0 and printed and list(versions) == list(R2_A0_VERSIONS)
+          and f'`{R2_A0_VERSIONS} scanpy {R2_FARM_SCANPY}`' in text_11,
+          f'FARM_metatoken.md step 11: the versions line prints the versions of the {len(R2_A0_VERSIONS)} packages '
+          f'that the metric files record and of scanpy ({result.stdout.strip()}); its Expected is the versions record '
+          f'of the A0 metric files and scanpy {R2_FARM_SCANPY}')
+    # The record check: one line per distinct (code without the commit, versions) record of the completion markers
+    # MI_ROOT/metrics/<run id>/complete_<stage>.json; exit code 1 unless there is exactly one
+    code = {Path(path).name: R2_CODE_SHA1[path] for path in ('analysis/inference/metatoken_integration_metrics.py',
+                                                             'analysis/inference/metatoken_metrics_core.py')}
+    record = json.dumps([code, R2_A0_VERSIONS], sort_keys=True)
+    other_versions = dict(R2_A0_VERSIONS, harmonypy='0.0.11')
+    other = json.dumps([code, other_versions], sort_keys=True)
+
+    def marker(run_id, stage, commit, versions):
+        path = mi / 'metrics' / run_id / f'complete_{stage}.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'format': 'stand-in', 'stage': stage, 'code': {'repro_commit': commit, **code},
+                                    'versions': versions, 'files': ['neighborhood.pca50.json']}))
+        (path.parent / 'neighborhood.pca50.json').write_text(json.dumps({'code': {}, 'versions': {}}))
+    outputs = []
+    for case in ('no markers', 'one record', 'two records'):
+        if case == 'one record':
+            marker('no_metatk_rep1', 'a0', 'a' * 40, R2_A0_VERSIONS)
+            marker('base_rep1', '1a', 'b' * 40, R2_A0_VERSIONS)
+            marker('base_rep1', '1b', 'c' * 40, R2_A0_VERSIONS)
+        if case == 'two records':
+            marker('metatoken_dropout_rep1', '1a', 'b' * 40, other_versions)
+        result = subprocess.run(['bash', '-c', runnable('complete_*.json')], cwd=folder, env=env, capture_output=True,
+                                text=True)
+        LOG.write(f'--- step 11 record check, {case} (exit {result.returncode})\n{result.stdout}{result.stderr}')
+        outputs.append((result.returncode, result.stdout.splitlines()))
+    two = [f'{n} {r}' for r, n in sorted({record: 3, other: 1}.items())]
+    check(outputs == [(1, []), (0, [f'3 {record}']), (1, two)]
+          and f'`9 {record}`' in text_11 and 'the same line with 15' in text_12,
+          'FARM_metatoken.md steps 11-12: the record check prints one line per distinct code (without the commit) and '
+          'versions record of the completion markers and exits 1 unless there is exactly one; its Expected is the A0 '
+          'record (9 markers after step 11, 15 after step 12)')
+    # The code check that the Phase 1a / 1b metric lines and the verdict line run first (from the export root): the
+    # listed files pass; a changed or missing file, a malformed line (--strict) or a missing list stop the line
+    export = folder / 'export'
+    for path in R2_CODE_SHA1:
+        (export / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO_ROOT / path, export / path)
+    listing = export / 'analysis' / 'inference' / 'metatoken_r2_code.sha1'
+    found = [c for c in commands if c.endswith(' bash submit_metatoken_metrics.sh metatoken_integration.env 1a\n')]
+    gate = ''
+    if len(found) == 1:
+        gate = found[0][len(prefix):].split('bash submit_metatoken_metrics.sh', 1)[0].replace(
+            '/nfs/team361/sb75/review_exports/metatoken_integration', str(export), 1)
+    outputs = []
+    for case in ('as listed', 'changed file', 'missing file', 'malformed line', 'no list'):
+        shutil.copyfile(HERE / 'metatoken_r2_code.sha1', listing)
+        for path in R2_CODE_SHA1:
+            shutil.copyfile(REPO_ROOT / path, export / path)
+        if case == 'changed file':
+            with open(export / 'analysis' / 'inference' / 'eval_utils.py', 'a') as handle:
+                handle.write('# changed\n')
+        if case == 'missing file':
+            (export / 'analysis' / 'inference' / 'metatoken_metrics_core.py').unlink()
+        if case == 'malformed line':
+            with open(listing, 'a') as handle:
+                handle.write('not a sha1sum line\n')
+        if case == 'no list':
+            listing.unlink()
+        result = subprocess.run(['bash', '-c', f'{gate}echo gate passed' if gate else 'false'], cwd=folder,
+                                capture_output=True, text=True)
+        LOG.write(f'--- step 11 code check, {case} (exit {result.returncode})\n{result.stdout}{result.stderr}')
+        outputs.append((case, result.returncode == 0, 'gate passed' in result.stdout))
+    check(outputs == [('as listed', True, True), ('changed file', False, False), ('missing file', False, False),
+                      ('malformed line', False, False), ('no list', False, False)],
+          'FARM_metatoken.md steps 11-12: the code check in front of the metric and verdict lines (sha1sum -c --strict '
+          '--quiet from the export root) passes on the listed files and stops the line on a changed or missing file, '
+          'a malformed line or a missing list')
 
 
 def test_selection_keys(root: Path):
@@ -1213,6 +1377,40 @@ R1_CERVILLA_LABELS = {
 R1_CERVILLA_LABEL_TEXTS = ('diagnostic_rerun_outcome', 'cpu_dependence', 'affects', 'user_decision', 'v0_recheck')
 R1_CERVILLA_LABELS_SHA256 = 'ea8f9dd17322cc601d02261cfaf574fa7b251c0a274b311621123e2ae60ee086'
 CERVILLA_LABEL_CODE = REPO_ROOT / 'analysis' / 'ablation' / 'ablation_pipeline' / 'cervilla_labels.py'
+# R2 (status calibrated; the R1 keys unchanged): r2 records the calibration of farm22 job 338851 (calibration.json
+# sha256, made on the R1 export a8648c98) and the gate it printed; the calibration pins the sha1 of
+# metatoken_decision.py and summarize_metatoken_integration.py and the registry_rules_sha256 of the registry without
+# status and r2
+R2_CALIBRATION_SHA256 = '19f59d3fc0c2a64cee6fed319899ca21533b27de5e40d9f2b4d804e894550fc0'
+R2_GATE = {'X': {'extend_to_5_seeds': False, 'skipped': 'not testable'},
+           'P': {'extend_to_5_seeds': False, 'skipped': 'not testable'}, 'family': False}
+R2_RULE_SHA1 = '79bc5fa95b19fea6a7856ececb140156a2d2cdff'
+R2_SUMMARY_SHA1 = '052d83fa1ca63b9dc40322e363a730cc9768daba'
+R2_REGISTRY_RULES_SHA256 = '70be1ff3541f78cd439eda57149731e2761ff27a5a15148f8488b1b1b050e315'
+# ... the seeds decision as printed, and the keys of r2: the printed block, the answer to U9 (r1.answers.U9 stays
+# 'decided at R2': r1 is inside registry_rules_sha256) and the records for the reader (no post_reading_registration)
+R2_SEEDS_DECISION = '3 seeds (the family gate did not fire)'
+R2_KEYS = ['calibration_sha256', 'gate', 'seeds_decision', 'gate_override', 'u9', 'calibration', 'untestable_primaries',
+           'harmony_anchor', 'reporting', 'disclosures', 'metric_code']
+# metatoken_r2_code.sha1: the sha1 of the metric and summary code at R1 (a8648c98), which R2 leaves unchanged; the A0
+# metric files of jobs 331815-331817 record the first two, the calibration the decision rule and the summary
+R2_CODE_SHA1 = {
+    'analysis/inference/metatoken_integration_metrics.py': 'aabd134b16e1d6e42ca8ae6bfb143745f23c5d98',
+    'analysis/inference/metatoken_metrics_core.py': '0072119fec1b244ed617a31a507ac1be804fbba0',
+    'analysis/inference/eval_utils.py': '6b8edc4ef2a4d746f831a9f43b340a1750dbea91',
+    'analysis/ablation/ablation_pipeline/evaluate_ablation_run.py': 'c2bcacbc5966624d874f3ccc9c5e2d9a92fa5438',
+    'analysis/ablation/ablation_pipeline/ablation_utils.py': '76de557ac5b4744177feb98c9fdcb5498b219367',
+    'analysis/inference/metatoken_decision.py': '79bc5fa95b19fea6a7856ececb140156a2d2cdff',
+    'analysis/inference/summarize_metatoken_integration.py': '052d83fa1ca63b9dc40322e363a730cc9768daba',
+    'analysis/inference/submit_metatoken_metrics.sh': 'd4d4b0a2c77d9ba5e565063df2e871eb195b8230',
+    'analysis/inference/metatoken_integration_metrics.lsf': '513710798b9b56b506bd4c4aad56b28a6357fbc0',
+    'analysis/inference/metatoken_integration.env': 'dad6e4c8f120ae6506ea62ed158d5bc36024a20b',
+    'analysis/ablation/ablation_pipeline/datasets/corpus_sub0p1pct.env': '5b248f67b195aa19200298a2bbf056c97910d30c'}
+# The versions record of all A0 metric files (metatoken_integration_metrics.package_versions in the farm venv), and
+# the venv's scanpy (imported by evaluate_ablation_run.py, used by no endpoint, not recorded; farm check of 2026-12-14)
+R2_A0_VERSIONS = {'numpy': '2.2.6', 'scipy': '1.15.3', 'sklearn': '1.7.2', 'scib_metrics': '0.5.6', 'jax': '0.6.2',
+                  'pynndescent': '0.6.0', 'harmonypy': '0.0.10', 'pandas': '2.3.3'}
+R2_FARM_SCANPY = '1.11.5'
 
 
 def canonical_sha256(obj) -> str:
@@ -1220,11 +1418,11 @@ def canonical_sha256(obj) -> str:
 
 
 def test_r1_state():
-    """The R1 registration: registry.yaml (status registered, r1 filled; label keys, gpu_model, TG4 batches; R1-c,
-    R1-d and the registered Cervilla labels), the section tables as build_section_tables.py's R1 block writes them, and
-    cervilla_sections.tsv with the Cervilla MATCH of R1-f that the R1 commit set from r1.cervilla_match (the script
-    does not write that table), read the way the consumers read them (the farm checks' sets, metatoken_cellsets targets
-    and table values, metatoken_modes lookups)."""
+    """The R1 registration: registry.yaml (r1 filled, status calibrated since R2; label keys, gpu_model, TG4 batches;
+    R1-c, R1-d and the registered Cervilla labels), the section tables as build_section_tables.py's R1 block writes
+    them, and cervilla_sections.tsv with the Cervilla MATCH of R1-f that the R1 commit set from r1.cervilla_match (the
+    script does not write that table), read the way the consumers read them (the farm checks' sets, metatoken_cellsets
+    targets and table values, metatoken_modes lookups)."""
     import yaml
     import metatoken_farm_checks as fc
     registry = yaml.safe_load((TESTBEDS / 'registry.yaml').read_text())
@@ -1240,8 +1438,11 @@ def test_r1_state():
     cervilla = {'cell_set': registry['cell_sets']['cervilla'],
                 'contrasts': {k: v for k, v in contrasts.items() if k.startswith('cervilla')}}
     check(canonical_sha256(registry['rules']) == R0_RULES_SHA256 and canonical_sha256(cervilla) == R0_CERVILLA_SHA256
-          and registry['status'] == 'registered' and registry['r2'] == {},
-          'R1: the rules block and the Cervilla definitions are those of R0 (sha256 pins); status registered, r2 empty')
+          and registry['status'] == 'calibrated' and registry['r1']
+          and registry['r2']['calibration_sha256'] == R2_CALIBRATION_SHA256 and registry['r2']['gate_override'] is None
+          and list(registry['r2']) == R2_KEYS,
+          'R1: the rules block and the Cervilla definitions are those of R0 (sha256 pins); R2: status calibrated, r1 '
+          'filled, r2 with the calibration sha256, no gate override and no post_reading_registration (the R2 keys)')
     # R1-a, B6: the label keys
     check(registry['cell_sets']['h2']['quota_label'] == contrasts['h2_5k_vs_256']['label_key'] == r1['h2_label_key']
           == 'cell_type' and contrasts['h2_5k_vs_256_celltype']['label_key'] == 'niche_type'
@@ -2466,6 +2667,7 @@ def main():
     test_scripts()
     test_help()
     test_runbook_job_check(root)
+    test_runbook_r2_lines(root)
     test_selection_keys(root)
     test_modes_unit()
     test_lookups_unit()
