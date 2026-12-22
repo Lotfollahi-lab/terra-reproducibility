@@ -3065,6 +3065,121 @@ def test_duplicate_pass_share_and_size_boundaries():
     assert res['tags']['11_batch0'] == ['shares_cells:11_batch1:60']
 
 
+def test_hash_join_sums_the_smaller_multiplicity():
+    """tm-8 (S15): a pair's shared cells sum min(mult_a, mult_b) over its common hashes."""
+    args = scs.decide_defaults()
+    h = np.arange(1, 1001, dtype=np.uint64)
+    ma = np.ones(1000, np.int64)
+    mb = np.ones(1000, np.int64)
+    ma[:300] = 2           # a holds hashes 1..300 twice
+    mb[300:600] = 2        # b holds hashes 301..600 twice
+    secs = [{'_hashes': h[:600], '_hash_mult': ma[:600]}, {'_hashes': h, '_hash_mult': mb}]
+    shared, common = scs.hash_join(secs, args)
+    assert shared == {(0, 1): 600}
+    assert common.tolist() == [0, 0]
+
+
+def test_hash_join_at_the_section_limit():
+    """tm-22 (S33): a hash held by exactly --max_sections_per_hash sections still forms pairs; only more sections make
+    it a common cell (hash_common_cells)."""
+    args = scs.decide_defaults(max_sections_per_hash=3)
+    secs = [{'_hashes': np.array([7], np.uint64), '_hash_mult': np.ones(1, np.int64)} for _ in range(3)]
+    shared, common = scs.hash_join(secs, args)
+    assert shared == {(0, 1): 1, (0, 2): 1, (1, 2): 1}
+    assert common.tolist() == [0, 0, 0]
+    secs.append({'_hashes': np.array([7], np.uint64), '_hash_mult': np.ones(1, np.int64)})
+    shared, common = scs.hash_join(secs, args)
+    assert shared == {}
+    assert common.tolist() == [1, 1, 1, 1]
+
+
+def _pooling_file(path, X, ids, section, numbers, xy):
+    uns = {'dataset_id': section.split('_')[0], 'batch': section.split('_')[1], 'assay': 'xenium', 'tissue': 'skin',
+           'species': 'human', 'condition': 'healthy'}
+    obs = OrderedDict([('cell_id', np.array([f'{section}_{i}' for i in numbers], dtype=object))])
+    sss.write_h5ad(path, X, ids, obs=obs, obs_index=[f'c{i}' for i in numbers], spatial=xy, uns=uns)
+
+
+def test_multi_file_section_is_pooled(tmp_path):
+    """tm-6: a section held by two files is pooled, end to end (measure, then decide): for the hash join (S31: a copy
+    of its second file is found), its gene totals (S32: top1_share over both files), its spacing (S16: the worse
+    file) and its degenerate flag (S17: any file). 9301_batch0 has two files, the second with grid step 2 and another
+    top gene; 9302_batch0 is a copy of that second file; 9303_batch0's second file has 2 positions. (S30, pooled hash
+    multiplicities, needs a hash in both files of one section; its effect is nil on the real corpus.)"""
+    ids = sss.panel_ids(90, 40)
+    n = 150                          # >= --dup_min_cells (100) shared cells for the copy
+    w1 = sss.gene_weights('k6', 'part1', np.arange(40))
+    w2 = sss.gene_weights('k6', 'part2', np.arange(40))[::-1].copy()      # another top gene in part 2
+    X1 = sss.draw_cells('k6:part1', n, 60, w1)
+    X2 = sss.draw_cells('k6:part2', n, 60, w2)
+    root = tmp_path / 'rootK6'
+    xy1 = sss.grid(13, step=1.0)[:n]
+    xy2 = sss.grid(13, step=2.0)[:n] + np.array([100.0, 0.0])
+    _pooling_file(root / 'xfm9301-s1' / 'xfm9301_part1.h5ad', X1, ids, '9301_batch0', range(0, n), xy1)
+    _pooling_file(root / 'xfm9301-s2' / 'xfm9301_part2.h5ad', X2, ids, '9301_batch0', range(n, 2 * n), xy2)
+    _pooling_file(root / 'xfm9302' / 'xfm9302_batch0.h5ad', X2, ids, '9302_batch0', range(n), xy2)   # part 2 copied
+    X3 = sss.draw_cells('k6:9303a', n, 60, w1)
+    X4 = sss.draw_cells('k6:9303b', n, 60, w1)
+    xy4 = np.array([[5.0, 5.0] if i % 2 else [6.0, 6.0] for i in range(n)])                 # 2 positions
+    _pooling_file(root / 'xfm9303-s1' / 'xfm9303_part1.h5ad', X3, ids, '9303_batch0', range(0, n), xy1)
+    _pooling_file(root / 'xfm9303-s2' / 'xfm9303_part2.h5ad', X4, ids, '9303_batch0', range(n, 2 * n), xy4)
+    folders = ['xfm9301-s1', 'xfm9301-s2', 'xfm9302', 'xfm9303-s1', 'xfm9303-s2']
+    names = write_names(tmp_path / 'names_k6.txt', folders)
+    fx_s = dict(token_dict=sss.write_token_dict(str(tmp_path / 'tok_k6.pkl'), ids),
+                heldout=sss.write_heldout(str(tmp_path / 'heldout_k6.py'), [], []))
+    screen = tmp_path / 'screen_k6'
+    code, so, se = run_cli(measure_cmd(fx_s, screen, names=[names], roots=[root]))
+    assert code == 0, se
+    prefix = tmp_path / 'd_k6' / 'p'
+    code, so, se = run_cli(decide_cmd(screen, prefix, '--no_plots'))
+    assert code == 0, se
+    secs = by_section(read_tsv(outputs(prefix, 'sections.tsv')))
+    dec = by_section(read_tsv(outputs(prefix, 'decisions_proposed.tsv')))
+    pairs = [(r['section_a'], r['section_b'], int(r['shared']), r['relation'])
+             for r in read_tsv(outputs(prefix, 'section_pairs.tsv'))]
+    eligible2 = int((X2.sum(axis=1) >= 20).sum())
+    assert ('9301_batch0', '9302_batch0', eligible2, 'duplicate_excluded_b') in pairs
+    assert (dec['9302_batch0']['decision'], dec['9302_batch0']['reason']) == ('exclude', 'duplicate_of:9301_batch0')
+    tot = (X1.sum(axis=0) + X2.sum(axis=0)).astype(float)
+    assert float(secs['9301_batch0']['top1_share']) == pytest.approx(tot.max() / tot.sum(), rel=1e-5)
+    assert float(secs['9301_batch0']['spacing']) == 2.0
+    assert secs['9303_batch0']['degenerate'] == 'true'
+    assert 'coordinates_degenerate' in dec['9303_batch0']['reason'].split(';')
+
+
+def test_pooled_hash_multiplicities_add_up(tmp_path):
+    """tm-6 (S30, beyond the verifier's test, which leaves S30 out as no real section holds a hash in two files): the
+    hash join counts a hash held by both files of a section with the sum of its multiplicities. 9304_batch0's two
+    files hold the same 150 count vectors (other cell ids and positions); 9305_batch0 holds them twice in one file.
+    Their pair shares min(2, 2) = 2 cells per vector; counting each pooled hash once (S30) or reading only the first
+    file (S31) gives 1."""
+    ids = sss.panel_ids(90, 40)
+    n = 150
+    X = sss.draw_cells('k6:9304', n, 60, sss.gene_weights('k6', '9304', np.arange(40)))
+    root = tmp_path / 'rootK6b'
+    _pooling_file(root / 'xfm9304-s1' / 'xfm9304_part1.h5ad', X, ids, '9304_batch0', range(0, n), sss.grid(13)[:n])
+    _pooling_file(root / 'xfm9304-s2' / 'xfm9304_part2.h5ad', X, ids, '9304_batch0', range(n, 2 * n),
+                  sss.grid(13)[:n] + np.array([100.0, 0.0]))
+    _pooling_file(root / 'xfm9305' / 'xfm9305_batch0.h5ad', np.vstack([X, X]), ids, '9305_batch0', range(2 * n),
+                  sss.grid(18)[:2 * n])
+    names = write_names(tmp_path / 'names_k6b.txt', ['xfm9304-s1', 'xfm9304-s2', 'xfm9305'])
+    fx_s = dict(token_dict=sss.write_token_dict(str(tmp_path / 'tok_k6b.pkl'), ids),
+                heldout=sss.write_heldout(str(tmp_path / 'heldout_k6b.py'), [], []))
+    screen = tmp_path / 'screen_k6b'
+    code, so, se = run_cli(measure_cmd(fx_s, screen, names=[names], roots=[root]))
+    assert code == 0, se
+    prefix = tmp_path / 'd_k6b' / 'p'
+    code, so, se = run_cli(decide_cmd(screen, prefix, '--no_plots'))
+    assert code == 0, se
+    eligible = int((X.sum(axis=1) >= 20).sum())
+    secs = by_section(read_tsv(outputs(prefix, 'sections.tsv')))
+    assert [(secs[s]['n_files'], secs[s]['hash_eligible']) for s in ('9304_batch0', '9305_batch0')] == [
+        ('2', str(2 * eligible)), ('1', str(2 * eligible))]
+    pairs = read_tsv(outputs(prefix, 'section_pairs.tsv'))
+    assert [(r['section_a'], r['section_b'], int(r['shared'])) for r in pairs] == [
+        ('9304_batch0', '9305_batch0', 2 * eligible)]
+
+
 # ----------------------------------------------------------------------------------------------- 18. robust statistics
 ROBUST_CASES = [
     # case, value, peers, metric whose spec applies, threshold overrides, n_peers, peer median, z, flag
