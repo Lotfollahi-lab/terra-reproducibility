@@ -32,10 +32,15 @@ tiny test model.
 
   local:   PYTHONPATH=<terra>/src python -m pytest analysis/checks/test_subsample_train_split.py -q
   farm22:  analysis/checks/run_terra_tests.lsf runs pytest in an export of
-           TERRA_REF, so give this file by its absolute path ($PWD below).
-           From an export of the branch under review (so that the checkout
-           stays on its branch):
-    cd /nfs/team361/sb75/terra && git fetch origin && cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && R=/nfs/team361/sb75/retok_checks/review_corpus_subsample/repro_$(git rev-parse --short=8 origin/review/corpus-subsample) && if [ ! -d "$R/analysis" ]; then mkdir -p "$R" && git archive origin/review/corpus-subsample analysis/checks analysis/model_training analysis/data_preparation analysis/inference utils | tar -x -C "$R" && git rev-parse origin/review/corpus-subsample > "$R/REPRO_COMMIT"; fi && cd "$R/analysis/checks" && mkdir -p ../../logs/checks/run_terra_tests && PYTEST_ARGS="-q -p no:cacheprovider $PWD/test_subsample_train_split.py" bsub < run_terra_tests.lsf
+           TERRA_REF (f025864e, the TERRA the subsets run with), so give
+           this file by its absolute path ($PWD below). From an export $R
+           of the branch under review (so that the checkout stays on its
+           branch), with an export $B of a28925fb as the byte-identity
+           baseline: an export has no .git for `git show`, so
+           SUBSAMPLE_BASELINE names $B's subsample_train_split.py, and
+           REQUIRE_BASELINE=1 makes the five a28925fb tests fail, not skip,
+           if it is missing (bsub passes both to the job):
+    cd /nfs/team361/sb75/terra && git fetch origin && cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && R=/nfs/team361/sb75/retok_checks/review_corpus_screen/repro_$(git rev-parse --short=8 origin/review/corpus-screen) && if [ ! -d "$R/analysis" ]; then mkdir -p "$R" && git archive origin/review/corpus-screen analysis/checks analysis/model_training analysis/data_preparation analysis/inference utils | tar -x -C "$R" && git rev-parse origin/review/corpus-screen > "$R/REPRO_COMMIT"; fi && B=/nfs/team361/sb75/retok_checks/review_corpus_subsample/repro_a28925fb && if [ ! -d "$B/analysis" ]; then mkdir -p "$B" && git archive a28925fb analysis/checks analysis/model_training analysis/data_preparation analysis/inference utils | tar -x -C "$B" && git rev-parse a28925fb > "$B/REPRO_COMMIT"; fi && cd "$R/analysis/checks" && mkdir -p ../../logs/checks/run_terra_tests && TERRA_REF=f025864e SUBSAMPLE_BASELINE=$B/analysis/data_preparation/subsample_train_split.py REQUIRE_BASELINE=1 PYTEST_ARGS="-q -p no:cacheprovider $PWD/test_subsample_train_split.py" bsub < run_terra_tests.lsf
 """
 
 import array
