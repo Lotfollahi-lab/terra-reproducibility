@@ -3395,6 +3395,43 @@ def test_control_columns_and_an_obs_index_by_its_attribute(tmp_path):
     assert row['status'] == 'ok' and row['original_id_match_share'] == pytest.approx(0.9)
 
 
+def test_decisions_contract_refuses_heldout_decisions_and_order(tmp_path):
+    """tm-19 (S38, S39): the E.1 validator refuses a held-out row with another decision, and rows out of natural
+    order."""
+    header = '\t'.join(scs.DECISION_COLUMNS) + '\n'
+    rows = ['9001_batch2\t9001\ttrain\t10\tkeep\t\trule\n', '9001_batch10\t9001\ttest\t10\theld_out\t\trule\n']
+    p = tmp_path / 'ok_decisions_proposed.tsv'
+    p.write_text(header + ''.join(rows))
+    assert len(scs.read_decisions_contract(p)) == 2
+    p = tmp_path / 'heldout_decisions_proposed.tsv'
+    p.write_text(header + rows[0] + rows[1].replace('held_out', 'keep'))
+    with pytest.raises(scs.Failure, match='the held-out section 9001_batch10 is keep'):
+        scs.read_decisions_contract(p)
+    p = tmp_path / 'order_decisions_proposed.tsv'
+    p.write_text(header + rows[1] + rows[0])
+    with pytest.raises(scs.Failure, match='not in natural order'):
+        scs.read_decisions_contract(p)
+
+
+def test_guard_boundaries():
+    """tm-22 (S48): an assay, tissue or condition group triggers only above --guard_share (0.25); tm-25 (S18): a
+    dataset triggers at --guard_dataset_share (0.5) already. Equal cell counts make the shares exact (the guard share
+    is cell-weighted)."""
+    args = scs.decide_defaults()
+    secs = [{'section': f'40_batch{k}', 'cells': 100, 'assay': 'xenium', 'tissue': 'skin', 'condition': 'healthy',
+             'dataset_id': '40', '_gene_set': frozenset(), '_symbols': {}} for k in range(4)]
+    secs += [{'section': f'41_batch{k}', 'cells': 100, 'assay': 'merfish', 'tissue': 'lung', 'condition': 'disease',
+              'dataset_id': '41', '_gene_set': frozenset(), '_symbols': {}} for k in range(2)]
+    dec = {s['section']: {'decision': 'keep', 'source': 'rule', 'tags': []} for s in secs}
+    dec['40_batch0'] = {'decision': 'exclude', 'source': 'rule', 'tags': ['outlier_dataset']}   # 1/4 of xenium
+    dec['41_batch0'] = {'decision': 'exclude', 'source': 'rule', 'tags': ['outlier_dataset']}   # 1/2 of dataset 41
+    g = scs.composition_guard(secs, dec, args)
+    shares = {e['token']: e['excluded_share'] for e in g['groups']}
+    assert (shares['assay=xenium'], shares['dataset=40'], shares['dataset=41']) == (0.25, 0.25, 0.5)
+    assert 'assay=xenium' not in g['triggered'] and 'dataset=40' not in g['triggered']
+    assert 'dataset=41' in g['triggered']
+
+
 # ----------------------------------------------------------------------------------------------- 18. robust statistics
 ROBUST_CASES = [
     # case, value, peers, metric whose spec applies, threshold overrides, n_peers, peer median, z, flag
