@@ -3373,19 +3373,30 @@ def manual_pass_causes(pairs, first, final, manual_rows, changed):
     """FIX_SPEC T1 (r2-pass2-fixes-and-recalibration-3): the manual rows behind each section of `changed` (training
     rows whose final decision differs from rule_decision without an override row of their own). `first` and `final`
     are duplicate_pass() over `pairs` without and with the manual decisions; `manual_rows`: the sections an override
-    row applies to. The manual rows of a changed row are those reachable from it through pairs whose state differs
-    between the two passes: the relation, or (beyond chance) whether a side is gone. This covers chains (P excluded by
-    hand frees X, and Y becomes a copy of X: X and Y both name P) and the sharing review (a row loses shares_cells
-    because its partner is excluded by hand, while the pair stays partial). Returns {section: [manual rows in natural
-    order]}."""
+    row applies to. The manual rows of a changed row are those reachable from it through the pairs whose state differs
+    between the two passes. A pair whose relation differs links both sides. A beyond-chance pair whose relation is
+    the same links x to y only when y's gone status differs between the passes, x has no override row and x is not
+    gone in the final pass, because x's sharing review reads whether y is gone (review rv-rules-1: edges both ways
+    named the manual rows behind an unchanged neighbour). This covers chains (P excluded by hand frees X, and Y
+    becomes a copy of X: X and Y both name P) and the sharing review (a row loses shares_cells because its partner is
+    excluded by hand, while the pair stays partial). The rows named are a pointer, not proof: a relation that changes
+    at a row whose decision did not change can still link a manual row that changed nothing, and a manual row whose
+    gone status is the same in both passes (protected by its own override) is not named. Returns {section: [manual
+    rows in natural order]}."""
     def gone_differs(s):
         return (s in first['gone']) != (s in final['gone'])
     edges = collections.defaultdict(set)
     for p, before, after in zip(pairs, first['relations'], final['relations']):
         a, b = p['section_a'], p['section_b']
-        if before != after or (p['beyond_chance'] and (gone_differs(a) or gone_differs(b))):
+        if before != after:
             edges[a].add(b)
             edges[b].add(a)
+        elif p['beyond_chance']:
+            # x -> y: x's final sharing review reads y's gone status; x's decision is not fixed by an override row
+            # and x is not gone in the final pass (its review ran)
+            for x, y in ((a, b), (b, a)):
+                if gone_differs(y) and x not in manual_rows and x not in final['gone']:
+                    edges[x].add(y)
     out = OrderedDict()
     for s in changed:
         seen, todo = {s}, [s]

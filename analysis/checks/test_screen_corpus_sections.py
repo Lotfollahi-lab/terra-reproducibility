@@ -2340,6 +2340,42 @@ def test_manual_pass_causes():
     assert changed == ['2_batch0'] and causes == {'2_batch0': ['2_batch1']}
 
 
+def test_manual_pass_causes_name_only_rows_behind_the_change():
+    """FIX_SPEC T1 (review rv-rules-1): a manual row is named only when it can have changed the row. K is a
+    rule-excluded section kept by hand (gone only in the first pass), E a section excluded by hand (gone only in the
+    final pass). A: K shares 50 cells with A (review in both passes), A 50 with E, C holds 300 of E's 400 cells: C,
+    freed by E, names E only. B: K shares 50 cells with E itself: C names E only. C: E frees X, Y becomes a copy of X
+    and shares 50 cells with K: X and Y name E only. D: P excluded by hand frees X, and Z then shares 50 cells with X
+    (keep -> review): Z names P (a sharing review depends on the partner's gone status)."""
+    cells = OrderedDict((f'4_batch{k}', 400) for k in range(4))                  # K, A, E, C
+    pairs = [_dup_pair('4_batch0', '4_batch1', cells, 50), _dup_pair('4_batch1', '4_batch2', cells, 50),
+             _dup_pair('4_batch2', '4_batch3', cells, 300)]
+    first, final, changed, causes = _causes(pairs, _dup_info(cells, excluded={'4_batch0'}),
+                                            OrderedDict([('4_batch0', 'keep'), ('4_batch2', 'exclude')]))
+    assert (first['tags']['4_batch1'], final['tags']['4_batch1']) == (['shares_cells:4_batch2:50'],
+                                                                      ['shares_cells:4_batch0:50'])
+    assert changed == ['4_batch3'] and causes == {'4_batch3': ['4_batch2']}
+    cells = OrderedDict((f'6_batch{k}', 400) for k in range(3))                  # E, C, K
+    pairs = [_dup_pair('6_batch0', '6_batch1', cells, 300), _dup_pair('6_batch0', '6_batch2', cells, 50)]
+    first, final, changed, causes = _causes(pairs, _dup_info(cells, excluded={'6_batch2'}),
+                                            OrderedDict([('6_batch0', 'exclude'), ('6_batch2', 'keep')]))
+    assert first['relations'] == ['duplicate_excluded_b', 'partial'] and final['relations'] == ['partial', 'partial']
+    assert changed == ['6_batch1'] and causes == {'6_batch1': ['6_batch0']}
+    cells = OrderedDict((f'5_batch{k}', 400) for k in range(4))                  # E, X, Y, K
+    pairs = [_dup_pair('5_batch0', '5_batch1', cells, 300), _dup_pair('5_batch1', '5_batch2', cells, 250),
+             _dup_pair('5_batch2', '5_batch3', cells, 50)]
+    first, final, changed, causes = _causes(pairs, _dup_info(cells, excluded={'5_batch3'}),
+                                            OrderedDict([('5_batch0', 'exclude'), ('5_batch3', 'keep')]))
+    assert dict(final['excluded']) == {'5_batch2': '5_batch1'}
+    assert causes == {'5_batch1': ['5_batch0'], '5_batch2': ['5_batch0']}
+    cells = OrderedDict((f'7_batch{k}', 400) for k in range(3))                  # P, X, Z
+    pairs = [_dup_pair('7_batch0', '7_batch1', cells, 300), _dup_pair('7_batch1', '7_batch2', cells, 50)]
+    first, final, changed, causes = _causes(pairs, _dup_info(cells), OrderedDict([('7_batch0', 'exclude')]))
+    assert (first['tags']['7_batch2'], final['tags']['7_batch2']) == ([], ['shares_cells:7_batch1:50'])
+    assert first['relations'][1] == final['relations'][1] == 'partial'
+    assert causes == {'7_batch1': ['7_batch0'], '7_batch2': ['7_batch0']}
+
+
 def test_manual_pass_changes_are_named(fx_d, tmp_path):
     """FIX_SPEC T1 on fixture D: sections.tsv has rule_reasons (the first-pass reasons) next to all_reasons. A row
     whose decision the manual pass changed without an override row of its own gets the note
@@ -2426,6 +2462,32 @@ def test_manual_pass_changes_are_named(fx_d, tmp_path):
         'shares_heldout_cells:9108_batch0:5; reason: five shared cells are acceptable']
     assert f"  exclude 9101_batch2 ({cells['9101_batch2']} cells, rule) [changed by the manual pass]: " \
            'duplicate_of:9101_batch1' in six
+
+
+def test_manual_pass_causes_of_fixture_d_at_the_default_floor_share(fx_d, tmp_path):
+    """FIX_SPEC T1 (review rv-rules-1) at decide level: fixture D at the default --floor_share_exclude, where
+    9110_batch0 (floor share 0.7475) is rule-excluded and is kept by hand here. It shares cells only with 9101_batch0,
+    which is gone in the final pass of both cases, so its keep changes no other row. (a) 9101_batch0 has the audit
+    verdict overlay and 9101_batch1 is excluded by hand: 9101_batch2 (freed) names 9101_batch1 only. (b) 9101_batch0
+    is excluded by hand: 9101_batch1 (freed) and 9101_batch2 (now its copy) name 9101_batch0 only."""
+    keep = ('9110_batch0', 'keep', 'floor share accepted on the map')
+    for name, overlays, manual, want in (
+            ('a', ('9101_batch0',), ('9101_batch1', 'exclude', 'dropped by hand'), {'9101_batch2': '9101_batch1'}),
+            ('b', (), ('9101_batch0', 'exclude', 'dropped by hand'),
+             {'9101_batch1': '9101_batch0', '9101_batch2': '9101_batch0'})):
+        rows = [dict(r, verdict='overlay') if r['section'] in overlays else dict(r) for r in fx_d.fx['audit_rows']]
+        audit = sss.write_audit_tsv(str(tmp_path / f'audit_t1_{name}.tsv'), rows)
+        path = _write_overrides(tmp_path / f't1_{name}.tsv', [manual, keep])
+        prefix = tmp_path / f't1_{name}' / 'p'
+        code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', '--max_sections_per_hash', 4,
+                                          '--overrides', path, audit=audit))
+        assert code == 0, se
+        secs = by_section(read_tsv(outputs(prefix, 'sections.tsv')))
+        assert (secs['9110_batch0']['rule_decision'], secs['9110_batch0']['decision']) == ('exclude', 'keep')
+        got = OrderedDict((s, [t for t in _tokens(r['notes']) if t.startswith('decision_changed_by_manual_pass')])
+                          for s, r in secs.items() if r['split'] == 'train' and r['decision_source'] == 'rule'
+                          and r['decision'] != r['rule_decision'])
+        assert got == OrderedDict((s, [f'decision_changed_by_manual_pass:{m}']) for s, m in want.items()), (name, got)
 
 
 # ------------------------------------------------------------------------------------------------------ 13. guard
