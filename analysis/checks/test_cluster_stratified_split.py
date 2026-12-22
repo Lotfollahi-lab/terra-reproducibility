@@ -1361,6 +1361,11 @@ def test_check_recomputes_the_cells(toy, written, tmp_path, monkeypatch):
     record = json.loads(path.read_text())
     record['cell_set_sha256'] = '0' * 64
     path.write_text(json.dumps(record))
+    # the subset's record names the changed record, so only the recomputed baseline cells can fail
+    sub = _paths(folder)['record']
+    rec = json.loads(sub.read_text())
+    rec['inputs']['baseline']['record']['sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+    sub.write_text(json.dumps(rec))
     assert _check_failures(folder) == [f'FAIL {BASELINE_CELLS_CHECK}']
 
 

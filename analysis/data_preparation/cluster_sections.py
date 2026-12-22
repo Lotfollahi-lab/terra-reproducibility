@@ -1208,13 +1208,19 @@ def section_result(labels, section, row):
     return 'done', record
 
 
+# the log folder of cluster_sections.lsf's #BSUB -o/-e lines, relative to the data_preparation folder of the export
+LSF_LOG_FOLDER = '../../logs/data_preparation/cluster_sections'
+
+
 def resubmit_command(labels, tier, elements):
     """The bsub command of array elements of a tier (an LSF index list), from the data_preparation folder of the
-    export, with the tier's options (TIER_BSUB_OPTIONS)."""
+    export, with the tier's options (TIER_BSUB_OPTIONS). It first creates the log folder of the job script's #BSUB -o/-e
+    lines, which a fresh export does not have."""
     import shlex
     options = TIER_BSUB_OPTIONS[tier]
-    return (f'LABELS={shlex.quote(labels)} TIER={tier} bsub -J "cluster_sections_{tier}[{elements}]"'
-            + (f' {options}' if options else '') + ' < cluster_sections.lsf')
+    return (f'mkdir -p {LSF_LOG_FOLDER} && LABELS={shlex.quote(labels)} TIER={tier} '
+            f'bsub -J "cluster_sections_{tier}[{elements}]"' + (f' {options}' if options else '')
+            + ' < cluster_sections.lsf')
 
 
 def lsf_index_list(indices):

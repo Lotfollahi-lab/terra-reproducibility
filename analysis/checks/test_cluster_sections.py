@@ -790,8 +790,8 @@ def test_status_and_manifest(toy, clustered, tmp_path, capsys, caplog):
     assert 'array elements to (re)submit: small [1-3]; large [1]\n' in out
     assert 'resubmit only elements that bjobs no longer lists' in out
     labels = toy['labels']
-    assert f'  LABELS={labels} TIER=small bsub -J "cluster_sections_small[1-3]" < cluster_sections.lsf\n' in out
-    assert (f'  LABELS={labels} TIER=large bsub -J "cluster_sections_large[1]" -n 8 -M 64G -R "select[mem>64G] '
+    assert f'  mkdir -p ../../logs/data_preparation/cluster_sections && LABELS={labels} TIER=small bsub -J "cluster_sections_small[1-3]" < cluster_sections.lsf\n' in out
+    assert (f'  mkdir -p ../../logs/data_preparation/cluster_sections && LABELS={labels} TIER=large bsub -J "cluster_sections_large[1]" -n 8 -M 64G -R "select[mem>64G] '
             'rusage[mem=64G] span[hosts=1]" -W 12:00 < cluster_sections.lsf\n') in out
     assert not (toy['labels'] / 'manifest.json').exists()
 
@@ -801,7 +801,7 @@ def test_status_and_manifest(toy, clustered, tmp_path, capsys, caplog):
     code, out = _status(labels, capsys)
     assert code == 3 and 'done: 3, missing: 1, failed: 0' in out and 'missing (1): 78_batch3' in out
     assert 'array elements to (re)submit: small [2]\n' in out
-    assert f'  LABELS={labels} TIER=small bsub -J "cluster_sections_small[2]" < cluster_sections.lsf\n' in out
+    assert f'  mkdir -p ../../logs/data_preparation/cluster_sections && LABELS={labels} TIER=small bsub -J "cluster_sections_small[2]" < cluster_sections.lsf\n' in out
     assert 'TIER=large' not in out
     assert not (labels / 'manifest.json').exists()
 
@@ -876,7 +876,7 @@ def test_sha256_check_and_redo(clustered, tmp_path, capsys, caplog):
     assert code == 3 and 'done: 3, missing: 0, failed: 1' in out
     assert "failed: 1000_batch11: its npz's sha256 is not the json's npz_sha256" in out
     assert 'array elements to (re)submit: small [3]\n' in out
-    assert f'  LABELS={labels} TIER=small bsub -J "cluster_sections_small[3]" < cluster_sections.lsf\n' in out
+    assert f'  mkdir -p ../../logs/data_preparation/cluster_sections && LABELS={labels} TIER=small bsub -J "cluster_sections_small[3]" < cluster_sections.lsf\n' in out
     assert 'removed the stale' in out and not (labels / 'manifest.json').exists()
 
     caplog.set_level(logging.INFO, logger='cluster_sections')
