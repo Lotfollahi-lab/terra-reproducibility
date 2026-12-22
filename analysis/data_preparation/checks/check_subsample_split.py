@@ -75,8 +75,10 @@ an error already in a parent list is found only by recounting a list from
 the corpus (save_layout_n_nonzero_tokens.py --split <subset>).
 
 Prints one PASS or FAIL line per check (a subset whose files cannot be read
-gets a FAIL line, and the other subsets are still checked), then RESULT: PASS
-or RESULT: FAIL; exits 1 on any FAIL (2 on bad arguments).
+gets a FAIL line, and the other subsets are still checked; so does a subset
+record that cannot be read while the subsets are found, even if it is the
+only one), then RESULT: PASS or RESULT: FAIL; exits 1 on any FAIL (2 on bad
+arguments).
 
 usage:
   python analysis/data_preparation/checks/check_subsample_split.py \\
@@ -265,25 +267,36 @@ def main():
         other_head = f'{name}_precomputed_split_{args.parent}_'
         splits = []
         for n in sorted(os.listdir(tok)):
-            if n.startswith(head) and n.endswith('.pkl.json'):
+            if not (n.startswith(other_head) and n.endswith('.pkl.json')):
+                continue
+            # both rules read the record in one try: a record that cannot
+            # be read is a FAIL line (below), and the others are checked
+            try:
                 with open(os.path.join(tok, n)) as fh:
                     rec = json.load(fh)
-                if (rec.get('parent') or {}).get('split') == args.parent:
-                    splits.append(rec.get('split'))
-            elif n.startswith(other_head) and n.endswith('.pkl.json'):
-                try:
-                    with open(os.path.join(tok, n)) as fh:
-                        rec = json.load(fh)
-                except (OSError, ValueError) as e:
+            except (OSError, ValueError) as e:
+                unreadable.append(f'{n}: a record that cannot be read '
+                                  f'({type(e).__name__}: {e})')
+                continue
+            # the old rule: the name (a subset of the parent by name); the
+            # new rule: a record of the job's format
+            old_rule = n.startswith(head)
+            ours = old_rule or (isinstance(rec, dict)
+                                and rec.get('format') == RECORD_FORMAT)
+            if not isinstance(rec, dict):
+                problem = f'not a JSON object but a {type(rec).__name__}'
+            elif not isinstance(rec.get('parent') or {}, dict):
+                problem = 'its parent is not a JSON object'
+            else:
+                problem = None
+            if problem:
+                if ours:
                     unreadable.append(f'{n}: a record that cannot be read '
-                                      f'({type(e).__name__}: {e})')
-                    continue
-                if (isinstance(rec, dict)
-                        and rec.get('format') == RECORD_FORMAT
-                        and (rec.get('parent') or {}).get('split')
-                        == args.parent):
-                    splits.append(rec.get('split'))
-    if not splits:
+                                      f'({problem})')
+                continue
+            if ours and (rec.get('parent') or {}).get('split') == args.parent:
+                splits.append(rec.get('split'))
+    if not splits and not unreadable:
         print(f"ERROR: no subset of '{parent_path}' in {tok}.")
         sys.exit(2)
     print(f'subsets: {splits}', flush=True)

@@ -3020,6 +3020,73 @@ def test_checker_compares_n_parent_with_the_decisions(toy, screened,
         for s in sorted(QC_SPLITS)], failed
 
 
+def test_checker_reports_unreadable_records(written, tmp_path):
+    """Fix round L11 (sampler-checker-2): a subset record that cannot be
+    read while the checker finds the subsets is one FAIL line (no
+    traceback), every other subset is still checked, and the check exits 1;
+    so it does when that record is the only one."""
+    good = _check_subsets(written['out'], '--no_heldout_file')
+    assert good.returncode == 0, good.stdout[-3000:]
+    good_lines = good.stdout.splitlines()
+
+    def checked(name, text):
+        folder = tmp_path / f'unreadable_{len(list(tmp_path.iterdir()))}'
+        shutil.copytree(written['out'], folder)
+        (folder / f'{NAME}_precomputed_split_{name}.pkl.json').write_text(
+            text)
+        result = _check_subsets(folder, '--no_heldout_file')
+        assert 'Traceback' not in result.stderr, result.stderr[-3000:]
+        lines = result.stdout.splitlines()
+        assert lines[0] == good_lines[0]
+        assert [ln for ln in lines if ln.startswith(('PASS', 'INFO'))] == [
+            ln for ln in good_lines if ln.startswith(('PASS', 'INFO'))]
+        return result, [ln for ln in lines if ln.startswith('FAIL')]
+    # records of subsets by name (the old rule) and of the job's format
+    for name, text, error in (
+            ('train_sub99pct', '{"format": "terra_subsample_split_v1", '
+             '"split": "', 'JSONDecodeError: Unterminated string starting '
+             'at: line 1 column 49 (char 48)'),
+            ('train_sub99pct', '', 'JSONDecodeError: Expecting value: line '
+             '1 column 1 (char 0)'),
+            ('train_sub99pct', '[]', 'not a JSON object but a list'),
+            ('train_sub99pct', '{"parent": "train"}',
+             'its parent is not a JSON object'),
+            ('train_qc99', '{"format": "terra_subsample_split_v1", '
+             '"parent": ["train"]}', 'its parent is not a JSON object'),
+            ('train_qc99', '{"split": ', 'JSONDecodeError: Expecting value: '
+             'line 1 column 11 (char 10)')):
+        result, failed = checked(name, text)
+        assert result.returncode == 1
+        assert failed == [f'FAIL {NAME}_precomputed_split_{name}.pkl.json: '
+                          f'a record that cannot be read ({error})'], failed
+        assert result.stdout.splitlines()[-1].startswith('RESULT: FAIL (1)')
+    # a readable record of another kind under the new rule is no subset
+    for text in ('[]', '{"format": "another_format_v1", "parent": 5}'):
+        result, failed = checked('train_qc99', text)
+        assert result.returncode == 0 and not failed, result.stdout[-3000:]
+    # the only record of the folder cannot be read: FAIL, not "no subset"
+    folder = tmp_path / 'only_unreadable'
+    shutil.copytree(written['out'], folder)
+    for split in ('train_sub5pct', 'train_sub25pct'):
+        _paths(folder, split)['record'].unlink()
+    bad = folder / f'{NAME}_precomputed_split_train_sub99pct.pkl.json'
+    bad.write_text('{')
+    result = _check_subsets(folder, '--no_heldout_file')
+    assert result.returncode == 1, result.stdout[-3000:] + result.stderr
+    assert 'Traceback' not in result.stderr, result.stderr[-3000:]
+    lines = result.stdout.splitlines()
+    fail = (f'{bad.name}: a record that cannot be read (JSONDecodeError: '
+            'Expecting property name enclosed in double quotes: line 1 '
+            'column 2 (char 1))')
+    assert lines[:2] == ['subsets: []', f'FAIL {fail}']
+    assert lines[-1] == f'RESULT: FAIL (1): {fail}'
+    # no subset record at all: still a bad argument (exit 2)
+    bad.unlink()
+    result = _check_subsets(folder, '--no_heldout_file')
+    assert result.returncode == 2
+    assert result.stdout.startswith('ERROR: no subset of ')
+
+
 # ------------------------------------------------------- 10. faults
 
 def test_decisions_changed_while_the_job_runs(toy, tmp_path, monkeypatch):
