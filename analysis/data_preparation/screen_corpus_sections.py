@@ -112,7 +112,11 @@ of the branch, with REPRO_COMMIT at its top):
     OUT=<smoke folder> DATASETS=1011,57,14 bsub -J screen_measure_smoke < screen_corpus_sections_measure.lsf
   rerun element k (shard k-1) after a failure:
     OUT=<folder> OVERWRITE=1 bsub -J "screen_measure[k]" < screen_corpus_sections_measure.lsf
-  decide (first pass, then again with OVERRIDES and GUARD_SIGN_OFF):
+  decide (first pass, then again with OVERRIDES and GUARD_SIGN_OFF; the guard
+  counts manual excludes, so if that pass's report section 4 (or summary.json
+  guard.triggered) lists groups that no earlier report listed, rerun with
+  their tokens, and check the shares: a token signed earlier also accepts a
+  larger loss; further decide options go in DECIDE_ARGS):
     OUT=<folder> OVERLAY_TSV=<audit TSV> bsub < screen_corpus_sections_decide.lsf
   local (any env with numpy, scipy, h5py; matplotlib for the plots):
     python -B screen_corpus_sections.py measure --out_dir out --token_dict token_dictionary_homo_sapiens.pkl \\
