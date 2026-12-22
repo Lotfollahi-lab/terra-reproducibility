@@ -83,7 +83,8 @@ The human step: P_decisions_proposed.tsv is a proposal. P_decisions.tsv, the
 only file the sampler reads, is written only by a decide pass with
 --overrides (a reviewed TSV with a section or dataset:<id> row, and a reason,
 for every review row; report section 7 prints the lines to paste and marks
-the rows that a dataset row never resolves, those with a copy or leak tag,
+the rows that a dataset row never resolves (a copy or leak tag in the
+first-pass reasons, or a first-pass decision other than review),
 'section line required'), with every triggered composition-guard group
 signed off (--guard_sign_off), with the overlay audit used and without
 --allow_partial or unresolved failed files. Otherwise decide prints
