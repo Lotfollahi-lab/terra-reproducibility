@@ -2907,6 +2907,164 @@ def test_near_copies(fx_r, fx_d, tmp_path):
             assert dec['9040_batch0']['cells'] == '450' and 'possible_copy' not in dec['9040_batch0']['reason']
 
 
+# ------------------------------------------------------- 17b. killing tests of the mutation review (FIX_SPEC M)
+# The tests that verify-tests-mutation.md and second-tests-mutation-2..5 (review_2026-12-18) specify for the confirmed
+# findings tests-mutation-2..25 of the screen. Each docstring names its finding (tm-<k>) and the mutants it kills
+# (S<nn>: the review's mutant ids). tm-1 (S51) is test_rule_excluded_section_is_gone_for_the_duplicate_pass (16),
+# tm-9 (S56) test_area_columns_by_exact_name (3b); tm-16, -20, -21 and -23 belong to test_subsample_train_split.py.
+# Most tests call one step directly, at the default thresholds, with section dicts that hold the keys the step
+# reads; the two tm-6 tests measure and decide sections held by two files, end to end.
+def test_chance_expectation_crosses_rates_and_eligible_counts():
+    """tm-2 (S26; second-tests-mutation-2): E_ab = rate*_a x eligible_b + rate*_b x eligible_a with capped rates, on
+    pairs of unequal size and rate (fixture D's only chance pairs, 9104, are symmetric: swapping the eligible counts
+    there changes nothing). The pairs share far more or far fewer cells than chance can give, so no chance call of
+    decide-joins-2's open design question is pinned."""
+    args = scs.decide_defaults()
+
+    def sec(name, split, eligible, rate, peer=NAN):
+        return {'section': name, 'split': split, 'cells': eligible, 'hash_eligible': eligible, 'chance_rate': rate,
+                'peer_chance_rate': peer}
+
+    def one(a, b, shared):
+        rows = scs.pair_rows([a, b], {(0, 1): shared}, args)
+        info = OrderedDict((s['section'], {'split': s['split'], 'cells': s['cells'],
+                                           'hash_eligible': s['hash_eligible'], 'excluded': False}) for s in (a, b))
+        return rows[0], scs.duplicate_pass(rows, info, {}, args)
+
+    big_heldout = sec('8_batch0', 'test', 1_000_000, 0.002)
+    small_train = sec('8_batch1', 'train', 20_000, 4e-5)
+    # every cell of the training section is in the held-out one: E = 0.002 x 20,000 + 4e-5 x 1,000,000 = 80
+    row, dup = one(big_heldout, small_train, 20_000)
+    assert row['expected_chance'] == pytest.approx(80.0) and row['beyond_chance'] is True
+    assert dict(dup['excluded']) == {'8_batch1': '8_batch0'} and dup['relations'] == ['duplicate_excluded_b']
+    # a quarter of it: test leakage below the exclusion gate is still reviewed
+    row, dup = one(big_heldout, small_train, 5_000)
+    assert row['beyond_chance'] is True and dup['relations'] == ['heldout_sharing']
+    assert dup['tags']['8_batch1'] == ['shares_heldout_cells:8_batch0:5000']
+    # the other direction; a's own rate 0.003 is capped at its peer median 0: E = 0 x 20,000 + 0.02 x 1,000,000
+    row, dup = one(sec('7_batch0', 'train', 1_000_000, 0.003, peer=0.0), sec('7_batch1', 'train', 20_000, 0.02), 100)
+    assert row['expected_chance'] == pytest.approx(20_000.0) and row['beyond_chance'] is False
+    assert dup['relations'] == ['chance'] and not any(dup['tags'].values()) and not dup['excluded']
+
+
+def _copy_choice(rows, shared_pairs):
+    """tm-3: duplicate_pass over sections `rows` ((section, split, cells, hash_eligible) in natural order) and their
+    pairs ((a, b, shared) through pair_rows; chance rate 0, so beyond chance): (excluded, relation by pair, tags)."""
+    args = scs.decide_defaults()
+    secs = [dict(section=s, split=sp, cells=c, hash_eligible=e, chance_rate=0.0) for s, sp, c, e in rows]
+    idx = {s['section']: i for i, s in enumerate(secs)}
+    pairs = scs.pair_rows(secs, {tuple(sorted((idx[a], idx[b]))): n for a, b, n in shared_pairs}, args)
+    info = OrderedDict((s['section'], {'split': s['split'], 'cells': s['cells'], 'hash_eligible': s['hash_eligible'],
+                                       'excluded': False}) for s in secs)
+    out = scs.duplicate_pass(pairs, info, {}, args)
+    return dict(out['excluded']), {(p['section_a'], p['section_b']): r for p, r in zip(pairs, out['relations'])}, \
+        out['tags']
+
+
+def test_two_copy_candidates_larger_share_is_excluded():
+    """tm-3 (S02, and S02b: the share key dropped; second-tests-mutation-3): of two copy candidates the one with the
+    larger share goes (A.4.7(4)5), although the natural-order key alone would drop the other. Fixture D's candidate
+    pairs all have equal shares and cells, so only the natural-order key was ever exercised."""
+    # a crop (600 cells) wholly inside the full section (1,000 cells): shares 1.0 / 0.6 -> the crop goes, although
+    # it is the earlier one in natural order
+    excl, rel, _ = _copy_choice([('9201_batch0', 'train', 600, 600), ('9201_batch1', 'train', 1000, 1000)],
+                                [('9201_batch0', '9201_batch1', 600)])
+    assert excl == {'9201_batch0': '9201_batch1'}
+    assert rel[('9201_batch0', '9201_batch1')] == 'duplicate_excluded_a'
+    # the share decides before the cell count: 9203_batch0 has MORE cells (1,200, 700 eligible) but the larger share
+    # (1.0 vs 0.7), so it goes
+    excl, rel, _ = _copy_choice([('9203_batch0', 'train', 1200, 700), ('9203_batch1', 'train', 1000, 1000)],
+                                [('9203_batch0', '9203_batch1', 700)])
+    assert excl == {'9203_batch0': '9203_batch1'}
+    assert rel[('9203_batch0', '9203_batch1')] == 'duplicate_excluded_a'
+
+
+def test_two_copy_candidates_equal_shares_fewer_cells_is_excluded():
+    """tm-3 (S03, S02, and S03b: the cell key dropped; second-tests-mutation-3): equal shares, then the candidate
+    with fewer cells goes."""
+    # equal shares 0.8 / 0.8 (1,000 eligible each); 1,000 vs 1,200 cells -> the smaller (earlier) one goes
+    excl, rel, _ = _copy_choice([('9202_batch0', 'train', 1000, 1000), ('9202_batch1', 'train', 1200, 1000)],
+                                [('9202_batch0', '9202_batch1', 800)])
+    assert excl == {'9202_batch0': '9202_batch1'}
+    assert rel[('9202_batch0', '9202_batch1')] == 'duplicate_excluded_a'
+
+
+def test_heldout_partner_is_never_a_copy_candidate():
+    """tm-3 (S01; second-tests-mutation-3): a held-out section is never a candidate (A.4.7(4)1), whether it comes
+    later in natural order or holds the larger share."""
+    # symmetric pair, the held-out section is the LATER one: the training copy still goes
+    excl, rel, _ = _copy_choice([('9204_batch0', 'train', 400, 400), ('9204_batch1', 'validation', 400, 400)],
+                                [('9204_batch0', '9204_batch1', 300)])
+    assert excl == {'9204_batch0': '9204_batch1'}
+    assert rel[('9204_batch0', '9204_batch1')] == 'duplicate_excluded_a'
+    # a held-out crop (600 cells) inside a training section (1,000 cells): only the training section is a candidate
+    # (share 0.6), although the held-out one has the larger share
+    excl, rel, _ = _copy_choice([('9205_batch0', 'validation', 600, 600), ('9205_batch1', 'train', 1000, 1000)],
+                                [('9205_batch0', '9205_batch1', 600)])
+    assert excl == {'9205_batch1': '9205_batch0'}
+    assert rel[('9205_batch0', '9205_batch1')] == 'duplicate_excluded_b'
+
+
+def test_heldout_sharing_counts_cells_not_share():
+    """tm-5 (S07, and the controls S07_cells and 'never'; second-tests-mutation-5): A.4.7(5), G.5: a training section
+    gets shares_heldout_cells from --pair_min_cells (3) shared cells with a held-out section, whatever share of the
+    training section that is; a training partner needs share_self >= --dup_review_share. Fixture D's held-out pair (5
+    of 400 cells, share 0.0125) cannot tell these two rules apart."""
+    args = scs.decide_defaults()
+
+    def run(rows, shared):
+        secs = [OrderedDict([('section', s), ('split', split), ('cells', n), ('hash_eligible', e),
+                             ('chance_rate', 0.0), ('peer_chance_rate', 0.0)]) for s, split, n, e in rows]
+        pairs = scs.pair_rows(secs, shared, args)
+        info = OrderedDict((s['section'], {'split': s['split'], 'cells': s['cells'],
+                                           'hash_eligible': s['hash_eligible'], 'excluded': False}) for s in secs)
+        res = scs.duplicate_pass(pairs, info, {}, args)
+        return [(p['section_a'], p['section_b'], p['shared']) for p in pairs], res
+
+    # 3 shared cells, training-side share 0.0002 (the sizes of decide pass 1's 1011_batch19 - 1022_batch17 pair)
+    pairs, res = run([('9201_batch0', 'train', 15326, 14934), ('9202_batch0', 'test', 14252, 14154)], {(0, 1): 3})
+    assert pairs == [('9201_batch0', '9202_batch0', 3)] and res['relations'] == ['heldout_sharing']
+    assert res['tags'] == {'9201_batch0': ['shares_heldout_cells:9202_batch0:3'], '9202_batch0': []}
+    assert dict(res['excluded']) == {} and dict(res['blocked']) == {}
+    # a 500-cell held-out crop inside a 300,000-cell training section (share 0.0017)
+    rows = [('9203_batch0', 'train', 300000, 300000), ('9204_batch0', 'validation', 20000, 20000)]
+    pairs, res = run(rows, {(0, 1): 500})
+    assert res['relations'] == ['heldout_sharing']
+    assert res['tags'] == {'9203_batch0': ['shares_heldout_cells:9204_batch0:500'], '9204_batch0': []}
+    # the same pair between two training sections: only the side with share >= --dup_review_share is tagged
+    pairs, res = run([(s, 'train', n, e) for s, _, n, e in rows], {(0, 1): 500})
+    assert res['relations'] == ['partial']
+    assert res['tags'] == {'9203_batch0': [], '9204_batch0': ['shares_cells:9203_batch0:500']}
+    # below --pair_min_cells there is no pair and no tag
+    pairs, res = run(rows, {(0, 1): 2})
+    assert pairs == [] and res['tags'] == {'9203_batch0': [], '9204_batch0': []}
+
+
+def test_duplicate_pass_chain_order():
+    """tm-14 (S54): pairs are processed by the larger share first, then by shared cells (A.4.7(4)). A (150 cells)
+    shares 140 with B (1,000); B shares 700 with C (1,200). This pins today's result, where both A and B go
+    (tm-24, a design item for the user: B is the kept partner of A's exclusion, yet B goes as a copy of C)."""
+    args = scs.decide_defaults()
+    cells = OrderedDict([('5_batch0', 150), ('5_batch1', 1000), ('5_batch2', 1200)])
+    pairs = [_dup_pair('5_batch0', '5_batch1', cells, 140), _dup_pair('5_batch1', '5_batch2', cells, 700)]
+    res = scs.duplicate_pass(pairs, _dup_info(cells), {}, args)
+    assert dict(res['excluded']) == {'5_batch0': '5_batch1', '5_batch1': '5_batch2'}
+    assert res['relations'] == ['duplicate_excluded_a', 'duplicate_excluded_a']
+
+
+def test_duplicate_pass_share_and_size_boundaries():
+    """tm-22 (S28): a training share of exactly --dup_exclude_share (0.5) makes a candidate; tm-25 (S27): fewer than
+    --dup_min_cells (100) shared cells never exclude, they are reviewed as shares_cells."""
+    args = scs.decide_defaults()
+    cells = OrderedDict([('10_batch0', 1000), ('10_batch1', 2000)])
+    res = scs.duplicate_pass([_dup_pair('10_batch0', '10_batch1', cells, 500)], _dup_info(cells), {}, args)
+    assert dict(res['excluded']) == {'10_batch0': '10_batch1'}
+    cells = OrderedDict([('11_batch0', 100), ('11_batch1', 1000)])
+    res = scs.duplicate_pass([_dup_pair('11_batch0', '11_batch1', cells, 60)], _dup_info(cells), {}, args)
+    assert dict(res['excluded']) == {} and res['relations'] == ['partial']
+    assert res['tags']['11_batch0'] == ['shares_cells:11_batch1:60']
+
+
 # ----------------------------------------------------------------------------------------------- 18. robust statistics
 ROBUST_CASES = [
     # case, value, peers, metric whose spec applies, threshold overrides, n_peers, peer median, z, flag
