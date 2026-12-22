@@ -3180,6 +3180,89 @@ def test_pooled_hash_multiplicities_add_up(tmp_path):
         ('9304_batch0', '9305_batch0', 2 * eligible)]
 
 
+def _depth_unit(cells, low, conditions=None):
+    """tm-4 / tm-12 / tm-22: one dataset unit U of sections 9900_batch<k> for depth_rule. Dataset basis on the depth
+    family, flagged low on tx_median and genes_median where `low`; no profile gate (r 0.99 >= 0.95), no cell-size
+    gate and, unless `conditions` differ, no condition gate. The unit itself has no panel or bin flag."""
+    n = len(cells)
+    conditions = list(conditions or ['healthy'] * n)
+    secs = []
+    for k, (c, is_low, cond) in enumerate(zip(cells, low, conditions)):
+        s = {'section': f'9900_batch{k}', 'cells': c, 'dataset_unit': 'U', 'condition': cond, 'profile_r': 0.99,
+             'profile_threshold': 0.95, '_condition_k': conditions.count(cond), '_condition_n': n,
+             'density_ratio': 0.5, 'area_ratio': 1.0}
+        for m in scs.DEPTH_FAMILY:
+            s[f'{m}_basis'] = 'dataset'
+            s[f'{m}_flag'] = 'low' if is_low and m in ('tx_median', 'genes_median') else ''
+        secs.append(s)
+    unit = {'sections': secs}
+    for m in scs.DEPTH_FAMILY:
+        unit[f'{m}_basis'], unit[f'{m}_flag'] = 'panel', ''
+    return secs, {'U': unit}
+
+
+LOW_DATASET = ['low_dataset:tx_median,genes_median']
+
+
+def test_depth_rule_unit_mass_gate_either_share():
+    """tm-4 (S05: 'or' -> 'and'; X1 / X2: a clause dropped; X3: >= instead of >; second-tests-mutation-4): A.4.6 gate
+    4, unit_bimodal when the unit's low sections (dataset basis, tx_median or genes_median) are more than
+    --unit_mass_share of its sections OR of its cells. Fixture R's only bimodal unit (9002, 3 of 6 equal sections)
+    meets both at once, so it cannot tell 'or' from 'and' or a dropped clause."""
+    args = scs.decide_defaults()
+    assert args.unit_mass_share == 0.25 and args.min_unit_sections == 5
+    # the cells alone: 1 of 5 sections (0.2) holding 400,000 of 1,000,000 cells (0.4)
+    secs, units = _depth_unit([400000] + [150000] * 4, [True] + [False] * 4)
+    assert scs.depth_rule(secs[0], units, args) == ([], LOW_DATASET + ['unit_bimodal:1/5'])
+    # the sections alone: 2 of 5 sections (0.4) holding 100,000 of 1,000,000 cells (0.1)
+    secs, units = _depth_unit([50000, 50000] + [300000] * 3, [True, True] + [False] * 3)
+    for s in secs[:2]:
+        assert scs.depth_rule(s, units, args) == ([], LOW_DATASET + ['unit_bimodal:2/5'])
+    # neither (strictly more than 0.25 is needed): 1 of 5 sections holding 250,000 of 1,000,000 cells
+    secs, units = _depth_unit([250000] + [187500] * 4, [True] + [False] * 4)
+    assert scs.depth_rule(secs[0], units, args) == (['outlier_dataset:tx_median,genes_median'], [])
+
+
+def test_depth_rule_nan_profile_and_a_half_condition_split():
+    """tm-12 (S35): a NaN profile_r gates (profile_differs:nan, review), it does not let the outlier be excluded.
+    tm-22 (S36): a unit split exactly half by condition (k/n = --condition_min_share 0.5) is not a condition minority,
+    so the outlier is excluded."""
+    args = scs.decide_defaults()
+    secs, units = _depth_unit([100000] + [225000] * 4, [True] + [False] * 4)
+    secs[0]['profile_r'] = NAN
+    assert scs.depth_rule(secs[0], units, args) == ([], LOW_DATASET + ['profile_differs:nan'])
+    secs[0]['profile_r'], secs[0]['profile_threshold'] = 0.99, NAN       # a NaN threshold gates as well
+    assert scs.depth_rule(secs[0], units, args) == ([], LOW_DATASET + ['profile_differs:0.99'])
+    conditions = ['healthy'] * 3 + ['psoriasis'] * 3
+    secs, units = _depth_unit([100000] + [180000] * 5, [True] + [False] * 5, conditions)
+    assert (secs[0]['_condition_k'], secs[0]['_condition_n']) == (3, 6)
+    assert scs.depth_rule(secs[0], units, args) == (['outlier_dataset:tx_median,genes_median'], [])
+    # one more psoriasis section: 3 of 7 healthy is a minority (review)
+    secs, units = _depth_unit([100000] + [150000] * 6, [True] + [False] * 6, conditions + ['psoriasis'])
+    assert scs.depth_rule(secs[0], units, args) == ([], LOW_DATASET + ['condition_minority:healthy:3/7'])
+
+
+def test_rule_pass_shares_and_thresholds():
+    """tm-7 (S04): duplicate_rows is a share of hash_eligible, not of cells. tm-22 (S29): exactly
+    --dup_rows_exclude (0.05) excludes. tm-11 (S34): a gene-dropout count is reached at min(--dropout_min_genes,
+    ceil(--dropout_min_share x |G|)), checked at real panel sizes from both sides; since FIX_SPEC R1 it gives the note
+    gene_dropouts:<n>, never a review tag. On test_floor_share_absolute_rule's quiet section (6b)."""
+    args = scs.decide_defaults()
+
+    def run(**kw):
+        s = _rule_section()
+        s.update(kw)
+        excl, review = scs.rule_pass(s, {'u': {'sections': [s]}}, None, args)
+        return excl, review, s['_notes']
+    assert run(cells=1000, hash_eligible=600, hash_repeats_same_xy=36) == (['duplicate_rows:0.06'], [], [])
+    assert run(cells=1000, hash_eligible=1000, hash_repeats_same_xy=50) == (['duplicate_rows:0.05'], [], [])
+    assert run(cells=1000, hash_eligible=1000, hash_repeats_same_xy=49) == ([], ['duplicate_rows:0.049'], [])
+    for n_g, n_drop, note in ((5000, 5, True), (5000, 4, False),     # Xenium 5K panel: need = min(5, 50) = 5
+                              (300, 3, True), (300, 2, False)):      # 300-gene panel: need = min(5, 3) = 3
+        want = [f'gene_dropouts:{n_drop}'] if note else []
+        assert run(gene_dropouts=n_drop, _n_G=n_g) == ([], [], want), (n_g, n_drop)
+
+
 # ----------------------------------------------------------------------------------------------- 18. robust statistics
 ROBUST_CASES = [
     # case, value, peers, metric whose spec applies, threshold overrides, n_peers, peer median, z, flag
