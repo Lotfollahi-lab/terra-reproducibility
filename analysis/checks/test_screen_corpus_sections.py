@@ -3612,6 +3612,27 @@ def test_information_lines_count_training_cells_only():
             for e in info['top_gene_vs']] == [('1', 100, ['1_batch0', '1_batch1'])]
 
 
+def test_asymmetric_chance_pair_at_the_threshold_is_listed(fx_d, tmp_path, monkeypatch):
+    """rv-mut-5 (N45 min / N46 >; T2 lists a chance pair when max(share_a, share_b) >= --dup_exclude_share): fixture
+    D's chance pair (9104_batch0, 9104_batch1) with share_a forced to exactly 0.5 (share_b stays 0.25) is listed."""
+    original = scs.pair_rows
+
+    def forced(*a, **kw):
+        rows = original(*a, **kw)
+        for p in rows:
+            if (p['section_a'], p['section_b']) == ('9104_batch0', '9104_batch1'):
+                assert not p['beyond_chance'] and p['share_b'] == 0.25
+                p['share_a'] = 0.5
+        return rows
+    monkeypatch.setattr(scs, 'pair_rows', forced)
+    prefix = tmp_path / 't2asym' / 'p'
+    code, so, se = run_cli(decide_cmd(fx_d.screen, prefix, '--no_plots', *D_ARGS, audit=fx_d.fx['audit_tsv']))
+    assert code == 0, se
+    got = [(p['section_a'], p['section_b'], p['share_a'], p['share_b'])
+           for p in _summary(prefix)['information']['chance_pairs']]
+    assert got == [('9104_batch0', '9104_batch1', 0.5, 0.25)]
+
+
 # ----------------------------------------------------------------------------------------------- 18. robust statistics
 ROBUST_CASES = [
     # case, value, peers, metric whose spec applies, threshold overrides, n_peers, peer median, z, flag
