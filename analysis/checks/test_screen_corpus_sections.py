@@ -3498,6 +3498,44 @@ def test_guard_boundaries():
     assert 'dataset=41' in g['triggered']
 
 
+# -------------------------------------------------- 17c. killing tests of the fix round's mutation review (rv-mut-1..7)
+# The tests that verify-rv-mutation (fix_2026-12-19/notes/verify-rv-mutation_tests.py.txt) specifies for the confirmed
+# findings rv-mut-1..7 of the screen; rv-mut-9 belongs to test_subsample_train_split.py. Each docstring names its
+# finding (rv-mut-<k>) and the mutants it kills (N<nn>: the ids of fix_2026-12-19/notes/rv-mutation.md). The bodies
+# are the verifier's; only the names (test_rvkill_* / test_vkill_* there) and the docstrings' first words differ.
+def test_manual_keep_of_a_rule_excluded_section_is_not_gone():
+    """rv-mut-2 (N03; F1's `fixed.get(s) != 'keep'`): a rule-excluded training section E kept by hand is not gone, so
+    its full training copy C is excluded as a copy of E, and E carries duplicate_kept_manually."""
+    args = scs.decide_defaults()
+    cells = OrderedDict([('1_batch0', 400), ('1_batch1', 400)])
+    out = scs.duplicate_pass([_dup_pair('1_batch0', '1_batch1', cells, 400)], _dup_info(cells, excluded={'1_batch0'}),
+                             {'1_batch0': 'keep'}, args)
+    assert dict(out['excluded']) == {'1_batch1': '1_batch0'}
+    assert out['relations'] == ['duplicate_excluded_b']
+    assert out['notes']['1_batch0'] == ['duplicate_kept_manually:1_batch1']
+    assert out['gone'] == {'1_batch1'}
+
+
+def test_manual_keep_of_a_rule_excluded_section_keeps_its_heldout_tags():
+    """rv-mut-2, held-out variant (N03): a rule-excluded training section E kept by hand is not gone, so it keeps the
+    sharing review against a held-out section H: below --dup_exclude_share the tag shares_heldout_cells:H:<n>; at or
+    above it also the note duplicate_kept_manually:H (the pair is blocked)."""
+    args = scs.decide_defaults()
+    cells = OrderedDict([('1_batch0', 400), ('1_batch1', 400)])
+    held = {'1_batch1': 'test'}
+    for shared, notes, rel in ((120, [], 'heldout_sharing'),
+                               (300, ['duplicate_kept_manually:1_batch1'], 'duplicate_blocked_a')):
+        out = scs.duplicate_pass([_dup_pair('1_batch0', '1_batch1', cells, shared, split=held)],
+                                 _dup_info(cells, split=held, excluded={'1_batch0'}), {'1_batch0': 'keep'}, args)
+        assert out['tags']['1_batch0'] == [f'shares_heldout_cells:1_batch1:{shared}'], shared
+        assert out['notes']['1_batch0'] == notes and out['relations'] == [rel], shared
+        assert out['gone'] == set() and dict(out['excluded']) == {}, shared
+        # without the manual keep E is gone: no tag, no note
+        out = scs.duplicate_pass([_dup_pair('1_batch0', '1_batch1', cells, shared, split=held)],
+                                 _dup_info(cells, split=held, excluded={'1_batch0'}), {}, args)
+        assert out['tags']['1_batch0'] == [] and out['notes']['1_batch0'] == [] and out['gone'] == {'1_batch0'}
+
+
 # ----------------------------------------------------------------------------------------------- 18. robust statistics
 ROBUST_CASES = [
     # case, value, peers, metric whose spec applies, threshold overrides, n_peers, peer median, z, flag
