@@ -38,11 +38,16 @@ with DIR's, on every row.
 """
 import argparse
 import json
+import os
 import re
 import sys
 import time
 from collections import Counter
 from pathlib import Path
+
+# One knn_classifier call holds a (knn_batch_size x n_train) float32 block (24-33 GiB at 10000 rows);
+# freed blocks of another size fragment the cache (an L40S ran out at the second k, 2026-12-23).
+os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 
 import numpy as np
 
@@ -244,16 +249,22 @@ def main(argv=None):
     p.add_argument('--tag', default='', help='free text stored in summary.json')
     a = p.parse_args(argv)
 
-    from terra.evaluation import knn_classifier
+    from terra.evaluation import knn_classifier as terra_knn
     import terra
     import torch
+
+    def knn_classifier(**kw):
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()     # release the previous call's similarity blocks
+        return terra_knn(**kw)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
     info = {'argv': sys.argv, 'tag': a.tag, 'terra_file': terra.__file__,
             'device': 'cuda' if torch.cuda.is_available() else 'cpu',
             'gpu': torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
-            'S8': list(S8), 'S5': list(S5), 'k_values': a.k_values, 'knn_batch_size': a.knn_batch_size}
+            'S8': list(S8), 'S5': list(S5), 'k_values': a.k_values, 'knn_batch_size': a.knn_batch_size,
+            'PYTORCH_CUDA_ALLOC_CONF': os.environ.get('PYTORCH_CUDA_ALLOC_CONF')}
     print(f'device {info["device"]} {info["gpu"] or ""}; terra {terra.__file__}', flush=True)
 
     emb = np.load(a.emb, mmap_mode='r')
