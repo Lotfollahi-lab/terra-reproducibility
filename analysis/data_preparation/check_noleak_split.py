@@ -92,6 +92,7 @@ def main(argv=None):
     from datasets import load_from_disk
     from terra.datasets.utils import (PRECOMPUTED_SPLIT_FORMAT,
                                       _batch_ids_from_cell_ids,
+                                      _identity_positions,
                                       load_precomputed_split)
     tok = a.tokenizer_dir
     f_split = os.path.join(tok, f'{a.name}_precomputed_split_{a.tag}.pkl')
@@ -113,8 +114,8 @@ def main(argv=None):
     check(isinstance(rec, dict) and rec.get('format') == PRECOMPUTED_SPLIT_FORMAT,
           'record format terra_precomputed_split_v1')
     check(rec.get('n_rows') == n_rows, f"record n_rows {rec.get('n_rows')} = corpus rows")
-    check(len(rec.get('identity_positions', [])) >= 1000,
-          f"record holds {len(rec.get('identity_positions', []))} identity rows")
+    check(list(rec.get('identity_positions', [])) == _identity_positions(n_rows),
+          f"record holds TERRA's {len(rec.get('identity_positions', []))} identity rows")
     check(bool(len(idx)) and (np.diff(idx) > 0).all() and idx[0] >= 0
           and idx[-1] < n_rows, 'rows strictly increasing, inside the corpus')
 
