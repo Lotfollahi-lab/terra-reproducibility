@@ -2,9 +2,12 @@
 """
 Independent check of the leak-free split written by make_noleak_split.py.
 
-It does not reuse the builder's section map. It reads the cell ids of the
-selected rows directly (Arrow take, in slices) and counts the rows of every
-section in the whole corpus in a separate sequential pass. Then it checks:
+It does not reuse the builder's section map. It makes its own single
+sequential pass over the corpus and reads two columns from each record batch:
+the cell ids (section of every row, by TERRA's _batch_ids_from_cell_ids) and
+the corpus's own n_nonzero_tokens. On Lustre that pass is I/O-bound (about an
+hour for corpus C, whichever columns are read), so nothing reads the corpus a
+second time; every check below is an array lookup. Then it checks:
   - TERRA's load_precomputed_split accepts the split (identity check);
   - the record: format, corpus rows, excluded batch ids = the October held-out
     sections (read from the cell ids at the October validation and test rows)
@@ -15,7 +18,8 @@ section in the whole corpus in a separate sequential pass. Then it checks:
   - the selected rows are the October train rows minus the excluded sections'
     rows, in the same order;
   - the lengths list has one entry per row and equals the October lengths list
-    at the same rows;
+    at the same rows, and the corpus's own n_nonzero_tokens at every selected
+    row (the length keys the sampler sorts by belong to the right cells);
   - the row counts and steps per epoch equal the builder's record.
 Prints PASS/FAIL lines and 'RESULT: PASS' or 'RESULT: FAIL' (exit 1).
 """
@@ -24,6 +28,7 @@ import json
 import os
 import pickle
 import sys
+import time
 
 import numpy as np
 
@@ -44,33 +49,46 @@ def check(ok, msg):
     return ok
 
 
-def batch_codes_at(ds, rows, batch_ids_of, names, step=2_000_000):
-    """Section codes (indices into the sorted array names) of the cell ids at
-    rows (any order), by Arrow take in slices."""
+def corpus_pass(ds, batch_ids_of, nnz_column='n_nonzero_tokens'):
+    """One sequential pass over the record batches of the corpus, reading the
+    cell_id and nnz_column columns together. Returns (codes, nnz, names):
+    codes[r] is the section of row r as an index into the sorted array names,
+    nnz[r] the corpus's n_nonzero_tokens of row r."""
+    if ds._indices is not None:
+        raise ValueError('The corpus must be read without an indices mapping.')
     import pyarrow as pa
-    col = ds.data.column('cell_id')
-    out = np.empty(len(rows), dtype=np.int32)
-    for i in range(0, len(rows), step):
-        taken = col.take(pa.array(rows[i:i + step], type=pa.int64()))
-        b = batch_ids_of(np.asarray(taken.to_numpy(zero_copy_only=False),
+    table = ds.data.table.select(['cell_id', nnz_column])
+    if not pa.types.is_integer(table.schema.field(nnz_column).type):
+        raise ValueError(f'{nnz_column} is not an integer column.')
+    n = ds.num_rows
+    codes = np.empty(n, dtype=np.int32)
+    nnz = np.empty(n, dtype=np.int64)
+    code_of = {}
+    off = 0
+    for rb in table.to_batches():
+        k = rb.num_rows
+        if k == 0:
+            continue
+        cid, nz = rb.column(0), rb.column(1)
+        if cid.null_count or nz.null_count:
+            raise ValueError(f'cell_id or {nnz_column} holds nulls.')
+        if off + k > n:
+            raise ValueError('The record batches hold more rows than the corpus.')
+        b = batch_ids_of(np.asarray(cid.to_numpy(zero_copy_only=False),
                                     dtype='U'))
-        c = np.searchsorted(names, b)
-        if (c >= len(names)).any() or not np.array_equal(names[c], b):
-            raise ValueError('A cell id has a batch id outside the corpus pass.')
-        out[i:i + len(b)] = c
-    return out
-
-
-def rows_per_section(ds, batch_ids_of):
-    from collections import Counter
-    c = Counter()
-    for chunk in ds.data.column('cell_id').chunks:
-        if len(chunk):
-            b = batch_ids_of(np.asarray(chunk.to_numpy(zero_copy_only=False),
-                                        dtype='U'))
-            u, n = np.unique(b, return_counts=True)
-            c.update(dict(zip(u.tolist(), n.tolist())))
-    return c
+        u, inv = np.unique(b, return_inverse=True)
+        gc = np.asarray([code_of.setdefault(x, len(code_of))
+                         for x in u.tolist()], dtype=np.int32)
+        codes[off:off + k] = gc[inv.ravel()]
+        nnz[off:off + k] = nz.to_numpy(zero_copy_only=False)
+        off += k
+    if off != n:
+        raise ValueError(f'The pass read {off:,} rows, the corpus has {n:,}.')
+    order = sorted(code_of)
+    remap = np.empty(len(code_of), dtype=np.int32)
+    for new, x in enumerate(order):
+        remap[code_of[x]] = new
+    return remap[codes], nnz, np.asarray(order, dtype='U')
 
 
 def load_list(path):
@@ -119,18 +137,26 @@ def main(argv=None):
     check(bool(len(idx)) and (np.diff(idx) > 0).all() and idx[0] >= 0
           and idx[-1] < n_rows, 'rows strictly increasing, inside the corpus')
 
-    full = rows_per_section(ds, _batch_ids_from_cell_ids)
-    names = np.asarray(sorted(full), dtype='U')
-    check(sum(full.values()) == n_rows, f'section pass covers the corpus ({len(names)} sections)')
+    print('corpus pass: cell ids and n_nonzero_tokens', flush=True)
+    t0 = time.time()
+    codes, corpus_nnz, names = corpus_pass(ds, _batch_ids_from_cell_ids)
+    counts = np.bincount(codes, minlength=len(names))
+    full = dict(zip(names.tolist(), counts.tolist()))
+    print(f'corpus pass done ({time.time() - t0:.0f} s)', flush=True)
+    check(int(counts.sum()) == n_rows and len(codes) == n_rows,
+          f'section pass covers the corpus ({len(names)} sections)')
     excl_codes = np.asarray([int(np.searchsorted(names, s)) for s in sorted(exclude)])
     check(all(c < len(names) and names[c] == s for c, s in zip(excl_codes, sorted(exclude))),
           'every excluded section is in the corpus')
 
     old = {s: load_list(f) for s, f in f_old.items()}
-    held_codes = np.unique(np.concatenate([
-        batch_codes_at(ds, old[s], _batch_ids_from_cell_ids, names)
-        for s in ('validation', 'test')]))
-    old_codes = batch_codes_at(ds, old['train'], _batch_ids_from_cell_ids, names)
+    inside = all(len(v) and v.min() >= 0 and v.max() < n_rows for v in old.values())
+    if not check(inside, 'every October list lies inside the corpus rows'):
+        print('RESULT: FAIL', flush=True)
+        return 1
+    held_codes = np.unique(np.concatenate([codes[old['validation']],
+                                           codes[old['test']]]))
+    old_codes = codes[old['train']]
     train_secs = np.unique(old_codes)
     held = set(names[held_codes].tolist())
     old_train_secs = set(names[train_secs].tolist())
@@ -142,7 +168,7 @@ def main(argv=None):
           f"record excluded_batch_ids = October held-out + excluded "
           f"({len(rec.get('excluded_batch_ids') or [])})")
 
-    sel_codes = batch_codes_at(ds, idx, _batch_ids_from_cell_ids, names)
+    sel_codes = codes[idx]
     u, n = np.unique(sel_codes, return_counts=True)
     sel_secs = set(names[u].tolist())
     check(not (sel_secs & exclude), 'no selected row is in an excluded section')
@@ -165,10 +191,20 @@ def main(argv=None):
 
     lengths = load_list(f_len)
     old_len = load_list(f_old_len)
-    check(len(lengths) == len(idx), f'lengths list has one entry per row ({len(lengths):,})')
-    pos = np.searchsorted(old['train'], idx)
-    check(np.array_equal(old['train'][pos], idx) and np.array_equal(old_len[pos], lengths),
+    same_n = len(lengths) == len(idx)
+    check(same_n, f'lengths list has one entry per row ({len(lengths):,})')
+    pos = np.minimum(np.searchsorted(old['train'], idx), len(old['train']) - 1)
+    check(same_n and len(old_len) == len(old['train'])
+          and np.array_equal(old['train'][pos], idx)
+          and np.array_equal(old_len[pos], lengths),
           'lengths = October lengths at the same rows')
+    n_diff = int(np.count_nonzero(corpus_nnz[idx] != lengths)) if same_n else -1
+    check(n_diff == 0, f"lengths = the corpus's own n_nonzero_tokens at every "
+          f"selected row ({n_diff:,} differ)")
+    if len(old_len) == len(old['train']):
+        d_old = int(np.count_nonzero(corpus_nnz[old['train']] != old_len))
+        print(f'October train lengths list vs the corpus n_nonzero_tokens: '
+              f'{d_old:,} of {len(old_len):,} differ', flush=True)
 
     with open(f_json) as f:
         summ = json.load(f)

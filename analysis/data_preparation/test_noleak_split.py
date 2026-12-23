@@ -26,25 +26,33 @@ LAYOUT = [('10_batch0', 7, 'train'), ('10_batch1', 5, 'validation'),
 
 
 def _write(tmp_path, layout=LAYOUT, lengths_off_by=0, train_order=None,
-           n_shards=6):
+           n_shards=6, nnz_off_at=None):
     cell_ids, owner = [], []
     for sec, n, split in layout:
         cell_ids += [f'{sec}_{i}' for i in range(n)]
         owner += [split] * n
-    ds = datasets.Dataset.from_dict({'cell_id': cell_ids,
-                                     'tokens': [[1] * 3] * len(cell_ids)})
-    corpus = tmp_path / f'{NAME}.dataset'
-    ds.save_to_disk(str(corpus), num_shards=n_shards)
-    tok = tmp_path / 'tok'
-    tok.mkdir()
     rows = {s: [i for i, o in enumerate(owner) if o == s]
             for s in ('train', 'validation', 'test')}
     if train_order is not None:
         rows['train'] = train_order(rows['train'])
+    lengths = [100 + i for i in range(len(rows['train']) + lengths_off_by)]
+    # the corpus's own n_nonzero_tokens column agrees with the October lengths
+    # list at the train rows (nnz_off_at: one train-list position where not)
+    nnz = [50] * len(cell_ids)
+    for p, r in enumerate(rows['train']):
+        nnz[r] = lengths[p] if p < len(lengths) else 50
+    if nnz_off_at is not None:
+        nnz[rows['train'][nnz_off_at]] += 1
+    ds = datasets.Dataset.from_dict({'cell_id': cell_ids,
+                                     'tokens': [[1] * 3] * len(cell_ids),
+                                     'n_nonzero_tokens': nnz})
+    corpus = tmp_path / f'{NAME}.dataset'
+    ds.save_to_disk(str(corpus), num_shards=n_shards)
+    tok = tmp_path / 'tok'
+    tok.mkdir()
     for s, r in rows.items():
         with open(tok / f'{NAME}_precomputed_split_{s}_old.pkl', 'wb') as f:
             pickle.dump(r, f)
-    lengths = [100 + i for i in range(len(rows['train']) + lengths_off_by)]
     with open(tok / f'{NAME}_n_nonzero_tokens_train_old.pkl', 'wb') as f:
         pickle.dump(lengths, f)
     return corpus, tok, rows, lengths
@@ -177,3 +185,24 @@ def test_checker_fails_on_a_leaked_row(tmp_path):
     ck.RESULTS.clear()
     assert ck.main(['--corpus', str(corpus), '--tokenizer_dir', str(tok), '--name', NAME,
                     '--exclude', '1011_batch12', '75_batch0', '75_batch1']) == 1
+
+
+def test_corpus_pass_reads_sections_and_lengths(tmp_path):
+    corpus, _, _, _ = _write(tmp_path)
+    from datasets import load_from_disk
+    from terra.datasets.utils import _batch_ids_from_cell_ids
+    ds = load_from_disk(str(corpus))
+    codes, nnz, names = ck.corpus_pass(ds, _batch_ids_from_cell_ids)
+    assert names.tolist() == sorted({sec for sec, _, _ in LAYOUT})
+    assert [names[c] for c in codes] == [sec for sec, n, _ in LAYOUT for _ in range(n)]
+    assert nnz.tolist() == ds['n_nonzero_tokens']
+
+
+def test_checker_fails_on_lengths_that_disagree_with_the_corpus(tmp_path):
+    # train-list position 0 is row 0 of 10_batch0, a kept section
+    corpus, tok, _, _ = _write(tmp_path, nnz_off_at=0)
+    assert mk.main(_args(corpus, tok)) == 0
+    ck.RESULTS.clear()
+    assert ck.main(['--corpus', str(corpus), '--tokenizer_dir', str(tok), '--name', NAME,
+                    '--exclude', '1011_batch12', '75_batch0', '75_batch1']) == 1
+    assert ck.RESULTS.count(False) == 1
