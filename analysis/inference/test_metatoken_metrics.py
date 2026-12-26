@@ -12,8 +12,9 @@ verdicts.tsv columns, the pins of calibration.json and the read lock), the claim
 unscorable contrasts as calibration inputs, partly scored comparisons, the inputs behind the embedding records (job
 record checks, checkpoint, training genes, a stale cell set), mechanism.json after an amendment,
 plot_metatoken_integration.py, submit_metatoken_metrics.sh with stand-ins for bsub and bjobs, and
-metatoken_integration_baselines.py on synthetic silver files. Needs numpy, pandas, pyarrow, pyyaml, scikit-learn,
-scib-metrics, scanpy, anndata and matplotlib (no TERRA, no GPU); about 8 minutes.
+metatoken_integration_baselines.py on synthetic silver files (with its input checks: silver identity against the
+cell set's record, unique cell_ids of the scored cells, also when the baselines exist). Needs numpy, pandas,
+pyarrow, pyyaml, scikit-learn, scib-metrics, scanpy, anndata and matplotlib (no TERRA, no GPU); about 8 minutes.
 
 Usage: python test_metatoken_metrics.py [--scratch DIR]
 (a new temporary folder is made inside DIR, default the system's; nothing is deleted)
@@ -2030,7 +2031,12 @@ def test_submit(root: Path, w: World):
 # ----------------------------------------------------------------------------------------------------------------------
 def write_silver(w: World, cell_set: str, folder: Path) -> dict:
     """One silver h5ad per section: the section's cells plus 40 cells that were not embedded, integer counts over a
-    panel of the section's batch (60 genes shared by every panel, plus panel-specific genes), um coordinates."""
+    panel of the section's batch (60 genes shared by every panel, plus panel-specific genes), um coordinates. The cell
+    set's record gets each file's silver_file, silver_size and silver_mtime, and silver_md5 for cervilla, as
+    metatoken_cellsets.silver_for_section records them. The 40 extra cells of the last h2 section share one obs name
+    (their cell_ids stay unique), like the repeated obs names anndata warned about in the farm's silver files."""
+    import warnings
+
     import anndata as ad
     import scipy.sparse as sp
 
@@ -2041,6 +2047,7 @@ def write_silver(w: World, cell_set: str, folder: Path) -> dict:
     shared = [f"ENSG{i:011d}" for i in range(60)]
     record_path = w.mi_root / "cellsets" / cell_set / "split.pkl.json"
     record = json.loads(record_path.read_text())
+    repeated_names = repeated_names_section(w) if cell_set == "h2" else None
     paths = {}
     for section, part in rows.groupby("section", sort=False):
         rng = np.random.default_rng(stable_seed("silver", section))
@@ -2049,26 +2056,55 @@ def write_silver(w: World, cell_set: str, folder: Path) -> dict:
         genes = shared + own
         labels = part[quota].astype(str).tolist() + ["unlabelled"] * 40
         ids = part["cell_id"].astype(str).tolist() + [f"{section}_extra_{i}" for i in range(40)]
+        names = ids[:len(part)] + [f"{section}_extra"] * 40 if str(section) == repeated_names else ids
         rates = {lab: rng.gamma(2.0, 2.0, len(genes)) for lab in sorted(set(labels))}
         counts = np.stack([rng.poisson(rates[lab]) for lab in labels]).astype(np.float32)
         xy = np.concatenate([part[["x_um", "y_um"]].to_numpy(), rng.uniform(0, 2000, (40, 2))])
         key = "spatial_um" if cell_set == "cervilla" else "spatial"
-        adata = ad.AnnData(X=sp.csr_matrix(counts), obs=pd.DataFrame({"cell_id": ids}, index=ids),
-                           var=pd.DataFrame(index=genes), obsm={key: xy})
         path = folder / f"{section}.h5ad"
-        adata.write_h5ad(path)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)      # anndata: obs names not unique (repeated_names)
+            adata = ad.AnnData(X=sp.csr_matrix(counts), obs=pd.DataFrame({"cell_id": ids}, index=names),
+                               var=pd.DataFrame(index=genes), obsm={key: xy})
+            adata.write_h5ad(path)
         paths[section] = str(path)
         record["sections"].setdefault(section, {})["silver_file"] = str(path)
+        record_silver_identity(record, section, md5=cell_set == "cervilla")
     record_path.write_text(json.dumps(record, indent=1) + "\n")
     return paths
 
 
+def repeated_names_section(w: World) -> str:
+    """The h2 section whose silver file repeats obs names (write_silver)."""
+    return sorted(w.rows["h2"]["section"].astype(str).unique())[-1]
+
+
+def record_silver_identity(record: dict, section, md5: bool):
+    """silver_size, silver_mtime (int seconds) and silver_md5 (None without md5) of a section's silver_file, as the
+    cell-set builder records them."""
+    entry = record["sections"][section]
+    stat = os.stat(entry["silver_file"])
+    entry.update(silver_size=int(stat.st_size), silver_mtime=int(stat.st_mtime),
+                 silver_md5=hashlib.md5(Path(entry["silver_file"]).read_bytes()).hexdigest() if md5 else None)
+
+
+def tree_state(*folders) -> dict:
+    """path -> (size, mtime_ns) of every file below the folders (a run that writes nothing leaves it as it was)."""
+    return {str(p): (p.stat().st_size, p.stat().st_mtime_ns) for folder in folders
+            for p in sorted(Path(folder).rglob("*")) if p.is_file()}
+
+
 def test_baselines(root: Path, w: World):
+    import warnings
+
+    import anndata as ad
     import metatoken_integration_baselines as mib
+    import metatoken_integration_metrics as mim
 
     for cell_set in ("h2", "cervilla"):
         write_silver(w, cell_set, root / "silver" / cell_set)
-    code, out, err = in_process(mib.main, ["--registry", str(w.registry_path), "--mi_root", str(w.mi_root)])
+    argv = ["--registry", str(w.registry_path), "--mi_root", str(w.mi_root)]
+    code, out, err = in_process(mib.main, argv)
     folder = w.mi_root / "baselines"
     results = {(c, b): json.loads((folder / c / f"{b}.json").read_text()) for c in ("cervilla_cosmx_vs_mt",
                                                                                  "h2_5k_vs_256")
@@ -2084,20 +2120,144 @@ def test_baselines(root: Path, w: World):
           "baselines: pca_expr and its spatial 10-NN mean on the 60 genes shared by the panels, scored with B and F on "
           "the metric job's cells and strata (default: the primary contrasts)")
     harmony = results.get(("h2_5k_vs_256", "harmony_expr"), {})
-    import metatoken_integration_metrics as mim
-
     if mim.harmonypy_available():
         check(harmony.get("endpoints") is not None, "baselines: harmony_expr scored (harmonypy installed)")
     else:
         check(harmony.get("skipped") == "harmonypy is not installed" and harmony.get("endpoints") is None,
               "baselines: harmony_expr skipped with a note without harmonypy (descriptive)")
-    silver = Path(json.loads((w.mi_root / "cellsets" / "h2" / "split.pkl.json").read_text())["sections"][
-        "1000_batch0"]["silver_file"])
-    import anndata as ad
 
+    # The input checks: silver identity against the cell set's record, cell_id uniqueness, and what the outputs record
+    records = {c: w.mi_root / "cellsets" / c / "split.pkl.json" for c in ("h2", "cervilla")}
+    recorded = {c: json.loads(records[c].read_text())["sections"] for c in records}
+    contrasts = {"h2_5k_vs_256": ("h2", ["size", "mtime"]),
+                 "cervilla_cosmx_vs_mt": ("cervilla", ["size", "mtime", "md5"])}
+    files = {cid: results[(cid, "pca_expr")]["silver_files"] for cid in contrasts}
+    identity_ok = all(
+        results[(cid, b)]["silver_identity"]["sections"] == {
+            s: {"size": recorded[cs][s]["silver_size"], "mtime": recorded[cs][s]["silver_mtime"],
+                "md5": recorded[cs][s]["silver_md5"], "compared": compared} for s in files[cid]}
+        and "split.pkl.json" in results[(cid, b)]["silver_identity"]["against"]
+        for cid, (cs, compared) in contrasts.items() for b in mib.BASELINES)
+    uniqueness = {cid: results[(cid, "pca_expr")]["cell_id_uniqueness"] for cid in contrasts}
+    uniqueness_ok = all(u["unique"] is True and set(u["sections"]) == set(files[cid])
+                        and u["n_scored_cells"] == sum(u["sections"].values()) == results[(cid, "pca_expr")]["n_cells"]
+                        for cid, u in uniqueness.items())
+    said = [f"{cid}: inputs checked: {len(files[cid])} silver files as the cell set recorded them (size and mtime; md5 "
+            f"for {len(files[cid]) if cs == 'cervilla' else 0} of them); the cell_ids of the "
+            f"{uniqueness[cid]['n_scored_cells']} scored cells occur once each in their section's silver file"
+            for cid, (cs, _) in contrasts.items()]
+    check(identity_ok and uniqueness_ok and all(line in out for line in said) and min(map(len, files.values())) >= 2,
+          "baselines check every silver file against the cell set's record (size and mtime; md5 where recorded, i.e. "
+          "cervilla) and the uniqueness of the scored cells' cell_ids, print what they checked and record both in "
+          "every output (silver_identity, cell_id_uniqueness)")
+    repeated = repeated_names_section(w)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        adata = ad.read_h5ad(files["h2_5k_vs_256"][repeated], backed="r")
+        names_unique, ids_unique = adata.obs_names.is_unique, adata.obs["cell_id"].is_unique
+        adata.file.close()
+    check(repeated in files["h2_5k_vs_256"] and not names_unique and ids_unique
+          and any("not unique" in str(item.message) for item in caught),
+          "baselines read a silver file whose obs names repeat (anndata warns, as in the step-12 log) by its unique "
+          "cell_ids: not refused, scored above")
+    state = tree_state(w.mi_root / "baselines", w.mi_root / "cellsets", root / "silver")
+    code, out, err = in_process(mib.main, argv)
+    check(code == 0 and all(line in out for line in said)
+          and out.count("baselines exist (--overwrite recomputes them)") == 2 and "wrote " not in out
+          and tree_state(w.mi_root / "baselines", w.mi_root / "cellsets", root / "silver") == state,
+          "baselines rerun on existing outputs: the input checks run read-only and print what they checked, the "
+          "outputs are kept and nothing is written")
+
+    kept = tree_state(folder)
+    h2_args = argv + ["--contrasts", "h2_5k_vs_256"]
+    section = sorted(files["h2_5k_vs_256"])[0]
+    path_s = files["h2_5k_vs_256"][section]
+    path, rec = Path(path_s), recorded["h2"][section]
+    stat = path.stat()
+    head = f"REFUSED: h2_5k_vs_256: the silver file of section {section} is not the one the cell set was built from: "
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 60 * 10 ** 9))
+    moved = int(path.stat().st_mtime)
+    code, out, err = in_process(mib.main, h2_args)
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    check(code == 2 and f"{head}{path_s}: mtime {moved} (" in err and f"(recorded {rec['silver_mtime']} (" in err
+          and "Refused contrasts: h2_5k_vs_256; baselines done (written or kept) for: none" in err
+          and "(size as recorded)" in err and "inputs checked" not in out and "baselines exist" not in out
+          and tree_state(folder) == kept,
+          "baselines refuse a silver file whose mtime is not the cell set's record (section, file and both values "
+          "named), also when the baselines exist: the checks run before the outputs are kept; nothing is written")
+    with open(path, "ab") as file:
+        file.write(b"\0" * 16)
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    code, out, err = in_process(mib.main, h2_args)
+    with open(path, "r+b") as file:
+        file.truncate(stat.st_size)
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    check(code == 2 and f"{head}{path_s}: size {stat.st_size + 16} bytes (recorded {rec['silver_size']} bytes) "
+          "(mtime as recorded)" in err and tree_state(folder) == kept,
+          "baselines refuse a silver file whose size is not the cell set's record (same mtime)")
+    cv_section = sorted(files["cervilla_cosmx_vs_mt"])[0]
+    cv_path_s = files["cervilla_cosmx_vs_mt"][cv_section]
+    cv_path, cv_rec = Path(cv_path_s), recorded["cervilla"][cv_section]
+    cv_stat = cv_path.stat()
+    data = bytearray(cv_path.read_bytes())
+    data[len(data) // 2] ^= 0xFF
+    cv_path.write_bytes(bytes(data))
+    os.utime(cv_path, ns=(cv_stat.st_atime_ns, cv_stat.st_mtime_ns))
+    changed_md5 = hashlib.md5(bytes(data)).hexdigest()
+    code, out, err = in_process(mib.main, argv + ["--contrasts", "cervilla_cosmx_vs_mt"])
+    data[len(data) // 2] ^= 0xFF
+    cv_path.write_bytes(bytes(data))
+    os.utime(cv_path, ns=(cv_stat.st_atime_ns, cv_stat.st_mtime_ns))
+    check(code == 2 and "REFUSED: cervilla_cosmx_vs_mt: the silver file of section "
+          f"{cv_section} is not the one the cell set was built from: {cv_path_s}: md5 {changed_md5} (recorded "
+          f"{cv_rec['silver_md5']}) (size and mtime as recorded)" in err
+          and hashlib.md5(cv_path.read_bytes()).hexdigest() == cv_rec["silver_md5"] and tree_state(folder) == kept,
+          "baselines refuse a cervilla silver file whose md5 is not the cell set's record (same size and mtime)")
+    chunk = cv_path.stat().st_size // 3 + 1                        # three reads, the last one shorter
+    check(mib.file_md5(cv_path, chunk=chunk) == mib.file_md5(cv_path) == hashlib.md5(cv_path.read_bytes()).hexdigest()
+          == cv_rec["silver_md5"],
+          "baselines: file_md5 reads a silver file in chunks (three chunks give the md5 of the whole file, as the cell "
+          "set recorded it)")
+    text = records["h2"].read_text()
+    broken = json.loads(text)
+    del broken["sections"][section]["silver_mtime"]
+    records["h2"].write_text(json.dumps(broken, indent=1) + "\n")
+    code, out, err = in_process(mib.main, h2_args)
+    records["h2"].write_text(text)
+    check(code == 2 and f"REFUSED: h2_5k_vs_256: the cell set's record of section {section} has no silver_mtime, so "
+          f"its silver file {path_s} cannot be checked" in err and tree_state(folder) == kept,
+          "baselines refuse a cell-set record without silver_size or silver_mtime (nothing to check the file against)")
+    registry = mim.load_registry(w.registry_path)
+    h2_record = mim.cellset_record(w.mi_root, "h2")
+    rows = mim.load_rows(w.mi_root, "h2", h2_record)
+    obs, _, scored = mim.contrast_cells(registry["contrasts"]["h2_5k_vs_256"], rows)
+    scored_id = str(rows.loc[scored[obs.loc[scored, "section"].astype(str).to_numpy() == section], "cell_id"].iloc[0])
+    backup = path.with_name(path.name + ".orig")
+    shutil.copy2(path, backup)
+    adata = ad.read_h5ad(path)
+    ids = adata.obs["cell_id"].astype(str).to_numpy().copy()
+    ids[-1] = scored_id                                       # an extra cell now carries a scored cell's cell_id
+    adata.obs["cell_id"] = ids
+    adata.write_h5ad(path)
+    record_silver_identity(h2_record, section, md5=False)      # the record of the changed file: identity passes
+    records["h2"].write_text(json.dumps(h2_record, indent=1) + "\n")
+    code, out, err = in_process(mib.main, h2_args)
+    os.replace(backup, path)
+    records["h2"].write_text(text)
+    check(code == 2 and f"REFUSED: h2_5k_vs_256: 1 scored cells of {section} have a cell_id that occurs more than once "
+          f"in {path_s} (e.g. {scored_id}, 2 times): the cell cannot be found by its cell_id" in err
+          and "baselines exist" not in out and tree_state(folder) == kept
+          and int(path.stat().st_mtime) == rec["silver_mtime"] and path.stat().st_size == rec["silver_size"],
+          "baselines refuse a scored cell whose cell_id occurs twice in its section's silver file (the lookup would "
+          "take one row silently), also when the baselines exist; nothing is written")
+
+    silver = Path(json.loads(records["h2"].read_text())["sections"]["1000_batch0"]["silver_file"])
     adata = ad.read_h5ad(silver)
     adata.obsm["spatial"] = adata.obsm["spatial"] + 5.0
     adata.write_h5ad(silver)
+    h2_record = json.loads(records["h2"].read_text())
+    record_silver_identity(h2_record, "1000_batch0", md5=False)   # a file the record names, other coordinates
+    records["h2"].write_text(json.dumps(h2_record, indent=1) + "\n")
     shutil.rmtree(folder / "cervilla_cosmx_vs_mt")
     code, out, err = in_process(mib.main, ["--registry", str(w.registry_path), "--mi_root", str(w.mi_root),
                                            "--contrasts", "h2_5k_vs_256", "cervilla_cosmx_vs_mt", "--overwrite"])

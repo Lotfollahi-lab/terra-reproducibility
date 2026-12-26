@@ -18,8 +18,42 @@ pre-registration commits R0, R1, R2 that set its status); this file is the order
 - **Values:** every shell step reads `analysis/inference/metatoken_integration.env` (MI_ROOT, REGISTRY_FILE_PATH,
   MANIFEST_FILE_PATHS, the corpus and Cervilla paths, TERRA_EVAL_SRC, EXPECTED_TERRA_COMMIT, GPU_MODEL; it sources
   `datasets/corpus_sub0p1pct.env`).
-- Every command is one line with single spaces. Not run on the farm yet: runtimes, memory and storage are estimates
-  (UNVERIFIED); read `Run time` and `Max Memory` in the first logs. On `TERM_MEMLIMIT`, resubmit with double memory.
+- Every command is one line with single spaces. Steps 0-12 ran on the farm from 2026-12-14 to 2026-12-24 (no farm record
+  of the optional tests of step 2; step 13 has not run yet); steps 10-12 give the run time and memory measured for their
+  jobs, with job ids. A value still marked UNVERIFIED is an estimate that this file has not compared with a log: read
+  `Run time` and `Max Memory` in the first logs. On `TERM_MEMLIMIT`, resubmit with double memory (no job of steps 9-12
+  hit it); on `TERM_RUNLIMIT`, see step 9 (embedding jobs) or step 11 (metric jobs).
+
+**Before every submission** (any head node, seconds): `bsub` passes the environment of the submitting shell to the job
+(the submit scripts add `-env "all,..."`). The metric and baselines jobs read `CONTRASTS` (a metric job given contrasts
+writes no completion marker) and `EXTRA_ARGS` (e.g. `--overwrite`), the submit scripts read `DRY_RUN` (and the embedding
+one `CELL_SETS` and `EMBED_*`), and thread and JIT variables change how a job runs. Check that none of them is set:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && S=$(env | grep -E '^(CONTRASTS|EXTRA_ARGS|DRY_RUN|XLA_FLAGS|NUMBA_[A-Z0-9_]*|JAX_[A-Z0-9_]*|OMP_[A-Z0-9_]*|KMP_[A-Z0-9_]*|GOMP_[A-Z0-9_]*|OPENBLAS_[A-Z0-9_]*|GOTO_NUM_THREADS|BLIS_NUM_THREADS|MKL_[A-Z0-9_]*|NUMEXPR_[A-Z0-9_]*|VECLIB_MAXIMUM_THREADS|CELL_SETS|EMBED_[A-Z0-9_]*)=' | sort); if [ -n "$S" ]; then echo "$S"; echo "set in this shell, and bsub passes them to the job: unset them before submitting"; false; else echo "environment: none of CONTRASTS, EXTRA_ARGS, DRY_RUN, XLA_FLAGS, NUMBA_*, JAX_*, OMP_*, KMP_*, GOMP_*, OPENBLAS_*, GOTO_NUM_THREADS, BLIS_NUM_THREADS, MKL_*, NUMEXPR_*, VECLIB_MAXIMUM_THREADS, CELL_SETS, EMBED_* is set"; fi
+```
+**Expected:** `environment: none of CONTRASTS, EXTRA_ARGS, DRY_RUN, ... is set` (every name the line checks). Otherwise
+it prints each set variable as `NAME=value`, then `set in this shell, and bsub passes them to the job: unset them before
+submitting` (exit code 1): unset them (or open a new login shell), run the line again, and report a listed variable that
+you did not set yourself (a site or module default). A setting on the command line itself (`DRY_RUN=1 bash ...`,
+`EMBED_MEMORY=128G bash ...`) is not in the shell and is fine. UNVERIFIED: whether the farm22 and tiger login shells set
+any of these by default (the shell of step 12 had none of `CONTRASTS`, `EXTRA_ARGS`, `NUMBA_NUM_THREADS` and `XLA_FLAGS`
+set on 2026-12-24).
+
+**Monitoring:** a job's log (steps 8-12: `<name>_<job id>.out` and `.err` in `$E/logs/inference/metatoken_integration`)
+has in its `.out`, after the job's output, the LSF report: `Successfully completed.` or `Exited with exit code <n>.` (a
+killed job has a `TERM_<reason>` line just before it), then the resource usage summary (`Max Memory`, `Run time`); for
+metric jobs the metric-log reader of step 11 shows this per run and stage. `bjobs -l <job id>` (running jobs) and `bhist
+-l <job id>` show its limits (`RUNLIMIT`, `MEMLIMIT`) and events. `bjobs -a` stops listing a job about an hour after it
+ends (between 56 and 65 min at steps 11 and 12; bjobs then exits with 255), so read the log or `bhist -l` for an older
+job. The `RUNTIMELIMIT` column of `bjobs -o` is unreliable (240.0 or 3600.0 for the same `-W 4:00`; `bhist -l` showed
+`RUNLIMIT` 240.0 min for job 463603, and `bjobs -l` 360.0 min for the `-W 6:00` embedding jobs of step 9), and `bjobs
+-o` cannot be combined with `-w`. In the submit lines a partly scored metric run reads `not scored; submitting`, like a
+run that has not started.
+
+**Batch forms:** the interactive `bsub -Is` lines of steps 10-12 (calibration, verdict, figure) may run as batch jobs
+instead: the same line without `-Is`, with `mkdir -p` of the log folder and `-J mtk_<name> -o .../<name>_%J.out -e
+.../<name>_%J.err` added. They print the same lines, at the top of the log. Steps 10-12 ran them so (jobs 338851,
+532580, 573140 and 573276); each step gives the batch line and a batch-log reader after its `-Is` line.
 
 ## 0. Export the branch (head node, seconds)
 
@@ -217,9 +251,9 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/ablation/ablation_pipeline && mkdir -p ../../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 4 -M 16G -R "select[mem>16G] rusage[mem=16G] span[hosts=1]" -W 2:00 -o ../../../logs/inference/metatoken_integration/test_C_%J.out -e ../../../logs/inference/metatoken_integration/test_C_%J.err "PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python ../../data_preparation/test_cervilla_platform_data.py && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_prepare_cervilla_data.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml && PYTHONPATH=/nfs/team361/sb75/terra_corpus_ablation/src /nfs/team361/sb75/.venvs/terra/bin/python test_corpus_eval.py --corpus_config /nfs/team361/sb75/terra_corpus_ablation/configs/model/hst_corpus_110m/hst_corpus_110m_knn10_seq256.yaml"
 ```
-**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 306;
-B 159, then 70; C 51, 80, then 140 (as run locally on Python 3.11; the counts can only differ by SKIP lines). The A
-test's farm-check part needs `config/bronze_to_silver` (added to the export by its line). Report a FAIL line.
+**Expected:** each `.out` ends with `All N checks passed.` (one line per script) and `Successfully completed.`: A 320; B
+168, then 70; C 51, 80, then 140 (as run locally on Python 3.11; the counts can only differ by SKIP lines). The A test's
+farm-check part needs `config/bronze_to_silver` (added to the export by its line). Report a FAIL line.
 
 ## 3. Cervilla download (C2; farm22 head node, long queue, unattended)
 
@@ -537,9 +571,16 @@ line: only the missing cervilla modes are embedded.
 
 ## 10. A0 metrics and calibration (farm22 head node)
 
+After the environment check (top of this file), the A0 metric jobs:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash submit_metatoken_metrics.sh metatoken_integration.env a0
 ```
+**Expected:** per A0 run `<run> (<run id>): not scored; submitting mtk_metrics_<run>_a0` and `Job <ID> is submitted to
+queue <normal>.`, then `Stage a0: 3 job(s) submitted.`. Each job's log has `wrote .../metrics/<run id>/complete_a0.json
+(77 output files of the stage, written or kept; <S> s)` and then `Successfully completed.`; its `.err` holds only
+harmonypy progress lines (`INFO`), and its run folder then holds 78 files. Measured at step 10 (jobs 331815-331817,
+2026-12-21): 2,947-4,883 s and 7,260-7,591 MB of the 16,000 MB requested; none was killed.
+
 Once the 3 A0 jobs have ended (`complete_a0.json` in `MI_ROOT/metrics/<run id>/`), the calibration (interactive):
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source ./metatoken_integration.env && M=(); for F in $MANIFEST_FILE_PATHS; do M+=(--manifest_file_path "$F"); done && "$ENV_PATH/bin/python" summarize_metatoken_integration.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" "${M[@]}" --stage calibrate'
@@ -557,6 +598,20 @@ cannot help and its gate never fires) and the R2 text to commit. `calibration.js
 (metatoken_decision.py), `summary_sha1` (summarize_metatoken_integration.py) and `registry_rules_sha256` (the registry
 without status and r2) for the verdict. Report `calibration.tsv` and the gate. `REFUSED: ... no offset control on the
 <anchor> anchor` means a controls.json made before the registered offset control or for another anchor: report it.
+
+Or the calibration as a batch job (see Batch forms at the top; job 338851 at step 10: 3 s, 41 MB), then its log:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" -J mtk_calibrate -o ../../logs/inference/metatoken_integration/calibrate_%J.out -e ../../logs/inference/metatoken_integration/calibrate_%J.err bash -c 'source ./metatoken_integration.env && M=(); for F in $MANIFEST_FILE_PATHS; do M+=(--manifest_file_path "$F"); done && "$ENV_PATH/bin/python" summarize_metatoken_integration.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" "${M[@]}" --stage calibrate'
+```
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && N=calibrate && D=/nfs/team361/sb75/review_exports/metatoken_integration/logs/inference/metatoken_integration && U=$(bjobs -noheader -o "jobid stat" -J mtk_$N 2>/dev/null | grep -E "^[0-9]+ +[A-Z]+" | tr "\n" " "); if [ -n "$U" ]; then echo "unfinished mtk_$N job: $U(the log below, if any, is its partial log or an older one)"; fi; L=$(ls -t $D/${N}_*.out 2>/dev/null | head -n 1); if [ -z "$L" ]; then echo "no ${N}_*.out in $D yet"; else echo "== $L"; sed -n '1,/^-\{60\}$/p' "$L"; grep -a -E '^(Successfully completed|Exited with|TERM_)|Max Memory|Run time' "$L"; echo "== ${L%.out}.err: $(wc -l < "${L%.out}.err") lines (the last 20 below)"; tail -n 20 "${L%.out}.err"; fi
+```
+**Expected:** `Job <ID> is submitted to queue <normal>.`; then the batch-log reader prints `== <log path>`, the
+calibration's lines as above (the `calibration.tsv` rows, `Wrote .../summary/calibration.json (sha256 ...) and
+calibration.tsv.`, the gate and the R2 text), `Successfully completed.`, `Max Memory`, `Run time` and `== <.err path>: 0
+lines (the last 20 below)`. A first line `unfinished mtk_calibrate job: ...` means that the job has not ended (the log
+shown is its partial log while it runs, an older one while it pends): run the reader again later; `no calibrate_*.out in
+<folder> yet`: no such job has started; `Exited with exit code <n>.` or a `TERM_` line: report the log.
 
 ## 11. R2, then the Phase 1a metrics and the verdict
 
@@ -593,14 +648,92 @@ files (jobs 331815-331817), then scanpy, which the metric code imports (evaluate
 (not recorded; 1.11.5 in the venv on 2026-12-14). Another version of a recorded package: stop and report it (the Phase
 1a metrics would not be comparable with A0); another scanpy version: report it.
 
-Then (farm22 head node) the Phase 1a metric jobs and, once they have ended, the verdict. The metric line and the
-verdict line repeat the code check quietly and run only if it passes (otherwise they print the `FAILED` or `No such
-file or directory` lines and submit nothing):
+Then (farm22 head node, after the environment check at the top of this file) the Phase 1a metric jobs and, once they
+have ended, the verdict. The metric line and the verdict line repeat the code check quietly and run only if it passes
+(the gated lines; otherwise they print the `FAILED` or `No such file or directory` lines and submit nothing):
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration && sha1sum -c --strict --quiet analysis/inference/metatoken_r2_code.sha1 && cd analysis/inference && bash submit_metatoken_metrics.sh metatoken_integration.env 1a
 ```
-Before the verdict, check that every metric job recorded the same code and package versions (the line prints only the
-`code` record, without the commit, and the `versions` record of the completion markers
+**Expected:** per token run `<run> (<run id>): not scored; submitting mtk_metrics_<run>_1a` and `Job <ID> is submitted
+to queue <normal>.`, then `Stage 1a: 6 job(s) submitted.`. Each job's log starts with `metatoken metrics: run <run id>,
+stage 1a, host <host>, repro <commit>, python ...` and holds no metric values (the token runs are blinded); it has
+`wrote .../metrics/<run id>/complete_1a.json (66 output files of the stage, written or kept; <S> s)` (33 outputs, each a
+`.json` and a `.strata.tsv`) and then `Successfully completed.`, and `.err` stays empty. A token-run folder then holds
+67 files, an A0 folder 78. Measured at step 11 (jobs 463603-463608, 518381, 518383 and 518384, 2026-12-23): the
+completed jobs took 124-12,182 s (the first round 1,026-12,182 s) and 2,328-6,731 MB of the 16,000 MB requested, with
+80-88 threads at peak; 3 of the 6 first-round jobs (463603-463605, all on node-13-09) were killed at 4 h and resumed as
+518381, 518383 and 518384. A 1a job fits the 4 h only at about 434 s per output or less. A job still running near 4 h:
+**Slow jobs** below (the optional bmod helps only before the limit is reached); a job stopped at 4 h: the next
+paragraph.
+
+**A metric job stopped at its run limit** (3 of the 6 first-round jobs at step 11, and again at step 12): its log has
+`TERM_RUNLIMIT: job killed after reaching LSF run time limit.` and `Exited with exit code 140.`, its `.err` ends with
+`User defined signal 2`, and it wrote no completion marker. The outputs it wrote stay valid (each file is written whole,
+then renamed) and the next job keeps them. Never edit the pinned files (the `-W 4:00` of the .lsf stays) and never rerun
+with `EXTRA_ARGS=--overwrite`. In this order: the metric-log reader below; the environment check (top of this file) and
+the versions line above; the dry run below; the gated 1a line above again, unchanged; once the resumed jobs have ended,
+the metric-log reader again, the record check and the per-file count below. First the metric-log reader (the end state
+of the newest metric job per run and stage, from the logs):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && D=/nfs/team361/sb75/review_exports/metatoken_integration/logs/inference/metatoken_integration && for L in $(ls -t $D/metrics_*.out 2>/dev/null); do echo "$(grep -a -m1 -oE 'run [^,]+, stage [^,]+' $L)|$(basename $L .out)|$(grep -a -m1 -oE '^(Successfully completed|Exited with [^.]+)' $L)|$(grep -a -m1 -oE '^TERM_[A-Z]+' $L)|$(grep -a -m1 -oE '[(][0-9]+ output files of the stage' $L | grep -oE '[0-9]+')|$(grep -a -c '^kept ' $L)"; done | awk -F'|' '!seen[$1]++ {print $2 ": " $1 ": " ($3 == "" ? "no LSF report yet (running)" : $3) ($4 == "" ? "" : " (" $4 ")") "; " ($5 == "" ? "no completion marker" : "marker of " $5 " output files") ", " $6 " kept"}'
+```
+**Expected:** one line per run and stage: `metrics_<job id>: run <run id>, stage <s>: Successfully completed; marker of
+N output files, K kept` (N = 77 for a0, 66 for 1a, 247 for 1b), `...: Exited with exit code 140 (TERM_RUNLIMIT); no
+completion marker, 0 kept` for a stopped job and `...: no LSF report yet (running); no completion marker, K kept` for a
+running one; a job killed by a signal (e.g. `bkill`) reads `...: Exited with signal termination: <n> (TERM_<reason>);
+...`. After steps 10-12 (computed on the fetched logs of the 21 metric jobs): 15 lines, all `Successfully completed`
+(`20 kept`, `29 kept` and `30 kept` for the resumed 1a jobs 518381, 518383 and 518384, `105 kept`, `93 kept` and `120
+kept` for the resumed 1b jobs 571432-571434, `0 kept` for the others). This procedure is only for a line `Exited with
+exit code 140 (TERM_RUNLIMIT)`; for any other end (another exit code, e.g. 2 with `REFUSED: ...` in `.err`, or a `TERM_`
+reason other than `TERM_RUNLIMIT`), stop and report the log (after `TERM_MEMLIMIT`, see also the top of this file).
+Then, after the environment check (top of this file) and the versions line above (the same **Expected**), the gated 1a
+line as a dry run:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration && sha1sum -c --strict --quiet analysis/inference/metatoken_r2_code.sha1 && cd analysis/inference && DRY_RUN=1 bash submit_metatoken_metrics.sh metatoken_integration.env 1a
+```
+**Expected:** per stopped run `<run> (<run id>): not scored; submitting mtk_metrics_<run>_1a` and its `DRY_RUN: bsub
+...` line (a partly scored run reads `not scored` too), `<run> (<run id>): complete (<marker path>)` for the others, and
+last `Stage 1a: <n> job(s) to submit (DRY_RUN).`. The runs to submit must be exactly the runs that the metric-log reader
+shows with `(TERM_RUNLIMIT)`: otherwise stop and report. A `stale: ...` detail (changed inputs) or `... job is
+unfinished: not submitted`: report it and do not resubmit. With every run complete it prints six `complete` lines and
+`Stage 1a: 0 job(s) to submit (DRY_RUN).`: nothing to resubmit. Otherwise the gated 1a line above again, unchanged
+(**Expected:** `Job <ID> is submitted to queue <normal>.` per stopped run, then `Stage 1a: <n> job(s) submitted.`). The
+resumed job's log has one `kept <path> (inputs unchanged)` line per output written before the kill, then the completion
+line as above (518381, 518383 and 518384 kept 20, 29 and 30 outputs and took 9,517, 159 and 124 s). Once the resumed
+jobs have ended: the metric-log reader again, the record check and the per-file count below.
+
+**Slow jobs:** the cause is unknown. At step 11 the jobs on node-13-09 took 4.6-20.6 times as long per output as the
+same outputs on node-13-08 (medians over matched outputs). At step 12 the three killed jobs took 2.5-3.5 times as long
+per output as the fastest job, 558874 (medians over matched outputs; 3.5-4.4 by summed seconds of the same outputs),
+which ran on the same host as one of them (node-13-28). All of them had 86-88 threads at peak, like the faster jobs
+(86-88), and `bhist -l` of job 463603 shows no suspension. Do not cap threads through the environment. Read-only checks
+while a job is slow (set `J` to its job id here and in the bmod line below; 558869 is a step-12 example, and farm22
+reuses job ids within about two weeks):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && J=558869 && bjobs -o "jobid stat job_name queue exec_host run_time max_mem" $J; H=$(bjobs -noheader -o exec_host $J 2>/dev/null | cut -d: -f1 | sed 's/^[0-9]*\*//'); F='{a[NR]=$0} !s && /^[A-Z][a-z][a-z] [A-Z][a-z][a-z] [ 0-9][0-9] [0-9:]+: / {s=NR} END {for (i = (s ? s : 1); i <= NR; i++) print a[i]}'; echo "== bjobs -l -aff $J (from its first event)"; bjobs -l -aff $J | awk "$F"; echo "== bhist -l $J (from its first event)"; bhist -l $J | awk "$F"; if [ -n "$H" ] && [ "$H" != "-" ]; then echo "== lsload -l $H"; lsload -l $H; echo "== bhosts -l $H"; bhosts -l $H; else echo "== no execution host: job $J is not running"; fi; O=$(badmin showconf mbd 2>&1); R=$?; echo "== badmin showconf mbd (exit $R): $(echo "$O" | grep -i LSB_MOD_ALL_JOBS || echo "LSB_MOD_ALL_JOBS not listed; first lines: $(echo "$O" | head -n 2 | tr "\n" " ")")"
+```
+**Expected:** the job's `bjobs -o` line; `bjobs -l -aff` and `bhist -l` from the first event (limits, `MAX MEM`, `CPU
+PEAK`, `AVERAGE EFFICIENCY`, the seconds per state: `USUSP` or `SSUSP` above 0 means the job was suspended); `lsload -l`
+and `bhosts -l` of the host (load, slots), or `== no execution host: job <J> is not running`; last `== badmin showconf
+mbd (exit <rc>): ...` with the `LSB_MOD_ALL_JOBS` line, or `LSB_MOD_ALL_JOBS not listed; first lines: ...`. Copy the
+output into the run notes and report it. UNVERIFIED: the `bjobs -l -aff` layout on farm22, whether `badmin showconf` is
+open to users, its output on LSF 10.1 and the value of `LSB_MOD_ALL_JOBS` (`bparams -a` does not list it). `lshosts -l
+<host>` and `bqueues -l normal` (CPU model, queue limits) may be added on their own.
+
+**Optional, only if that line showed `LSB_MOD_ALL_JOBS=Y`:** raise the limit of the running job to the queue maximum of
+12 h (record it by hand in the run notes: date, job, 240 -> 720 min):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && J=558869 && if ! bjobs -noheader -o "stat job_name" $J 2>/dev/null | grep -q -E "^RUN +mtk_metrics_"; then echo "job $J is not a running mtk_metrics job: set J to the slow job; nothing changed"; elif ! O=$(badmin showconf mbd 2>&1); then echo "badmin showconf mbd failed: $(echo "$O" | head -n 1); nothing changed"; elif echo "$O" | grep -q -i -E "LSB_MOD_ALL_JOBS *= *Y"; then bmod -W 12:00 $J && bjobs -l $J | grep -A 1 -E "^ *RUNLIMIT"; else echo "LSB_MOD_ALL_JOBS=Y is not listed by badmin showconf mbd: bmod -W does not apply to a running job; nothing changed"; fi
+```
+**Expected:** `job <J> is not a running mtk_metrics job: set J to the slow job; nothing changed` if `J` is not a running
+metric job of this test (only bjobs is called); `badmin showconf mbd failed: <its first line>; nothing changed` if
+badmin fails (report it); without `LSB_MOD_ALL_JOBS=Y`: `LSB_MOD_ALL_JOBS=Y is not listed by badmin showconf mbd: bmod
+-W does not apply to a running job; nothing changed`. With it: `Parameters of job <J> are being changed` and the new
+`RUNLIMIT`, 720.0 min, from `bjobs -l` (UNVERIFIED: the message on LSF 10.1, and whether farm22 allows raising the limit
+of a running job; the queue maximum is 12 h with `ABS_RUNLIMIT=Y`).
+
+**Record check** (before the verdict): check that every metric job recorded the same code and package versions (the line
+prints only the `code` record, without the commit, and the `versions` record of the completion markers
 `MI_ROOT/metrics/<run id>/complete_<stage>.json`, which hold no metric values):
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash -c 'source ./metatoken_integration.env && "$ENV_PATH/bin/python" -B -c "import collections, glob, json, os, sys; c = collections.Counter(json.dumps([{k: v for k, v in d[\"code\"].items() if k != \"repro_commit\"}, d[\"versions\"]], sort_keys=True) for d in (json.load(open(p)) for p in glob.glob(os.path.join(sys.argv[1], \"metrics\", \"*\", \"complete_*.json\")))); [print(n, r) for r, n in sorted(c.items())]; sys.exit(len(c) != 1)" "$MI_ROOT"'
@@ -610,48 +743,195 @@ cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team36
 "numpy": "2.2.6", "pandas": "2.3.3", "pynndescent": "0.6.0", "scib_metrics": "0.5.6", "scipy": "1.15.3", "sklearn":
 "1.7.2"}]`: the 3 A0 and the 6 Phase 1a markers. More than one line (exit code 1) means a job with other code or
 versions: stop and report it.
+
+**Per-file count:** a marker records only the last job of its run and stage, so also count the records file by file
+(every JSON under `MI_ROOT/metrics`: outputs, `controls.json`, `mechanism.json` and markers), which matters after a
+resumed job:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash -c 'source ./metatoken_integration.env && "$ENV_PATH/bin/python" -B -c "import collections, glob, json, os, sys; r = sys.argv[1]; c = collections.Counter(); bad = []; [bad.append(os.path.relpath(p, r)) if not isinstance(d, dict) or \"code\" not in d else c.update([json.dumps([{k: v for k, v in d[\"code\"].items() if k != \"repro_commit\"}, d.get(\"versions\")], sort_keys=True)]) for p, d in ((p, json.load(open(p))) for p in sorted(glob.glob(os.path.join(r, \"metrics\", \"**\", \"*.json\"), recursive=True)))]; print(\"per-file:\", sum(c.values()), \"JSONs with a code record;\", len(c), \"distinct code+versions record(s);\", len(bad), \"without one\", bad[:5]); [print(n, k) for k, n in sorted(c.items())] if len(c) > 1 else None; sys.exit(len(c) != 1 or len(bad) > 0)" "$MI_ROOT"'
+```
+**Expected:** `per-file: 339 JSONs with a code record; 1 distinct code+versions record(s); 0 without one []` after step
+11 (135 after step 10, 1089 after step 12; 1089 measured on farm22 on 2026-12-24, 339 and 135 counted on the fetched
+outputs). More than one record: a line `<count> [<code>, <versions>]` per record and exit code 1; JSONs without a code
+record are named (the first 5), exit code 1; a Traceback means a JSON that cannot be read (only an `OSError` names the
+file; a `json.decoder.JSONDecodeError` does not); in each case stop and report. Temporary files `<name>.json.tmp-<pid>`
+are not counted. Then the verdict:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration && sha1sum -c --strict --quiet analysis/inference/metatoken_r2_code.sha1 && cd analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source ./metatoken_integration.env && M=(); for F in $MANIFEST_FILE_PATHS; do M+=(--manifest_file_path "$F"); done && "$ENV_PATH/bin/python" summarize_metatoken_integration.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" "${M[@]}" --stage verdict'
 ```
-**Expected:** `verdicts.tsv`, `claims.json`, `summary_record.json` and the registered answer text of claims X and P
-(primary C2 = A2 PAD - A0 NONE) and C1. The first verdict also writes `summary/verdict_lock.json` (`... and
-verdict_lock.json (reading 1: first reading of calibration ...)`), which keeps one reading per calibration a verdict
-was read with: its calibration sha256, seeds, answers and label. A verdict on a calibration not read before (e.g. seeds
-added after an INCONCLUSIVE reading: optional stopping, design section 10.4) is refused (`REFUSED: a verdict was already
-read with calibration ...`) unless that new registration carries `r2.post_reading_registration: "<why>"` with a label
-no earlier reading used (`REFUSED: ... already labels an earlier reading ...` otherwise); the verdict then adds the
-reading and prints `POST-READING REGISTRATION: <why>; not the pre-registered answer; earlier readings: ...` with every
-answer.
+**Expected:** `Wrote .../summary/verdicts.tsv (<n> rows), claims.json, mechanism.tsv, summary_record.json`, then `NOTE:
+mixed code versions (...)` (expected, see above), a `not scored: ...` line per comparison or mechanism call that needs
+Phase 1b (47 at step 11: 45 comparisons and the mechanism calls of A1 and A2), per claim a block `Claim X
+(cervilla_cosmx_vs_mt, C2 = A2 PAD - A0 NONE, pooled): <verdict> -> <class>` (the verdict with the pooled interval, then
+its class: YES, NO, NO_EFFECT, INCONCLUSIVE, UNTESTABLE or INVALID) with the line of B and F differences (ending `paired
+interval gives <verdict>`), the registered answer text and the flags (the same for claim P on `h2_5k_vs_256`), and last
+`Cannot be supported by this test: ...`. C1 (A1 PAD - A0 NONE) is not printed: it is in `verdicts.tsv` and in the
+`secondary_verdicts` of claims.json. Step 11 (job 532580, 2026-12-23: 6 s, 35 MB; 27 rows) read X and P `UNTESTABLE ->
+UNTESTABLE`, flags `guard_insensitive; offset_control_waived_at_floor`. The first verdict also writes
+`summary/verdict_lock.json` (`... and verdict_lock.json (reading 1: first reading of calibration ...)` at the end of the
+Wrote line), which keeps one reading per calibration a verdict was read with: its calibration sha256, seeds, answers and
+label. A verdict on a calibration not read before (e.g. seeds added after an INCONCLUSIVE reading: optional stopping,
+design section 10.4) is refused (`REFUSED: a verdict was already read with calibration ...`) unless that new
+registration carries `r2.post_reading_registration: "<why>"` with a label no earlier reading used (`REFUSED: ... already
+labels an earlier reading ...` otherwise); the verdict then adds the reading and prints `POST-READING REGISTRATION:
+<why>; not the pre-registered answer; earlier readings: ...` with every answer.
+
+Or the verdict as a batch job (the code check stays in front: nothing is submitted if it fails; jobs 532580 at step 11
+and 573140 at step 12), then its log:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration && sha1sum -c --strict --quiet analysis/inference/metatoken_r2_code.sha1 && cd analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" -J mtk_verdict -o ../../logs/inference/metatoken_integration/verdict_%J.out -e ../../logs/inference/metatoken_integration/verdict_%J.err bash -c 'source ./metatoken_integration.env && M=(); for F in $MANIFEST_FILE_PATHS; do M+=(--manifest_file_path "$F"); done && "$ENV_PATH/bin/python" summarize_metatoken_integration.py --registry "$REGISTRY_FILE_PATH" --mi_root "$MI_ROOT" "${M[@]}" --stage verdict'
+```
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && N=verdict && D=/nfs/team361/sb75/review_exports/metatoken_integration/logs/inference/metatoken_integration && U=$(bjobs -noheader -o "jobid stat" -J mtk_$N 2>/dev/null | grep -E "^[0-9]+ +[A-Z]+" | tr "\n" " "); if [ -n "$U" ]; then echo "unfinished mtk_$N job: $U(the log below, if any, is its partial log or an older one)"; fi; L=$(ls -t $D/${N}_*.out 2>/dev/null | head -n 1); if [ -z "$L" ]; then echo "no ${N}_*.out in $D yet"; else echo "== $L"; sed -n '1,/^-\{60\}$/p' "$L"; grep -a -E '^(Successfully completed|Exited with|TERM_)|Max Memory|Run time' "$L"; echo "== ${L%.out}.err: $(wc -l < "${L%.out}.err") lines (the last 20 below)"; tail -n 20 "${L%.out}.err"; fi
+```
+**Expected:** `Job <ID> is submitted to queue <normal>.`; then the batch-log reader prints `== <log path>`, the
+verdict's lines as above, `Successfully completed.`, `Max Memory`, `Run time` and `== <.err path>: 0 lines (the last 20
+below)`. A first line `unfinished mtk_verdict job: ...` means that the job has not ended (the log shown is its partial
+log while it runs, an older one while it pends): run the reader again later; `no verdict_*.out in <folder> yet`: no such
+job has started; `Exited with exit code <n>.` or a `TERM_` line: report the log.
 
 ## 12. Phase 1b (keep modes), its metrics, the verdict again, the figure
 
-Phase 1b may run any time after R1 (tiger head node; the 6 token runs: IDCHECK, REF x3, OWN and SWAP on town, MATCH on
-h2 and cervilla; UNVERIFIED: 0.5-1.5 h per job):
+Phase 1b may run any time after R1 (tiger head node, after the environment check; the 6 token runs: IDCHECK, REF x3, OWN
+and SWAP on town, MATCH on h2 and cervilla; measured at step 10, jobs 293749-293754 on 2026-12-21: 8,523-8,873 s, i.e.
+2.4-2.5 h, and 11,981-14,916 MB of the 64G requested per job):
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && DRY_RUN=1 bash submit_metatoken_embeddings.sh metatoken_integration.env 1b
 ```
-then the same line without `DRY_RUN=1`. **Expected** per job: `IDCHECK pass (bitwise; 2048 rows of town; ...)`, one
-line per (set, mode) and `Successfully completed.`. A `REFUSED: ... target ... is untrained` or `... held-out section
-... is trained` line means a lookup breaks the registered trainedness rules: report it. Then (farm22 head node)
-the versions line of step 11 again (the same **Expected**) and the Phase 1b metric jobs, which check the code first as
-in step 11:
+then the same line without `DRY_RUN=1`. **Expected** per job: `IDCHECK pass (bitwise; 2048 rows of town; ...)`, one line
+per (set, mode), `<run id> phase 1b: wrote 16 modes, skipped 0 complete; <s> s` and `Successfully completed.`; all six
+jobs of step 10 were silent for 20-26 min at one point (`.err`), which is not a hang. A `REFUSED: ... target ... is
+untrained` or `... held-out section ... is trained` line means a lookup breaks the registered trainedness rules: report
+it. Then (farm22 head node) the versions line of step 11 again (the same **Expected**) and a record of the inputs of
+this step that `metatoken_r2_code.sha1` does not pin: the manifest that the metric jobs and the verdict read, and the
+baselines and figure scripts. Copy the output into the run notes; if you re-export (step 0) before the figure or the
+baselines, run the line again:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash -c 'source ./metatoken_integration.env && echo "$(date "+%F %T %Z") export $(cat ../../REPRO_COMMIT)" && sha256sum $MANIFEST_FILE_PATHS metatoken_integration_baselines.py metatoken_integration_baselines.lsf plot_metatoken_integration.py'
+```
+**Expected:** `<date> <time> <zone> export <commit>`, then 4 lines `<sha256> <path>`, in this order:
+- the manifest `/nfs/team361/sb75/terra-reproducibility/artifacts/corpus0p1_ablation/manifest.tsv`:
+  `7e0966c31cd9df3b4a3d50474a01697709156106109dc7ef1bf1e5b6b0c9e40b` (hashed on farm22 at the step-11 fetch,
+  2026-12-23);
+- `metatoken_integration_baselines.py`: `be2c7dc7667a3726e44c78baca2d2ebb1e724c526dc81c7a3657329b6d26d103` (changed
+  after step 12 by its input checks; `9e8b7c04...` at 52fdb45b);
+- `metatoken_integration_baselines.lsf`: `a36d44f1033dbc7cb5a5eabed86e69e5e91eef1de44391e07f7cfb2978a77d14` and
+  `plot_metatoken_integration.py`: `20b556a799e87aaf9790047309eef13ba9c806d24fe765573b75ef54f4b6f8c4` (unchanged since
+  52fdb45b).
+
+The script values are those of the files of this branch, hashed locally (UNVERIFIED on farm22). Another manifest value:
+stop and report (the metric jobs and the verdict read it). Another script value: report it, with the commit that changed
+the script. A Phase-2 manifest adds a line. For the record: step 12 (2026-12-24) did not hash these files; its baselines
+(job 558876) and figure (job 573276) were made by the 52fdb45b versions, sha1 `25809f8a`
+(metatoken_integration_baselines.py, also in the code record of the baseline JSONs), `9bacf2e3`
+(metatoken_integration_baselines.lsf) and `e116421d` (plot_metatoken_integration.py). Then, after the environment check,
+the Phase 1b metric jobs, which check the code first as in step 11:
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration && sha1sum -c --strict --quiet analysis/inference/metatoken_r2_code.sha1 && cd analysis/inference && bash submit_metatoken_metrics.sh metatoken_integration.env 1b
 ```
-Once they have ended, the record check of step 11 again (**Expected:** the same line with 15: the 3 A0, 6 Phase 1a and
-6 Phase 1b markers), the verdict line of step 11 again (it checks the code first; the calibration of the step-11
-reading: the read lock passes and is unchanged; the primary answers stay those of step 11), the figure and, optionally,
-the descriptive baselines:
+**Expected:** as in step 11, with `1b`: `Stage 1b: 6 job(s) submitted.`; each job's log has `wrote .../metrics/<run
+id>/complete_1b.json (247 output files of the stage, written or kept; <S> s)` (123 outputs as `.json` and `.strata.tsv`,
+and `mechanism.json`) and then `Successfully completed.`, and `.err` stays empty; a token-run folder then holds 315
+files. Measured at step 12 (jobs 558869-558874 and 571432-571434, 2026-12-24): the completed first-round jobs took
+4,278-10,301 s (1.2-2.9 h), the resumed ones 176-1,605 s, with 5,972-9,491 MB of the 16,000 MB requested and 80-88
+threads at peak; 3 of the 6 first-round jobs (558869 on node-14-15, 558871 on node-14-07, 558873 on node-13-28) were
+killed at 4 h and resumed as 571432-571434, which kept 105, 93 and 120 outputs. A 1b job fits the 4 h only at about 115
+s per output or less (124 timed outputs, mechanism.json included): the killed jobs took 119-153 s per output, the
+completed ones 34-82 s.
+
+**A Phase 1b metric job stopped at its run limit:** as in step 11 (the metric-log reader, the environment check and the
+versions line, this dry run, then the gated 1b line above again, unchanged; never `EXTRA_ARGS=--overwrite`):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration && sha1sum -c --strict --quiet analysis/inference/metatoken_r2_code.sha1 && cd analysis/inference && DRY_RUN=1 bash submit_metatoken_metrics.sh metatoken_integration.env 1b
+```
+**Expected:** as for 1a in step 11. On 2026-12-24 it printed `base_rep1 (base_rep1_46768cba): not scored; submitting
+mtk_metrics_base_rep1_1b` with its `DRY_RUN: bsub ...` line, the same for `base_rep3` and `metatoken_dropout_rep2`,
+`complete (...)` for the other three runs and `Stage 1b: 3 job(s) to submit (DRY_RUN).`. Then the gated 1b line above
+again (**Expected:** `Job <ID> is submitted to queue <normal>.` per stopped run, then `Stage 1b: <n> job(s)
+submitted.`).
+
+Once they have ended (after a resume, first the metric-log reader of step 11 again: 15 lines, all `Successfully
+completed`), the record check of step 11 again (**Expected:** the same line with 15: the 3 A0, 6 Phase 1a and 6 Phase 1b
+markers) and the per-file count of step 11 (**Expected:** `per-file: 1089 JSONs with a code record; 1 distinct
+code+versions record(s); 0 without one []`). Before the verdict rewrites `summary/`, keep a copy of the step-11 summary
+outside `MI_ROOT` (the line never overwrites a kept copy, and copies only a summary that is still at step 11):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && S=/nfs/team361/sb75/terra-reproducibility/artifacts/corpus0p1_ablation/metatoken_integration/summary && K=/nfs/team361/sb75/review_exports/metatoken_integration_records/step11_summary_2026-12-23 && if [ -e $K ]; then echo "kept copy exists in $K: not overwritten"; elif [ "$(sha256sum < $S/verdicts.tsv | cut -c1-64)" != 0986819ec94a2f25940880e840414dec7668852b789711392d2ee913b714459e ] || [ "$(sha256sum < $S/verdict_lock.json | cut -c1-64)" != 014ac69cde63696ba7e9fa50f47286926b6e7c810e44ebc398fe70cc2a08507a ]; then echo "$S is not the step-11 summary (verdicts.tsv or verdict_lock.json differ): not copied; stop and report"; else mkdir -p $K && cp -a $S/. $K/ && echo "copied $S to $K"; fi; cd $K 2>/dev/null && find . -type f | sort | xargs -r sha256sum
+```
+**Expected:** `copied <summary> to <kept copy>`, or, as now, `kept copy exists in
+/nfs/team361/sb75/review_exports/metatoken_integration_records/step11_summary_2026-12-23: not overwritten`, then 7 lines
+`<sha256> ./<file>`: `19f59d3f...` calibration.json, `3d5d58a2...` calibration.tsv, `3abf6bd5...` claims.json,
+`8b9a2654...` mechanism.tsv, `a436b4f5...` summary_record.json, `014ac69c...` verdict_lock.json and `0986819e...`
+verdicts.tsv (the copy made on 2026-12-24). `<summary> is not the step-11 summary (verdicts.tsv or verdict_lock.json
+differ): not copied; stop and report`: report it.
+
+Then the verdict line of step 11 again (it checks the code first; the calibration of the step-11 reading: the read lock
+passes and is unchanged; the primary answers stay those of step 11), interactive or as the batch job of step 11 with its
+batch-log reader. **Expected** (job 573140, 2026-12-24: 100 s, 100 MB): `Wrote .../summary/verdicts.tsv (72 rows),
+claims.json, mechanism.tsv, summary_record.json.` without the lock part (no new reading); the `NOTE: mixed code
+versions` line; no `not scored` line; the claim X and P blocks of step 11, unchanged; `Mechanism A1 (base): UNCLASSIFIED
+(threshold 0.0200)` and `Mechanism A2 (metatoken_dropout): INERT (threshold 0.0200)`; the `Cannot be supported by this
+test: ...` line. Then the checks that the verdict itself neither makes nor prints: on a calibration already in the lock
+it only looks the reading up and leaves the lock unwritten, and it compares neither its answers nor its outputs with
+step 11 (the sha256 and mtime of the lock unchanged, `read_lock.new_reading` false, the step-11 records of X and P and
+the step-11 rows of `verdicts.tsv` unchanged):
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bash -c 'source ./metatoken_integration.env && "$ENV_PATH/bin/python" -B -c "import hashlib, json, os, sys, time; s, k = sys.argv[1:3]; L = os.path.join(s, \"verdict_lock.json\"); h = lambda p: hashlib.sha256(open(p, \"rb\").read()).hexdigest(); cn, co = [json.load(open(os.path.join(d, \"claims.json\"))) for d in (s, k)]; rn, ro = [open(os.path.join(d, \"verdicts.tsv\")).read().splitlines() for d in (s, k)]; same = lambda c: all(cn[c].get(x) == co[c].get(x) for x in set(cn[c]) | set(co[c]) if x != \"secondary_verdicts\") and all(cn[c][\"secondary_verdicts\"].get(x) == v for x, v in co[c][\"secondary_verdicts\"].items()); t = [(\"kept step-11 copy: verdicts.tsv 0986819e, claims.json 3abf6bd5\", h(os.path.join(k, \"verdicts.tsv\")) == \"0986819ec94a2f25940880e840414dec7668852b789711392d2ee913b714459e\" and h(os.path.join(k, \"claims.json\")) == \"3abf6bd5da29c634af7cc23ffa3632888a108a312cfaab4208537b862b103c66\"), (\"verdict_lock.json sha256 %s (014ac69c)\" % h(L)[:8], h(L) == \"014ac69cde63696ba7e9fa50f47286926b6e7c810e44ebc398fe70cc2a08507a\"), (\"verdict_lock.json mtime %s GMT (2026-12-23 21:52:18)\" % time.strftime(\"%Y-%m-%d %H:%M:%S\", time.gmtime(os.stat(L).st_mtime)), int(os.stat(L).st_mtime) == 1798062738), (\"claims.json read_lock new_reading %s (False), readings as in the step-11 copy\" % cn[\"read_lock\"][\"new_reading\"], cn[\"read_lock\"][\"new_reading\"] is False and cn[\"read_lock\"][\"readings\"] == co[\"read_lock\"][\"readings\"]), (\"claim X %s: record as in the step-11 copy, its %d step-11 secondary verdicts unchanged\" % (cn[\"X\"][\"verdict\"], len(co[\"X\"][\"secondary_verdicts\"])), same(\"X\")), (\"claim P %s: record as in the step-11 copy, its %d step-11 secondary verdicts unchanged\" % (cn[\"P\"][\"verdict\"], len(co[\"P\"][\"secondary_verdicts\"])), same(\"P\")), (\"verdicts.tsv: the %d step-11 lines unchanged\" % len(ro), set(ro) <= set(rn)), (\"verdicts.tsv: %d rows (72)\" % (len(rn) - 1), len(rn) - 1 == 72), (\"not scored: %d (0)\" % len(cn[\"not_scored\"]), not cn[\"not_scored\"])]; [print(\"PASS\" if ok else \"FAIL\", name) for name, ok in t]; sys.exit(not all(ok for name, ok in t))" "$MI_ROOT/summary" /nfs/team361/sb75/review_exports/metatoken_integration_records/step11_summary_2026-12-23'
+```
+**Expected:** exactly these 9 lines, exit code 0: `PASS kept step-11 copy: verdicts.tsv 0986819e, claims.json 3abf6bd5`,
+`PASS verdict_lock.json sha256 014ac69c (014ac69c)`, `PASS verdict_lock.json mtime 2026-12-23 21:52:18 GMT (2026-12-23
+21:52:18)`, `PASS claims.json read_lock new_reading False (False), readings as in the step-11 copy`, `PASS claim X
+UNTESTABLE: record as in the step-11 copy, its 9 step-11 secondary verdicts unchanged`, `PASS claim P UNTESTABLE: record
+as in the step-11 copy, its 8 step-11 secondary verdicts unchanged`, `PASS verdicts.tsv: the 28 step-11 lines unchanged`
+(the 27 rows and the header), `PASS verdicts.tsv: 72 rows (72)` and `PASS not scored: 0 (0)` (measured on the fetched
+step-12 summary and kept copy). A `FAIL` line (the value found first, the expected one in brackets) or exit code 1: stop
+and report. (Run before the step-12 verdict, it fails on new_reading True, 27 rows and 47 not scored: run it only after
+the verdict.) A later verdict with more contrasts (Phase-2 seeds) needs its own row count. Then the figure
+(interactive):
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && bsub -Is -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" bash -c 'source ./metatoken_integration.env && "$ENV_PATH/bin/python" plot_metatoken_integration.py --mi_root "$MI_ROOT"'
 ```
+Or the figure as a batch job (see Batch forms at the top; job 573276 at step 12), then its log:
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && bsub -G team361 -q normal -n 1 -M 4000 -R "select[mem>4000] rusage[mem=4000]" -J mtk_figure -o ../../logs/inference/metatoken_integration/figure_%J.out -e ../../logs/inference/metatoken_integration/figure_%J.err bash -c 'source ./metatoken_integration.env && "$ENV_PATH/bin/python" plot_metatoken_integration.py --mi_root "$MI_ROOT"'
+```
+```bash
+cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && N=figure && D=/nfs/team361/sb75/review_exports/metatoken_integration/logs/inference/metatoken_integration && U=$(bjobs -noheader -o "jobid stat" -J mtk_$N 2>/dev/null | grep -E "^[0-9]+ +[A-Z]+" | tr "\n" " "); if [ -n "$U" ]; then echo "unfinished mtk_$N job: $U(the log below, if any, is its partial log or an older one)"; fi; L=$(ls -t $D/${N}_*.out 2>/dev/null | head -n 1); if [ -z "$L" ]; then echo "no ${N}_*.out in $D yet"; else echo "== $L"; sed -n '1,/^-\{60\}$/p' "$L"; grep -a -E '^(Successfully completed|Exited with|TERM_)|Max Memory|Run time' "$L"; echo "== ${L%.out}.err: $(wc -l < "${L%.out}.err") lines (the last 20 below)"; tail -n 20 "${L%.out}.err"; fi
+```
+**Expected:** `Wrote .../summary/figures/metatoken_integration.pdf` and `Wrote
+.../summary/figures/metatoken_integration.png` (job 573276, 2026-12-24: 41 s, 98 MB; 34,703 and 271,691 bytes); for the
+batch job `Job <ID> is submitted to queue <normal>.`, then from the batch-log reader these two lines, `Successfully
+completed.`, `Max Memory`, `Run time` and `0 lines` of `.err`; a first line `unfinished mtk_figure job: ...` or `no
+figure_*.out in <folder> yet`: as for the verdict; `Exited with exit code <n>.` or a `TERM_` line: report the log.
+
+Optionally, the descriptive baselines (never part of a verdict). They may run any time after R2 (`status: calibrated`),
+since they read no embedding and no metric value, only the registry, `cellsets/` and the silver files; they write only
+`MI_ROOT/baselines/` (step 12 ran them before its verdict, job 558876). Before computing anything, and also when the
+baselines exist, they check their inputs read-only: each silver file must be the one the cell set recorded (size and
+mtime, and md5 where recorded: the Cervilla set), and each scored cell's `cell_id` must occur once in its silver file
+(UNVERIFIED on the farm: added after step 12; no value changes). Run the environment check first (the job reads
+`CONTRASTS` and `EXTRA_ARGS`):
 ```bash
 cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && mkdir -p ../../logs/inference/metatoken_integration && bsub -env "all,MI_ENV_FILE_PATH=$PWD/metatoken_integration.env" < metatoken_integration_baselines.lsf
 ```
-**Expected:** `MI_ROOT/summary/figures/metatoken_integration.{pdf,png}` and `MI_ROOT/baselines/<contrast>/*.json`. A
-contrast the baselines refuse (`REFUSED: <contrast> ...`, e.g. a primary without a qualifying stratum) does not stop the
-others, which are written; the job then ends with exit code 2 and `Refused contrasts: ...; baselines done (written or
-kept) for: ...` (`none` if every contrast was refused): report it.
+**Expected:** `Job <ID> is submitted to queue <normal>.`. The log `baselines_<ID>.out` holds `metatoken baselines: host
+<host>, repro <commit>` and per contrast `<contrast>: inputs checked: <n> silver files as the cell set recorded them
+(size and mtime; md5 for <m> of them); the cell_ids of the <N> scored cells occur once each in their section's silver
+file` (for the step-12 inputs, from its outputs: cervilla_cosmx_vs_mt 6 files, md5 for 6, 28,008 cells; h2_5k_vs_256 17
+files, md5 for 0, 50,312 cells; the md5 reads the 1.27 GB of the 6 Cervilla files, time UNVERIFIED). With the step-12
+outputs in place (as now), each contrast then prints `<contrast>: baselines exist (--overwrite recomputes them)` and
+nothing is written to `baselines/`; then `Successfully completed.`. On a first run (or with `EXTRA_ARGS=--overwrite`)
+each contrast prints `wrote .../baselines/<contrast>/<name>.json (B <b>, F <f>)` for pca_expr, harmony_expr and
+pca_expr_nn10, and these files record both checks (`silver_identity`, `cell_id_uniqueness`). Measured at step 12 (job
+558876, 2026-12-24, before the input checks existed): 260 s and 2,715 MB of the 32,000 MB requested; B and F of pca_expr
+/ harmony_expr / pca_expr_nn10: cervilla_cosmx_vs_mt B 0.5162 / 0.6424 / 0.0766 and F 0.9052 / 0.9120 / 0.4533,
+h2_5k_vs_256 B 0.1954 / 0.3518 / 0.0236 and F 0.6229 / 0.6853 / 0.4334 (descriptive: representations other than
+TERRA's). `.err` holds harmonypy progress lines and anndata warnings `Observation names are not unique` (4 at step 12),
+which are harmless: cells are found by `cell_id`, and the job checks that every scored cell's `cell_id` occurs once in
+its silver file. A refused contrast (`REFUSED: <contrast>: ...`, in `.err`: e.g. a silver file other than the one the
+cell set recorded, with the section, the file and the differing values, or a `cell_id` that occurs more than once) does
+not stop the others, which are written or kept; the job then ends with exit code 2 and `Refused contrasts: ...;
+baselines done (written or kept) for: ...` (`none` if every contrast was refused): report it.
 
 ## 13. Disk and cleanup
 

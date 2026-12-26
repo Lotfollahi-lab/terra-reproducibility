@@ -3,7 +3,8 @@ Offline tests of the inference side of the metatoken integration test (FARM_meta
 special_value_embed hook, the lookups, the trainedness rules), metatoken_cellsets.py (the cell-set builder),
 embed_metatoken_modes.py (the embedding job, end to end), metatoken_testbeds/build_section_tables.py (the committed
 tables), metatoken_farm_checks.py (on miniature farm trees), submit_metatoken_embeddings.sh and the two .lsf scripts
-(with stand-ins for bsub and bjobs).
+(with stand-ins for bsub and bjobs), and the one-line commands of FARM_metatoken.md (their form and order; the checks
+and readers among them on stand-ins of the farm folders and LSF commands).
 
 TERRA's real infer() runs on CPU on a tiny fixture that metatoken_fixture.py builds with TERRA's own code (the corpus0p1
 layout in miniature: 9 run folders trained 3 epochs with TERRA's train(), a corpus with training and held-out sections,
@@ -128,6 +129,21 @@ def shell_words(words) -> str:
     return ' '.join(f'"{word}"' if ' ' in word else word for word in words)
 
 
+def batch_form(is_line: str, name: str) -> str:
+    """The batch form of a runbook `bsub -Is` line (FARM_metatoken.md, Batch forms): -Is dropped, the log folder made
+    and -J mtk_<name> with its -o / -e logs added; steps 10-12 ran these (calibration 338851, verdicts 532580 and
+    573140, figure 573276)."""
+    logs = '../../logs/inference/metatoken_integration'
+    head, tail = is_line.split('bsub -Is ', 1) if 'bsub -Is ' in is_line else (is_line, '')
+    return head + f'mkdir -p {logs} && bsub ' + tail.replace(
+        ' bash -c ', f' -J mtk_{name} -o {logs}/{name}_%J.out -e {logs}/{name}_%J.err bash -c ', 1)
+
+
+def dry_run(line: str) -> str:
+    """A gated metric line as its dry run: DRY_RUN=1 in front of the submit script, the code check still first."""
+    return line.replace(' && bash submit_metatoken_metrics.sh ', ' && DRY_RUN=1 bash submit_metatoken_metrics.sh ', 1)
+
+
 # ------------------------------------------------------------------------------------------------- unit checks
 
 def test_scripts():
@@ -207,34 +223,79 @@ def test_scripts():
           'summary those of the calibration) and match the files of this tree')
     export = 'cd /nfs/team361/sb75/review_exports/metatoken_integration && '
     code_check = 'sha1sum -c --strict --quiet analysis/inference/metatoken_r2_code.sha1 && cd analysis/inference && '
+    inference = 'cd /nfs/team361/sb75/review_exports/metatoken_integration/analysis/inference && '
+    preamble = farm.split('\n## 0. ', 1)[0]
+    commands_0 = re.findall(r'```bash\n(.*?)```', preamble, flags=re.S)
+    check(len(commands_0) == 1
+          and commands_0[0].startswith(f"{prefix}S=$(env | grep -E '^(CONTRASTS|EXTRA_ARGS|DRY_RUN|")
+          and 'unset them before submitting' in commands_0[0],
+          'FARM_metatoken.md, before step 0: one environment check for every submission (CONTRASTS, EXTRA_ARGS, '
+          'DRY_RUN, thread and JIT variables)')
+    step_10 = farm.split('\n## 10. ', 1)[1].split('\n## ', 1)[0]
+    commands_10 = re.findall(r'```bash\n(.*?)```', step_10, flags=re.S)
+    check(len(commands_10) == 4
+          and commands_10[0] == f'{prefix}{inference}bash submit_metatoken_metrics.sh metatoken_integration.env a0\n'
+          and commands_10[1].startswith(f'{prefix}{inference}bsub -Is ') and " --stage calibrate'" in commands_10[1]
+          and commands_10[2] == batch_form(commands_10[1], 'calibrate')
+          and commands_10[3].startswith(f'{prefix}N=calibrate && '),
+          'FARM_metatoken.md step 10: the A0 metric jobs, the calibration (-Is), its batch form (the same line without '
+          '-Is, with the log folder made and -J mtk_calibrate -o/-e logs) and its log reader')
     step_11 = farm.split('\n## 11. ', 1)[1].split('\n## ', 1)[0]
     commands_11 = re.findall(r'```bash\n(.*?)```', step_11, flags=re.S)
-    check(len(commands_11) == 5
+    submit_1a = f'{prefix}{export}{code_check}bash submit_metatoken_metrics.sh metatoken_integration.env 1a\n'
+    check(len(commands_11) == 12
           and commands_11[0] == f'{prefix}{export}sha1sum -c --strict analysis/inference/metatoken_r2_code.sha1\n'
           and 'print(m.package_versions(), ' in commands_11[1]
-          and commands_11[2]
-          == f'{prefix}{export}{code_check}bash submit_metatoken_metrics.sh metatoken_integration.env 1a\n'
-          and 'complete_*.json' in commands_11[3]
-          and commands_11[4].startswith(f'{prefix}{export}{code_check}bsub -Is ')
-          and commands_11[4].endswith(" --stage verdict'\n"),
+          and commands_11[2] == submit_1a
+          and commands_11[3].startswith(f'{prefix}D=') and '/metrics_*.out' in commands_11[3]
+          and commands_11[4] == dry_run(submit_1a)
+          and 'bhist -l' in commands_11[5] and 'badmin showconf mbd' in commands_11[5] and 'bmod' not in commands_11[5]
+          and commands_11[6].startswith(f'{prefix}J=558869 && if ! bjobs -noheader -o "stat job_name" $J 2>/dev/null | '
+                                        'grep -q -E "^RUN +mtk_metrics_"; then ')
+          and 'elif echo "$O" | grep -q -i -E "LSB_MOD_ALL_JOBS *= *Y"; then bmod -W 12:00 $J ' in commands_11[6]
+          and 'complete_*.json' in commands_11[7]
+          and 'per-file:' in commands_11[8] and 'complete_*.json' not in commands_11[8]
+          and commands_11[9].startswith(f'{prefix}{export}{code_check}bsub -Is ')
+          and commands_11[9].endswith(" --stage verdict'\n")
+          and commands_11[10] == batch_form(commands_11[9], 'verdict')
+          and commands_11[11].startswith(f'{prefix}N=verdict && ')
+          and commands_10[3] == commands_11[11].replace('N=verdict ', 'N=calibrate ', 1),
           'FARM_metatoken.md step 11: the check of metatoken_r2_code.sha1 (from the export root), the package '
-          'versions, the Phase 1a metric jobs, the check of the code and versions records of the metric jobs, then the '
-          'verdict; the metric and verdict lines run only if the code check passes')
+          'versions, the Phase 1a metric jobs, after a stopped job the metric-log reader, the dry run of the gated '
+          'line, the slow-job checks and the optional bmod (only for a running mtk_metrics job), then the record check '
+          'of the markers, the per-file count, the verdict (-Is), its batch form and its batch-log reader (that of the '
+          'calibration in step 10 is the same line with N=calibrate); the metric and verdict lines run only if the '
+          'code check passes')
     step_12 = farm.split('\n## 12. ', 1)[1].split('\n## ', 1)[0]
     commands_12 = re.findall(r'```bash\n(.*?)```', step_12, flags=re.S)
     text_12 = ' '.join(step_12.split())
     submit_1b = f'{prefix}{export}{code_check}bash submit_metatoken_metrics.sh metatoken_integration.env 1b\n'
-    plots = [i for i, c in enumerate(commands_12) if 'plot_metatoken_integration.py' in c]
+    plots = [i for i, c in enumerate(commands_12) if 'plot_metatoken_integration.py --mi_root' in c]
     gated = [c for c in commands
              if 'submit_metatoken_metrics.sh metatoken_integration.env 1' in c or '--stage verdict' in c]
-    check(submit_1b in commands_12 and len(plots) == 1 and commands_12.index(submit_1b) < plots[0]
+    check(len(commands_12) == 10
+          and commands_12[0]
+          == f'{prefix}{inference}DRY_RUN=1 bash submit_metatoken_embeddings.sh metatoken_integration.env 1b\n'
+          and 'sha256sum $MANIFEST_FILE_PATHS metatoken_integration_baselines.py metatoken_integration_baselines.lsf '
+          'plot_metatoken_integration.py' in commands_12[1]
+          and commands_12[2] == submit_1b and commands_12[3] == dry_run(submit_1b)
+          and 'metatoken_integration_records/step11_summary_2026-12-23' in commands_12[4] and 'cp -a' in commands_12[4]
+          and 'verdict_lock.json' in commands_12[5] and 'new_reading' in commands_12[5]
+          and plots == [6, 7] and commands_12[6].startswith(f'{prefix}{inference}bsub -Is ')
+          and commands_12[7] == batch_form(commands_12[6], 'figure')
+          and commands_12[8] == commands_11[11].replace('N=verdict ', 'N=figure ', 1)
+          and commands_12[9].endswith(' < metatoken_integration_baselines.lsf\n')
           and 'the versions line of step 11 again' in text_12 and 'the record check of step 11 again' in text_12
           and 'the verdict line of step 11 again (it checks the code first;' in text_12
+          and text_12.index('step11_summary_2026-12-23') < text_12.index('the verdict line of step 11 again')
+          < text_12.index(commands_12[5].strip()) < text_12.index(commands_12[6].strip())
           and 'submit_metatoken_metrics.sh metatoken_integration.env 1b`' not in step_12
-          and len(gated) == 3 and all(f'{export}{code_check}' in c for c in gated),
-          'FARM_metatoken.md step 12: the versions line of step 11, the Phase 1b metric jobs behind the code check, '
-          'the record check and the verdict line of step 11, before the figure; the 3 Phase 1a / 1b metric and verdict '
-          'lines of the runbook run the code check first')
+          and len(gated) == 6 and all(f'{export}{code_check}' in c for c in gated),
+          'FARM_metatoken.md step 12: the Phase 1b embeddings, the record of the unpinned inputs, the Phase 1b metric '
+          'jobs behind the code check and their dry run, the kept step-11 summary before the verdict line of step 11, '
+          'the lock checks after it and the figure after them, the figure (-Is), its batch form and batch-log reader '
+          '(the verdict\'s with N=figure), the baselines; the 6 Phase 1a / 1b metric and verdict lines of the runbook '
+          '(with the dry runs and the batch verdict) run the code check first')
     step_9 = farm.split('\n## 9. ', 1)[1].split('\n## ', 1)[0]
     check(any(c.endswith(' && EMBED_MEMORY=128G bash submit_metatoken_embeddings.sh metatoken_integration.env 1a\n')
               for c in re.findall(r'```bash\n(.*?)```', step_9, flags=re.S)) and 'TERM_RUNLIMIT' in step_9
@@ -372,7 +433,7 @@ def test_runbook_r2_lines(root: Path):
         (export / path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(REPO_ROOT / path, export / path)
     listing = export / 'analysis' / 'inference' / 'metatoken_r2_code.sha1'
-    found = [c for c in commands if c.endswith(' bash submit_metatoken_metrics.sh metatoken_integration.env 1a\n')]
+    found = [c for c in commands if c.endswith(' && bash submit_metatoken_metrics.sh metatoken_integration.env 1a\n')]
     gate = ''
     if len(found) == 1:
         gate = found[0][len(prefix):].split('bash submit_metatoken_metrics.sh', 1)[0].replace(
@@ -401,6 +462,355 @@ def test_runbook_r2_lines(root: Path):
           'FARM_metatoken.md steps 11-12: the code check in front of the metric and verdict lines (sha1sum -c --strict '
           '--quiet from the export root) passes on the listed files and stops the line on a changed or missing file, '
           'a malformed line or a missing list')
+
+
+def test_runbook_new_lines(root: Path):
+    """FARM_metatoken.md: the lines added after steps 9-12 ran on the farm (the environment check, the per-file count of
+    code and versions records, the kept step-11 summary and the lock checks of step 12, the record of the unpinned
+    inputs, the metric-log reader, the log reader of the batch jobs, the slow-job checks and the optional bmod) run
+    here as written, with the farm folder /nfs/team361/sb75 moved into the scratch folder, stand-ins for the LSF
+    commands and this Python as the venv's. The pins of the lock checks and of the kept copy (sha256 of the step-11
+    verdicts.tsv, claims.json and verdict_lock.json) are replaced by those of the stand-in files."""
+    farm = (HERE / 'FARM_metatoken.md').read_text()
+    commands = re.findall(r'```bash\n(.*?)```', farm, flags=re.S)
+    text = ' '.join(farm.split())
+    prefix = 'cd /nfs/team361/sb75/terra-reproducibility && git fetch origin && '
+    top = (root / 'runbook_new').resolve()
+    sb = top / 'sb75'
+    export = sb / 'review_exports' / 'metatoken_integration'
+    inference = export / 'analysis' / 'inference'
+    logs = export / 'logs' / 'inference' / 'metatoken_integration'
+    keep = sb / 'review_exports' / 'metatoken_integration_records' / 'step11_summary_2026-12-23'
+    artifacts = sb / 'terra-reproducibility' / 'artifacts' / 'corpus0p1_ablation'
+    mi = artifacts / 'metatoken_integration'
+    summary = mi / 'summary'
+    bin_dir = top / 'bin'
+    for folder in (inference, logs, summary, bin_dir, top / 'venv' / 'bin'):
+        folder.mkdir(parents=True, exist_ok=True)
+    (top / 'venv' / 'bin' / 'python').write_text(f'#!/bin/bash\nexec "{sys.executable}" "$@"\n')
+    (top / 'venv' / 'bin' / 'python').chmod(0o755)
+    manifest = artifacts / 'manifest.tsv'
+    (inference / 'metatoken_integration.env').write_text(
+        f'ENV_PATH="{top / "venv"}"\nMI_ROOT="{mi}"\nMANIFEST_FILE_PATHS="{manifest}"\n')
+    calls = top / 'lsf_calls.txt'
+    stand_ins = {
+        'bjobs': 'if [ "$1" = -l ] && [ "$2" = -aff ]; then printf "Job <$3>, Job Name <mtk_metrics_base_rep1_1b>, '
+                 'Status <RUN>,\\n Command <#!/bin/bash ...>\\nTue Dec 24 08:57:47: Submitted from host '
+                 '<farm22-head1>;\\n RUNLIMIT\\n 240.0 min\\n"; exit 0; fi\n'
+                 'if [ "$1" = -l ]; then printf " RUNLIMIT\\n 720.0 min of farm22-head1\\n"; exit 0; fi\n'
+                 'if [ "$1" = -noheader ] && [ "$3" = "stat job_name" ]; then case "${FAKE_JOB:-run}" in '
+                 'run) echo "RUN   mtk_metrics_base_rep1_1b";; done) echo "DONE  mtk_metrics_base_rep1_1b";; '
+                 'other) echo "RUN   other_job";; *) echo "Job <$4> is not found" >&2; exit 255;; esac; exit 0; fi\n'
+                 'if [ "$*" = "-noheader -o exec_host $4" ]; then echo "8*node-14-15:8*node-14-15"; exit 0; fi\n'
+                 'if [ "$1" = -o ]; then echo "JOBID STAT JOB_NAME"; echo "$3 RUN mtk_metrics_base_rep1_1b"; '
+                 'exit 0; fi\n'
+                 'if [ -n "${FAKE_UNFINISHED:-}" ]; then echo "$FAKE_UNFINISHED"; fi\n',
+        'bhist': 'printf "Job <$2>, User <u>,\\n Command <#!/bin/bash ...>\\nTue Dec 24 08:57:47: Submitted from host '
+                 '<farm22-head1>;\\nSummary of time in seconds spent in various states:\\n"\n',
+        'lsload': 'echo "HOST_NAME status r15s"; echo "$2 ok 254.0"\n',
+        'bhosts': 'echo "HOST $2 STATUS closed_Full"\n',
+        'badmin': 'if [ -n "${FAKE_BADMIN_FAIL:-}" ]; then echo "badmin: User permission denied." >&2; exit 255; fi\n'
+                  'echo "MBD configuration at Fri Dec 25 10:00:00 2026"\n'
+                  'if [ -n "${FAKE_MOD_ALL_JOBS:-}" ]; then echo "LSB_MOD_ALL_JOBS = $FAKE_MOD_ALL_JOBS"; fi\n'
+                  'echo "LSB_SHAREDIR = /lsf/work"\n',
+        'bmod': 'echo "Parameters of job <$3> are being changed"\n'}
+    for name, body in stand_ins.items():
+        (bin_dir / name).write_text(f'#!/bin/bash\necho "{name} $*" >> "$FAKE_CALLS"\n{body}')
+        (bin_dir / name).chmod(0o755)
+
+    def pick(*words):
+        found = [c for c in commands if all(word in c for word in words)]
+        return found[0][:-1] if len(found) == 1 and found[0].startswith(prefix) else prefix + 'false'
+
+    def run(command, extra=None, label=''):
+        local = command[len(prefix):].replace('/nfs/team361/sb75', str(sb))
+        env = {'PATH': f'{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': str(top), 'LANG': 'C',
+               'FAKE_CALLS': str(calls)}
+        env.update(extra or {})
+        calls.write_text('')
+        result = subprocess.run(['bash', '-c', local], cwd=top, env=env, capture_output=True, text=True)
+        out = result.stdout.replace(str(sb), '/nfs/team361/sb75')
+        LOG.write(f'--- runbook line {label} (exit {result.returncode})\n{out}{result.stderr}')
+        return result.returncode, out, calls.read_text().splitlines()
+
+    # The environment check before every submission
+    c1 = pick("S=$(env | grep -E '^(CONTRASTS|")
+    rc_clean, out_clean, _ = run(c1, label='environment, clean')
+    rc_set, out_set, _ = run(c1, {'CONTRASTS': 'h2_5k_vs_256', 'OMP_NUM_THREADS': '1', 'CONTRASTS_OLD': 'x',
+                                  'MY_OMP_NUM_THREADS': '3', 'CELL_SETS': 'h2', 'EMBED_MEMORY': '128G',
+                                  'EMBEDX': '1'}, label='environment, set')
+    check(rc_clean == 0 and out_clean.startswith('environment: none of CONTRASTS, EXTRA_ARGS, DRY_RUN, XLA_FLAGS, ')
+          and out_clean.endswith(', VECLIB_MAXIMUM_THREADS, CELL_SETS, EMBED_* is set\n')
+          and rc_set == 1
+          and out_set.splitlines() == [
+              'CELL_SETS=h2', 'CONTRASTS=h2_5k_vs_256', 'EMBED_MEMORY=128G', 'OMP_NUM_THREADS=1',
+              'set in this shell, and bsub passes them to the job: unset them before submitting'],
+          'FARM_metatoken.md environment check: "none ... is set" in a clean shell (exit 0); set variables, the '
+          'embedding ones included, are listed (look-alike names are not), then the unset line (exit 1)')
+
+    # The per-file count of code and versions records under MI_ROOT/metrics (every JSON, not only the markers)
+    code = {Path(path).name: R2_CODE_SHA1[path] for path in ('analysis/inference/metatoken_integration_metrics.py',
+                                                             'analysis/inference/metatoken_metrics_core.py')}
+
+    def metric_json(relative, commit, versions=R2_A0_VERSIONS, record=True):
+        path = mi / 'metrics' / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        body = {'code': {'repro_commit': commit, **code}, 'versions': versions} if record else {'note': 'no record'}
+        path.write_text(json.dumps({'format': 'stand-in', **body}))
+    for relative, commit in (('no_metatk_rep1_aa/h2_5k_vs_256/NONE/neighborhood.pca50.json', 'a' * 40),
+                             ('no_metatk_rep1_aa/h2_5k_vs_256/controls.json', 'a' * 40),
+                             ('no_metatk_rep1_aa/complete_a0.json', 'a' * 40),
+                             ('base_rep1_bb/h2_5k_vs_256/PAD/neighborhood.pca50.json', 'b' * 40),
+                             ('base_rep1_bb/mechanism.json', 'b' * 40), ('base_rep1_bb/complete_1a.json', 'b' * 40)):
+        metric_json(relative, commit)
+    pad = mi / 'metrics' / 'base_rep1_bb' / 'h2_5k_vs_256' / 'PAD'
+    (pad / 'neighborhood.pca50.strata.tsv').write_text('unit\tlabel\n')
+    (pad / 'cell.pca50.json.tmp-123').write_text('{"partial')     # an interrupted atomic write
+    c2 = pick('per-file:')
+    rc_one, out_one, _ = run(c2, label='per-file count, one record')
+    metric_json('base_rep1_bb/h2_5k_vs_256/PAD/extra.json', '', record=False)
+    rc_bad, out_bad, _ = run(c2, label='per-file count, one record and one JSON without')
+    metric_json('base_rep1_bb/h2_5k_vs_256/PAD/cell.pca50.json', 'b' * 40, dict(R2_A0_VERSIONS, harmonypy='0.0.11'))
+    rc_two, out_two, _ = run(c2, label='per-file count, two records and one without')
+    lines = out_two.splitlines()
+    check(rc_one == 0 and out_one == 'per-file: 6 JSONs with a code record; 1 distinct code+versions record(s); 0 '
+                                     'without one []\n'
+          and rc_bad == 1 and out_bad == "per-file: 6 JSONs with a code record; 1 distinct code+versions record(s); 1 "
+                                         "without one ['metrics/base_rep1_bb/h2_5k_vs_256/PAD/extra.json']\n"
+          and rc_two == 1 and lines[0] == "per-file: 7 JSONs with a code record; 2 distinct code+versions record(s); 1 "
+                                          "without one ['metrics/base_rep1_bb/h2_5k_vs_256/PAD/extra.json']"
+          and sorted(int(line.split(' ', 1)[0]) for line in lines[1:]) == [1, 6]
+          and '`per-file: 339 JSONs with a code record; 1 distinct code+versions record(s); 0 without one []`' in text
+          and '`per-file: 1089 JSONs with a code record; 1 distinct code+versions record(s); 0 without one []`' in text,
+          'FARM_metatoken.md per-file count: every JSON under MI_ROOT/metrics (outputs, controls.json, mechanism.json, '
+          'markers; commits ignored, temporary files and .tsv not counted) with one record exits 0; a JSON without a '
+          'code record alone names the file (exit 1); other versions print each record with its count (exit 1); its '
+          'Expected counts 339 after step 11 and 1089 after step 12')
+
+    # The kept step-11 summary (step 12, before the verdict) and the lock checks after the step-12 verdict
+    lock_mtime = 1798062738                                     # 2026-12-23 21:52:18 GMT, the step-11 reading
+    secondary = {claim: {f'C1:{claim}{i}:neighborhood.pca50': 'UNTESTABLE' for i in range(n)}
+                 for claim, n in (('X', 9), ('P', 8))}
+    readings = [{'reading': 1, 'calibration_sha256': '1' * 64, 'seeds': [1000, 2000, 3000]}]
+
+    def claims(step):
+        out = {claim: {'verdict': 'UNTESTABLE', 'answer_text': f'No claim either way ({claim}).',
+                       'flags': ['guard_insensitive'], 'secondary_verdicts': dict(secondary[claim])}
+               for claim in ('X', 'P')}
+        if step == 12:
+            for claim in ('X', 'P'):
+                out[claim]['secondary_verdicts'].update({f'C3:{claim}{i}:neighborhood.pca50': 'NO_EFFECT'
+                                                         for i in range(4)})
+        out['read_lock'] = {'this_reading': 1, 'new_reading': step == 11, 'readings': readings}
+        out['not_scored'] = [f'comparison {i}' for i in range(47)] if step == 11 else []
+        return out
+    rows_11 = ['comparison\tcontrast\tverdict'] + [f'C2\tcontrast{i}\tUNTESTABLE' for i in range(27)]
+    rows_12 = rows_11 + [f'C3\tcontrast{i}\tNO_EFFECT' for i in range(45)]
+    states = {}
+    for step, rows in ((11, rows_11), (12, rows_12)):
+        folder = top / 'states' / f'step{step}'
+        folder.mkdir(parents=True)
+        (folder / 'claims.json').write_text(json.dumps(claims(step), indent=1))
+        (folder / 'verdicts.tsv').write_text('\n'.join(rows) + '\n')
+        (folder / 'calibration.json').write_text('{"stand-in": true}\n')
+        (folder / 'verdict_lock.json').write_text('{"readings": 1}\n')
+        os.utime(folder / 'verdict_lock.json', (lock_mtime, lock_mtime))
+        states[step] = folder
+    real_lock = '014ac69cde63696ba7e9fa50f47286926b6e7c810e44ebc398fe70cc2a08507a'
+    pins = {'0986819ec94a2f25940880e840414dec7668852b789711392d2ee913b714459e': sha256(states[11] / 'verdicts.tsv'),
+            '3abf6bd5da29c634af7cc23ffa3632888a108a312cfaab4208537b862b103c66': sha256(states[11] / 'claims.json'),
+            real_lock: sha256(states[11] / 'verdict_lock.json')}
+
+    def pinned(command):
+        for real, stand_in in pins.items():
+            command = command.replace(real, stand_in)
+        return command
+
+    def set_summary(state, mutate=None):
+        shutil.rmtree(summary)
+        shutil.copytree(state, summary)
+        if mutate:
+            mutate()
+    c3a, c3 = pinned(pick('cp -a $S/. $K/')), pinned(pick('new_reading', 'verdict_lock.json', 'PASS'))
+    farm_summary = '/nfs/team361/sb75/terra-reproducibility/artifacts/corpus0p1_ablation/metatoken_integration/summary'
+    farm_keep = '/nfs/team361/sb75/review_exports/metatoken_integration_records/step11_summary_2026-12-23'
+    set_summary(states[11])
+    rc_fresh, out_fresh, _ = run(c3a, label='kept copy, fresh')
+    sums = [f'{sha256(states[11] / name)}  ./{name}' for name in sorted(os.listdir(states[11]))]
+    copied = (keep.is_dir() and sorted(os.listdir(keep)) == sorted(os.listdir(states[11]))
+              and int((keep / 'verdict_lock.json').stat().st_mtime) == lock_mtime)
+    kept = snapshot(keep) if keep.is_dir() else {}
+    set_summary(states[12])
+    rc_again, out_again, _ = run(c3a, label='kept copy, again after the step-12 verdict')
+    check(rc_fresh == 0 and out_fresh.splitlines() == [f'copied {farm_summary} to {farm_keep}'] + sums and copied
+          and rc_again == 0 and out_again.splitlines() == [f'kept copy exists in {farm_keep}: not overwritten'] + sums
+          and snapshot(keep) == kept,
+          'FARM_metatoken.md kept step-11 summary: copies a summary still at step 11 (mtimes kept) and prints the '
+          'sha256 of its files; run again after the step-12 verdict it leaves the copy as it is')
+    rc, out, _ = run(c3, label='lock checks, step 12')
+    expected = ['PASS kept step-11 copy: verdicts.tsv 0986819e, claims.json 3abf6bd5',
+                f'PASS verdict_lock.json sha256 {pins[real_lock][:8]} (014ac69c)',
+                'PASS verdict_lock.json mtime 2026-12-23 21:52:18 GMT (2026-12-23 21:52:18)',
+                'PASS claims.json read_lock new_reading False (False), readings as in the step-11 copy',
+                'PASS claim X UNTESTABLE: record as in the step-11 copy, its 9 step-11 secondary verdicts unchanged',
+                'PASS claim P UNTESTABLE: record as in the step-11 copy, its 8 step-11 secondary verdicts unchanged',
+                'PASS verdicts.tsv: the 28 step-11 lines unchanged', 'PASS verdicts.tsv: 72 rows (72)',
+                'PASS not scored: 0 (0)']
+    check(rc == 0 and out.splitlines() == expected
+          and all(f'`{line}`' in text for line in expected if 'sha256' not in line),
+          'FARM_metatoken.md lock checks after the step-12 verdict: the 9 PASS lines of its Expected (exit 0)')
+
+    def rewrite_lock():
+        data = (summary / 'verdict_lock.json').read_bytes()
+        (summary / 'verdict_lock.json').write_bytes(data)       # same bytes, new mtime
+
+    def edit_claims(change):
+        data = json.loads((summary / 'claims.json').read_text())
+        change(data)
+        (summary / 'claims.json').write_text(json.dumps(data))
+
+    def edit_row():
+        rows = (summary / 'verdicts.tsv').read_text().splitlines()
+        rows[5] = rows[5].replace('UNTESTABLE', 'NO_EFFECT')
+        (summary / 'verdicts.tsv').write_text('\n'.join(rows) + '\n')
+    cases = [('lock rewritten with the same bytes', 12, rewrite_lock, ['verdict_lock.json mtime']),
+             ('new reading', 12, lambda: edit_claims(lambda d: d['read_lock'].update(new_reading=True)),
+              ['claims.json read_lock new_reading True']),
+             ('a step-11 row changed', 12, edit_row, ['verdicts.tsv: the 28 step-11 lines']),
+             ('claim X answer changed', 12, lambda: edit_claims(lambda d: d['X'].update(answer_text='changed')),
+              ['claim X']),
+             ('a comparison not scored', 12, lambda: edit_claims(lambda d: d.update(not_scored=['C3'])),
+              ['not scored: 1']),
+             ('before the step-12 verdict', 11, None,
+              ['claims.json read_lock new_reading True', 'verdicts.tsv: 27 rows', 'not scored: 47'])]
+    outcomes = []
+    for label, step, mutate, expect in cases:
+        set_summary(states[step], mutate)
+        rc, out, _ = run(c3, label=f'lock checks, {label}')
+        failed = [line[5:] for line in out.splitlines() if line.startswith('FAIL ')]
+        outcomes.append(rc == 1 and len(failed) == len(expect)
+                        and all(f.startswith(e) for f, e in zip(failed, expect)))
+    keep.rename(keep.with_name(keep.name + '.moved'))
+    set_summary(states[12])
+    rc_late, out_late, _ = run(c3a, label='kept copy, none made before the step-12 verdict')
+    late_made = keep.exists()
+    set_summary(states[11], lambda: (summary / 'verdict_lock.json').write_text('{"readings": 2}\n'))
+    rc_lock, out_lock, _ = run(c3a, label='kept copy, step-11 verdicts.tsv with another verdict_lock.json')
+    late_made = late_made or keep.exists()
+    keep.with_name(keep.name + '.moved').rename(keep)
+    not_copied = [f'{farm_summary} is not the step-11 summary (verdicts.tsv or verdict_lock.json differ): not copied; '
+                  'stop and report']
+    check(all(outcomes) and rc_late != 0 and rc_lock != 0 and not late_made
+          and out_late.splitlines() == not_copied and out_lock.splitlines() == not_copied,
+          'FARM_metatoken.md lock checks: FAIL (exit 1) for a rewritten lock (same bytes, new mtime), a new reading, a '
+          'changed step-11 row, a changed claim and a comparison not scored, and before the step-12 verdict; the kept '
+          'copy is not made from a summary past step 11, nor from one whose verdict_lock.json alone differs')
+
+    # The record of the inputs that metatoken_r2_code.sha1 does not pin (step 12)
+    names = ('metatoken_integration_baselines.py', 'metatoken_integration_baselines.lsf',
+             'plot_metatoken_integration.py')
+    for name in names:
+        shutil.copyfile(HERE / name, inference / name)
+    manifest.write_text('run_name\trun_id\n')
+    (export / 'REPRO_COMMIT').write_text('c' * 40 + '\n')
+    rc, out, _ = run(pick('sha256sum $MANIFEST_FILE_PATHS'), label='record of the unpinned inputs')
+    lines = out.splitlines()
+    farm_manifest = str(manifest).replace(str(sb), '/nfs/team361/sb75')
+    check(rc == 0 and len(lines) == 5 and re.fullmatch(r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \S+ export c{40}', lines[0])
+          and lines[1:] == [f'{sha256(manifest)}  {farm_manifest}'] + [f'{sha256(inference / n)}  {n}' for n in names],
+          'FARM_metatoken.md record of the unpinned inputs: date and export commit, then the sha256 of the manifests '
+          'and of the baselines and figure scripts of the export')
+    check(all(f'`{sha256(HERE / name)}`' in text for name in names),
+          'FARM_metatoken.md record of the unpinned inputs: its Expected quotes the sha256 of the baselines and figure '
+          'scripts of this tree')
+
+    # The metric-log reader: the newest job per run and stage, its end, the marker and the kept outputs
+    def metric_log(job, run_id, stage, lines, age):
+        path = logs / f'metrics_{job}.out'
+        path.write_text('\n'.join([f'metatoken metrics: run {run_id}, stage {stage}, host node-1, repro {"c" * 40}, '
+                                   'python /venv/bin/python'] + lines) + '\n')
+        os.utime(path, (time.time() - age, time.time() - age))
+    killed = ['-' * 60, 'TERM_RUNLIMIT: job killed after reaching LSF run time limit.', 'Exited with exit code 140.']
+    metric_log(100, 'base_rep1_bb', '1a', ['wrote /mi/metrics/base_rep1_bb/h2/PAD/cell.pca50.json (12.0 s)'] + killed,
+               400)
+    metric_log(150, 'metatoken_dropout_rep1_dd', '1a', killed, 300)
+    metric_log(200, 'base_rep1_bb', '1a', ['kept /mi/metrics/base_rep1_bb/h2/PAD/cell.pca50.json (inputs unchanged)',
+                                           'kept /mi/metrics/base_rep1_bb/h2/PAD/cell.raw.json (inputs unchanged)',
+                                           'wrote /mi/metrics/base_rep1_bb/complete_1a.json (66 output files of the '
+                                           'stage, written or kept; 120.0 s)', '-' * 60, 'Successfully completed.'],
+               200)
+    metric_log(300, 'metatoken_dropout_rep1_dd', '1b', ['wrote /mi/metrics/x/h2/PAD/cell.pca50.json (30.0 s)'], 100)
+    metric_log(400, 'base_rep2_ee', '1a', ['-' * 60, 'TERM_OWNER: job killed by owner.',
+                                           'Exited with signal termination: 2.'], 50)
+    rc, out, _ = run(pick('/metrics_*.out'), label='metric-log reader')
+    check(rc == 0 and out.splitlines() == [
+        'metrics_400: run base_rep2_ee, stage 1a: Exited with signal termination: 2 (TERM_OWNER); no completion '
+        'marker, 0 kept',
+        'metrics_300: run metatoken_dropout_rep1_dd, stage 1b: no LSF report yet (running); no completion marker, '
+        '0 kept',
+        'metrics_200: run base_rep1_bb, stage 1a: Successfully completed; marker of 66 output files, 2 kept',
+        'metrics_150: run metatoken_dropout_rep1_dd, stage 1a: Exited with exit code 140 (TERM_RUNLIMIT); no '
+        'completion marker, 0 kept'],
+          'FARM_metatoken.md metric-log reader: one line per run and stage from its newest log (running, completed '
+          'with its marker and kept outputs, stopped at the run limit, ended by a signal); the older log of a resumed '
+          'run is left out')
+
+    # The log reader of the batch jobs (verdict form)
+    (logs / 'verdict_573140.out').write_text(
+        'Wrote /mi/summary/verdicts.tsv (72 rows), claims.json, mechanism.tsv, summary_record.json.\nNOTE: mixed code '
+        'versions\n' + '-' * 60 + '\n\nSuccessfully completed.\n\nResource usage summary:\n\n'
+        '    Max Memory :   100 MB\n    Run time :   100 sec.\n')
+    (logs / 'verdict_573140.err').write_text('')
+    rc, out, _ = run(pick('N=verdict && '), label='log reader, verdict')
+    (logs / 'verdict_573999.out').write_text('metatoken verdict: started\n')       # the partial log of a running job
+    (logs / 'verdict_573999.err').write_text('')
+    os.utime(logs / 'verdict_573140.out', (time.time() - 100, time.time() - 100))
+    rc_busy, out_busy, _ = run(pick('N=verdict && '), {'FAKE_UNFINISHED': '573999  RUN'}, label='log reader, running')
+    check(rc == 0 and out.splitlines()[:4] == [f'== {logs}/verdict_573140.out'.replace(str(sb), '/nfs/team361/sb75'),
+                                               'Wrote /mi/summary/verdicts.tsv (72 rows), claims.json, mechanism.tsv, '
+                                               'summary_record.json.', 'NOTE: mixed code versions', '-' * 60]
+          and 'Successfully completed.' in out and 'Max Memory :   100 MB' in out and 'Run time :   100 sec.' in out
+          and re.search(r'verdict_573140\.err: +0 lines \(the last 20 below\)', out)
+          and out_busy.splitlines()[:3] == [
+              'unfinished mtk_verdict job: 573999  RUN (the log below, if any, is its partial log or an older one)',
+              f'== {logs}/verdict_573999.out'.replace(str(sb), '/nfs/team361/sb75'), 'metatoken verdict: started'],
+          'FARM_metatoken.md log reader of the batch jobs: the job output up to the dashes, the end line, Max Memory, '
+          'Run time and the .err line count; an unfinished job of that name is named first, then its partial log')
+
+    # The slow-job checks (read-only) and the optional bmod (only with LSB_MOD_ALL_JOBS=Y)
+    rc, out, used = run(pick('badmin showconf mbd', 'bhist -l'), label='slow-job checks')
+    sections = [line for line in out.splitlines() if line.startswith('== ')]
+    check(sections == ['== bjobs -l -aff 558869 (from its first event)', '== bhist -l 558869 (from its first event)',
+                       '== lsload -l node-14-15', '== bhosts -l node-14-15',
+                       '== badmin showconf mbd (exit 0): LSB_MOD_ALL_JOBS not listed; first lines: MBD configuration '
+                       'at Fri Dec 25 10:00:00 2026 LSB_SHAREDIR = /lsf/work ']
+          and 'Command <' not in out and sorted({call.split()[0] for call in used}) == ['badmin', 'bhist', 'bhosts',
+                                                                                         'bjobs', 'lsload'],
+          'FARM_metatoken.md slow-job checks: bjobs -l -aff and bhist -l from the first event (the Command header '
+          'dropped), lsload -l and bhosts -l of the execution host, the LSB_MOD_ALL_JOBS line of badmin showconf mbd; '
+          'only read-only commands')
+    c7d = pick('bmod -W 12:00')
+    outcomes = [run(c7d, extra, label=f'bmod, {extra}') for extra in ({}, {'FAKE_MOD_ALL_JOBS': 'N'},
+                                                                      {'FAKE_MOD_ALL_JOBS': 'Y'})]
+    refused = ('LSB_MOD_ALL_JOBS=Y is not listed by badmin showconf mbd: bmod -W does not apply to a running job; '
+               'nothing changed\n')
+    check([(rc, out) for rc, out, _ in outcomes[:2]] == [(0, refused), (0, refused)]
+          and not any(call.startswith('bmod') for _, _, used in outcomes[:2] for call in used)
+          and outcomes[2][0] == 0 and 'bmod -W 12:00 558869' in outcomes[2][2]
+          and outcomes[2][1].splitlines() == ['Parameters of job <558869> are being changed', ' RUNLIMIT',
+                                              ' 720.0 min of farm22-head1'],
+          'FARM_metatoken.md optional bmod: runs bmod -W 12:00 only when badmin showconf mbd lists LSB_MOD_ALL_JOBS=Y, '
+          'and shows the new RUNLIMIT; otherwise it changes nothing')
+    not_metric = 'job 558869 is not a running mtk_metrics job: set J to the slow job; nothing changed\n'
+    others = [run(c7d, dict(extra, FAKE_MOD_ALL_JOBS='Y'), label=f'bmod, {extra}')
+              for extra in ({'FAKE_JOB': 'none'}, {'FAKE_JOB': 'done'}, {'FAKE_JOB': 'other'},
+                            {'FAKE_BADMIN_FAIL': '1'})]
+    check([(rc, out) for rc, out, _ in others] == [(0, not_metric)] * 3 + [
+              (0, 'badmin showconf mbd failed: badmin: User permission denied.; nothing changed\n')]
+          and all([call.split()[0] for call in used] == ['bjobs'] for _, _, used in others[:3])
+          and [call.split()[0] for call in others[3][2]] == ['bjobs', 'badmin'],
+          'FARM_metatoken.md optional bmod: a job id that is not a running mtk_metrics job (not found, ended, another '
+          'job) is refused after bjobs alone, and a failing badmin showconf mbd is reported; neither runs bmod')
 
 
 def test_selection_keys(root: Path):
@@ -2668,6 +3078,7 @@ def main():
     test_help()
     test_runbook_job_check(root)
     test_runbook_r2_lines(root)
+    test_runbook_new_lines(root)
     test_selection_keys(root)
     test_modes_unit()
     test_lookups_unit()

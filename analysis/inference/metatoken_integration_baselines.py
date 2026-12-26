@@ -1,5 +1,5 @@
 """
-Descriptive expression baselines of the metatoken integration test (run after the verdicts are fixed; never part of a
+Descriptive expression baselines of the metatoken integration test (may run any time after R2; never part of a
 verdict): the scored cells of a contrast (by default the primary contrasts of the active claims, X and P) are scored
 with the registered B and F (metatoken_metrics_core.py, the same strata as the metric job) on representations made from
 their counts instead of TERRA:
@@ -13,9 +13,17 @@ Counts come from the silver files the cell set was built from (split.pkl.json se
 are the intersection of the two batches' panels (the genes of every silver file of the contrast). Cells are found by
 cell_id within their own section's silver file (Cervilla ids are never joined to corpus data). The silver coordinates
 of the scored cells are checked against rows.parquet (x_um, y_um). scVI is deferred (design D2).
-Writes MI_ROOT/baselines/<contrast>/{pca_expr,harmony_expr,pca_expr_nn10}.json (format terra_metatoken_baseline_v1). A
-refused contrast (no qualifying stratum, a silver file, gene or coordinate problem) is reported and does not stop the
-others; the job then exits 2.
+Input checks, read-only, before anything is computed and also when the baselines exist already (so that rerunning the
+job on existing outputs checks their inputs and writes nothing):
+- silver identity: every silver file the contrast reads must be the file the cell set recorded (split.pkl.json
+  sections.<section>: silver_size (bytes) and silver_mtime (int seconds), and silver_md5 where the record has one, i.e.
+  the Cervilla set); a difference, or a record without size or mtime, refuses the contrast;
+- cell_id uniqueness: the cell_id of every scored cell must occur once in its section's silver file (otherwise the
+  lookup by cell_id would take one of the rows silently).
+Writes MI_ROOT/baselines/<contrast>/{pca_expr,harmony_expr,pca_expr_nn10}.json (format terra_metatoken_baseline_v1),
+which record the checks (silver_identity, cell_id_uniqueness). A refused contrast (no qualifying stratum, a silver
+file, identity, cell_id, gene or coordinate problem) is reported and does not stop the others; the job then exits 2.
+The checks only refuse or add record fields: no baseline value depends on them.
 
 Usage:
     python metatoken_integration_baselines.py --registry metatoken_testbeds/registry.yaml --mi_root $MI_ROOT \\
@@ -82,6 +90,83 @@ def section_files(cellset_rec: dict, sections) -> dict:
     return out
 
 
+def file_md5(path, chunk: int = 1 << 24) -> str:
+    """md5 of a file, as metatoken_cellsets.file_md5 recorded silver_md5."""
+    digest = hashlib.md5()
+    with open(path, "rb") as file:
+        for block in iter(lambda: file.read(chunk), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def utc(seconds: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(seconds))
+
+
+def silver_identity(cid: str, section: str, path: str, section_rec: dict) -> dict:
+    """The silver file of a section against the cell set's record of it (split.pkl.json sections.<section>, written by
+    metatoken_cellsets.silver_for_section): size (bytes) and mtime (int seconds) always, md5 where the record has one.
+    Refuses a difference, naming the section, the file and the differing values, and a record without size or mtime."""
+    missing = [key for key in ("silver_size", "silver_mtime") if section_rec.get(key) is None]
+    if missing:
+        raise Refusal(f"{cid}: the cell set's record of section {section} has no {' or '.join(missing)}, so its "
+                      f"silver file {path} cannot be checked")
+    stat = os.stat(path)
+    found = {"size": int(stat.st_size), "mtime": int(stat.st_mtime)}
+    recorded = {"size": int(section_rec["silver_size"]), "mtime": int(section_rec["silver_mtime"])}
+    compared = ["size", "mtime"]
+    if section_rec.get("silver_md5"):
+        found["md5"], recorded["md5"] = file_md5(path), str(section_rec["silver_md5"])
+        compared.append("md5")
+    shown = {"size": lambda v: f"{v} bytes", "mtime": lambda v: f"{v} ({utc(v)})", "md5": str}
+    differ = [f"{key} {shown[key](found[key])} (recorded {shown[key](recorded[key])})" for key in compared
+              if found[key] != recorded[key]]
+    if differ:
+        same = [key for key in compared if found[key] == recorded[key]]
+        raise Refusal(f"{cid}: the silver file of section {section} is not the one the cell set was built from: "
+                      f"{path}: {'; '.join(differ)}" + (f" ({' and '.join(same)} as recorded)" if same else ""))
+    return {"size": found["size"], "mtime": found["mtime"], "md5": found.get("md5"), "compared": compared}
+
+
+def scored_positions(cid: str, section: str, path: str, ids: np.ndarray, wanted: list) -> np.ndarray:
+    """Rows of the scored cells (their cell_ids `wanted`) in a silver file's cell ids `ids`. Refuses a scored cell that
+    is missing from the file or whose cell_id occurs more than once in it."""
+    position, repeated = {}, set()
+    for i, cell_id in enumerate(ids):
+        if cell_id in position:
+            repeated.add(cell_id)
+        else:
+            position[cell_id] = i
+    missing = [c for c in wanted if c not in position]
+    if missing:
+        raise Refusal(f"{cid}: {len(missing)} scored cells of {section} are not in {path} (e.g. {missing[0]})")
+    twice = [c for c in wanted if c in repeated]
+    if twice:
+        raise Refusal(f"{cid}: {len(twice)} scored cells of {section} have a cell_id that occurs more than once in "
+                      f"{path} (e.g. {twice[0]}, {int(np.sum(ids == twice[0]))} times): the cell cannot be found by "
+                      "its cell_id")
+    return np.array([position[c] for c in wanted], dtype=np.int64)
+
+
+def check_silver_inputs(cid: str, cellset_rec: dict, files: dict, wanted: dict) -> tuple[dict, dict]:
+    """The read-only input checks of a contrast: the identity of every silver file (silver_identity), then the scored
+    cells' cell_ids in each file (scored_positions; obs and var read with backed='r'). Returns the identity per section
+    and the var names per section."""
+    import anndata as ad
+
+    identity = {section: silver_identity(cid, section, path, (cellset_rec.get("sections") or {}).get(section) or {})
+                for section, path in files.items()}
+    var_names = {}
+    for section, path in files.items():
+        adata = ad.read_h5ad(path, backed="r")
+        try:
+            scored_positions(cid, section, path, silver_cell_ids(adata), wanted[section])
+            var_names[section] = set(adata.var_names.astype(str))
+        finally:
+            adata.file.close()
+    return identity, var_names
+
+
 def contrast_baselines(registry: dict, mi_root, cid: str, overwrite: bool = False) -> list[Path]:
     import anndata as ad
     import metatoken_metrics_core as mc
@@ -92,9 +177,6 @@ def contrast_baselines(registry: dict, mi_root, cid: str, overwrite: bool = Fals
     cell_set = entry["cell_set"]
     out_dir = Path(mi_root) / "baselines" / cid
     paths = [out_dir / f"{name}.json" for name in BASELINES]
-    if not overwrite and all(p.is_file() for p in paths):
-        print(f"{cid}: baselines exist (--overwrite recomputes them)")
-        return paths
     t0 = time.time()
     record = cellset_record(mi_root, cell_set)
     if record is None:
@@ -106,10 +188,21 @@ def contrast_baselines(registry: dict, mi_root, cid: str, overwrite: bool = Fals
     batch_key = entry["batch_key"]
     sections = sorted(obs.loc[scored, "section"].astype(str).unique())
     files = section_files(record, sections)
+    mine_of = {s: scored[obs.loc[scored, "section"].astype(str).to_numpy() == s] for s in sections}
+    wanted = {s: rows.loc[mine_of[s], "cell_id"].astype(str).tolist() for s in sections}
+    # The input checks run before the existing-output return, so that a rerun on existing baselines checks them
+    identity, var_names = check_silver_inputs(cid, record, files, wanted)
+    n_md5 = sum("md5" in v["compared"] for v in identity.values())
+    print(f"{cid}: inputs checked: {len(files)} silver files as the cell set recorded them (size and mtime; md5 for "
+          f"{n_md5} of them); the cell_ids of the {len(scored)} scored cells occur once each in their section's silver "
+          "file", flush=True)
+    if not overwrite and all(p.is_file() for p in paths):
+        print(f"{cid}: baselines exist (--overwrite recomputes them)")
+        return paths
     batches_of = {s: str(obs.loc[obs["section"] == s, batch_key].iloc[0]) for s in sections}
     panels = {}
-    for section, path in files.items():
-        genes = set(ad.read_h5ad(path, backed="r").var_names.astype(str))
+    for section in files:
+        genes = var_names[section]
         b = batches_of[section]
         panels[b] = genes if b not in panels else panels[b] & genes
     genes = sorted(set.intersection(*panels.values()))
@@ -120,15 +213,11 @@ def contrast_baselines(registry: dict, mi_root, cid: str, overwrite: bool = Fals
     for section, path in files.items():
         adata = ad.read_h5ad(path)
         ids = silver_cell_ids(adata)
-        index = {c: i for i, c in enumerate(ids)}
         gene_index = adata.var_names.astype(str).get_indexer(genes)
         X = log_normalise(adata.X[:, gene_index])
         xy = silver_coordinates(adata)
-        mine = scored[obs.loc[scored, "section"].astype(str).to_numpy() == section]
-        missing = [c for c in rows.loc[mine, "cell_id"].astype(str) if c not in index]
-        if missing:
-            raise Refusal(f"{cid}: {len(missing)} scored cells of {section} are not in {path} (e.g. {missing[0]})")
-        where = np.array([index[c] for c in rows.loc[mine, "cell_id"].astype(str)], dtype=np.int64)
+        mine = mine_of[section]
+        where = scored_positions(cid, section, path, ids, wanted[section])
         coord_diff = max(coord_diff, float(np.abs(xy[where] - rows.loc[mine, ["x_um", "y_um"]].to_numpy()).max()))
         expr[section] = (X, xy, mine, where)
         del adata
@@ -154,6 +243,11 @@ def contrast_baselines(registry: dict, mi_root, cid: str, overwrite: bool = Fals
                                               "sha256": hashlib.sha256("\n".join(genes).encode()).hexdigest()},
               "pca_explained_variance": float(pca.explained_variance_ratio_.sum()), "target_sum": TARGET_SUM,
               "spatial_k": SPATIAL_K, "coordinate_max_abs_diff_um": coord_diff, "silver_files": files,
+              "silver_identity": {"against": "split.pkl.json sections.<section> (silver_size, silver_mtime, "
+                                             "silver_md5 where recorded)", "sections": identity},
+              "cell_id_uniqueness": {"rule": "each scored cell's cell_id occurs once in its section's silver file",
+                                     "unique": True, "n_scored_cells": int(len(scored)),
+                                     "sections": {s: len(wanted[s]) for s in sections}},
               "scored_cells_sha256": mc.scored_cells_sha256(rows, scored),
               "strata_sha256": hashlib.sha256(mc.strata_definition_tsv(strata, tuple(entry["batches"])).encode())
               .hexdigest(), "inputs": {"rows_sha256": rows.attrs["sha256"]}, "versions": package_versions(),
